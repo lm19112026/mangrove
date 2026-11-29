@@ -209,7 +209,7 @@ fn a_list_only_reading_title_memory_writes_nothing_unknown() {
         let reads_only = on && !stores;
         assert_eq!(a.marks_writes(), !reads_only, "on {on}, stores {stores}");
         let mut w = Writes::default();
-        match a.ahead_writes(&mut w) {
+        match a.ahead_writes(&mut w, false) {
             Ok(()) => {
                 assert!(reads_only, "on {on}, stores {stores}: known");
                 let w = w.behind();
@@ -229,7 +229,7 @@ fn a_list_only_reading_title_memory_writes_nothing_unknown() {
     a.close();
     assert!(a.marks_writes());
     assert_eq!(
-        a.ahead_writes(&mut Writes::default()),
+        a.ahead_writes(&mut Writes::default(), false),
         Err(Unknown::MemoryStores)
     );
     a.reset();

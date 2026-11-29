@@ -151,6 +151,9 @@ struct PreparedSubmission {
     uploads: Option<crate::bindless::Uploads>,
     started: std::time::Instant,
     prepared: std::time::Instant,
+    /// Of the preparing, the wait for the flight before to land at a
+    /// settle (`MANGROVE_SPEC_PREP=1`; none otherwise).
+    landing_wait: std::time::Duration,
     #[cfg(feature = "diagnostics")]
     traced: bool,
 }
@@ -3946,6 +3949,11 @@ impl Host {
         clock.lap(Phase::Evicting);
         // Descriptors the title copied into its heaps itself, before the
         // heaps' views are brought up to date below.
+        // `MANGROVE_SPEC_PREP=1`: views a landing makes from here on are
+        // synced again at a settle.
+        if flight::spec_prep_enabled() {
+            flight::take_made_read();
+        }
         #[cfg(feature = "diagnostics")]
         let syncing = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::SyncHeapsUs);
         crate::descriptor::sync_heaps();
@@ -3996,6 +4004,50 @@ impl Host {
                     break;
                 }
             }
+            clock.lap(Phase::ListSteps);
+        }
+        // `MANGROVE_SPEC_PREP=1`: behind a flight whose landing writes title
+        // memory at addresses known only then, the lists' steps run first,
+        // noting what they ask; then it lands (the settle), what was asked
+        // and written since is asked again, and the rest runs as after a
+        // landing. Title copies landed it already (above, or before the
+        // lists' steps below).
+        let settled = !has_title_copies && flight::ahead_of_unknown();
+        let mut landing_wait = std::time::Duration::ZERO;
+        if settled {
+            use crate::spec_prep::{Count, add};
+            let ahead = std::time::Instant::now();
+            add(Count::Prepared, 1);
+            batch.settle = Some(SettleLog::default());
+            clock.lap(Phase::Other);
+            for list in runs {
+                list.run_deferred(&mut batch, 0);
+                clock.lap(Phase::ListSteps);
+                flight::land_if_done();
+                clock.lap(Phase::LandingEarly);
+            }
+            let settling = std::time::Instant::now();
+            add(Count::AheadUs, (settling - ahead).as_micros() as u64);
+            if !flight::ahead_of_unknown() {
+                add(Count::LandedAhead, 1);
+            }
+            flight::settle_landing();
+            landing_wait = settling.elapsed();
+            clock.lap(Phase::LandingEarly);
+            if flight::take_made_read() {
+                add(Count::Resynced, 1);
+                crate::descriptor::sync_heaps();
+                crate::descriptor::show_held();
+                clock.lap(Phase::HeapSync);
+            }
+            let (again, deferred) = batch.settle();
+            if again > 0 {
+                add(Count::Redone, 1);
+                add(Count::ReAsked, again);
+            }
+            add(Count::Deferred, deferred);
+            add(Count::SettleUs, settling.elapsed().as_micros() as u64);
+            add(Count::WaitUs, landing_wait.as_micros() as u64);
             clock.lap(Phase::ListSteps);
         }
         // Every submission, not only those with textures to bring up: the
@@ -4089,7 +4141,15 @@ impl Host {
                 .checked_sub(uploads_offset)
                 .and_then(|i| copy_prefixes.get(i).copied())
                 .unwrap_or(0);
-            list.run_deferred(&mut batch, first_step);
+            // Settled: the title's lists ran their steps before the landing;
+            // our upload list runs its own.
+            if !settled || idx < uploads_offset {
+                list.run_deferred(&mut batch, first_step);
+                clock.lap(Phase::ListSteps);
+                // `MANGROVE_SPEC_PREP=1`: what waits on the fences of a flight
+                // in the air need not wait for the rest of this.
+                flight::land_if_done();
+            }
             clock.lap(Phase::ListSteps);
             firsts.push(lists.len());
             let needs_barrier = idx
@@ -4169,6 +4229,7 @@ impl Host {
             uploads,
             started,
             prepared,
+            landing_wait,
             #[cfg(feature = "diagnostics")]
             traced,
         }
@@ -4331,6 +4392,7 @@ impl Host {
             crate::shadow::take_reads_for(crate::descriptor::max_views_heap_count(), scan_memory)
         };
         if !read.is_empty() {
+            flight::note_made_read();
             crate::descriptor::make_read(&read);
         }
         // Lanes that gave up waiting for a 64-bit atomic's lock: their
@@ -7105,6 +7167,13 @@ impl HostList {
                     if !need {
                         continue;
                     }
+                    // `MANGROVE_SPEC_PREP=1`: clean or not, the settle looks
+                    // at the slot again ([`Batch::settle`]).
+                    if batch.settling()
+                        && let Some(log) = batch.settle.as_mut()
+                    {
+                        log.slots.push((viewed.clone(), *index));
+                    }
                     if group == crate::slot_group::Mode::On {
                         groups.push(SameHeap(viewed), *index);
                         continue;
@@ -7179,22 +7248,38 @@ impl HostList {
                 Step::Texture(..) => continue,
                 Step::Heap(viewed) => {
                     if batch.need_heap(viewed) {
+                        // Its clean copies are passed by unasked: the settle
+                        // scans it again.
+                        if batch.settling()
+                            && let Some(log) = batch.settle.as_mut()
+                        {
+                            log.heaps.push(viewed.clone());
+                        }
                         crate::bindless::refresh(viewed, |s, a, l| batch.add(s, a, l));
                     }
                     continue;
                 }
                 &Step::Memory(heap) => {
-                    // A flight in the air may read the table this would
-                    // rewrite (`MANGROVE_MEMORY_READS_KNOWN`): landed first.
-                    if batch.need_memory(heap)
-                        && !crate::memory::prepare(heap, flight::ahead_reads_tables(), |s, a, l| {
+                    if batch.need_memory(heap) {
+                        // Its clean copies are passed by unasked: the
+                        // settle scans it again (`MANGROVE_SPEC_PREP`).
+                        if batch.settling()
+                            && let Some(log) = batch.settle.as_mut()
+                        {
+                            log.memories.push(heap);
+                        }
+                        // A flight in the air may read the table this would
+                        // rewrite (`MANGROVE_MEMORY_READS_KNOWN`), or write
+                        // title memory at addresses known only at its
+                        // landing (`MANGROVE_SPEC_PREP`): landed first.
+                        if !crate::memory::prepare(heap, flight::ahead_reads_tables(), |s, a, l| {
                             batch.add(s, a, l)
-                        })
-                    {
-                        flight::before_table_rewrite();
-                        let prepared =
-                            crate::memory::prepare(heap, false, |s, a, l| batch.add(s, a, l));
-                        debug_assert!(prepared, "a table rewritten");
+                        }) {
+                            flight::before_table_rewrite();
+                            let prepared =
+                                crate::memory::prepare(heap, false, |s, a, l| batch.add(s, a, l));
+                            debug_assert!(prepared, "a table rewritten");
+                        }
                     }
                     continue;
                 }
@@ -7477,9 +7562,31 @@ struct Batch {
     /// The constant ranges the submission's passes read through tables so
     /// far: a title copy into one reaches passes recorded before it.
     constants: crate::rewritten::Reads,
+    /// While the lists' steps run behind a flight whose landing writes
+    /// title memory at unknown addresses (`MANGROVE_SPEC_PREP=1`): what the
+    /// settle asks again ([`Batch::settle`]).
+    settle: Option<SettleLog>,
     /// Declared `Step::GpuWrite` snapshots deferred until after safe refreshes
     /// finish and any conflicting in-flight submission lands.
     deferred_gpu_writes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool)>,
+}
+
+/// What [`Batch::settle`] asks again (`MANGROVE_SPEC_PREP=1`), noted while
+/// the lists' steps ran behind a flight whose landing writes title memory
+/// at addresses known only then.
+#[derive(Default)]
+struct SettleLog {
+    /// Every ask through [`Batch::add`] (copy, address, bytes), clean or
+    /// not.
+    asked: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Table slots asked (`Step::Slot`): the refresh passes clean copies by.
+    slots: Vec<(std::sync::Arc<crate::bindless::Viewed>, u32)>,
+    /// Heaps scanned (`Step::Heap`): the scan passes clean copies by.
+    heaps: Vec<std::sync::Arc<crate::bindless::Viewed>>,
+    /// Page tables scanned (`Step::Memory`), the same.
+    memories: Vec<usize>,
+    /// Refreshes of copies with no write tracking, left for the settle.
+    deferred: Vec<(std::sync::Arc<crate::shadow::Shadow>, crate::ranges::Ranges)>,
 }
 
 /// How far apart a copy's pending ranges may be and still be done as one,
@@ -7549,7 +7656,92 @@ impl Batch {
             slot_groups_spare: buffers.slot_groups_spare,
             constants: buffers.constants,
             deferred_gpu_writes: buffers.deferred_gpu_writes,
+            settle: None,
         }
+    }
+
+    /// Whether the lists' steps run behind a flight whose landing writes
+    /// title memory at unknown addresses (`MANGROVE_SPEC_PREP=1`), still in
+    /// the air.
+    fn settling(&self) -> bool {
+        self.settle.is_some() && flight::ahead_of_unknown()
+    }
+
+    /// `MANGROVE_SPEC_PREP=1`, once the flight the lists' steps ran behind
+    /// has landed: what was asked meanwhile is asked again where it is not
+    /// clean now (the landing, or the title, wrote it since), clean copies
+    /// the heaps' and page tables' scans passed by are looked at again, and
+    /// the refreshes of copies with no write tracking left for now are
+    /// done. Returns the asks found written since and the refreshes done
+    /// here.
+    fn settle(&mut self) -> (u64, u64) {
+        let Some(log) = self.settle.take() else {
+            return (0, 0);
+        };
+        // Never clean (no write tracking): their refreshes are all done
+        // after the landing, below or at the flush.
+        let tracked = |s: &crate::shadow::Shadow| s.dirty_bit().is_some();
+        let mut again = 0;
+        for (shadow, address, len) in &log.asked {
+            if tracked(shadow) && !shadow.clean() {
+                self.ask_again(shadow, *address, *len);
+                again += 1;
+            }
+        }
+        // The slots, a run of one heap's at a time (one take of its lock).
+        let mut slots = log.slots.as_slice();
+        while let Some((viewed, _)) = slots.first() {
+            let run = slots
+                .iter()
+                .take_while(|(v, _)| std::sync::Arc::ptr_eq(v, viewed))
+                .count();
+            let indices: Vec<u32> = slots[..run].iter().map(|&(_, index)| index).collect();
+            crate::bindless::refresh_slots(viewed, &indices, |s, a, l| self.ask_again(s, a, l));
+            slots = &slots[run..];
+        }
+        for viewed in &log.heaps {
+            crate::bindless::refresh(viewed, |s, a, l| self.ask_again(s, a, l));
+        }
+        for &heap in &log.memories {
+            // Landed: nothing in the air reads the table now.
+            let prepared = crate::memory::prepare(heap, false, |s, a, l| self.ask_again(s, a, l));
+            debug_assert!(prepared, "a table rewritten");
+        }
+        // The refreshes left for now, merged by copy.
+        let mut merged: Vec<(std::sync::Arc<crate::shadow::Shadow>, crate::ranges::Ranges)> =
+            Vec::new();
+        let mut at: PtrMap<usize> = PtrMap::default();
+        for (shadow, ranges) in log.deferred {
+            let key = std::sync::Arc::as_ptr(&shadow) as usize;
+            let i = *at.entry(key).or_insert_with(|| {
+                merged.push((shadow.clone(), Default::default()));
+                merged.len() - 1
+            });
+            for (from, to) in ranges.iter() {
+                merged[i].1.insert(from, to, JOIN);
+            }
+        }
+        let deferred = merged.len() as u64;
+        self.flush_work(merged);
+        (again, deferred)
+    }
+
+    /// [`Batch::add`] of a range brought up to date before a landing that
+    /// may have written it since ([`Batch::settle`]).
+    fn ask_again(
+        &mut self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+    ) {
+        if shadow.clean() {
+            return;
+        }
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if let Some((_, have)) = self.current.get_mut(&key) {
+            have.remove(address, address.saturating_add(len));
+        }
+        self.add(shadow, address, len);
     }
 
     fn need_heap(&mut self, viewed: &crate::bindless::Viewed) -> bool {
@@ -7594,6 +7786,13 @@ impl Batch {
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        // Behind a flight writing at unknown addresses: every ask is noted,
+        // clean or not, for the settle to ask again.
+        if self.settling()
+            && let Some(log) = self.settle.as_mut()
+        {
+            log.asked.push((shadow.clone(), address, len));
+        }
         let _timed = crate::direct::time_ask();
         // A copy over direct title memory shown at two addresses (kept off
         // the arena, `crate::direct::refuses`): the flight in the air may
@@ -7782,6 +7981,19 @@ impl Batch {
         if work.is_empty() {
             return 0;
         }
+        // Behind a flight writing at unknown addresses, copies with no write
+        // tracking (copied whole at each refresh, never clean) are brought
+        // up to date after it landed ([`Batch::settle`]) instead of twice.
+        let work = if self.settling() {
+            let (later, now): (Vec<_>, Vec<_>) =
+                work.into_iter().partition(|(s, _)| s.dirty_bit().is_none());
+            if let Some(log) = self.settle.as_mut() {
+                log.deferred.extend(later);
+            }
+            now
+        } else {
+            work
+        };
         if !flight::has_ahead_footprint() {
             return self.flush_work_now(work);
         }
