@@ -657,6 +657,7 @@ mod lanes;
 mod memheap;
 mod msvc;
 mod order;
+mod parallel;
 pub mod patches;
 mod pipeline;
 mod private;
@@ -1062,6 +1063,12 @@ pub(crate) fn named_barriers() -> bool {
         }
         on
     })
+}
+
+/// Parts of submissions encoded on threads of ours so far
+/// (`MANGROVE_D3D12_ENCODE_THREADS`). For tests.
+pub fn encoded_parts() -> u64 {
+    parallel::PARTS_ON_WORKERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
