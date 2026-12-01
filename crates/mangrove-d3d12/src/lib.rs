@@ -485,6 +485,13 @@ pub(crate) enum Cmd {
         buffers: Vec<usize>,
         /// An unordered-access barrier naming no resource: any of them.
         every: bool,
+        /// Whether one of them is behind what a shader may have written
+        /// through an unordered view: an unordered-access barrier, an
+        /// aliasing one, a transition out of `UNORDERED_ACCESS` or out of
+        /// `COMMON` (buffers are written from there without a transition),
+        /// or half of a split one. Only such a barrier stands between two
+        /// dispatches of one encoder (`MANGROVE_D3D12_BARRIER_SCOPE`).
+        after_writes: bool,
         /// Where every barrier of the call that stands beside unordered
         /// writes (an unordered-access barrier, a transition out of or into
         /// `UNORDERED_ACCESS` or `COMMON`, half of a split one) names a
@@ -1057,6 +1064,56 @@ pub(crate) fn named_barriers() -> bool {
             && !patches::on();
         if on {
             let line = "mangrove-d3d12: a barrier naming buffers no descriptor names orders only the dispatches that bind them (MANGROVE_D3D12_NAMED_BARRIERS=1)";
+            tracing::info!("{line}");
+            eprintln!("{line}");
+        }
+        on
+    })
+}
+
+/// `MANGROVE_D3D12_UNTRACKED=1` (off by default; after Zebeast's 99664e5f5):
+/// every buffer and texture made here is left out of Metal's hazard
+/// tracking. Metal's tracking orders encoders that touch one tracked
+/// resource; ours already orders every encoder behind the one before
+/// through the fence each waits for and updates (`order`, Chain), so no
+/// read overtakes a write D3D12 ordered. With
+/// `MANGROVE_D3D12_ENCODER_ORDER=d3d12` only D3D12's barriers order
+/// encoders, and the tracking that still held encoders of one resource
+/// apart goes with this switch: those two together are not shown exact.
+/// The options bit ([`mangrove_metal::HAZARD_UNTRACKED`]), or 0.
+pub(crate) fn untracked() -> u64 {
+    static BIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BIT.get_or_init(|| {
+        if std::env::var("MANGROVE_D3D12_UNTRACKED").is_ok_and(|v| v == "1") {
+            let line = "mangrove-d3d12: buffers and textures made untracked by Metal (MANGROVE_D3D12_UNTRACKED=1)";
+            tracing::info!("{line}");
+            eprintln!("{line}");
+            mangrove_metal::HAZARD_UNTRACKED
+        } else {
+            0
+        }
+    })
+}
+
+/// `MANGROVE_D3D12_BARRIER_SCOPE=1` (off by default): in a compute encoder
+/// whose dispatches overlap (`MANGROVE_D3D12_DISPATCH_BARRIERS=d3d12`), a
+/// resource barrier puts a memory barrier before the next dispatch only
+/// where it is behind something a dispatch may have written: an
+/// unordered-access or aliasing barrier, or a transition out of
+/// `UNORDERED_ACCESS` or `COMMON` (`Cmd::Barrier::after_writes`). A
+/// transition out of any other state (render target, depth, copy
+/// destination, shader resource) names a resource no dispatch of the
+/// encoder wrote: what wrote it ran in an earlier encoder, which the fence
+/// already puts first. Without the switch every barrier ends the run of
+/// overlapping dispatches: in Grand Theft Auto VI 4,750 dispatches a frame
+/// run in 1,540 such runs (run mt343), and compute is 32 of the GPU's 44
+/// profiled ms.
+pub(crate) fn barrier_scope() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MANGROVE_D3D12_BARRIER_SCOPE").is_ok_and(|v| v == "1");
+        if on {
+            let line = "mangrove-d3d12: only barriers behind unordered writes stand between dispatches (MANGROVE_D3D12_BARRIER_SCOPE=1)";
             tracing::info!("{line}");
             eprintln!("{line}");
         }

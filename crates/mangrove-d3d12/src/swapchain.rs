@@ -368,10 +368,11 @@ fn arm(gpu: &Gpu, s: &mut State) {
         // SAFETY: our buffer, released once.
         unsafe { (gpu.wm.NSObject_release)(old.buffer) };
     }
-    if let Some((buffer, _, cpu)) =
-        gpu.wm
-            .new_buffer(gpu.device, len as u64, mangrove_metal::STORAGE_SHARED)
-    {
+    if let Some((buffer, _, cpu)) = gpu.wm.new_buffer(
+        gpu.device,
+        len as u64,
+        mangrove_metal::STORAGE_SHARED | crate::untracked(),
+    ) {
         s.readback = Some(Readback {
             buffer,
             cpu,
@@ -807,7 +808,7 @@ fn offscreen(gpu: &Gpu, s: &mut State, width: u32, height: u32, format: u32) -> 
             1,
             texture_usage::SHADER_READ | texture_usage::SHADER_WRITE | texture_usage::RENDER_TARGET,
         ),
-        options: mangrove_metal::STORAGE_PRIVATE,
+        options: mangrove_metal::STORAGE_PRIVATE | crate::untracked(),
         ..Default::default()
     };
     // SAFETY: a winemetal call; `info` outlives it.

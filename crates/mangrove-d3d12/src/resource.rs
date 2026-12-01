@@ -43,7 +43,11 @@ pub(crate) fn committed(
         None => {
             let (buffer, va, cpu) = gpu
                 .wm
-                .new_buffer(gpu.device, desc.Width.max(1), mangrove_metal::STORAGE_SHARED)
+                .new_buffer(
+                    gpu.device,
+                    desc.Width.max(1),
+                    mangrove_metal::STORAGE_SHARED | crate::untracked(),
+                )
                 .ok_or(windows_core::Error::from(E_OUTOFMEMORY))?;
             // Metal's new buffers are zero-filled (`recycle`).
             if recycle::cpu_zero() {
@@ -106,7 +110,7 @@ pub(crate) fn allocation(gpu: &Gpu, desc: &D3D12_RESOURCE_DESC) -> Option<(u64, 
     if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         q.kind = 0;
         q.length = desc.Width.max(1);
-        q.options = mangrove_metal::STORAGE_SHARED;
+        q.options = mangrove_metal::STORAGE_SHARED | crate::untracked();
     } else {
         let (info, mips, _) = textures::describe(desc).ok()?;
         q.kind = 1;

@@ -1556,7 +1556,11 @@ fn join_scratch(gpu: &Gpu) -> Option<Handle> {
     static SCRATCH: OnceLock<Option<Handle>> = OnceLock::new();
     *SCRATCH.get_or_init(|| {
         gpu.wm
-            .new_buffer(gpu.device, 16, mangrove_metal::STORAGE_PRIVATE)
+            .new_buffer(
+                gpu.device,
+                16,
+                mangrove_metal::STORAGE_PRIVATE | crate::untracked(),
+            )
             .map(|(b, _, _)| b)
     })
 }
@@ -2671,6 +2675,10 @@ pub(crate) enum S {
     /// Kernel runs that worked out geometry pipelines' groups (each ends an
     /// open render pass).
     GeometryGroupRuns,
+    /// Resource barriers behind unordered writes (`Cmd::Barrier::after_writes`;
+    /// only those stand between two dispatches of one encoder with
+    /// `MANGROVE_D3D12_BARRIER_SCOPE`).
+    BarriersAfterWrites,
     /// Look aheads for them ended by a barrier naming textures or buffers
     /// (`MANGROVE_D3D12_GROUPS_AHEAD` passes it), and by an aliasing one or
     /// one of every unordered access (never passed).
@@ -3051,7 +3059,8 @@ pub(crate) fn report() {
          of ours {:.1}, a resource barrier {:.1}, a UAV clear {:.1}, an indirect dispatch's own {:.1}, a list's start \
          {:.1}, a barrier naming a buffer it binds {:.1}, every dispatch {:.1}; barriers of named buffers taken so \
          {:.1}, {:.1} of them with no dispatch before that bound one (MANGROVE_D3D12_NAMED_BARRIERS {}); barriers \
-         taken by their states {:.1}, {:.1} of them ending the open encoder (MANGROVE_D3D12_ENCODER_ORDER exact {})",
+         taken by their states {:.1}, {:.1} of them ending the open encoder (MANGROVE_D3D12_ENCODER_ORDER exact {}); \
+         resource barriers behind unordered writes {:.1} (MANGROVE_D3D12_BARRIER_SCOPE {})",
         order::mode(),
         n(S::Barriers),
         n(S::BlitsKept),
@@ -3079,6 +3088,8 @@ pub(crate) fn report() {
         n(S::ExactBarriers),
         n(S::ExactEnded),
         if order::exact() { "on" } else { "off" },
+        n(S::BarriersAfterWrites),
+        if crate::barrier_scope() { "on" } else { "off" },
     );
     tracing::info!("{line}");
     eprintln!("{line}");

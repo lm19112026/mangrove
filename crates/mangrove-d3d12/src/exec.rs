@@ -211,10 +211,11 @@ fn peek_buffer(buffer: Handle, offset: u64) -> String {
 /// The first 16 bytes of `texture` at `level`, `slice` and `origin`,
 /// copied out, for the trace.
 fn peek_texture(gpu: &Gpu, texture: Handle, level: u32, slice: u32, origin: [u32; 3]) -> String {
-    let Some((b, _, cpu)) = gpu
-        .wm
-        .new_buffer(gpu.device, 16, mangrove_metal::STORAGE_SHARED)
-    else {
+    let Some((b, _, cpu)) = gpu.wm.new_buffer(
+        gpu.device,
+        16,
+        mangrove_metal::STORAGE_SHARED | crate::untracked(),
+    ) else {
         return "(no buffer)".into();
     };
     let c = CmdCopyTextureToBuffer {
@@ -862,6 +863,7 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                 aliasing,
                 named,
                 transitions,
+                after_writes,
                 ..
             } => {
                 // `MANGROVE_D3D12_NAMED_BARRIERS=1`: of buffers only root
@@ -872,12 +874,19 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                     && crate::named_barriers()
                     && batch.named.complete()
                     && named.iter().all(|n| !crate::maybe_viewed(n.2));
+                if *after_writes {
+                    submit::add(submit::S::BarriersAfterWrites, 1);
+                }
                 if scoped {
                     submit::add_kept(submit::S::NamedBarriers, 1);
                     if !batch.named.barrier(named) {
                         submit::add_kept(submit::S::NamedBarriersApart, 1);
                     }
-                } else {
+                } else if *after_writes || !crate::barrier_scope() {
+                    // `MANGROVE_D3D12_BARRIER_SCOPE=1`: between dispatches
+                    // only where it is behind unordered writes (a transition
+                    // out of any other state names a resource written, if at
+                    // all, in an earlier encoder, which the fence puts first).
                     s.barrier = true;
                     s.barrier_why |= why::BARRIER;
                 }
@@ -2356,10 +2365,11 @@ fn clear_uav(
     let row = u64::from(w) * u64::from(f.bytes);
     let image = row * u64::from(h);
     let total = image * u64::from(depth);
-    let Some((staging, _, cpu)) =
-        gpu.wm
-            .new_buffer(gpu.device, total, mangrove_metal::STORAGE_SHARED)
-    else {
+    let Some((staging, _, cpu)) = gpu.wm.new_buffer(
+        gpu.device,
+        total,
+        mangrove_metal::STORAGE_SHARED | crate::untracked(),
+    ) else {
         return;
     };
     // Released once the command buffer is done with it.

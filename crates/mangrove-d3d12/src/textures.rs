@@ -96,7 +96,7 @@ pub(crate) fn describe(
         depth,
         array_length: slices,
         bits: TextureInfo::bits(kind, mips, desc.SampleDesc.Count.max(1), usage),
-        options: mangrove_metal::STORAGE_PRIVATE,
+        options: mangrove_metal::STORAGE_PRIVATE | crate::untracked(),
         ..Default::default()
     };
     Ok((info, mips, slices))
@@ -621,7 +621,7 @@ pub(crate) fn typed_buffer(
                     1,
                     texture_usage::SHADER_READ | texture_usage::SHADER_WRITE,
                 ),
-                options: mangrove_metal::STORAGE_SHARED,
+                options: mangrove_metal::STORAGE_SHARED | crate::untracked(),
                 ..Default::default()
             };
             let row = (width * elem).next_multiple_of(256);
@@ -1101,9 +1101,11 @@ pub(crate) fn static_sampler_table(
         })
         .collect();
     let len = size_of_val(entries.as_slice()) as u64;
-    let (buffer, va, cpu) = gpu
-        .wm
-        .new_buffer(gpu.device, len, mangrove_metal::STORAGE_SHARED)?;
+    let (buffer, va, cpu) = gpu.wm.new_buffer(
+        gpu.device,
+        len,
+        mangrove_metal::STORAGE_SHARED | crate::untracked(),
+    )?;
     // SAFETY: fresh shared memory of at least `len` bytes.
     unsafe { std::ptr::copy_nonoverlapping(entries.as_ptr().cast::<u8>(), cpu, len as usize) };
     residency::add(buffer);
