@@ -18,6 +18,8 @@ pub(crate) mod gpu;
 pub(crate) mod gpu_views;
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(windows)]
+pub(crate) mod page_diff;
 // Also built for tests, which run where `host` cannot.
 #[cfg(any(windows, test))]
 mod paged;
@@ -88,6 +90,10 @@ pub(crate) struct Heap {
     /// (`written`).
     #[cfg(windows)]
     told: Option<u64>,
+    /// What the last heap sync read of each written page
+    /// (`MANGROVE_HEAP_PAGE_DIFF=1`).
+    #[cfg(windows)]
+    snaps: page_diff::Snapshots,
 }
 
 #[cfg(windows)]
@@ -450,6 +456,7 @@ pub(crate) fn log_sync(frames: f64) {
     );
     #[cfg(windows)]
     gpu::log_stats(frames);
+    page_diff::log(frames);
     #[cfg(windows)]
     crate::port_descriptors::log(frames);
     #[cfg(windows)]
@@ -721,10 +728,67 @@ pub(crate) fn sync_heaps_held() {
                 // By page: read the whole mapped range once; if part of a 64 KiB
                 // page is unmapped, fall back to 4 KiB OS pages so mapped slots
                 // are never skipped.
+                let diff = page_diff::on();
+                let phase = ((page as u64 - start) % step) as usize;
+                // `MANGROVE_HEAP_PAGE_DIFF=1`: compared in place with the last
+                // sync's read, no copy (its time in the page diff's line).
+                // The old line did this with `MANGROVE_DIRECT_READS=1`; this
+                // line reads title memory in place anyway
+                // (`host::read_into_direct`).
+                if diff
+                    && heap.snaps.sync_page_in_place(
+                        page,
+                        page as *const u8,
+                        len,
+                        phase,
+                        step as usize,
+                        |from, to, bytes| {
+                            sync_range(
+                                host,
+                                heap.desc.count,
+                                start,
+                                step,
+                                page + from,
+                                page + to,
+                                bytes,
+                                &mut gathered,
+                            );
+                        },
+                    )
+                {
+                    if gathered.len() >= batch_slots {
+                        make(heap, host, &mut gathered, start, step);
+                    }
+                    continue;
+                }
+                if !diff {
+                    heap.snaps.clear();
+                }
                 let reading = std::time::Instant::now();
-                let read = crate::host::read_into(page as *const u8, &mut page_buf[..len]);
+                let read = if diff {
+                    crate::host::read_into_direct(page as *const u8, &mut page_buf[..len])
+                } else {
+                    crate::host::read_into(page as *const u8, &mut page_buf[..len])
+                };
                 sync_stat(SyncStat::ReadUs, reading.elapsed().as_micros() as u64);
-                if read {
+                if read && diff {
+                    // `MANGROVE_HEAP_PAGE_DIFF=1`: only the records whose
+                    // bytes differ from the last sync's read.
+                    let bytes = &page_buf[..len];
+                    heap.snaps
+                        .sync_page(page, bytes, phase, step as usize, |from, to| {
+                            sync_range(
+                                host,
+                                heap.desc.count,
+                                start,
+                                step,
+                                page + from,
+                                page + to,
+                                &bytes[from..to],
+                                &mut gathered,
+                            );
+                        });
+                } else if read {
                     sync_range(
                         host,
                         heap.desc.count,
@@ -736,6 +800,9 @@ pub(crate) fn sync_heaps_held() {
                         &mut gathered,
                     );
                 } else {
+                    // Checked in parts: no snapshot holds what they were
+                    // made from.
+                    heap.snaps.forget(page);
                     for sub in (page & !(SUB_PAGE - 1)..end).step_by(SUB_PAGE) {
                         let (sub_from, sub_to) = (sub.max(page), (sub + SUB_PAGE).min(end));
                         let sub_len = sub_to - sub_from;
@@ -1673,6 +1740,12 @@ pub(crate) fn view_gen_current(i: u32, generation: u32) -> bool {
 /// Bumped whenever [`forget`] invalidates a recorded view while holding `VIEWS`.
 static VIEWS_FORGOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Tests: views forgotten, as [`forget`] has it (benches).
+#[cfg(test)]
+pub(crate) fn test_views_forgot() {
+    VIEWS_FORGOT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
 #[cfg(any(windows, test))]
 pub(crate) fn views_forgot() -> u64 {
     VIEWS_FORGOT.load(std::sync::atomic::Ordering::Acquire)
@@ -2265,6 +2338,8 @@ pub(crate) extern "system" fn create_heap(
         gpu_records: std::sync::OnceLock::new(),
         #[cfg(windows)]
         told,
+        #[cfg(windows)]
+        snaps: Default::default(),
     });
     #[cfg(windows)]
     let at = std::ptr::from_ref::<Heap>(&heap) as usize;
@@ -2704,6 +2779,75 @@ pub(crate) mod tests {
             unsafe { std::ptr::copy_nonoverlapping(at as *const u8, slot as *mut u8, 16) };
             sync_heaps();
             assert!(host.made(5), "made at the sync");
+        }
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        crate::watch::tests::free(memory);
+    }
+
+    /// With `MANGROVE_HEAP_PAGE_DIFF=1` a sync checks only the records whose
+    /// bytes changed since a sync last read them: a record copied in is made,
+    /// another copied over it is made anew, and one written back to the same
+    /// bytes changes nothing; the slots in between keep what they hold.
+    #[cfg(windows)]
+    #[test]
+    fn page_diff_syncs_make_the_records_whose_bytes_changed() {
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                page_diff::TEST_ON.with(|t| t.set(None));
+            }
+        }
+        let _off = Off;
+        page_diff::TEST_ON.with(|t| t.set(Some(true)));
+        let memory = crate::watch::tests::pool(1);
+        let desc = HeapDesc {
+            kind: SAMPLERS,
+            count: 64,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let mut h = std::ptr::null();
+        let placement = Placement {
+            address: memory as u64,
+            size: 64 * 16,
+        };
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        if let Some(host) = heap(h).host() {
+            let (mut a, mut b) = ([0u64; 2], [0u64; 2]);
+            let (at_a, at_b) = (a.as_mut_ptr() as u64, b.as_mut_ptr() as u64);
+            create_sampler(
+                std::ptr::null(),
+                &[21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0],
+                at_a,
+            );
+            create_sampler(
+                std::ptr::null(),
+                &[0, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0],
+                at_b,
+            );
+            let slot = |i: u64| memory as u64 + i * 16;
+            let copy = |from: u64, i: u64| {
+                // SAFETY: 16 bytes of each, ours; the heap's page is guarded
+                // (our handler opens it).
+                unsafe { std::ptr::copy_nonoverlapping(from as *const u8, slot(i) as *mut u8, 16) };
+            };
+            copy(at_a, 5);
+            sync_heaps();
+            assert!(host.made(5), "made at the sync, its page checked whole");
+            let made_a = host.made_key(5);
+            copy(at_b, 6);
+            sync_heaps();
+            assert!(host.made(6), "a record copied in since is made");
+            assert_eq!(host.made_key(5), made_a, "the one beside it as it was");
+            let made_b = host.made_key(6);
+            assert_ne!(made_a, made_b);
+            copy(at_b, 5);
+            sync_heaps();
+            assert_eq!(host.made_key(5), made_b, "copied over: made anew");
+            copy(at_b, 5);
+            sync_heaps();
+            assert_eq!(host.made_key(5), made_b, "the same bytes again: as it was");
+            assert_eq!(host.made_key(6), made_b);
         }
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         crate::watch::tests::free(memory);

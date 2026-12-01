@@ -8538,6 +8538,301 @@ mod tests {
         );
     }
 
+    /// A hot heap page at each heap sync (`MANGROVE_HOT_HEAP_PAGES=1`: every
+    /// sync reads it and checks its 2,048 slots; GTA VI's world, mt226:
+    /// 9,000 a frame, of whose slots ~6 a page had changed, 11 us a page
+    /// reading and checking): today, against `MANGROVE_HEAP_PAGE_DIFF=1` (only
+    /// the slots whose bytes changed since the last sync's read), the page
+    /// copied first or compared in place (`MANGROVE_DIRECT_READS=1`). 256
+    /// pages spread over a heap of two million slots, as GTA's; views
+    /// forgotten before each sync (the world releases resources every frame,
+    /// so the slots' blocks are seldom verified), and with no slot, 1 in 8
+    /// pages with 6 slots, and every page with 6 slots changed between syncs:
+    /// us a page.
+    #[test]
+    #[ignore = "times hot heap pages' checks"]
+    fn bench_hot_heap_page_checks() {
+        const PAGE_SLOTS: u32 = 2_048;
+        const HEAP_SLOTS: u32 = 1 << 21;
+        const PAGES: u32 = 256;
+        const RING: usize = 4 << 20;
+        STALE_LEFT.with(|left| left.set(crate::switch::on("MANGROVE_STALE_LEFT")));
+        let Some(host) = HostHeap::new(false, HEAP_SLOTS) else {
+            return;
+        };
+        let ring = private_memory(RING);
+        let ring_at = ring.as_ptr() as u64;
+        let record = |n: usize| {
+            let mut rec = [0u32; 8];
+            let address = ring_at + (n % 2048) as u64 * 512;
+            let desc = [address as u32, (address >> 32) as u32, 256, 0];
+            crate::descriptor::create_cbv(std::ptr::null(), &desc, rec.as_mut_ptr() as u64);
+            [rec[0], rec[1], rec[2]]
+        };
+        let mem = private_memory(HEAP_SLOTS as usize * 32);
+        let start = mem.as_ptr() as u64;
+        let pages: Vec<u32> = (0..PAGES)
+            .map(|p| (p * 977) % (HEAP_SLOTS / PAGE_SLOTS))
+            .collect();
+        let put = |mem: &mut [u8], i: usize, rec: [u32; 3]| {
+            for (k, w) in rec.iter().enumerate() {
+                mem[i * 32 + 4 * k..i * 32 + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        };
+        for &p in &pages {
+            for j in 0..PAGE_SLOTS {
+                let i = (p * PAGE_SLOTS + j) as usize;
+                put(mem, i, record(i / 3));
+            }
+        }
+        let mut seed = 0x9e37_79b9_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        let page_len = PAGE_SLOTS as usize * 32;
+        let mut buf = vec![0u8; page_len];
+        let batch = crate::descriptor::sync_batch_slots().max(1);
+        // One sync of the pages: today's (0), copied then compared (1),
+        // compared in place (2).
+        let sync = |mode: u8, snaps: &crate::descriptor::page_diff::Snapshots, buf: &mut [u8]| {
+            crate::descriptor::test_views_forgot();
+            let mut gathered = Vec::new();
+            for &p in &pages {
+                let (first, last) = (p * PAGE_SLOTS, (p + 1) * PAGE_SLOTS);
+                let at = start as usize + first as usize * 32;
+                let mut done = false;
+                if mode == 2 {
+                    done = snaps.sync_page_in_place(
+                        at,
+                        at as *const u8,
+                        page_len,
+                        0,
+                        32,
+                        |a, b, bytes| {
+                            let (f, l) = (first + (a / 32) as u32, first + b.div_ceil(32) as u32);
+                            host.sync_slots_bytes_gathered(
+                                f,
+                                l,
+                                start,
+                                32,
+                                (at + a) as u64,
+                                bytes,
+                                &mut gathered,
+                            );
+                        },
+                    );
+                }
+                if !done {
+                    let read = if mode == 0 {
+                        crate::host::read_into(at as *const u8, buf)
+                    } else {
+                        crate::host::read_into_direct(at as *const u8, buf)
+                    };
+                    assert!(read);
+                    let bytes: &[u8] = buf;
+                    if mode == 0 {
+                        host.sync_slots_bytes_gathered(
+                            first,
+                            last,
+                            start,
+                            32,
+                            at as u64,
+                            bytes,
+                            &mut gathered,
+                        );
+                    } else {
+                        snaps.sync_page(at, bytes, 0, 32, |a, b| {
+                            let (f, l) = (first + (a / 32) as u32, first + b.div_ceil(32) as u32);
+                            host.sync_slots_bytes_gathered(
+                                f,
+                                l,
+                                start,
+                                32,
+                                (at + a) as u64,
+                                &bytes[a..b],
+                                &mut gathered,
+                            );
+                        });
+                    }
+                }
+                if gathered.len() >= batch {
+                    host.make_gathered(&mut gathered, start, 32);
+                }
+            }
+            host.make_gathered(&mut gathered, start, 32);
+        };
+        sync(0, &Default::default(), &mut buf);
+        eprintln!(
+            "hot heap pages at each sync ({PAGES} pages of {PAGE_SLOTS} slots over {HEAP_SLOTS}, views forgotten \
+             before each), us a page, making included:"
+        );
+        for (changed, every) in [(0usize, 1usize), (6, 8), (6, 1)] {
+            let mut line = format!("  {changed} slots changed on 1 in {every} pages:");
+            for mode in [0u8, 1, 2] {
+                let snaps = crate::descriptor::page_diff::Snapshots::default();
+                // The snapshots' first read, checked whole.
+                if mode > 0 {
+                    sync(1, &snaps, &mut buf);
+                }
+                let passes = 20;
+                let mut took = 0.0;
+                for _ in 0..passes {
+                    for (k, &p) in pages.iter().enumerate() {
+                        if k % every != 0 {
+                            continue;
+                        }
+                        for _ in 0..changed {
+                            let i = (p * PAGE_SLOTS) as usize + next() % PAGE_SLOTS as usize;
+                            let rec = if next() % 3 == 0 {
+                                [0; 3]
+                            } else {
+                                record(next() % 4096)
+                            };
+                            put(mem, i, rec);
+                        }
+                    }
+                    let started = std::time::Instant::now();
+                    sync(mode, &snaps, &mut buf);
+                    took += started.elapsed().as_secs_f64() * 1e6;
+                }
+                let n = f64::from(PAGES) * f64::from(passes);
+                line += &format!(
+                    " {} {:.2}",
+                    ["today", "compared", "compared in place"][mode as usize],
+                    took / n
+                );
+            }
+            eprintln!("{line}");
+        }
+    }
+
+    /// The eviction pass's walk of a heap's held slots ([`HostHeap::evict`])
+    /// as a world frame has it (GTA run 72: 10-20 ms a pass that gives
+    /// anything up, ~1.5 ms one that gives nothing up): a heap of two
+    /// million slots, 1.2 million of them holding one of 9 buffers read in
+    /// place (no copy of their own, so each is looked up) and 200,000 one of
+    /// 2,000 others, with 15 resources given up a pass, 3 slots each. Then
+    /// what the index of `MANGROVE_EVICT_INDEX=1` costs heap syncs: 40,000
+    /// slots let go of and made again a pass, as a world frame's syncs make
+    /// them. `run-metal.sh bench_evict_walk --ignored --nocapture`.
+    #[test]
+    #[ignore = "times the eviction pass's walk of a heap"]
+    fn bench_evict_walk() {
+        const HEAP_SLOTS: u32 = 1 << 21;
+        const HELD: u32 = 1_400_000;
+        const PASSES: u32 = 10;
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let buffer = || {
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: a plain committed buffer with an output slot here.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: 256,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut buffer,
+                    )
+                    .unwrap();
+            }
+            buffer.unwrap()
+        };
+        let in_place: Vec<ID3D12Resource> = (0..9).map(|_| buffer()).collect();
+        let others: Vec<ID3D12Resource> = (0..2_000).map(|_| buffer()).collect();
+        let raw = |r: &ID3D12Resource| windows::core::Interface::as_raw(r) as usize;
+        for indexed in [false, true] {
+            TEST_EVICT_INDEX.with(|i| i.set(Some(indexed)));
+            let heap = HostHeap::new(false, HEAP_SLOTS);
+            TEST_EVICT_INDEX.with(|i| i.set(None));
+            let Some(heap) = heap else {
+                return;
+            };
+            let slot =
+                |i: u32| (u64::from(i) * u64::from(HEAP_SLOTS - 64) / u64::from(HELD)) as u32;
+            let mut retired = Vec::new();
+            let held: Vec<(u32, Kept)> = (0..HELD)
+                .map(|i| {
+                    let r = if i % 7 == 0 {
+                        &others[i as usize % others.len()]
+                    } else {
+                        &in_place[i as usize % 9]
+                    };
+                    (slot(i), Some((r.clone(), None)))
+                })
+                .collect();
+            heap.keep_batch(held, &mut retired);
+            retired.clear();
+            let mut walk = std::time::Duration::ZERO;
+            for pass in 0..PASSES {
+                let gone: Vec<ID3D12Resource> = (0..15).map(|_| buffer()).collect();
+                for (k, r) in gone.iter().enumerate() {
+                    for j in 0..3 {
+                        heap.keep(
+                            slot((pass * 45 + k as u32 * 3 + j) * 997 % HELD) + 1,
+                            Some((r.clone(), None)),
+                        );
+                    }
+                }
+                let set: std::collections::HashSet<usize> = gone.iter().map(raw).collect();
+                let started = std::time::Instant::now();
+                heap.evict(&set);
+                walk += started.elapsed();
+                let kept = heap.kept.lock().unwrap();
+                assert!(
+                    kept.iter().all(|(_, k)| !set.contains(&raw(&k.0))),
+                    "every slot of them nulled"
+                );
+            }
+            // A world frame's syncs: 40,000 slots made null and made again.
+            let mut moves = std::time::Duration::ZERO;
+            for pass in 0..PASSES {
+                let slots: Vec<u32> = (0..40_000u32)
+                    .map(|k| slot((pass * 40_000 + k) * 31 % HELD))
+                    .collect();
+                let started = std::time::Instant::now();
+                heap.keep_batch(slots.iter().map(|&s| (s, None)).collect(), &mut retired);
+                heap.keep_batch(
+                    slots
+                        .iter()
+                        .map(|&s| (s, Some((in_place[s as usize % 9].clone(), None))))
+                        .collect(),
+                    &mut retired,
+                );
+                moves += started.elapsed();
+                retired.clear();
+            }
+            eprintln!(
+                "eviction walk (MANGROVE_EVICT_INDEX={}): {:.2} ms a pass giving up 15 resources among {HELD} held \
+                 slots; 40,000 slots let go of and made again: {:.2} ms a pass",
+                u8::from(indexed),
+                walk.as_secs_f64() * 1e3 / f64::from(PASSES),
+                moves.as_secs_f64() * 1e3 / f64::from(PASSES),
+            );
+        }
+    }
+
     #[test]
     fn the_view_probe_counts_descriptors_an_earlier_sync_created() {
         // Keys no other test makes (generation 0xffff_fff0..).
