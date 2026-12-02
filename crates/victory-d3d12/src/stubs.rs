@@ -1627,6 +1627,16 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
         stub("ID3D12GraphicsCommandList::SetPredication");
     }
     fn SetMarker(&self, metadata: u32, pdata: *const core::ffi::c_void, size: u32) {
+        // victory-gpu's marker of the title queue a host list's work is for
+        // (`queues`).
+        if metadata == queues::MARKER && size == 4 && !pdata.is_null() {
+            if queues::on() {
+                // SAFETY: by the caller: four bytes.
+                let kind = unsafe { pdata.cast::<u32>().read_unaligned() };
+                self.push(Cmd::Queue(kind.min(255) as u8));
+            }
+            return;
+        }
         stub("ID3D12GraphicsCommandList::SetMarker");
     }
     fn BeginEvent(&self, metadata: u32, pdata: *const core::ffi::c_void, size: u32) {

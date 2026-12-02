@@ -369,7 +369,7 @@ fn part(cmd: &Cmd) -> prof::P {
         Cmd::ClearColor { .. } | Cmd::ClearDepth { .. } => P::Clear,
         Cmd::ClearUav { .. } => P::ClearUav,
         Cmd::Barrier { .. } => P::Barrier,
-        Cmd::Translate(_) | Cmd::Metal(_) => P::Other,
+        Cmd::Translate(_) | Cmd::Metal(_) | Cmd::Queue(_) => P::Other,
     }
 }
 
@@ -396,6 +396,7 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
     let mut scanned = 0;
     // A row of heap translations since its last barrier (`heaps::encode`).
     let mut translations = Vec::new();
+    let timed = queues::on();
     for (at, cmd) in cmds.iter().enumerate() {
         if has_geometry
             && at >= scanned
@@ -816,7 +817,15 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                 heaps::encode(batch, t, &mut translations, last);
             }
             Cmd::Metal(work) => external::run(batch, work),
+            Cmd::Queue(kind) => batch.title_queue(*kind),
         }
+        if timed && batch.tag == queues::COMPUTE {
+            queues::counted(cmd);
+        }
+    }
+    // The next list's queue is its own.
+    if timed {
+        batch.title_queue(0);
     }
 }
 
