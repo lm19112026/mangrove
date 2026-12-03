@@ -6,6 +6,7 @@
 
 mod calls;
 mod clamp_named;
+mod clamp_groups;
 mod descriptors;
 mod flight;
 mod known;
@@ -3030,6 +3031,8 @@ struct ClampGroup {
     /// What commands recorded after the pass wrote: an execution reading
     /// any of it cannot join.
     since: WriteHazard,
+    /// Seated at the start of a span ([`HostList::seat_span_gate`]).
+    seated: bool,
 }
 
 /// A place in a list's clamp group for an indirect execution about to be
@@ -6641,7 +6644,7 @@ impl HostList {
         (arguments, len): (u64, u64),
         recent: impl FnOnce() -> Vec<ID3D12Resource>,
     ) -> Option<(GroupSeat, bool)> {
-        use crate::indirect::{GROUP_JOBS, GROUP_SOURCES, GROUP_TABLE};
+        use crate::indirect::{GROUP_JOBS, GROUP_SOURCES};
         // SAFETY: live buffers.
         let gpu = |b: &ID3D12Resource| unsafe { b.GetGPUVirtualAddress() };
         let at = gpu(source);
@@ -6674,75 +6677,12 @@ impl HostList {
         if !at.is_multiple_of(4) || !crate::indirect::group_available() {
             return None;
         }
-        let budget = self.budget()?;
-        let (table_gpu, table) = self.scratch(GROUP_TABLE)?;
-        // SAFETY: the list's upload memory, until it is reset; no job yet.
-        unsafe { table.cast::<u32>().write_volatile(0) };
-        let mut sources = [at; GROUP_SOURCES];
-        let mut bound = 1;
-        self.keep(source);
-        for buffer in recent() {
-            let other = gpu(&buffer);
-            if bound == GROUP_SOURCES {
-                break;
-            }
-            if other.is_multiple_of(4) && !sources[..bound].contains(&other) {
-                // Read only if a job names it; kept as the copies draws read.
-                self.keep(&buffer);
-                sources[bound] = other;
-                bound += 1;
-            }
-        }
-        let host = host()?;
-        let mut clamps = self.clamps.lock().unwrap_or_else(|e| e.into_inner());
-        if clamps.group_current < clamps.group_chunks.len()
-            && clamps.group_used + GROUP_OUT > GROUP_CHUNK
-        {
-            (clamps.group_current, clamps.group_used) = (clamps.group_current + 1, 0);
-        }
-        if clamps.group_current == clamps.group_chunks.len() {
-            let buffer = take_clamp_group_buffer(host)?;
-            clamps.group_chunks.push(GroupChunk {
-                buffer,
-                readable: false,
-            });
-            clamps.group_used = 0;
-        }
-        let unwritten = clamps.hazard.none();
-        let chunk = clamps.group_current;
-        let out = &mut clamps.group_chunks[chunk];
-        let before = if out.readable {
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
-        } else {
-            D3D12_RESOURCE_STATE_COMMON
-        };
-        let pass = (&out.buffer, before);
-        let cmd7 = self.narrow_clamp_sync_list();
-        let budget = (budget, self.budget_named(unwritten));
-        if !crate::indirect::record_group(&self.list, cmd7, pass, budget, table_gpu, &sources) {
-            return None;
-        }
-        // Narrow clamp sync leaves it common.
-        out.readable |= cmd7.is_none();
-        let base = clamps.group_used;
-        clamps.group_used += GROUP_OUT;
-        clamps.group_named[usize::from(budget.1.is_none() || cmd7.is_some())] += 1;
-        clamps.group_passes += 1;
-        let pass = clamps.group_passes;
-        // Later clamps stay out of the prelude, where they would be charged
-        // before this pass's.
-        clamps.hazard.note_inline();
-        clamps.group = Some(ClampGroup {
-            pass,
-            table: table as usize,
-            jobs: 0,
-            sources,
-            chunk,
-            base,
-            since: WriteHazard::default(),
-        });
-        drop(clamps);
-        self.note_work(true);
+        let pass = self.open_group(true, |list| {
+            let mut sources = [at; GROUP_SOURCES];
+            list.keep(source);
+            list.bind_sources(&mut sources, 1, recent());
+            Some(sources)
+        })?;
         Some((GroupSeat { pass, source: 0 }, true))
     }
 
@@ -6782,10 +6722,13 @@ impl HostList {
             table.write_volatile(i + 1);
         }
         group.jobs += 1;
-        let chunk = group.chunk;
+        let (chunk, seated) = (group.chunk, group.seated);
         let out = clamps.group_chunks[chunk].buffer.clone();
         drop(clamps);
         crate::indirect::note_grouped();
+        if seated {
+            crate::indirect::note_seated(true);
+        }
         Some((out, to))
     }
 
@@ -9685,6 +9628,8 @@ impl Meter {
             let [barrier_calls, barriers] =
                 crate::indirect::take_barriers().map(|n| n as f64 / report_frames);
             crate::indirect::log_named(report_frames);
+            let [seated, seated_grouped] =
+                crate::indirect::take_seated().map(|n| n as f64 / report_frames);
             let switches = take_work_switches() as f64 / report_frames;
             let [past_half, most_spent] = take_budget_spent();
             let past_half = past_half as f64 / report_frames;
@@ -9702,7 +9647,8 @@ impl Meter {
                  {theirs:.0} after a write of theirs, {after_inline:.0} after an inline one, \
                  {unbatched:.0} unbatched, {inline_in_place:.0} read in place; \
                  {clamp_cuts:.1} host lists started for clamps; {grouped:.0} in {passes:.0} \
-                 group passes; out of the prelude {after_clamp:.0} after a clamp of the list \
+                 group passes ({seated_grouped:.0} in {seated:.0} seated at a span's start); \
+                 out of the prelude {after_clamp:.0} after a clamp of the list \
                  not in it, {after_unknown:.0} after a write anywhere, {over_written:.0} over \
                  written bytes, {in_place:.0} read in place; {barrier_calls:.0} barrier calls \
                  of {barriers:.0} barriers; {past_half:.1} host lists past half of their \
