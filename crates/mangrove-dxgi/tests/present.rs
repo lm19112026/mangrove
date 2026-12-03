@@ -1,0 +1,613 @@
+//! Presentation on Mangrove's D3D12 on Metal (#221), as Mangrove presents:
+//! a window, a device and queue from `d3d12.dll`, a factory from
+//! `dxgi.dll`, `CreateSwapChainForHwnd` on the queue, back buffers written
+//! by command lists, `Present`, and the drawable read back through
+//! `d3d12.dll`'s test hook (`MangrovePresentReadback`).
+//!
+//! Needs this checkout's `d3d12.dll` and `dxgi.dll` beside the test, a Wine
+//! with winemetal and mangrovemsc, and both DLLs loaded as native, which
+//! `tools/macos/test-metal.sh` arranges:
+//!
+//! ```sh
+//! tools/macos/test-metal.sh mangrove-dxgi --test present
+//! ```
+//!
+//! Elsewhere (D3DMetal's DLLs, Windows) every test says so and passes;
+//! `MANGROVE_METAL_REQUIRED=1` makes that a failure.
+
+#![cfg(windows)]
+
+use std::ffi::c_void;
+use std::sync::Mutex;
+
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::LibraryLoader::*;
+use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows_core::{HRESULT, Interface, s, w};
+
+/// `mangrove_d3d12::swapchain::PresentedFrame`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct PresentedFrame {
+    width: u32,
+    height: u32,
+    format: u32,
+    bytes_per_row: u32,
+    present: u32,
+    black: u32,
+}
+
+type Readback =
+    unsafe extern "system" fn(*mut c_void, *mut u8, usize, *mut PresentedFrame) -> HRESULT;
+
+/// `MTLPixelFormat`s of the drawables.
+const BGRA8: u32 = 80;
+const RGB10A2: u32 = 90;
+const RGBA16F: u32 = 115;
+
+/// One window and one GPU at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+struct Gpu {
+    device: ID3D12Device,
+    queue: ID3D12CommandQueue,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    rtvs: ID3D12DescriptorHeap,
+    readback: Readback,
+    hwnd: HWND,
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        // SAFETY: our window.
+        let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // SAFETY: the arguments Windows passed.
+    unsafe { DefWindowProcW(hwnd, message, w, l) }
+}
+
+/// Lets the window's messages through, as a title's message loop does.
+fn pump() {
+    let mut msg = MSG::default();
+    // SAFETY: plain message calls on this thread's queue.
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Our D3D12 and DXGI, or `None` (said why) where they are not loaded.
+fn gpu() -> Option<Gpu> {
+    // SAFETY: plain module queries.
+    let readback = unsafe {
+        GetModuleHandleA(s!("d3d12.dll"))
+            .ok()
+            .and_then(|m| GetProcAddress(m, s!("MangrovePresentReadback")))
+    };
+    let Some(readback) = readback else {
+        let why = "d3d12.dll is not mangrove-d3d12's (build it and run with WINEDLLOVERRIDES=\"d3d12,dxgi=n\")";
+        assert!(std::env::var("MANGROVE_METAL_REQUIRED").is_err(), "{why}");
+        eprintln!("{why}: skipped");
+        return None;
+    };
+    // SAFETY: the export has `Readback`'s signature (mangrove_d3d12::swapchain).
+    let readback =
+        unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, Readback>(readback) };
+    // SAFETY: plain object creation.
+    unsafe {
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
+        let device = device.expect("a device");
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
+            .expect("a queue");
+        let allocator: ID3D12CommandAllocator = device
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            .expect("an allocator");
+        let list: ID3D12GraphicsCommandList = device
+            .CreateCommandList(
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &allocator,
+                None::<&ID3D12PipelineState>,
+            )
+            .expect("a list");
+        list.Close().expect("closed");
+        let rtvs: ID3D12DescriptorHeap = device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 4,
+                ..Default::default()
+            })
+            .expect("an RTV heap");
+        let instance = GetModuleHandleW(None).expect("this module");
+        let class = w!("mangrove-present-test");
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: HINSTANCE(instance.0),
+            lpszClassName: class,
+            ..Default::default()
+        });
+        let hwnd = CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            class,
+            w!("mangrove-d3d12 present test"),
+            WS_OVERLAPPEDWINDOW,
+            40,
+            40,
+            200,
+            150,
+            None,
+            None,
+            Some(HINSTANCE(instance.0)),
+            None,
+        )
+        .expect("a window");
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        pump();
+        Some(Gpu {
+            device,
+            queue,
+            allocator,
+            list,
+            rtvs,
+            readback,
+            hwnd,
+        })
+    }
+}
+
+fn factory() -> IDXGIFactory4 {
+    // SAFETY: plain object creation.
+    unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.expect("our factory")
+}
+
+fn swap_chain(
+    gpu: &Gpu,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    flags: u32,
+) -> IDXGISwapChain3 {
+    let desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: width,
+        Height: height,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        Flags: flags,
+        ..Default::default()
+    };
+    // SAFETY: our queue and window; as Mangrove makes its swap chain.
+    unsafe {
+        let factory: IDXGIFactory2 = factory().cast().expect("IDXGIFactory2");
+        factory
+            .CreateSwapChainForHwnd(&gpu.queue, gpu.hwnd, &desc, None, None)
+            .and_then(|c| c.cast::<IDXGISwapChain3>())
+            .expect("a swap chain on our queue")
+    }
+}
+
+impl Gpu {
+    /// Records `record` into the list, runs it and waits (the queue waits).
+    fn run(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+        // SAFETY: our list and queue; every submission was waited for.
+        unsafe {
+            self.allocator.Reset().expect("reset");
+            self.list
+                .Reset(&self.allocator, None::<&ID3D12PipelineState>)
+                .expect("reset");
+            record(&self.list);
+            self.list.Close().expect("closed");
+            self.queue
+                .ExecuteCommandLists(&[Some(self.list.cast().expect("a command list"))]);
+        }
+    }
+
+    /// Clears `target` to `color` through a render-target view.
+    fn clear(&self, target: &ID3D12Resource, color: [f32; 4]) {
+        // SAFETY: our heap and a live resource.
+        unsafe {
+            let rtv = self.rtvs.GetCPUDescriptorHandleForHeapStart();
+            self.device.CreateRenderTargetView(target, None, rtv);
+            self.run(|list| {
+                list.ResourceBarrier(&[transition(
+                    target,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                )]);
+                list.ClearRenderTargetView(rtv, &color, None);
+                list.ResourceBarrier(&[transition(
+                    target,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                )]);
+            });
+        }
+    }
+
+    /// Clears the current back buffer of `chain` to `color` and presents it.
+    fn clear_and_present(&self, chain: &IDXGISwapChain3, color: [f32; 4]) {
+        // SAFETY: our swap chain.
+        unsafe {
+            let back: ID3D12Resource = chain
+                .GetBuffer(chain.GetCurrentBackBufferIndex())
+                .expect("a back buffer");
+            self.clear(&back, color);
+            chain.Present(0, DXGI_PRESENT(0)).ok().expect("presented");
+        }
+        pump();
+    }
+
+    /// The last presented drawable of `chain`: its description and pixels.
+    fn presented(&self, chain: &IDXGISwapChain3) -> (PresentedFrame, Vec<u8>) {
+        let mut frame = PresentedFrame::default();
+        // SAFETY: our swap chain and a frame to fill.
+        let hr = unsafe { (self.readback)(chain.as_raw(), std::ptr::null_mut(), 0, &mut frame) };
+        assert!(hr.is_ok(), "readback: {hr:?}");
+        let mut pixels = vec![0u8; (frame.bytes_per_row * frame.height) as usize];
+        // SAFETY: as above, into a buffer of the size the frame says.
+        let hr = unsafe {
+            (self.readback)(
+                chain.as_raw(),
+                pixels.as_mut_ptr(),
+                pixels.len(),
+                &mut frame,
+            )
+        };
+        assert_eq!(hr, S_OK, "a presented frame to read back");
+        (frame, pixels)
+    }
+
+    /// Arms the readback of `chain`'s presents.
+    fn arm(&self, chain: &IDXGISwapChain3) {
+        // SAFETY: our swap chain.
+        let hr = unsafe {
+            (self.readback)(
+                chain.as_raw(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(hr, S_FALSE, "armed");
+    }
+}
+
+fn transition(
+    r: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: borrowed for the barrier's lifetime, as windows-rs samples do.
+                pResource: unsafe { std::mem::transmute_copy(r) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+    }
+}
+
+/// Every pixel of `pixels` is `expected`.
+fn all(pixels: &[u8], expected: &[u8]) -> bool {
+    pixels.chunks_exact(expected.len()).all(|p| p == expected)
+}
+
+#[test]
+fn the_factory_names_the_device_adapter() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(gpu) = gpu() else { return };
+    // SAFETY: plain DXGI queries, as Mangrove's host makes them.
+    unsafe {
+        let luid = gpu.device.GetAdapterLuid();
+        let adapter: IDXGIAdapter3 = factory()
+            .EnumAdapterByLuid(luid)
+            .expect("the device's adapter by LUID");
+        let desc = adapter.GetDesc1().expect("a description");
+        let name = String::from_utf16_lossy(&desc.Description);
+        assert!(name.starts_with("Apple"), "adapter {name}");
+        assert_eq!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+        assert!(
+            desc.DedicatedVideoMemory > 0,
+            "video memory, as mangrove-shader's hardware adapter wants"
+        );
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        adapter
+            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+            .expect("video memory info");
+        assert!(info.Budget > 0, "{info:?}");
+        assert!(
+            factory().EnumWarpAdapter::<IDXGIAdapter>().is_err(),
+            "no WARP on a Mac"
+        );
+    }
+}
+
+#[test]
+fn cleared_back_buffers_are_presented_frame_after_frame() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(gpu) = gpu() else { return };
+    // RGBA8 has no layer format: these frames go through the compute pass.
+    let chain = swap_chain(&gpu, 64, 48, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+    gpu.arm(&chain);
+    let colors: [([f32; 4], [u8; 4]); 4] = [
+        ([1.0, 0.2, 0.6, 1.0], [153, 51, 255, 255]),
+        ([0.0, 1.0, 0.0, 1.0], [0, 255, 0, 255]),
+        ([0.2, 0.0, 1.0, 1.0], [255, 0, 51, 255]),
+        ([0.0, 0.0, 0.0, 1.0], [0, 0, 0, 255]),
+    ];
+    for (n, (color, bgra)) in colors.into_iter().enumerate() {
+        // SAFETY: our swap chain.
+        let index = unsafe { chain.GetCurrentBackBufferIndex() };
+        assert_eq!(index, n as u32 % 2, "the buffers take turns");
+        gpu.clear_and_present(&chain, color);
+        let (frame, pixels) = gpu.presented(&chain);
+        assert_eq!((frame.width, frame.height, frame.format), (64, 48, BGRA8));
+        assert_eq!(frame.present, n as u32 + 1);
+        assert!(
+            all(&pixels, &bgra),
+            "frame {n}: {:?} where {bgra:?} was cleared",
+            &pixels[..4]
+        );
+        assert_eq!(
+            frame.black == 1,
+            bgra[..3] == [0, 0, 0],
+            "frame {n}'s black flag"
+        );
+    }
+    // SAFETY: our swap chain.
+    assert_eq!(unsafe { chain.GetLastPresentCount() }.expect("a count"), 4);
+}
+
+#[test]
+fn a_copied_picture_is_presented_as_mangrove_presents() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(gpu) = gpu() else { return };
+    let chain = swap_chain(&gpu, 32, 32, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+    gpu.arm(&chain);
+    // A picture of its own, copied into the back buffer with CopyResource
+    // (host.rs's present), so BGRA8 is one blit to the drawable.
+    // SAFETY: plain object creation and recording on our list.
+    unsafe {
+        let mut picture: Option<ID3D12Resource> = None;
+        gpu.device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 32,
+                    Height: 32,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_PRESENT,
+                None,
+                &mut picture,
+            )
+            .expect("a picture");
+        let picture = picture.expect("a picture");
+        gpu.clear(&picture, [0.2, 0.6, 1.0, 1.0]);
+        let back: ID3D12Resource = chain
+            .GetBuffer(chain.GetCurrentBackBufferIndex())
+            .expect("a back buffer");
+        gpu.run(|list| list.CopyResource(&back, &picture));
+        chain
+            .Present(1, DXGI_PRESENT(0))
+            .ok()
+            .expect("presented with vsync");
+    }
+    let (frame, pixels) = gpu.presented(&chain);
+    assert_eq!((frame.width, frame.height, frame.format), (32, 32, BGRA8));
+    assert!(all(&pixels, &[255, 153, 51, 255]), "{:?}", &pixels[..4]);
+}
+
+#[test]
+fn resizing_changes_size_and_format_and_hdr10_presents() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(gpu) = gpu() else { return };
+    let chain = swap_chain(&gpu, 64, 48, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+    gpu.arm(&chain);
+    gpu.clear_and_present(&chain, [1.0, 0.0, 0.0, 1.0]);
+    // SAFETY: no back buffer is held; every submission was waited for.
+    unsafe {
+        chain
+            .ResizeBuffers(2, 96, 40, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
+            .expect("resized");
+        let desc = chain.GetDesc1().expect("a description");
+        assert_eq!(
+            (desc.Width, desc.Height, desc.Format),
+            (96, 40, DXGI_FORMAT_B8G8R8A8_UNORM)
+        );
+        assert_eq!(chain.GetCurrentBackBufferIndex(), 0);
+        let back: ID3D12Resource = chain.GetBuffer(1).expect("a back buffer");
+        let d = back.GetDesc();
+        assert_eq!((d.Width, d.Height), (96, 40));
+    }
+    gpu.clear_and_present(&chain, [0.0, 0.2, 1.0, 1.0]);
+    let (frame, pixels) = gpu.presented(&chain);
+    assert_eq!((frame.width, frame.height), (96, 40));
+    assert!(all(&pixels, &[255, 51, 0, 255]), "{:?}", &pixels[..4]);
+
+    // HDR10, as the title's plane 0 of the HDR10/SDR pair (#826) is shown:
+    // R10G10B10A2 buffers in BT.2020 with PQ.
+    // SAFETY: as above.
+    unsafe {
+        chain
+            .ResizeBuffers(
+                0,
+                0,
+                0,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+                DXGI_SWAP_CHAIN_FLAG(0),
+            )
+            .expect("resized to HDR10's format");
+        let desc = chain.GetDesc1().expect("a description");
+        assert_eq!(desc.Format, DXGI_FORMAT_R10G10B10A2_UNORM);
+        let mut client = RECT::default();
+        GetClientRect(gpu.hwnd, &mut client).expect("the client area");
+        assert_eq!(
+            (desc.Width, desc.Height),
+            (client.right as u32, client.bottom as u32),
+            "0 x 0 is the window's size"
+        );
+        let pq = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        let support = chain.CheckColorSpaceSupport(pq).expect("a support query");
+        assert_ne!(
+            support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32,
+            0,
+            "HDR10 presents"
+        );
+        chain.SetColorSpace1(pq).expect("HDR10's colour space");
+        let sdr_only = chain
+            .CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+            .expect("a query");
+        assert_eq!(sdr_only, 0, "scRGB needs float buffers");
+        chain
+            .ResizeBuffers(0, 48, 32, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
+            .expect("resized");
+    }
+    gpu.clear_and_present(&chain, [1.0, 0.0, 0.0, 1.0]);
+    let (frame, pixels) = gpu.presented(&chain);
+    assert_eq!((frame.width, frame.height, frame.format), (48, 32, RGB10A2));
+    assert!(
+        all(&pixels, &0xC000_03FFu32.to_le_bytes()),
+        "{:?}",
+        &pixels[..4]
+    );
+    assert_eq!(frame.black, 0);
+
+    // scRGB on half floats at the same size, back to sRGB after.
+    // SAFETY: as above.
+    unsafe {
+        chain
+            .ResizeBuffers(
+                0,
+                48,
+                32,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                DXGI_SWAP_CHAIN_FLAG(0),
+            )
+            .expect("resized to half floats");
+        chain
+            .SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+            .expect("scRGB");
+    }
+    gpu.clear_and_present(&chain, [0.5, 0.25, 1.0, 1.0]);
+    let (frame, pixels) = gpu.presented(&chain);
+    assert_eq!((frame.width, frame.height, frame.format), (48, 32, RGBA16F));
+    let half: Vec<u8> = [0x3800u16, 0x3400, 0x3C00, 0x3C00]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    assert!(all(&pixels, &half), "{:?}", &pixels[..8]);
+    // SAFETY: as above.
+    unsafe { chain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) }.expect("back to sRGB");
+}
+
+#[test]
+fn the_frame_latency_object_lets_every_frame_through() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(gpu) = gpu() else { return };
+    let flag = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+    let chain = swap_chain(&gpu, 32, 32, DXGI_FORMAT_B8G8R8A8_UNORM, flag);
+    // SAFETY: our swap chain and its semaphore.
+    unsafe {
+        let chain2: IDXGISwapChain2 = chain.cast().expect("IDXGISwapChain2");
+        chain2
+            .SetMaximumFrameLatency(1)
+            .expect("a latency of one frame");
+        assert_eq!(chain2.GetMaximumFrameLatency().expect("the latency"), 1);
+        let waitable = chain2.GetFrameLatencyWaitableObject();
+        assert!(!waitable.is_invalid(), "a waitable object");
+        // Each frame waits as a title's loop does, then renders and presents.
+        for n in 0..6 {
+            assert_eq!(
+                WaitForSingleObject(waitable, 2000),
+                WAIT_OBJECT_0,
+                "frame {n} let through"
+            );
+            gpu.clear_and_present(&chain, [0.0, 0.0, 1.0, 1.0]);
+        }
+        assert_eq!(chain.GetLastPresentCount().expect("a count"), 6);
+        // The handle is the caller's to close, as DXGI's is.
+        let _ = CloseHandle(waitable);
+    }
+}
+
+#[test]
+fn every_nth_present_is_dumped_as_a_bitmap() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(gpu) = gpu() else { return };
+    let dir = std::env::temp_dir().join(format!("mangrove-present-dumps-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // SAFETY: the tests run one at a time (`SERIAL`), and the swap chain
+    // reads these as it is made.
+    unsafe {
+        std::env::set_var("MANGROVE_METAL_DUMP_EVERY", "2");
+        std::env::set_var("MANGROVE_METAL_DUMP_DIR", &dir);
+    }
+    let chain = swap_chain(&gpu, 40, 24, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+    // SAFETY: as above.
+    unsafe {
+        std::env::remove_var("MANGROVE_METAL_DUMP_EVERY");
+        std::env::remove_var("MANGROVE_METAL_DUMP_DIR");
+    }
+    for n in 0..4 {
+        let color = if n % 2 == 0 {
+            [0.0, 0.0, 1.0, 1.0]
+        } else {
+            [1.0, 0.2, 0.0, 1.0]
+        };
+        gpu.clear_and_present(&chain, color);
+    }
+    let mut dumped: Vec<_> = std::fs::read_dir(&dir)
+        .expect("the dump folder")
+        .map(|e| {
+            e.expect("an entry")
+                .file_name()
+                .into_string()
+                .expect("a name")
+        })
+        .collect();
+    dumped.sort();
+    assert_eq!(dumped, ["present-000002.bmp", "present-000004.bmp"]);
+    let bmp = std::fs::read(dir.join("present-000004.bmp")).expect("the dump");
+    assert_eq!(bmp.len(), 54 + 40 * 24 * 4);
+    assert_eq!(&bmp[..2], b"BM");
+    // Top-down BGRA: the fourth present was cleared to (1, 0.2, 0, 1).
+    assert!(all(&bmp[54..], &[0, 51, 255, 255]), "{:?}", &bmp[54..58]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

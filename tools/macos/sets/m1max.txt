@@ -2,39 +2,39 @@
 # 27 November 2026, measured in docs/m1-max.md. Best there with D3DMetal
 # 4.0 beta 3 and a wineserver with tools/macos/patches/wineserver-view-tree.patch.
 #
-# Use it with VICTORY_SET=m1max tools/macos/victory.sh run ... A variable
+# Use it with MANGROVE_SET=m1max tools/macos/mangrove.sh run ... A variable
 # already set in the environment wins over its line here. One NAME=value a
 # line; lines starting with # are skipped.
 
 # Store rewriting and fault tracking, which world runs on main need (README).
-VICTORY_PATCH_MASKED=all
-VICTORY_FAULT_TRACKING=1
+MANGROVE_PATCH_MASKED=all
+MANGROVE_FAULT_TRACKING=1
 # World loads outlast the title's hang watchdog (#135).
-VICTORY_NO_HANG_WATCHDOG=1
+MANGROVE_NO_HANG_WATCHDOG=1
 # Wine's sync objects on Mach semaphores instead of wineserver requests:
 # wineserver went from most of a core to 7-17% in the world, and CPU
 # preparation from 510 to 323 ms a frame (CrossOver 26.3's Wine).
 WINEMSYNC=1
 # The title's queues go to a submit thread, so its own CPU time overlaps
 # host work.
-VICTORY_ASYNC_SUBMIT=1
+MANGROVE_ASYNC_SUBMIT=1
 # The instance lists' pool trap at +0x5149aec, hit in the world.
-VICTORY_STEP_OVER=pool
+MANGROVE_STEP_OVER=pool
 # The ambient stand-in for the probe light the title fills by tracing rays.
-# Main leaves the ray-tracing structures unbuilt unless VICTORY_BVH_BUILDER=1;
+# Main leaves the ray-tracing structures unbuilt unless MANGROVE_BVH_BUILDER=1;
 # on this Mac running them cost about 100 ms a frame (820 against 716 ms).
-VICTORY_AMBIENT=1
+MANGROVE_AMBIENT=1
 # Quick heap sync (#689). On a 32 GB M1 Max in the prison cell, 4 runs each:
 # 459-475 ms a frame against 487-514, preparing 124-127 against 143-148 ms.
-VICTORY_QUICK_SYNC=1
-VICTORY_DISJOINT_SPANS=1
-VICTORY_CENSUS_FAST=1
+MANGROVE_QUICK_SYNC=1
+MANGROVE_DISJOINT_SPANS=1
+MANGROVE_CENSUS_FAST=1
 # The m5pro set's heap-sync and list lines. On a 32 GB M1 Max in the
 # prison cell (e6fea266, Series S, 1,200 warm-up frames, alternated):
 # 321-323 ms a frame against 380, preparing 82 against 103 ms (#1034).
-VICTORY_PLACED_AT_ONCE=keep
-VICTORY_HEAP_WALK_CACHE=1
-VICTORY_SLOT_STRIPES=1
-VICTORY_SLOT_GROUP=1
-VICTORY_LIST_FAST=1
-VICTORY_TABLE_MEMO=1
+MANGROVE_PLACED_AT_ONCE=keep
+MANGROVE_HEAP_WALK_CACHE=1
+MANGROVE_SLOT_STRIPES=1
+MANGROVE_SLOT_GROUP=1
+MANGROVE_LIST_FAST=1
+MANGROVE_TABLE_MEMO=1

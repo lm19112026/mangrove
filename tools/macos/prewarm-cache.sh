@@ -36,9 +36,9 @@ framework="$winebin/../lib/external/D3DMetal.framework"
 }
 
 # Avoid both Wine and executable identity aliasing the user's title.
-root="$(mktemp -d /tmp/victory-prewarm.XXXXXXXX)"
+root="$(mktemp -d /tmp/mangrove-prewarm.XXXXXXXX)"
 root="$(cd "$root" && pwd -P)"
-base="victory-prewarm-${root##*.}"
+base="mangrove-prewarm-${root##*.}"
 name="$base.exe"
 driver="$(getconf DARWIN_USER_CACHE_DIR)d3dm/$name"
 [ ! -e "$driver" ] && [ ! -L "$driver" ] || exit 1
@@ -48,19 +48,19 @@ echo "Synthetic driver cache: $driver"
 # Use the same shader helpers for any binaries that need building.
 if [ -z "$cli" ] || [ -z "$fixture" ]; then
     DXC_LIB="$framework/Versions/A/Resources/libdxcompiler.dylib"
-    if [ -z "${VICTORY_HELPER_DXC:-}" ] && [ -f "$DXC_LIB" ]; then
+    if [ -z "${MANGROVE_HELPER_DXC:-}" ] && [ -f "$DXC_LIB" ]; then
         sh tools/macos/dxc-d3dmetal.sh "$root/dxc-d3dmetal"
-        export DXC_LIB VICTORY_HELPER_DXC="$root/dxc-d3dmetal"
+        export DXC_LIB MANGROVE_HELPER_DXC="$root/dxc-d3dmetal"
     fi
 fi
 if [ -z "$cli" ]; then
-    cargo build --locked --release -p victory --target "$target"
-    cli="$(cargo metadata --format-version 1 --no-deps | plutil -extract target_directory raw -o - -)/$target/release/victory.exe"
+    cargo build --locked --release -p mangrove --target "$target"
+    cli="$(cargo metadata --format-version 1 --no-deps | plutil -extract target_directory raw -o - -)/$target/release/mangrove.exe"
 fi
 if [ -z "$fixture" ]; then
-    cargo test --locked --release -p victory-gpu --target "$target" --no-run \
+    cargo test --locked --release -p mangrove-gpu --target "$target" --no-run \
         --message-format=json > "$root/build.jsonl"
-    fixture="$(sed -nE 's/.*"executable":"([^"]*\/victory_gpu-[^"]*\.exe)".*/\1/p' "$root/build.jsonl")"
+    fixture="$(sed -nE 's/.*"executable":"([^"]*\/mangrove_gpu-[^"]*\.exe)".*/\1/p' "$root/build.jsonl")"
 fi
 [ -f "$cli" ] && [ -f "$fixture" ]
 mkdir "$root/cli" "$root/fixture"
@@ -92,19 +92,19 @@ windows_path() {
 }
 
 choose_cache() {
-    VICTORY_CACHE_DIR="$(windows_path "$1")"
-    export VICTORY_CACHE_DIR
+    MANGROVE_CACHE_DIR="$(windows_path "$1")"
+    export MANGROVE_CACHE_DIR
 }
 
 cli_run() {
-    child_env VICTORY_CACHE_DIR="$VICTORY_CACHE_DIR" "$wine" "$cli" "$@"
+    child_env MANGROVE_CACHE_DIR="$MANGROVE_CACHE_DIR" "$wine" "$cli" "$@"
 }
 
 fixture_run() {
-    child_env VICTORY_CACHE_DIR="$VICTORY_CACHE_DIR" \
-        VICTORY_PREWARM_TEST_PACK="$(windows_path "$root/pack")" \
-        VICTORY_PREWARM_TEST_COUNT="$count" VICTORY_PREWARM_TEST_ROUNDS="$rounds" \
-        VICTORY_PREWARM_TEST_PHASE="$1" \
+    child_env MANGROVE_CACHE_DIR="$MANGROVE_CACHE_DIR" \
+        MANGROVE_PREWARM_TEST_PACK="$(windows_path "$root/pack")" \
+        MANGROVE_PREWARM_TEST_COUNT="$count" MANGROVE_PREWARM_TEST_ROUNDS="$rounds" \
+        MANGROVE_PREWARM_TEST_PHASE="$1" \
         "$wine" "$fixture" --ignored --exact --nocapture \
         pipeline::prewarm_cache_test::synthetic_prewarm_cache
 }
@@ -187,10 +187,10 @@ restart_sample() {
         exec env -i HOME="$HOME" USER="$USER" PATH="$PATH" \
             WINEPREFIX="$root/prefix" WINEDEBUG=-all \
             'WINEDLLOVERRIDES=mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b' \
-            VICTORY_CACHE_DIR="$VICTORY_CACHE_DIR" \
-            VICTORY_PREWARM_TEST_PACK="$(windows_path "$root/pack")" \
-            VICTORY_PREWARM_TEST_ROUNDS="$rounds" VICTORY_PREWARM_TEST_PHASE=run \
-            VICTORY_PREWARM_TEST_SIGNALS="$(windows_path "$arm/signals")" \
+            MANGROVE_CACHE_DIR="$MANGROVE_CACHE_DIR" \
+            MANGROVE_PREWARM_TEST_PACK="$(windows_path "$root/pack")" \
+            MANGROVE_PREWARM_TEST_ROUNDS="$rounds" MANGROVE_PREWARM_TEST_PHASE=run \
+            MANGROVE_PREWARM_TEST_SIGNALS="$(windows_path "$arm/signals")" \
             "$wine" "$fixture" --ignored --exact --nocapture \
             pipeline::prewarm_cache_test::synthetic_prewarm_cache
     ) > "$arm/runtime.log" 2>&1 &

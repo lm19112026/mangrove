@@ -344,6 +344,204 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "mangrove"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "mangrove-alloc",
+ "mangrove-core",
+ "mangrove-game",
+ "mangrove-gpu",
+ "mangrove-hle",
+ "mangrove-loader",
+ "mangrove-pe",
+ "mangrove-shader",
+ "memchr",
+ "memmap2",
+ "tempfile",
+ "tracing",
+ "walkdir",
+]
+
+[[package]]
+name = "mangrove-alloc"
+version = "0.1.0"
+dependencies = [
+ "mimalloc",
+ "windows-sys",
+]
+
+[[package]]
+name = "mangrove-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "same-file",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "mangrove-d3d12"
+version = "0.1.0"
+dependencies = [
+ "mangrove-alloc",
+ "mangrove-metal",
+ "tracing",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
+name = "mangrove-dxgi"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-core",
+ "windows-sys",
+]
+
+[[package]]
+name = "mangrove-formats"
+version = "0.1.0"
+
+[[package]]
+name = "mangrove-game"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "miniz_oxide",
+]
+
+[[package]]
+name = "mangrove-gpu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "mangrove-alloc",
+ "mangrove-formats",
+ "mangrove-game",
+ "mangrove-gpu",
+ "mangrove-loader",
+ "mangrove-metal",
+ "mangrove-pipeline",
+ "mangrove-shader",
+ "miniz_oxide",
+ "rayon",
+ "sha2",
+ "smallvec",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
+name = "mangrove-hle"
+version = "0.1.0"
+dependencies = [
+ "mangrove-formats",
+ "mangrove-gpu",
+ "mangrove-loader",
+ "mangrove-metal",
+ "mangrove-pe",
+ "miniz_oxide",
+ "opus-pure",
+ "same-file",
+ "tempfile",
+ "tracing",
+ "windows",
+ "windows-core",
+ "windows-sys",
+]
+
+[[package]]
+name = "mangrove-loader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "mangrove-core",
+ "mangrove-pe",
+ "tempfile",
+ "thiserror",
+ "tracing",
+ "windows-sys",
+]
+
+[[package]]
+name = "mangrove-metal"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
+name = "mangrove-pe"
+version = "0.1.0"
+dependencies = [
+ "object",
+ "thiserror",
+]
+
+[[package]]
+name = "mangrove-pipeline"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "mangrove-core",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "mangrove-shader"
+version = "0.1.0"
+dependencies = [
+ "mangrove-metal",
+ "miniz_oxide",
+ "thiserror",
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
+name = "mangrovefx"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
+name = "mangrovefx-unix"
+version = "0.1.0"
+dependencies = [
+ "mangrove-metal",
+]
+
+[[package]]
+name = "mangrovemsc"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
+name = "mangrovemsc-unix"
+version = "0.1.0"
+dependencies = [
+ "mangrove-shader",
+]
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -774,204 +972,6 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
-
-[[package]]
-name = "victory"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "memchr",
- "memmap2",
- "tempfile",
- "tracing",
- "victory-alloc",
- "victory-core",
- "victory-game",
- "victory-gpu",
- "victory-hle",
- "victory-loader",
- "victory-pe",
- "victory-shader",
- "walkdir",
-]
-
-[[package]]
-name = "victory-alloc"
-version = "0.1.0"
-dependencies = [
- "mimalloc",
- "windows-sys",
-]
-
-[[package]]
-name = "victory-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "same-file",
- "serde",
- "tempfile",
- "thiserror",
- "toml",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "victory-d3d12"
-version = "0.1.0"
-dependencies = [
- "tracing",
- "victory-alloc",
- "victory-metal",
- "windows",
- "windows-core",
-]
-
-[[package]]
-name = "victory-dxgi"
-version = "0.1.0"
-dependencies = [
- "windows",
- "windows-core",
- "windows-sys",
-]
-
-[[package]]
-name = "victory-formats"
-version = "0.1.0"
-
-[[package]]
-name = "victory-game"
-version = "0.1.0"
-dependencies = [
- "memchr",
- "miniz_oxide",
-]
-
-[[package]]
-name = "victory-gpu"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "miniz_oxide",
- "rayon",
- "sha2",
- "smallvec",
- "tempfile",
- "tracing",
- "tracing-subscriber",
- "victory-alloc",
- "victory-formats",
- "victory-game",
- "victory-gpu",
- "victory-loader",
- "victory-metal",
- "victory-pipeline",
- "victory-shader",
- "windows",
- "windows-sys",
-]
-
-[[package]]
-name = "victory-hle"
-version = "0.1.0"
-dependencies = [
- "miniz_oxide",
- "opus-pure",
- "same-file",
- "tempfile",
- "tracing",
- "victory-formats",
- "victory-gpu",
- "victory-loader",
- "victory-metal",
- "victory-pe",
- "windows",
- "windows-core",
- "windows-sys",
-]
-
-[[package]]
-name = "victory-loader"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "tempfile",
- "thiserror",
- "tracing",
- "victory-core",
- "victory-pe",
- "windows-sys",
-]
-
-[[package]]
-name = "victory-metal"
-version = "0.1.0"
-dependencies = [
- "windows-sys",
-]
-
-[[package]]
-name = "victory-pe"
-version = "0.1.0"
-dependencies = [
- "object",
- "thiserror",
-]
-
-[[package]]
-name = "victory-pipeline"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "tempfile",
- "tracing",
- "victory-core",
-]
-
-[[package]]
-name = "victory-shader"
-version = "0.1.0"
-dependencies = [
- "miniz_oxide",
- "thiserror",
- "victory-metal",
- "windows",
- "windows-sys",
-]
-
-[[package]]
-name = "victoryfx"
-version = "0.1.0"
-dependencies = [
- "windows-sys",
-]
-
-[[package]]
-name = "victoryfx-unix"
-version = "0.1.0"
-dependencies = [
- "victory-metal",
-]
-
-[[package]]
-name = "victorymsc"
-version = "0.1.0"
-dependencies = [
- "windows-sys",
-]
-
-[[package]]
-name = "victorymsc-unix"
-version = "0.1.0"
-dependencies = [
- "victory-shader",
-]
 
 [[package]]
 name = "walkdir"

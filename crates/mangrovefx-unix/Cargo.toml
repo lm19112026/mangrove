@@ -1,0 +1,17 @@
+[package]
+name = "mangrovefx-unix"
+description = "The Mac side of mangrovefx: MetalFX's frame interpolator for Mangrove's Windows code under Wine (#221)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mangrove-metal.workspace = true
+
+[lints]
+workspace = true

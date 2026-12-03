@@ -24,7 +24,7 @@ if [[ -f $stamp && "$(cat $stamp)" == $VERSION && -f $dll_dir/winemetal.dll && -
   print "winemetal $VERSION already installed"
   exit 0
 fi
-cache=$HOME/Library/Caches/victory-macos/dxmt
+cache=$HOME/Library/Caches/mangrove-macos/dxmt
 mkdir -p $cache
 tgz=$cache/dxmt-$VERSION-builtin.tar.gz
 if [[ ! -f $tgz ]]; then

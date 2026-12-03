@@ -2,7 +2,7 @@
  "what": "Benchmarks of Grand Theft Auto VI in the prologue cell on a fanless MacBook Air, 30 November 2026; findings in docs/m5-air.md",
  "mac": "MacBook Air (Mac17,3), Apple M5 (10 cores), 16 GB, macOS 27.0 (26A428), with the CrossOver Wine and D3DMetal that setup.sh builds",
  "build": "main 44d4fff with d8f614a reverted (it stops the title at start on this Mac, #894), release build",
- "method": "As in m5air-world-20261129.json: VICTORY_KEYS='2-150/1:Enter', VICTORY_INPUT_REPLAY=tools/macos/bench/stand-still.json, VICTORY_BENCH_WARMUP=900, a guard that stops the game below 5 % free system memory (it never fired). Every run set VICTORY_SET=m5air-16gb with --console series-x unless 'switches' says otherwise; 'switches' lists what a run set beyond that. world_reports_settled are medians of the last 24 frame-rate lines with at least 90 % of the run's average draws.",
+ "method": "As in m5air-world-20261129.json: MANGROVE_KEYS='2-150/1:Enter', MANGROVE_INPUT_REPLAY=tools/macos/bench/stand-still.json, MANGROVE_BENCH_WARMUP=900, a guard that stops the game below 5 % free system memory (it never fired). Every run set MANGROVE_SET=m5air-16gb with --console series-x unless 'switches' says otherwise; 'switches' lists what a run set beyond that. world_reports_settled are medians of the last 24 frame-rate lines with at least 90 % of the run's average draws.",
  "runs": [
   {
    "label": "base",
@@ -61,8 +61,8 @@
    "warmup_frames_asked": 900,
    "frames_asked": 120,
    "switches": {
-    "VICTORY_PREP_AHEAD": "1",
-    "VICTORY_MAX_FLIGHTS": "3"
+    "MANGROVE_PREP_AHEAD": "1",
+    "MANGROVE_MAX_FLIGHTS": "3"
    },
    "world_reports_settled": {
     "frame_ms": 313.9,
@@ -115,8 +115,8 @@
    "warmup_frames_asked": 900,
    "frames_asked": 120,
    "switches": {
-    "VICTORY_PHYSICAL_TILES": "1",
-    "VICTORY_GPU_BUDGET_MB": "4096"
+    "MANGROVE_PHYSICAL_TILES": "1",
+    "MANGROVE_GPU_BUDGET_MB": "4096"
    },
    "note": "No bench report: about 60 s in, in the menus, 8 Metal kIOGPUCommandBufferCallbackErrorOutOfMemory errors, then 'the host queue stopped running work, and a new queue does not run it either'."
   },
@@ -128,9 +128,9 @@
    "frames_asked": 120,
    "switches": {
     "console": "series-s",
-    "VICTORY_UPSCALER": "6",
-    "VICTORY_PHYSICAL_TILES": "1",
-    "VICTORY_GPU_BUDGET_MB": "2048"
+    "MANGROVE_UPSCALER": "6",
+    "MANGROVE_PHYSICAL_TILES": "1",
+    "MANGROVE_GPU_BUDGET_MB": "2048"
    },
    "note": "No bench report: reached the cell, then about 1,000 Metal OutOfMemory errors, missing textures and 0.4-1.8 fps (evicting 102 ms a frame); stopped by hand."
   }

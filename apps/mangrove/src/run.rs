@@ -1,0 +1,847 @@
+use std::path::Path;
+
+use anyhow::{Context, Result};
+
+use crate::{Console, Unimplemented};
+
+#[cfg(any(windows, test))]
+const SKIP_CPU_CHECK_ENV: &str = "MANGROVE_SKIP_CPU_CHECK";
+
+#[cfg(any(windows, test))]
+fn skip_cpu_check(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+#[cfg(any(windows, test))]
+fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()> {
+    if has_avx2 || skip_cpu_check(skip_env) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "this CPU does not support AVX2, which Xbox Series titles require; \
+         set {SKIP_CPU_CHECK_ENV}=1 to bypass this check (for example under CPU emulation such as Intel SDE)"
+    );
+}
+
+/// Pre-flight check before executing title code: Xbox Series binaries are
+/// compiled for Zen 2 and require AVX2.
+#[cfg(windows)]
+fn check_cpu_features() -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let has_avx2 = true;
+    let skip = std::env::var(SKIP_CPU_CHECK_ENV).ok();
+    check_cpu_features_with(has_avx2, skip.as_deref())
+}
+
+#[cfg(windows)]
+pub fn run(
+    exe: &Path,
+    unimplemented: Unimplemented,
+    strict: bool,
+    execute: bool,
+    console: Console,
+) -> Result<u32> {
+    use std::sync::Arc;
+    use mangrove_hle::{HleResolver, HostPolicy};
+    use mangrove_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
+
+    if execute {
+        check_cpu_features()?;
+    }
+    // A title that relaunched itself: the old process must be gone first.
+    mangrove_hle::modules::lifecycle::wait_for_previous();
+    if execute {
+        // Before the host's own memory (the image read below, the GPU
+        // device, the caches) takes the space the title's 32-bit memory needs.
+        mangrove_hle::modules::xmem::low_guards::install();
+    }
+    let cfg = mangrove_core::Config::load()?;
+    // Before the import registry is first used: it holds the module only
+    // when the host's FidelityFX serves.
+    mangrove_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());
+    let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+    let prepared = mangrove_loader::prepare(&original)?;
+    let hash = prepared.original_hash.to_hex();
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    if execute {
+        crate::far_layers::configure(title_dir)?;
+    }
+    let known = mangrove_game::identify(&hash);
+    match known {
+        Some(build) => {
+            println!("build          {} ({hash})", build.label);
+            if execute {
+                check_startup_archive(&title_dir.join(build.startup_archive))?;
+            }
+        }
+        None => println!("build          unknown ({hash})"),
+    }
+    // Rosetta cannot resume these when they fault partway (#14, #50).
+    let masked = mangrove_loader::masked::masked_stores(&prepared.info, &original);
+    println!("masked stores  {}", mangrove_loader::masked::summary(&masked));
+    // Under Rosetta, tracking is off unless asked for, and the stores it
+    // cannot resume are patched when it is on (`mangrove_gpu::fault_tracking`).
+    println!(
+        "fault tracking {}",
+        if mangrove_gpu::fault_tracking() {
+            "on"
+        } else if mangrove_gpu::rosetta() {
+            "off (title memory copied whole; MANGROVE_FAULT_TRACKING=1 turns it on, which also patches the stores Rosetta cannot resume)"
+        } else {
+            "off (title memory copied whole)"
+        }
+    );
+    // The file's bytes (the exe's size, 114 MB) are kept only to patch the
+    // masked stores after the mapping.
+    let needs_patch = mangrove_gpu::stores_need_patching();
+    let mut requested = std::env::var("MANGROVE_PATCH_MASKED").ok();
+    // Rosetta can also fault midway through plain 256-bit vector stores in
+    // a few loops (#144). Their offsets are specific to Series 1.0.2.1, so
+    // they are added here only for that build, and an explicit
+    // `MANGROVE_PATCH_MASKED` always wins.
+    if needs_patch
+        && requested.is_none()
+        && hash.as_str() == "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93"
+    {
+        requested = Some("all,1e09b31,1e09b37,259509f,25950a5,1e759f0,1e759f7,1e759fe,1e75a05".into());
+    }
+    let patching = mangrove_loader::masked::choice(requested, needs_patch);
+    let original = patching.is_some().then_some(original);
+
+    let images = cfg.cache_subdir("images")?;
+    // Rosetta stops on a 256-bit store that faults in its second page, in
+    // the executable and in any title DLL alike: with tracking on there,
+    // each image's list of them is looked for in the cache too.
+    if needs_patch {
+        mangrove_loader::wide::use_default_dir(cfg.cache_dir.join("wide"));
+    }
+    mangrove_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    let image = mangrove_loader::load(&prepared, &images)?;
+    // Mapped: the patched bytes (the exe's size, 114 MB) are not needed.
+    drop(prepared);
+    mangrove_hle::runtime::set_main_image(image.base());
+    mangrove_hle::runtime::set_image_path(image.base(), exe);
+    println!(
+        "mapped at      {:#x} (preferred {:#x})",
+        image.base(),
+        image.info().image_base
+    );
+    // clwb faults under Rosetta, an exception per write-back loop (#135).
+    // Only there, the same check fault tracking uses; `MANGROVE_NOP_CLWB=0`
+    // turns it off and `1` turns it on elsewhere.
+    #[cfg(windows)]
+    if match std::env::var("MANGROVE_NOP_CLWB").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => mangrove_gpu::rosetta(),
+    } {
+        println!(
+            "clwb loops     {} made NOPs",
+            mangrove_loader::nop_clwb_loops(image.base() as u64, image.info())
+        );
+    } else {
+        println!("clwb loops     left as they are");
+    }
+    // The title's hang watchdog off, for world loads from slow storage.
+    #[cfg(windows)]
+    if std::env::var_os("MANGROVE_NO_HANG_WATCHDOG").is_some_and(|v| v != "0") {
+        match known.map(|b| b.hang_watchdog).filter(|p| !p.is_empty()) {
+            Some(patches) => {
+                for p in patches {
+                    if mangrove_loader::patch_code(
+                        image.base() as u64,
+                        p.rva,
+                        p.original,
+                        p.replacement,
+                    ) {
+                        println!("hang watchdog  off at +{:#x}", p.rva);
+                    } else {
+                        println!("hang watchdog  left on: unexpected bytes at +{:#x}", p.rva);
+                    }
+                }
+            }
+            None => println!("hang watchdog  left on: unknown build"),
+        }
+    }
+    // The title's output size, render scale and upscaler (`MANGROVE_OUTPUT`,
+    // `MANGROVE_RENDER_SCALE`, `MANGROVE_UPSCALER`; the output size 1280x720
+    // on a Mac without the first, the other two off without theirs),
+    // ported from avatarmanz's 7900XTX fork.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        // The render target pool follows the render size, on the console the
+        // title is told it runs on (mangrove_loader::target_pool).
+        unsafe {
+            mangrove_loader::resolution::apply_asked(
+                image.base(),
+                size,
+                matches!(console, Console::SeriesS),
+            )
+        };
+        // Independent opt-in graphics experiments. These patch the live
+        // image only, after build/signature checks and before any title TLS
+        // callback or thread can run (also in a plain release build).
+        // SAFETY: the image is live and no title code has started.
+        unsafe {
+            mangrove_loader::graphics_experiments::apply_asked(image.base(), size, hash.as_str())
+        };
+    }
+    // Masked stores redone as plain stores Rosetta can resume, so fault
+    // tracking (`MANGROVE_FAULT_TRACKING=1`) can run under Rosetta (#50).
+    if let (Some(which), Some(original)) = (patching, original) {
+        let wanted = mangrove_loader::masked::wanted_from(Some(&which));
+        let n =
+            mangrove_loader::masked::patch(image.base() as u64, image.info(), &original, &wanted);
+        println!("masked stores  {n} patched to plain stores");
+    }
+    // Every other 256-bit store of the title split into 128-bit halves, from
+    // a list made offline (`cargo xtask wide-stores`): Rosetta cannot resume
+    // one that faults in its second page.
+    // `MANGROVE_PATCH_WIDE` names the list, `0` turns it off; unset, it is
+    // found as a DLL's is (`mangrove_loader::wide::list_for`).
+    #[cfg(windows)]
+    {
+        let list = match std::env::var_os("MANGROVE_PATCH_WIDE").filter(|v| !v.is_empty()) {
+            Some(v) if v == "0" => None,
+            Some(v) => Some(std::path::PathBuf::from(v)),
+            None => mangrove_loader::wide::list_for(&hash, exe),
+        };
+        if let Some(list) = list {
+            let (n, refused) = mangrove_loader::wide::patch(image.base() as u64, &list);
+            println!("wide stores    {n} split into 128-bit halves ({refused} refused)");
+        }
+    }
+    // The console CPU's own instructions made plain code, where asked
+    // (`MANGROVE_PATCH_AMD=1`, or kinds by name: insertq, clzero, wait): each
+    // is an exception under Rosetta, tens of microseconds on its one
+    // exception thread. Off unless asked for. Behind the masked and wide
+    // stores' patches, which copy the image's code as it is then.
+    #[cfg(windows)]
+    {
+        let wanted =
+            mangrove_loader::amd::wanted(std::env::var("MANGROVE_PATCH_AMD").ok().as_deref());
+        if wanted != [false; 3] {
+            let [inserts, zeros, waits] =
+                mangrove_loader::amd::patch(image.base() as u64, image.info(), wanted);
+            println!(
+                "AMD-only code  {inserts} insertq, {zeros} clzero loops and {waits} fence waits made plain code"
+            );
+        }
+    }
+    // A way out of a title lookup that can loop forever on a Mac
+    // (mangrove_loader::probe_guard); off unless asked for.
+    let guard_lookup = std::env::var("MANGROVE_GUARD_LOOKUP").as_deref() == Ok("1");
+    if guard_lookup {
+        match mangrove_loader::probe_guard::patch(image.base() as u64) {
+            Ok(()) => println!("lookup guard   on: the lookup at +0x50eb750 gives up when its key is absent"),
+            Err(why) => println!("lookup guard   not applied: {why}"),
+        }
+    }
+    // The title's writers of descriptor records into its view heap (its six
+    // record stores, its 128-byte table copy, its two memcpy calls of
+    // tables) and of its data into the same memory mark the slots they
+    // write, and the heap's pages are not guarded
+    // (mangrove_loader::descriptor_sites, mangrove_gpu::port_descriptors; after
+    // lobomfz's xmem fork 37bb30f96); off unless MANGROVE_DESCRIPTOR_STORES
+    // asks for it. A heap is adopted only if every writer was patched.
+    #[cfg(windows)]
+    if execute && mangrove_gpu::port_descriptors::asked() {
+        use mangrove_loader::descriptor_sites::{
+            COPY_128, COPY_CALLS, DATA_SITES, Hooked, SITES, TITLE_MEMCPY, apply, apply_data,
+        };
+        let size = image.info().size_of_image as usize;
+        let marks = mangrove_gpu::port_descriptors::marks_address();
+        let hook =
+            mangrove_gpu::port_descriptors::title_copy_hook(image.base() + TITLE_MEMCPY as usize);
+        // SAFETY: the image stays mapped and nothing of it has run yet; the
+        // marks are a static and the hook a function of ours.
+        let mut done = unsafe {
+            apply(
+                image.base(),
+                size,
+                marks,
+                hook,
+                &SITES,
+                &COPY_CALLS,
+                &COPY_128,
+                TITLE_MEMCPY,
+            )
+        };
+        // SAFETY: as above.
+        done.extend(unsafe { apply_data(image.base(), size, marks, &DATA_SITES) });
+        let patched = done.iter().filter(|d| **d == Hooked::Done).count();
+        mangrove_gpu::port_descriptors::hooked(patched, done.len());
+        println!(
+            "descriptor stores {patched} of {} writers into the title's descriptor heap patched to mark their slots{}",
+            done.len(),
+            if patched == done.len() {
+                ""
+            } else {
+                " (not all: its heap is tracked by its pages as before)"
+            }
+        );
+    }
+    // The longest step the title's clamped timers take in a
+    // frame, made longer (mangrove_loader::time_step); off unless asked for.
+    if let Some(seconds) =
+        mangrove_loader::time_step::wanted(std::env::var(mangrove_loader::time_step::SWITCH).ok().as_deref())
+    {
+        match mangrove_loader::time_step::patch(image.base() as u64, seconds) {
+            Ok(step) => println!(
+                "time step      on: the title's clamped timers step up to {step} s a frame (the title's 1/15 s; asked for {seconds})"
+            ),
+            Err(why) => println!("time step      not applied: {why}"),
+        }
+    }
+    // The title's time budget for placing map pieces, made
+    // larger (mangrove_loader::map_budget); off unless asked for.
+    if let Some(k) = mangrove_loader::map_budget::wanted(std::env::var(mangrove_loader::map_budget::SWITCH).ok().as_deref())
+    {
+        match mangrove_loader::map_budget::patch(image.base() as u64, k) {
+            Ok(()) => println!(
+                "map budget     on: {} to {} us a frame for placing map pieces (the title's limits times {k})",
+                250 * k,
+                1250 * k
+            ),
+            Err(why) => println!("map budget     not applied: {why}"),
+        }
+    }
+    let resolver = HleResolver::new(if strict {
+        HostPolicy::none()
+    } else {
+        HostPolicy::default()
+    });
+    let wanted = |dll: &str| title_dll(&resolver.host, dll);
+    // A missing manifest leaves id 0 and no storage quota.
+    let manifest =
+        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = mangrove_hle::runtime::Title::from_manifest(&manifest);
+    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    println!(
+        "title          {:08X}, storage {} ({} MB)",
+        title.id,
+        storage.display(),
+        title.storage_bytes >> 20
+    );
+    // The console's fixed drives: the package as `G:`, temporary files `T:`.
+    mangrove_hle::modules::files::mount_at('G', title_dir);
+    let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
+    mangrove_hle::modules::files::mount_at('T', &temp);
+    mangrove_hle::runtime::set_title(mangrove_hle::runtime::Title { storage, ..title });
+    mangrove_hle::console::set(match console {
+        Console::SeriesX => mangrove_hle::console::Console::SeriesX,
+        Console::SeriesS => mangrove_hle::console::Console::SeriesS,
+    });
+    println!("console        {}", mangrove_hle::console::current().name());
+    let dlls = mangrove_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
+    for (name, dll) in &dlls {
+        println!("title dll      {name} at {:#x}", dll.base());
+        mangrove_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
+        mangrove_gpu::pipeline::note_title_dll(name, dll.base(), dll.info().size_of_image as usize);
+    }
+    let imported: Vec<&str> = image
+        .info()
+        .imports
+        .iter()
+        .map(|m| m.dll.as_str())
+        .collect();
+    let mapped: Vec<&str> = dlls.iter().map(|(name, _)| name.as_str()).collect();
+    let absent = absent_title_dlls(&imported, &mapped, &wanted);
+    if !absent.is_empty() {
+        let message = format!(
+            "{} not in {}, and neither the host nor Mangrove provides {}: the package is \
+             incomplete; copy every file of the package next to the executable",
+            absent.join(", "),
+            title_dir.display(),
+            if absent.len() == 1 { "it" } else { "them" },
+        );
+        println!("missing dlls   {message}");
+        // None of their imports can be bound, so the title stops at its first
+        // call into one (Grand Theft Auto VI 1.0.2.1 at +0x2237178 during
+        // System Init, #930) with nothing saying why. Stubs only if asked for.
+        if execute && matches!(unimplemented, Unimplemented::Trap) {
+            anyhow::bail!(
+                "the title's own DLLs are missing: {message} (`--unimplemented zero` runs it anyway)"
+            );
+        }
+    }
+
+    let policy = match unimplemented {
+        Unimplemented::Trap => UnimplementedPolicy::Trap,
+        Unimplemented::Zero => UnimplementedPolicy::ReturnZero,
+    };
+    let with_dlls = WithTitleDlls {
+        inner: &resolver,
+        dlls: &dlls,
+    };
+    // The title's Bink exports go through the movie skipper when
+    // MANGROVE_SKIP_BINK asks for it (bound as before otherwise); beneath
+    // the FidelityFX interposer, which only looks at its own DLL.
+    let with_dlls = mangrove_hle::modules::bink::SkipMovies { inner: &with_dlls };
+    let show = |name: &str, report: BindReport| {
+        println!(
+            "bound          {name}: {} hle, {} host, {} title, {} missing",
+            report.hle,
+            report.host,
+            report.title,
+            report.missing.len()
+        );
+        for m in &report.missing {
+            println!("  missing      {}!{}", m.dll, m.symbol);
+        }
+    };
+    for (name, dll) in &dlls {
+        show(name, dll.bind_imports(&with_dlls, policy)?);
+    }
+    let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
+    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    if !execute {
+        println!("not executing (pass --execute to start the title)");
+        return Ok(0);
+    }
+    mangrove_loader::report_crashes();
+    // MANGROVE_QUIT_FILE: once that file exists, the title's audio streams
+    // are closed and the process exits (run scripts end runs with it).
+    #[cfg(windows)]
+    mangrove_hle::modules::audio::quit::start();
+    // Upstream also writes the pipeline book from a title thread's shutdown
+    // (`set_before_thread_shutdown`), which this loader has no hook for. The
+    // book is written on a clean exit and on a host GPU failure instead, so a
+    // run killed outright loses what it had recorded (MANGROVE_PIPELINE_BOOK).
+    mangrove_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    mangrove_hle::runtime::use_console_timers();
+    if guard_lookup {
+        mangrove_loader::probe_guard::watch();
+    }
+    #[cfg(feature = "diagnostics")]
+    diagnostics(&image, &cfg);
+    // The capture is diagnostics only: a run set up for it on a plain build
+    // would otherwise save no picture and say nothing.
+    #[cfg(not(feature = "diagnostics"))]
+    if std::env::var_os("MANGROVE_CAPTURE").is_some() {
+        eprintln!("Mangrove: MANGROVE_CAPTURE is set, but this build has no diagnostics feature: nothing is captured");
+    }
+    let late = LateDlls {
+        host: resolver.host.clone(),
+        title_dir: title_dir.to_owned(),
+        cache_dir: images,
+        policy,
+        mapped: std::sync::Mutex::new(dlls.clone()),
+        lock: LoaderLock::default(),
+    };
+    mangrove_hle::runtime::set_title_dll_loader(Box::new(move |file| {
+        late.load(file, show).map_err(|e| format!("{e:#}"))
+    }));
+    // SAFETY: imports are bound; from here on we run title code.
+    let main = unsafe { Arc::new(image).spawn_main(dlls)? };
+    let code = main
+        .join()
+        .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    #[cfg(windows)]
+    mangrove_hle::known_pipelines::flush();
+    println!("title exited with {code}");
+    Ok(code)
+}
+
+#[cfg(windows)]
+fn check_startup_archive(path: &Path) -> Result<()> {
+    use std::io::Read;
+
+    // Some copies keep each package in a folder of its own name
+    // (`appdata0/appdata0.rpf`); the title finds nothing there (#24).
+    if !path.exists()
+        && let Some(nested) = nested_package(path)
+    {
+        anyhow::bail!(
+            "Cannot find startup archive {}, but {} exists. The archives must sit directly in the game folder, not one per subfolder. Move every package's files up into {}.",
+            path.display(),
+            nested.display(),
+            path.parent().unwrap_or(Path::new(".")).display()
+        );
+    }
+    let mut magic = [0; 4];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .with_context(|| {
+            format!(
+                "Cannot read startup archive {}. Check that the file from your package is present and readable.",
+                path.display()
+            )
+        })?;
+    anyhow::ensure!(
+        magic == *b"9FPR",
+        "Invalid RPF9 header in {}. Restore the startup archive from your package.",
+        path.display()
+    );
+    Ok(())
+}
+
+/// `dir/<stem>/<name>` for `dir/<name>`, where a copy that keeps each
+/// package in a folder of its own name has it.
+#[cfg(windows)]
+fn nested_package(path: &Path) -> Option<std::path::PathBuf> {
+    let nested = path
+        .parent()?
+        .join(path.file_stem()?)
+        .join(path.file_name()?);
+    nested.is_file().then_some(nested)
+}
+
+/// The debugging aids (README): scheduled stack dumps, watched values and
+/// memory saved on a crash.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn diagnostics(image: &mangrove_loader::LoadedImage, cfg: &mangrove_core::Config) {
+    mangrove_loader::dump_stacks_on_schedule();
+    mangrove_hle::modules::audio::capture::start();
+    watch(image.base(), image.info().size_of_image as usize);
+    poke(image.base(), image.info().size_of_image as usize);
+    // Debugging aid: `MANGROVE_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
+    // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
+    let size = image.info().size_of_image as usize;
+    let ranges = std::env::var("MANGROVE_CRASH_SAVE").unwrap_or_default();
+    let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    mangrove_loader::save_on_crash(
+        ranges
+            .split(',')
+            .filter_map(|r| r.split_once(':'))
+            .filter_map(|(rva, len)| Some((hex(rva)?, hex(len)?)))
+            .filter(|&(rva, len)| rva.checked_add(len).is_some_and(|end| end <= size))
+            .map(|(rva, len)| {
+                let file = cfg.cache_dir.join(format!("crash-{rva:x}.bin"));
+                (image.base() + rva, len, file)
+            })
+            .collect(),
+    );
+}
+
+/// Debugging aid: `MANGROVE_WATCH=<rva>,...` (hex) logs the u32 at each
+/// title+rva whenever it changes, polled every 5 ms (an engine's state, say).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn watch(base: usize, size: usize) {
+    let Ok(list) = std::env::var("MANGROVE_WATCH") else {
+        return;
+    };
+    let rvas: Vec<usize> = list
+        .split(',')
+        .filter_map(|r| usize::from_str_radix(r.trim().trim_start_matches("0x"), 16).ok())
+        .filter(|&rva| rva + 4 <= size)
+        .collect();
+    std::thread::spawn(move || {
+        let mut seen = vec![None; rvas.len()];
+        loop {
+            for (&rva, seen) in rvas.iter().zip(&mut seen) {
+                // SAFETY: four bytes inside the mapped image, checked above.
+                let value = unsafe { ((base + rva) as *const u32).read_volatile() };
+                if *seen != Some(value) {
+                    eprintln!("Mangrove: title+{rva:#x} = {value:#x}");
+                    *seen = Some(value);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+}
+
+/// Debugging aid: `MANGROVE_POKE=<rva>:<byte>,...` (hex) writes the byte at
+/// each title+rva twice a second. A title that ends itself when its main
+/// loop has not ticked for a while (Grand Theft Auto VI: 30 s) runs on
+/// through slower frames with its tick flag poked. The address must be
+/// writable title data.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn poke(base: usize, size: usize) {
+    let Ok(list) = std::env::var("MANGROVE_POKE") else {
+        return;
+    };
+    let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    let pokes: Vec<(usize, u8)> = list
+        .split(',')
+        .filter_map(|p| p.split_once(':'))
+        .filter_map(|(rva, byte)| Some((hex(rva)?, u8::try_from(hex(byte)?).ok()?)))
+        .filter(|&(rva, _)| rva < size)
+        .collect();
+    std::thread::spawn(move || {
+        loop {
+            for &(rva, byte) in &pokes {
+                // SAFETY: a byte inside the mapped image, checked above.
+                unsafe { ((base + rva) as *mut u8).write_volatile(byte) };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
+}
+
+/// DLLs the host or our runtime provide are never taken from the title.
+#[cfg(windows)]
+fn title_dll(host: &mangrove_hle::HostPolicy, dll: &str) -> bool {
+    !host.allows(dll) && !mangrove_hle::registry().iter().any(|m| m.serves(dll))
+}
+
+/// The DLLs among `imported` (the main image's static imports) that must
+/// come from the title's folder (`wanted`) but were not mapped from it:
+/// none of their imports can be bound. Each named once, case ignored.
+#[cfg(any(windows, test))]
+fn absent_title_dlls(
+    imported: &[&str],
+    mapped: &[&str],
+    wanted: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut absent: Vec<String> = Vec::new();
+    for &dll in imported {
+        let known = |list: &[&str]| list.iter().any(|m| m.eq_ignore_ascii_case(dll));
+        if wanted(dll) && !known(mapped) && !absent.iter().any(|a| a.eq_ignore_ascii_case(dll)) {
+            absent.push(dll.to_owned());
+        }
+    }
+    absent
+}
+
+/// Title DLLs the title loads itself (`LoadLibrary`) that nothing imports,
+/// e.g. Grand Theft Auto VI's upscaler behind its FidelityFX loader.
+#[cfg(windows)]
+struct LateDlls {
+    host: mangrove_hle::HostPolicy,
+    title_dir: std::path::PathBuf,
+    cache_dir: std::path::PathBuf,
+    policy: mangrove_loader::UnimplementedPolicy,
+    /// Every title DLL mapped so far, to bind new ones against.
+    mapped: std::sync::Mutex<Vec<(String, mangrove_loader::LoadedImage)>>,
+    lock: LoaderLock,
+}
+
+#[cfg(windows)]
+impl LateDlls {
+    /// Every `LoadLibrary` of the title comes here first. Returns a title
+    /// image called `file`, mapping it and the title DLLs it needs first,
+    /// binding them and running their `DllMain` on the calling thread, as
+    /// the Windows loader would; `None` if `file` is no title image.
+    fn load(
+        &self,
+        file: &str,
+        show: impl Fn(&str, mangrove_loader::BindReport),
+    ) -> Result<Option<usize>> {
+        use mangrove_hle::runtime::{forget_image, image_named, set_image_path};
+        // Waits while another thread initialises a DLL; a `DllMain` that
+        // loads another DLL re-enters.
+        self.lock.hold(|| {
+            if let Some(base) = image_named(file) {
+                return Ok(Some(base));
+            }
+            let new = {
+                let mut mapped = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
+                let wanted = |dll: &str| title_dll(&self.host, dll) && image_named(dll).is_none();
+                let new = mangrove_loader::load_title_dll(
+                    file,
+                    &self.title_dir,
+                    &self.cache_dir,
+                    &wanted,
+                )?;
+                let hle = mangrove_hle::HleResolver::new(self.host.clone());
+                let old = mangrove_loader::WithTitleDlls {
+                    inner: &hle,
+                    dlls: &mapped,
+                };
+                let resolver = mangrove_loader::WithTitleDlls {
+                    inner: &old,
+                    dlls: &new,
+                };
+                // As at startup: Bink imports of DLLs loaded later too
+                // (MANGROVE_SKIP_BINK; bound as before otherwise).
+                let resolver = mangrove_hle::modules::bink::SkipMovies { inner: &resolver };
+                for (name, dll) in &new {
+                    println!(
+                        "title dll      {name} at {:#x} (loaded by the title)",
+                        dll.base()
+                    );
+                    show(name, dll.bind_imports(&resolver, self.policy)?);
+                    set_image_path(dll.base(), &self.title_dir.join(name));
+                    mangrove_gpu::pipeline::note_title_dll(
+                        name,
+                        dll.base(),
+                        dll.info().size_of_image as usize,
+                    );
+                }
+                // Visible before their `DllMain`s run, which may load more.
+                mapped.extend(new.iter().cloned());
+                new
+            };
+            let failed = new.iter().enumerate().find_map(|(i, (name, dll))| {
+                // SAFETY: bound above, dependencies attached first.
+                let attached = unsafe { dll.attach() };
+                attached
+                    .err()
+                    .map(|e| (i, e.context(format!("attaching {name}"))))
+            });
+            let Some((i, error)) = failed else {
+                return Ok(new.last().map(|(_, dll)| dll.base()));
+            };
+            // As `LoadLibrary` does when a `DllMain` fails: detach what this
+            // load attached (the failed one too) and unmap all of it.
+            let bases: Vec<_> = new.iter().map(|(_, d)| d.base()).collect();
+            self.mapped
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(_, d)| !bases.contains(&d.base()));
+            for (_, done) in new[..=i].iter().rev() {
+                // SAFETY: attached (or failing to) on this thread just now.
+                unsafe { done.detach() };
+            }
+            for (_, dll) in new {
+                forget_image(dll.base());
+                // SAFETY: detached, and no title code holds it yet.
+                unsafe { dll.unload() };
+            }
+            Err(error)
+        })
+    }
+}
+
+/// The Windows loader lock's shape: one thread at a time, re-entered by
+/// the thread that holds it.
+#[cfg(windows)]
+#[derive(Default)]
+struct LoaderLock {
+    owner: std::sync::Mutex<(Option<std::thread::ThreadId>, usize)>,
+    free: std::sync::Condvar,
+}
+
+#[cfg(windows)]
+impl LoaderLock {
+    fn hold<T>(&self, f: impl FnOnce() -> T) -> T {
+        let me = std::thread::current().id();
+        let lock = || self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut owner = lock();
+            while owner.0.is_some_and(|o| o != me) {
+                owner = self.free.wait(owner).unwrap_or_else(|e| e.into_inner());
+            }
+            *owner = (Some(me), owner.1 + 1);
+        }
+        let result = f();
+        let mut owner = lock();
+        owner.1 -= 1;
+        if owner.1 == 0 {
+            owner.0 = None;
+            self.free.notify_one();
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod absent_tests {
+    use super::absent_title_dlls;
+
+    #[test]
+    fn title_dlls_missing_from_the_folder_are_named_once() {
+        // The host provides kernel32, our runtime d3d12_xs; the rest are the
+        // title's own (#930: the four DLLs beside the executable missing).
+        let wanted = |dll: &str| {
+            !["KERNEL32.dll", "d3d12_xs.dll"]
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(dll))
+        };
+        let imported = [
+            "KERNEL32.dll",
+            "d3d12_xs.dll",
+            "XboxBvhBuilder.dll",
+            "MSVCP140.dll",
+            "Bink2Scarlett.dll",
+            "xboxbvhbuilder.dll",
+        ];
+        let mapped = ["msvcp140.dll"];
+        assert_eq!(
+            absent_title_dlls(&imported, &mapped, &wanted),
+            ["XboxBvhBuilder.dll", "Bink2Scarlett.dll"]
+        );
+    }
+
+    #[test]
+    fn a_complete_package_has_nothing_absent() {
+        let wanted = |dll: &str| dll.starts_with("Title");
+        assert!(absent_title_dlls(&["Title.dll", "Host.dll"], &["TITLE.DLL"], &wanted).is_empty());
+        assert!(absent_title_dlls(&[], &[], &wanted).is_empty());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn nested_packages_are_found() {
+        let dir = std::env::temp_dir().join(format!("mangrove-nested-{}", std::process::id()));
+        let flat = dir.join("appdata0.rpf");
+        assert_eq!(super::nested_package(&flat), None);
+        std::fs::create_dir_all(dir.join("appdata0")).unwrap();
+        let nested = dir.join("appdata0").join("appdata0.rpf");
+        std::fs::write(&nested, b"9FPR").unwrap();
+        assert_eq!(super::nested_package(&flat), Some(nested));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn loader_lock_is_reentrant_and_exclusive() {
+        let lock = Arc::new(super::LoaderLock::default());
+        assert_eq!(lock.hold(|| lock.hold(|| 7)), 7);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let other = lock.hold(|| {
+            let (theirs, their_order) = (lock.clone(), order.clone());
+            let other = std::thread::spawn(move || {
+                theirs.hold(|| their_order.lock().unwrap().push(2));
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            order.lock().unwrap().push(1);
+            other
+        });
+        other.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn cpu_feature_check_matches_host() {
+        let skip = std::env::var(super::SKIP_CPU_CHECK_ENV).ok();
+        #[cfg(target_arch = "x86_64")]
+        let expected_ok =
+            std::arch::is_x86_feature_detected!("avx2") || skip.as_deref() == Some("1");
+        #[cfg(not(target_arch = "x86_64"))]
+        let expected_ok = true;
+        assert_eq!(super::check_cpu_features().is_ok(), expected_ok);
+    }
+}
+
+#[cfg(test)]
+mod cpu_check_tests {
+    use super::{SKIP_CPU_CHECK_ENV, check_cpu_features_with};
+
+    #[test]
+    fn avx2_present_passes() {
+        assert!(check_cpu_features_with(true, None).is_ok());
+        assert!(check_cpu_features_with(true, Some("0")).is_ok());
+        assert!(check_cpu_features_with(true, Some("1")).is_ok());
+    }
+
+    #[test]
+    fn avx2_missing_fails_with_clear_error() {
+        for skip in [None, Some(""), Some("0"), Some("true")] {
+            let err = check_cpu_features_with(false, skip).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("AVX2"), "unexpected error: {msg}");
+            assert!(msg.contains("Xbox Series"), "unexpected error: {msg}");
+            assert!(msg.contains(SKIP_CPU_CHECK_ENV), "unexpected error: {msg}");
+        }
+    }
+
+    #[test]
+    fn skip_env_var_bypasses_missing_avx2() {
+        assert!(check_cpu_features_with(false, Some("1")).is_ok());
+    }
+}
+
+#[cfg(not(windows))]
+pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<u32> {
+    anyhow::bail!("running titles requires Windows")
+}

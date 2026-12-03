@@ -4,41 +4,41 @@
 # 4,850 draws a frame, rising to 345-410 ms as the Mac warms. Lowering the
 # graphics did not make it faster there; see the notes before trying.
 #
-# Faster since (docs/m5-air.md, 2 and 3 December): with VICTORY_HOST=metal
-# (after VICTORY_WINEMETAL=1 ./setup.sh) this set took 240 ms on Series X, and
-# on Series S with VICTORY_UPSCALER=6 the m1max set took 227 ms through
+# Faster since (docs/m5-air.md, 2 and 3 December): with MANGROVE_HOST=metal
+# (after MANGROVE_WINEMETAL=1 ./setup.sh) this set took 240 ms on Series X, and
+# on Series S with MANGROVE_UPSCALER=6 the m1max set took 227 ms through
 # D3DMetal.
 #
-# Use it with VICTORY_SET=m5air-16gb tools/macos/victory.sh run ... A variable
+# Use it with MANGROVE_SET=m5air-16gb tools/macos/mangrove.sh run ... A variable
 # already set in the environment wins over its line here. One NAME=value a
 # line; lines starting with # are skipped.
 
 # A 1280x720 output, which every run in the notes used.
-VICTORY_OUTPUT=1280x720
+MANGROVE_OUTPUT=1280x720
 
 # Store rewriting and fault tracking, which world runs on main need (README),
 # with the plain 256-bit stores of docs/macos.md that the runs also listed.
-VICTORY_PATCH_MASKED=all,1e09b31,1e09b37,1e09b3d
-VICTORY_FAULT_TRACKING=1
+MANGROVE_PATCH_MASKED=all,1e09b31,1e09b37,1e09b3d
+MANGROVE_FAULT_TRACKING=1
 # World loads from a 16 GB Mac outlast the title's hang watchdog (#135).
-VICTORY_NO_HANG_WATCHDOG=1
+MANGROVE_NO_HANG_WATCHDOG=1
 # The 16gb set's memory switches. Taking them out was no faster in a pair of
 # runs (344.6 against 344.6 ms) and used 0.5 GB more of each memory, so they
 # stay.
-VICTORY_RAM_LOW=0.15
-VICTORY_RAM_FREE=0.20
-VICTORY_EVICT_HEAP_UAV=1
-VICTORY_SPILL_SHADERS=1
+MANGROVE_RAM_LOW=0.15
+MANGROVE_RAM_FREE=0.20
+MANGROVE_EVICT_HEAP_UAV=1
+MANGROVE_SPILL_SHADERS=1
 # Wine's sync objects on Mach semaphores, the title's queues on a submit
 # thread, the ambient stand-in for the ray-traced probe light, and stepping
 # over the instance lists' pool trap that the world hits (m1max.txt):
 # together 3.9 % faster in the cell, two runs a side on main 51b1d12.
 WINEMSYNC=1
-VICTORY_ASYNC_SUBMIT=1
-VICTORY_AMBIENT=1
-VICTORY_STEP_OVER=pool
+MANGROVE_ASYNC_SUBMIT=1
+MANGROVE_AMBIENT=1
+MANGROVE_STEP_OVER=pool
 # The heap-sync switches of the m5pro set: heap sync 44 -> 37 ms and list
 # steps 36 -> 27 ms a frame here.
-VICTORY_QUICK_SYNC=1
-VICTORY_DISJOINT_SPANS=1
-VICTORY_CENSUS_FAST=1
+MANGROVE_QUICK_SYNC=1
+MANGROVE_DISJOINT_SPANS=1
+MANGROVE_CENSUS_FAST=1

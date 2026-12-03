@@ -1,8 +1,8 @@
 {
- "what": "Unattended VIctory benchmarks of Grand Theft Auto VI (Series X profile) on one Mac, 29 November 2026",
+ "what": "Unattended Mangrove benchmarks of Grand Theft Auto VI (Series X profile) on one Mac, 29 November 2026",
  "mac": "MacBook Pro (Mac17,12), Apple M5 Pro (18 cores), 64 GB, macOS 27.3 (26C5047e), CrossOver 26.3 Wine built by setup.sh, D3DMetal 4.0 beta 3",
- "build": "main cd7c210 with VICTORY_PRESENT_QUEUED (perf/present-without-drain), release build",
- "method": "As in m5pro-world-20261128.json: VICTORY_KEYS='10-300/5:Enter' passes the title screen and menus; VICTORY_INPUT_REPLAY=tools/macos/bench/stand-still.json keeps the character still in the prologue cell; VICTORY_BENCH_WARMUP world frames (warmup_frames_asked) are skipped, VICTORY_BENCH_EXIT_FRAMES (frames_asked) measured, then a clean exit. Shader caches were warm. Every run set VICTORY_FAULT_TRACKING=1, VICTORY_PATCH_MASKED=all, VICTORY_NO_HANG_WATCHDOG=1, VICTORY_SILENT_AUDIO=1, WINEMSYNC=1, VICTORY_ASYNC_SUBMIT=1, VICTORY_QUICK_SYNC=1, VICTORY_DISJOINT_SPANS=1 and VICTORY_CENSUS_FAST=1 (tools/macos/sets/m5pro.txt); 'switches' lists what a run set beyond that. 'bench' is the report the run wrote; 'world_reports_settled' are medians of the log's frame-rate report blocks with at least 4,700 draws a frame (the settled scene). Runs within a round alternated. Other processes took up to one core during round 1 (macOS's duetexpertd and spotlightknowledged) and less during round 2.",
+ "build": "main cd7c210 with MANGROVE_PRESENT_QUEUED (perf/present-without-drain), release build",
+ "method": "As in m5pro-world-20261128.json: MANGROVE_KEYS='10-300/5:Enter' passes the title screen and menus; MANGROVE_INPUT_REPLAY=tools/macos/bench/stand-still.json keeps the character still in the prologue cell; MANGROVE_BENCH_WARMUP world frames (warmup_frames_asked) are skipped, MANGROVE_BENCH_EXIT_FRAMES (frames_asked) measured, then a clean exit. Shader caches were warm. Every run set MANGROVE_FAULT_TRACKING=1, MANGROVE_PATCH_MASKED=all, MANGROVE_NO_HANG_WATCHDOG=1, MANGROVE_SILENT_AUDIO=1, WINEMSYNC=1, MANGROVE_ASYNC_SUBMIT=1, MANGROVE_QUICK_SYNC=1, MANGROVE_DISJOINT_SPANS=1 and MANGROVE_CENSUS_FAST=1 (tools/macos/sets/m5pro.txt); 'switches' lists what a run set beyond that. 'bench' is the report the run wrote; 'world_reports_settled' are medians of the log's frame-rate report blocks with at least 4,700 draws a frame (the settled scene). Runs within a round alternated. Other processes took up to one core during round 1 (macOS's duetexpertd and spotlightknowledged) and less during round 2.",
  "runs": [
   {
    "label": "pq-b0",
@@ -10,7 +10,7 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_PRESENT_QUEUED": "1"
+    "MANGROVE_PRESENT_QUEUED": "1"
    },
    "world_reports_settled": {
     "frame_ms": 257.9,
@@ -118,7 +118,7 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_PRESENT_QUEUED": "1"
+    "MANGROVE_PRESENT_QUEUED": "1"
    },
    "world_reports_settled": {
     "frame_ms": 265.9,
@@ -226,7 +226,7 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_PRESENT_QUEUED": "1"
+    "MANGROVE_PRESENT_QUEUED": "1"
    },
    "world_reports_settled": {
     "frame_ms": 268.6,
@@ -282,7 +282,7 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_PRESENT_QUEUED": "1"
+    "MANGROVE_PRESENT_QUEUED": "1"
    },
    "world_reports_settled": {
     "frame_ms": 262.9,
@@ -338,9 +338,9 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_PRESENT_QUEUED": "1",
-    "VICTORY_SYNC_EARLY": "1",
-    "VICTORY_PREP_AHEAD": "1"
+    "MANGROVE_PRESENT_QUEUED": "1",
+    "MANGROVE_SYNC_EARLY": "1",
+    "MANGROVE_PREP_AHEAD": "1"
    },
    "world_reports_settled": {
     "frame_ms": 266.6,
@@ -396,7 +396,7 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_PRESENT_QUEUED": "1"
+    "MANGROVE_PRESENT_QUEUED": "1"
    },
    "world_reports_settled": {
     "frame_ms": 264.3,
@@ -452,9 +452,9 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_PRESENT_QUEUED": "1",
-    "VICTORY_SYNC_EARLY": "1",
-    "VICTORY_PREP_AHEAD": "1"
+    "MANGROVE_PRESENT_QUEUED": "1",
+    "MANGROVE_SYNC_EARLY": "1",
+    "MANGROVE_PREP_AHEAD": "1"
    },
    "world_reports_settled": {
     "frame_ms": 269.4,

@@ -3,31 +3,31 @@
 # frame standing in the prologue cell, against 292-298 ms without the three
 # heap-sync switches below.
 #
-# Use it with VICTORY_SET=m5pro tools/macos/victory.sh run ... A variable
+# Use it with MANGROVE_SET=m5pro tools/macos/mangrove.sh run ... A variable
 # already set in the environment wins over its line here. One NAME=value a
 # line; lines starting with # are skipped.
 
 # Store rewriting and fault tracking, which world runs on main need (README).
-VICTORY_PATCH_MASKED=all
-VICTORY_FAULT_TRACKING=1
+MANGROVE_PATCH_MASKED=all
+MANGROVE_FAULT_TRACKING=1
 # World loads outlast the title's hang watchdog (#135).
-VICTORY_NO_HANG_WATCHDOG=1
+MANGROVE_NO_HANG_WATCHDOG=1
 # Wine's sync objects on Mach semaphores, and the title's queues on a submit
 # thread: together 2.7 % faster a frame on a quiet Mac and about 20 % with
 # another app busy on the CPU.
 WINEMSYNC=1
-VICTORY_ASYNC_SUBMIT=1
+MANGROVE_ASYNC_SUBMIT=1
 # Heap sync with fast maps, per-page view resolution, disjoint refresh spans
 # and the cached unordered-view census: heap sync 38.5 -> 33 ms and list
 # steps 35.5 -> 28.5 ms a frame, the frame 5.4 % faster (two pairs of runs).
-VICTORY_QUICK_SYNC=1
-VICTORY_DISJOINT_SPANS=1
-VICTORY_CENSUS_FAST=1
+MANGROVE_QUICK_SYNC=1
+MANGROVE_DISJOINT_SPANS=1
+MANGROVE_CENSUS_FAST=1
 # Measured on 30 November and 1 December (48 GB M5 Pro, Series S at
-# 1280x720 with VICTORY_UPSCALER=6, bench-ab.sh --console series-s, two
+# 1280x720 with MANGROVE_UPSCALER=6, bench-ab.sh --console series-s, two
 # interleaved pairs each, the settled prologue cell at about 4,500 draws),
 # each line on top of the ones before it. Together with the eviction pass
-# going over every texture once in 30 frames (VICTORY_EVICT_EVERY, its own
+# going over every texture once in 30 frames (MANGROVE_EVICT_EVERY, its own
 # change) a frame went from 229.4 to 163.9 ms (4.4 to 6.1 fps; 95 %
 # interval -68.8 to -62.3 ms), against the eight lines above alone.
 #
@@ -35,21 +35,21 @@ VICTORY_CENSUS_FAST=1
 # makes it: null, the first read gave zeros, and faces and bodies of the
 # opening cutscene were drawn black every other frame (80 frames in a row
 # checked with every line below).
-VICTORY_PLACED_AT_ONCE=keep
-VICTORY_HEAP_WALK_CACHE=1
+MANGROVE_PLACED_AT_ONCE=keep
+MANGROVE_HEAP_WALK_CACHE=1
 # A list's table slots looked up once per heap before a barrier (#918):
 # 228.8 -> 180.3 ms (-21 %); the title's threads no longer hold the host
 # GPU back (nothing to run 54 -> 6 ms a frame).
-VICTORY_SLOT_STRIPES=1
-VICTORY_SLOT_GROUP=1
+MANGROVE_SLOT_STRIPES=1
+MANGROVE_SLOT_GROUP=1
 # Title threads recording lists take fewer shared locks (#925):
 # 166.0 -> 163.0 ms (-1.8 %).
-VICTORY_LIST_FAST=1
+MANGROVE_LIST_FAST=1
 # The table entries' memo (#462): 164.4 -> 162.6 ms (-1.1 %), measured
-# with VICTORY_TWIN_UAV_READS=1 and VICTORY_TWIN_CLEAR_SKIP=1, which left
+# with MANGROVE_TWIN_UAV_READS=1 and MANGROVE_TWIN_CLEAR_SKIP=1, which left
 # no copy out in the cell and are not here.
-VICTORY_TABLE_MEMO=1
-# Measured and left out: VICTORY_GPU_WRITES_GUARDED=1 with
-# VICTORY_INPLACE_MARKED_WIDENED=1 (#921, #922): +1.2 %, the interval
-# holding 0; VICTORY_PREP_AHEAD=ranges with VICTORY_SYNC_EARLY=1: +0.5 %;
-# VICTORY_STALE_LEFT=1: +5.9 %.
+MANGROVE_TABLE_MEMO=1
+# Measured and left out: MANGROVE_GPU_WRITES_GUARDED=1 with
+# MANGROVE_INPLACE_MARKED_WIDENED=1 (#921, #922): +1.2 %, the interval
+# holding 0; MANGROVE_PREP_AHEAD=ranges with MANGROVE_SYNC_EARLY=1: +0.5 %;
+# MANGROVE_STALE_LEFT=1: +5.9 %.
