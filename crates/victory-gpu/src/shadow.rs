@@ -2964,6 +2964,27 @@ pub(crate) fn find_aliased_covering(start: u64, end: u64) -> Option<Arc<Shadow>>
     find_covering_in_map(&map, ALIASED_SPAN.load(Ordering::Relaxed), start, end).cloned()
 }
 
+/// Whether title memory read in place ([`ALIASED`]) holds every byte of
+/// `[start, end)`, in one buffer or in several side by side (direct title
+/// memory registers a span's parts window by window, `crate::direct`):
+/// what `crate::watch` guards for textures' trackers
+/// (`VICTORY_DIRECT_TEXTURES_TRACKED`). The regions do not overlap, so the
+/// one holding an address is the last starting at or below it.
+pub(crate) fn in_place_covers(start: u64, end: u64) -> bool {
+    if end <= start || ALIASED_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let map = ALIASED.read().unwrap_or_else(|e| e.into_inner());
+    let mut at = start;
+    while at < end {
+        match map.range(..=at).next_back() {
+            Some((&s, sh)) if s.saturating_add(sh.len) > at => at = s.saturating_add(sh.len),
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Sorted, disjoint `(start, end, gpu)` tuples for every live zero-copy
 /// `ALIASED` region, ready for `VictoryTranslateHeapAhead` (`HeapRange`).
 pub(crate) fn aliased_heap_ranges() -> Vec<(u64, u64, u64)> {

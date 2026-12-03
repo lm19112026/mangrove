@@ -1160,6 +1160,33 @@ impl Snapshot {
         let (&f, &n) = self.spans.range(..=page).next_back()?;
         (page < f + n).then_some((f, n))
     }
+
+    /// Whether a span over pages `[first, last)` is a reservation for
+    /// physical pages (not [`Snapshot::backed`]).
+    fn reserved_over(&self, first: usize, last: usize) -> bool {
+        let before = self.span_of(first).map(|(f, _)| f);
+        before
+            .into_iter()
+            .chain(self.spans.range(first..last).map(|(&f, _)| f))
+            .any(|f| !self.backed.contains(&f))
+    }
+}
+
+/// Whether a page of `[at, at + len)` lies in a reservation the arena
+/// mirrors for physical pages (`XMemVirtualAlloc` placeholders, [`span`]),
+/// rather than in committed memory backed by heaps of its own ([`back`]):
+/// `crate::watch` leaves such pages to the rules it has for views and
+/// placeholders (`VICTORY_DIRECT_TEXTURES_TRACKED`).
+pub(crate) fn reserved_over(at: usize, len: usize) -> bool {
+    if !started() || len == 0 {
+        return false;
+    }
+    let (first, last) = (at / PAGE, (at + len).div_ceil(PAGE));
+    with_local(|l| {
+        l.snapshot
+            .as_deref()
+            .is_some_and(|s| s.reserved_over(first, last))
+    })
 }
 
 static SNAPSHOT: std::sync::RwLock<Option<std::sync::Arc<Snapshot>>> = std::sync::RwLock::new(None);

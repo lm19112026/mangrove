@@ -1972,7 +1972,7 @@ pub(crate) fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<St
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     let layout_size = layout.size as usize;
     let spans = spans(&layout, count, u32::from(d.MipLevels));
-    let tracked = crate::watch::track(memory as usize, layout_size, true);
+    let tracked = crate::watch::track_texture(memory as usize, layout_size);
     // Use the staging lock from `host_writes` to cover a first stage made
     // after host ownership changed, including worker-only publication.
     let snapshot_retired = tracked.is_none()
@@ -2045,6 +2045,7 @@ pub(crate) mod tests {
     use super::*;
 
     mod compact_upload;
+    mod direct_tracked;
 
     pub(crate) fn untracked_bytes(staging: &Staging) -> Vec<(usize, usize)> {
         let start = staging.memory as usize;

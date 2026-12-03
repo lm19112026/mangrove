@@ -782,28 +782,98 @@ fn aliases(g: &Guards, pages: &[usize]) -> Vec<(usize, usize)> {
 ///
 /// Only the pages of the range that are such memory are tracked; the rest is
 /// never guarded and is copied whole at each use, as memory with no tracker.
+/// (Textures' staging tracks with [`track_texture`].)
+#[cfg(test)]
 pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
-    track_as(start, len, views, false, false)
+    track_as(start, len, views, false, false, false)
+}
+
+/// [`track`] for a texture's staging (`crate::texture`): with
+/// [`direct_textures_tracked`], title memory read in place (direct title
+/// memory, `crate::direct`, which the runtime commits unwatched) counts as
+/// the runtime's too, and its pages are guarded like a watched pool's.
+pub(crate) fn track_texture(start: usize, len: usize) -> Option<Tracked> {
+    track_as(start, len, true, false, false, direct_textures_tracked())
 }
 
 /// [`track`] for a shader-visible descriptor heap (named so by
 /// [`others_over`]).
 pub(crate) fn track_heap(start: usize, len: usize, views: bool) -> Option<Tracked> {
-    track_as(start, len, views, false, true)
+    track_as(start, len, views, false, true, false)
 }
 
 /// [`track`] for a host buffer copy: what shaders write lands in it, so a
 /// [`retake`] of its memory marks it.
 pub(crate) fn track_copy(start: usize, len: usize, views: bool) -> Option<Tracked> {
-    track_as(start, len, views, true, false)
+    track_as(start, len, views, true, false, false)
 }
 
-fn track_as(start: usize, len: usize, views: bool, copy: bool, heap: bool) -> Option<Tracked> {
+/// `VICTORY_DIRECT_TEXTURES_TRACKED=1` (off by default; with fault
+/// tracking): a texture over title memory read in place (`crate::direct`'s
+/// spans, which `XMemVirtualAlloc` commits without a write watch) is
+/// tracked by guards on its pages, as one in a watched pool is, instead of
+/// being left untracked. Untracked, its whole memory is read and compared
+/// with a kept copy of it at every host submission that may sample it
+/// (`crate::texture`'s compared refresh): Grand Theft Auto VI's world
+/// compared 320-480 MB a frame so with direct title memory on (the frame
+/// line's "textures ... MB"), against 6-30 MB on the line whose in-place
+/// memory was guarded. Shaders' writes there reach the trackers as for any
+/// in-place memory (the view-write marks and declared ranges at the
+/// landing, `notify_written`); the kernel's and our own writes open the
+/// guards first (`writing`), as for watched memory. Only textures' trackers
+/// take it: heaps and host copies keep their memory as before.
+pub(crate) fn direct_textures_tracked() -> bool {
+    #[cfg(test)]
+    if let Some(on) = DIRECT_TEXTURES_TRACKED_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = fault_tracking() && crate::switch::on("VICTORY_DIRECT_TEXTURES_TRACKED");
+        if on {
+            tracing::info!(
+                "textures over title memory read in place are tracked by guards on their pages (VICTORY_DIRECT_TEXTURES_TRACKED=1)"
+            );
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`direct_textures_tracked`] for the test on this thread (`None`: as
+    /// the environment says).
+    pub(crate) static DIRECT_TEXTURES_TRACKED_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether `[first, first + n)` (pages) lies in title memory read in place
+/// that [`direct_textures_tracked`] has textures' trackers guard: the take's
+/// filter keeps such pages as it keeps a watched pool's. Only those
+/// trackers hold such pages ([`runtime_pages`] gives them no other), so the
+/// filter keeps no page it refused before for any other tracker.
+/// Reservations for physical pages that direct title memory mirrors are
+/// left to the rules for views and placeholders, as before.
+fn guards_in_place(first: usize, n: usize) -> bool {
+    let (at, len) = (first * PAGE, n * PAGE);
+    direct_textures_tracked()
+        && crate::shadow::in_place_covers(at as u64, (at + len) as u64)
+        && !crate::direct::reserved_over(at, len)
+}
+
+fn track_as(
+    start: usize,
+    len: usize,
+    views: bool,
+    copy: bool,
+    heap: bool,
+    in_place: bool,
+) -> Option<Tracked> {
     if len == 0 || !fault_tracking() {
         return None;
     }
     let end = start + len;
-    let pages = runtime_pages(start, end, views);
+    let pages = runtime_pages(start, end, views, in_place);
     if pages.is_empty() {
         return None;
     }
@@ -876,17 +946,23 @@ fn write_watched_range(at: usize, len: usize) -> bool {
 /// guard handler waited for the guard lock, whose holder waited for the heap
 /// lock (the crate's tests hung).
 ///
+/// With `in_place` ([`track_texture`]), whole pages of title memory read in
+/// place ([`guards_in_place`]) are the runtime's too: plain committed memory
+/// to `VirtualQuery`, but the runtime's pools all the same.
+///
 /// shortcut: memory free or reserved when the range is tracked counts as the
 /// runtime's; another allocator committing it before the first take would
 /// have it guarded.
-fn runtime_pages(start: usize, end: usize, views: bool) -> Vec<usize> {
+fn runtime_pages(start: usize, end: usize, views: bool, in_place: bool) -> Vec<usize> {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // One pool holds it all (the common case; asking `VirtualQuery` costs
     // milliseconds in the runtime's big pools).
-    if write_watched_range(start & !(4096 - 1), end - (start & !(4096 - 1))) {
+    if write_watched_range(start & !(4096 - 1), end - (start & !(4096 - 1)))
+        || in_place && guards_in_place(first, last - first)
+    {
         return (first..last).collect();
     }
     let (mut runtime, mut other) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
@@ -899,9 +975,11 @@ fn runtime_pages(start: usize, end: usize, views: bool) -> Vec<usize> {
             break;
         }
         let next = (info.BaseAddress as usize + info.RegionSize).max(at + 1).min(end);
+        let (p, q) = (at / PAGE, next.div_ceil(PAGE));
         let ours = write_watched_range(at, next - at)
+            || in_place && guards_in_place(p, q - p)
             || views && info.Type != MEM_IMAGE && !(info.State == MEM_COMMIT && info.Type == MEM_PRIVATE);
-        (if ours { &mut runtime } else { &mut other }).extend(at / PAGE..next.div_ceil(PAGE));
+        (if ours { &mut runtime } else { &mut other }).extend(p..q);
         at = next;
     }
     runtime.difference(&other).copied().collect()
@@ -1654,10 +1732,16 @@ fn protect_with_aliases(
 
         let filter_t = time_in_refresh(Part::Filter);
         let empty = BTreeSet::new();
+        // Title memory read in place that textures' trackers hold
+        // (`VICTORY_DIRECT_TEXTURES_TRACKED`) is guarded as a watched
+        // pool's: plain committed memory to `query_runtime_region`, which
+        // refusing it left those trackers never clean.
         let (filtered, ends) = filter_runtime_pages(
             &candidates,
             &empty,
-            |first, count| write_watched_range(first * PAGE, count * PAGE),
+            |first, count| {
+                write_watched_range(first * PAGE, count * PAGE) || guards_in_place(first, count)
+            },
             query_runtime_region,
         );
         drop(filter_t);
