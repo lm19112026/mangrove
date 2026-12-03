@@ -231,29 +231,45 @@ pub(crate) fn with_on<R>(on: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Whether the host makes a view heap of `RECORDS_HEAP_VIEWS` slots and reads
-/// title memory in place.
-fn probe() -> bool {
+/// Why records mode cannot run on this host, if it cannot:
+/// - The host D3D12 is not VIctory's own on Metal (`crates/victory-d3d12`,
+///   `VICTORY_HOST=metal`). Programs read places and rows of 16 bytes, which
+///   the CPU rewrites while they run, and the records' exactness rests on
+///   each such load seeing one store whole. D3D12 does not promise that.
+///   Apple silicon, where the CPU and GPU share memory and a program loads
+///   16 bytes at once, keeps them whole (the race test in `records::tests`).
+///   Windows' software D3D12 (WARP) tore them: a lookup found another key's
+///   slot.
+/// - The host makes no view heap of `RECORDS_HEAP_VIEWS` slots.
+/// - The host cannot read title memory in place (D3DMetal).
+pub(crate) fn unable() -> Option<&'static str> {
     use crate::backend::{DescriptorHeapKind, HostDescriptors};
     let Some(host) = crate::host::host() else {
-        tracing::error!("records: no host GPU; records mode stays off");
-        return false;
+        return Some("no host GPU");
     };
+    if !crate::host::gpu_copies::ours() {
+        return Some(
+            "the host D3D12 is not VIctory's own on Metal, and D3D12 does not promise that a \
+             program's 16-byte load sees the CPU's 16-byte store whole",
+        );
+    }
     let views = victory_shader::emit::RECORDS_HEAP_VIEWS;
     if host
         .create_descriptor_heap(DescriptorHeapKind::Resource, views, true)
         .is_err()
     {
-        tracing::error!(
-            views,
-            "records: the host makes no view heap that large; records mode stays off"
-        );
-        return false;
+        return Some("the host makes no view heap of RECORDS_HEAP_VIEWS slots");
     }
     if !host.open_existing_heap_supported() {
-        tracing::error!(
-            "records: the host cannot read title memory in place; records mode stays off"
-        );
+        return Some("the host cannot read title memory in place");
+    }
+    None
+}
+
+/// Whether records mode can run on this host ([`unable`]); says why not.
+fn probe() -> bool {
+    if let Some(why) = unable() {
+        tracing::error!("records: {why}; records mode stays off");
         return false;
     }
     tracing::info!(

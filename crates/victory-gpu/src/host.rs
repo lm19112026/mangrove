@@ -7,7 +7,7 @@
 mod calls;
 mod descriptors;
 mod flight;
-mod gpu_copies;
+pub(crate) mod gpu_copies;
 mod pipelines;
 #[cfg(test)]
 mod direct_copy_tests;

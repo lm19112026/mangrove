@@ -570,16 +570,14 @@ fn ready() -> bool {
     true
 }
 
-/// [`ready`], and the host reads title memory in place, as records mode
-/// needs (`crate::records::on` stays off where it cannot: D3DMetal).
+/// [`ready`], and records mode can run on the host
+/// (`crate::records::unable`: our D3D12 on Metal; elsewhere it stays off).
 fn records_ready() -> bool {
     if !ready() {
         return false;
     }
-    if !crate::host::host().is_some_and(|host| host.open_existing_heap_supported()) {
-        crate::skipped_gpu_test(
-            "the host reads no title memory in place: records mode stays off there",
-        );
+    if let Some(why) = crate::records::unable() {
+        crate::skipped_gpu_test(why);
         return false;
     }
     true

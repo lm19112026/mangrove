@@ -472,6 +472,12 @@ fn programs_never_find_a_wrong_slot_while_the_places_change() {
         crate::skipped_gpu_test("no host GPU");
         return;
     };
+    // Where records mode does not run, neither does the race it rests on:
+    // Windows' software D3D12 tears a place a program loads.
+    if let Some(why) = unable() {
+        crate::skipped_gpu_test(why);
+        return;
+    }
     const PLACES: usize = 1024;
     const KEYS: u32 = 640;
     const THREADS: u32 = 64 * 256;
@@ -622,8 +628,8 @@ fn a_record_in_a_title_heap_finds_its_canonical_slot_on_the_gpu() {
         crate::skipped_gpu_test("no host GPU");
         return;
     };
-    if !host.open_existing_heap_supported() {
-        crate::skipped_gpu_test("the host reads no title memory in place");
+    if let Some(why) = unable() {
+        crate::skipped_gpu_test(why);
         return;
     }
     let source = format!(
