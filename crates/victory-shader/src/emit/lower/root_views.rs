@@ -42,6 +42,9 @@ impl Lower<'_> {
         write: bool,
         active: Option<V>,
     ) -> Result<(V, V), Why> {
+        if self.by_record(src) {
+            return self.record_raw(src, off, bytes, write, active);
+        }
         let Some((lo, hi)) = self.root_address(src) else {
             let read_end = (!write && bytes >= 4)
                 .then(|| self.s.m.int_value(off))

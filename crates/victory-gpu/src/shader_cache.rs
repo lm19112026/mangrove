@@ -108,13 +108,26 @@ fn build() -> &'static [u8; 32] {
         };
         // 16-bit multiply-adds as native halves (`VICTORY_SHADER_F16_FMA`):
         // entries of their own, the others' keys unchanged.
-        if victory_shader::emit::f16_fma() {
+        let k = if victory_shader::emit::f16_fma() {
             tracing::info!(
                 "v_fma_f16 and v_fmac_f16 run as one native half multiply-add (VICTORY_SHADER_F16_FMA)"
             );
             let mut h = blake3::Hasher::new();
             h.update(&k);
             h.update(b"f16 fma");
+            *h.finalize().as_bytes()
+        } else {
+            k
+        };
+        // Views read by their records (`VICTORY_RECORDS=1`, `emit::records_abi`):
+        // entries of their own, the others' keys unchanged. Both switches
+        // together: the typed-as-raw key keyed again, so each of the four
+        // settings has its own entries.
+        // Records v2 (`VICTORY_RECORDS=2`) translates otherwise again.
+        if victory_shader::emit::records_on() {
+            let mut h = blake3::Hasher::new();
+            h.update(&k);
+            h.update(if victory_shader::emit::records_v2() { b"records 2".as_slice() } else { b"records".as_slice() });
             *h.finalize().as_bytes()
         } else {
             k

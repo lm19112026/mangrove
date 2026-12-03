@@ -1620,7 +1620,7 @@ pub enum View<'a> {
     Pair,
     /// Last in the heap, which then has [`super::HEAP_VIEWS`] slots: the
     /// host's null raw buffer SRV at [`super::NULL_BUFFER_VIEW`] and UAV
-    /// below it.
+    /// below it, and a null 2D texture SRV in the last slot.
     NullBuffers,
 }
 
@@ -2348,6 +2348,22 @@ impl Host {
                         };
                         dev.CreateShaderResourceView(None, Some(&srv), srv_at);
                         dev.CreateUnorderedAccessView(None, None, Some(&uav), uav_at);
+                        // The slot indices clamp to (and records mode's
+                        // texture misses read): a null 2D texture view.
+                        let mut tex_at = at;
+                        tex_at.ptr += (super::HEAP_VIEWS as usize - 1 - i) * view_size;
+                        let tex = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Texture2D: D3D12_TEX2D_SRV {
+                                    MipLevels: 1,
+                                    ..Default::default()
+                                },
+                            },
+                        };
+                        dev.CreateShaderResourceView(None, Some(&tex), tex_at);
                     }
                 }
             }

@@ -10,7 +10,7 @@ mod clamp_groups;
 mod descriptors;
 mod flight;
 mod known;
-mod gpu_copies;
+pub(crate) mod gpu_copies;
 mod held;
 mod pipelines;
 #[cfg(test)]
@@ -8103,6 +8103,18 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
+/// [`read_into`], reading in place where it can (a guarded read, whose
+/// fault on an unmapped page falls back to the kernel, which tells): no
+/// system call for memory that is there. Records mode's reads of the title's
+/// view records (`crate::records`).
+pub(crate) fn read_into_direct(src: *const u8, dst: &mut [u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if crate::texture::direct_read::read_in_place(dst, src) {
+        return true;
+    }
+    read_into(src, dst)
+}
+
 /// Whether any page in `[addr, addr + len)` is mapped and readable.
 pub(crate) fn has_mapped_memory(addr: u64, len: u64) -> bool {
     if addr == 0 || len == 0 {
@@ -8346,7 +8358,7 @@ mod title_copies {
 #[derive(Default)]
 pub(crate) struct HostResidency(#[allow(dead_code)] Option<ID3D12Heap>);
 
-fn open_existing_heap_buffer(
+pub(crate) fn open_existing_heap_buffer(
     device: &ID3D12Device,
     address: usize,
     len: usize,
@@ -8420,7 +8432,7 @@ fn open_existing_heap_buffer(
 }
 
 impl Host {
-    fn open_existing_heap_supported(&self) -> bool {
+    pub(crate) fn open_existing_heap_supported(&self) -> bool {
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
         *SUPPORTED.get_or_init(|| {
             if cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP") {

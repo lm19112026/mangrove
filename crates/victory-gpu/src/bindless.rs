@@ -1742,7 +1742,7 @@ fn resolve_views(
 }
 
 /// What a made view reads that title memory feeds.
-fn seen(view: &View) -> Option<Seen> {
+pub(crate) fn seen(view: &View) -> Option<Seen> {
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
     if let View::Shader(resource, _) = view

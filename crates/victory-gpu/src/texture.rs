@@ -44,7 +44,7 @@ use crate::object::This;
 use windows::core::Interface;
 
 #[cfg(target_arch = "x86_64")]
-mod direct_read;
+pub(crate) mod direct_read;
 mod span_hash;
 
 macro_rules! once {

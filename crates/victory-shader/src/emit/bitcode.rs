@@ -241,6 +241,10 @@ pub(crate) struct Module {
     /// (LLVM 3.7's bits: 1 unsafe algebra, 2 no NaNs, 4 no infinities, 8 no
     /// signed zeros, 16 allow reciprocal); none for the others.
     fmf: Map<u32, u64>,
+    /// Loads whose fields read 0 unless a condition holds: per field, the
+    /// condition (`lower::records`, a view's dwords past its end).
+    /// [`Module::extract`] chooses.
+    pub zeroed: Map<V, [Option<V>; 4]>,
 }
 
 impl Module {
@@ -558,10 +562,24 @@ impl Module {
             None => x,
         };
         let tail = self.tails.get(&agg).and_then(|fields| *fields.get(index as usize)?);
-        match tail {
+        let x = match tail {
             Some((cond, other)) => {
                 let y = self.raw_extract(block, ty, other, 0);
                 self.select(block, cond, y, x)
+            }
+            None => x,
+        };
+        match self
+            .zeroed
+            .get(&agg)
+            .and_then(|fields| *fields.get(index as usize)?)
+        {
+            Some(inside) => {
+                let zero = match self.types[ty.0 as usize] {
+                    TypeDef::Float => self.f32(0),
+                    _ => self.int_const(ty, 0),
+                };
+                self.select(block, inside, x, zero)
             }
             None => x,
         }
