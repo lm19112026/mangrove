@@ -1054,20 +1054,23 @@ mod tests {
             let started = std::time::Instant::now();
             wake_wait(fence.as_ptr(), 5);
             assert!(started.elapsed() < std::time::Duration::from_millis(100));
-            // Below it: until another thread writes and tells (well before
-            // the 1 ms limit would have mattered, on an idle machine).
+            // Exercise the below-target wait before allowing the writer
+            // to advance the fence, regardless of thread scheduling.
             std::thread::scope(|s| {
-                s.spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                let (allow_write, ready) = std::sync::mpsc::channel();
+                let fence = &fence;
+                s.spawn(move || {
+                    if ready.recv().is_err() {
+                        return;
+                    }
                     fence.store(6, Relaxed);
                     fence_moved();
                 });
-                let mut passes = 0;
+                wake_wait(fence.as_ptr(), 6);
+                allow_write.send(()).unwrap();
                 while fence.load(Relaxed) < 6 {
                     wake_wait(fence.as_ptr(), 6);
-                    passes += 1;
                 }
-                assert!(passes >= 1);
             });
             // The trampoline's way in: the target from rsi.
             let fence = AtomicU64::new(9);
