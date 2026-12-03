@@ -1558,10 +1558,12 @@ fn gpu_upload_source(
 }
 
 /// The barrier around a footprint upload read on the GPU ([`gpu_uploads`]):
-/// `before` it, what wrote the host copy is done; after it, the copy has
-/// read it before what writes there next. A global barrier where the host
-/// has enhanced barriers, else a UAV barrier on every resource, as title
-/// copies on the GPU have (`HostList::copy_in_place`).
+/// `before` it, what wrote the host copy (shaders, copies) is done; after
+/// it, the copy has read it before what writes there next. A global barrier
+/// where the host has enhanced barriers, naming those accesses (the D3D12
+/// runtime refuses a list whose global barrier takes `ACCESS_COMMON` there:
+/// `Close` fails with `E_INVALIDARG`), else a UAV barrier on every resource,
+/// as title copies on the GPU have (`HostList::copy_in_place`).
 #[cfg(windows)]
 fn gpu_upload_barrier(list: &crate::host::HostList, before: bool) {
     use windows::Win32::Graphics::Direct3D12::*;
@@ -1569,9 +1571,12 @@ fn gpu_upload_barrier(list: &crate::host::HostList, before: bool) {
         // SAFETY: an open list.
         Some(cmd7) => unsafe {
             let (sync, access) = (
-                [D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY],
                 [
-                    D3D12_BARRIER_ACCESS_COMMON,
+                    D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_COPY,
+                ],
+                [
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
                     D3D12_BARRIER_ACCESS_COPY_SOURCE,
                 ],
             );
