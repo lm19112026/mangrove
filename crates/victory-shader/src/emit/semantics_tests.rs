@@ -3016,6 +3016,53 @@ fn f16_results_round_as_the_mode_says() {
     })]));
 }
 
+/// Bit-exact nearest-even `v_cvt_f16_f32` (`Lower::narrow16_even`) across
+/// subnormal ties (±1 f32 ULP, both signs), normal ties, overflow boundaries,
+/// f32 denormals, signed zeros, infinities, and sNaN/qNaN payload quieting.
+#[test]
+fn f16_narrow_even_matches_bit_exact_ties_subnormals_and_nans() {
+    let mut xs = Vec::new();
+    // Subnormal ties (even and odd) at ±1 f32 ULP, both signs.
+    for k in [0u32, 1, 2, 3, 15, 16, 511, 512, 1022, 1023] {
+        let bits = (((k as f32) + 0.5) * 2f32.powi(-24)).to_bits();
+        for sign in [0u32, 0x8000_0000] {
+            for delta in [-1i32, 0, 1] {
+                xs.push(bits.wrapping_add_signed(delta) | sign);
+            }
+        }
+    }
+    // Normal ties, overflow boundary (65519.996 vs 65520.0), zeros, f32
+    // denormals, infinities, and sNaN/qNaN payloads.
+    for &mag in &[
+        0x0000_0000u32,
+        0x0000_0001,
+        0x007F_FFFF,
+        0x387F_FFFF,
+        0x3880_0000,
+        0x3C00_1000, // tie to even
+        0x3C00_3000, // tie to odd -> round up
+        0x3F80_1000, // 1 + 2^-11 -> 1.0
+        0x3F80_3000, // 1 + 3*2^-11 -> 1 + 2^-10
+        0x477F_EFFF, // 65519.996 -> 0x7BFF
+        0x477F_F000, // 65520.0 -> 0x7C00
+        0x7F7F_FFFF,
+        0x7F80_0000,
+        0x7F80_0001, // sNaN payload 0 -> quiet 0x7E00
+        0x7FA0_2000, // sNaN payload -> quiet + top bits
+        0x7FC0_0001, // qNaN
+        0x7FFF_FFFF, // qNaN max payload
+    ] {
+        xs.push(mag);
+        xs.push(mag | 0x8000_0000);
+    }
+    assert_clean(check(&[probe(
+        [vop1(0x0A, 5, v(1))],
+        unary(&xs),
+        INT,
+        |i| vec![i[3] & 0xFFFF_0000 | super::lower::narrow::model(i[0])],
+    )]));
+}
+
 /// The check `victory-gpu` runs at device creation: the RX 6700 XT fuses
 /// the lowering's multiply-add, WARP does not.
 #[test]

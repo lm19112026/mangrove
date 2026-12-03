@@ -1,6 +1,7 @@
 //! An f32 narrowed to an f16 to nearest even in few operations
-//! ([`Lower::narrow16_even`]), whatever the shader's rounding mode: what
-//! D3D12's conversions give a typed view's half channels (`typed_raw`).
+//! ([`Lower::narrow16_even`]): used by [`Lower::narrow16`] for all
+//! nearest-even 16-bit results and by `typed_raw` for typed views' half
+//! channels.
 
 use super::{Bin, Lower, V, pred};
 
@@ -115,5 +116,112 @@ mod tests {
         assert_eq!(model(0x8000_0001), 0x8000);
         // Just below 2^-14 rounds up to the smallest normal.
         assert_eq!(h(2f32.powi(-14) - 2f32.powi(-30)), 0x0400);
+    }
+
+    /// Reference bitwise f32 -> f16 round-to-nearest-even model (the long
+    /// shift-and-mask form `Lower::narrow16` previously emitted).
+    fn reference_rne(x: u32) -> u32 {
+        let sign = (x >> 16) & 0x8000;
+        let a = x & 0x7FFF_FFFF;
+        let rebased = a.wrapping_sub(0x3800_0000);
+        let lsb = (rebased >> 13) & 1;
+        let up = rebased.wrapping_add(0xFFF).wrapping_add(lsb);
+        let mut normal = (up >> 13).min(0x7C00);
+        if a == 0x7F80_0000 {
+            normal = 0x7C00;
+        }
+        let e = a >> 23;
+        let s = 126u32.wrapping_sub(e).min(31);
+        let mant = if e == 0 {
+            0
+        } else {
+            (a & 0x7F_FFFF) | 0x80_0000
+        };
+        let q = mant >> s;
+        let s1 = s.wrapping_sub(1);
+        let half = (mant >> (s1 & 31)) & 1;
+        let below = (1u32 << (s1 & 31)).wrapping_sub(1);
+        let rest = u32::from((mant & below) != 0);
+        let den = q.wrapping_add(half & (rest | (q & 1)));
+        let r = if a < 0x3880_0000 { den } else { normal };
+        let r = if a > 0x7F80_0000 {
+            ((a >> 13) & 0x3FF) | 0x7E00
+        } else {
+            r
+        };
+        r | sign
+    }
+
+    /// `model` matches the bitwise RNE reference across all 1,024 subnormal
+    /// midpoints (±1 f32 ULP, both signs), normal midpoints in every f16
+    /// exponent, overflow/denormal/NaN edges, and pseudorandom f32 patterns.
+    #[test]
+    fn narrow16_even_matches_reference_rne_on_edges_midpoints_and_samples() {
+        let check = |x: u32| {
+            assert_eq!(
+                model(x),
+                reference_rne(x),
+                "mismatch at f32 bits 0x{x:08x} ({:?})",
+                f32::from_bits(x)
+            );
+        };
+        // All 1,024 f16 subnormal midpoints (k + 0.5) * 2^-24 at ±1 f32 ULP,
+        // both signs.
+        for k in 0u32..1024 {
+            let mid = ((k as f32) + 0.5) * 2f32.powi(-24);
+            let bits = mid.to_bits();
+            for sign in [0u32, 0x8000_0000] {
+                for delta in [-1i32, 0, 1] {
+                    check(bits.wrapping_add_signed(delta) | sign);
+                }
+            }
+        }
+        // Normal f16 midpoints in every f16 exponent (-14..=15) at ±1 f32 ULP.
+        for exp in 1u32..=30 {
+            let f32_exp = (exp + 112) << 23;
+            for mant in [0u32, 1, 2, 0x1FF, 0x200, 0x3FE, 0x3FF] {
+                let mid = f32_exp | (mant << 13) | 0x1000;
+                for sign in [0u32, 0x8000_0000] {
+                    for delta in [-1i32, 0, 1] {
+                        check(mid.wrapping_add_signed(delta) | sign);
+                    }
+                }
+            }
+        }
+        // Special values: zeros, f32 denormals, overflow threshold, inf, NaNs.
+        for &mag in &[
+            0x0000_0000u32,
+            0x0000_0001,
+            0x0040_0000,
+            0x007F_FFFF,
+            0x0080_0000,
+            0x3300_0000, // 2^-25
+            0x3380_0000, // 2^-24
+            0x387F_FFFF,
+            0x3880_0000, // 2^-14
+            0x477F_EFFF,
+            0x477F_F000, // 65520.0 -> inf
+            0x477F_FFFF,
+            0x4780_0000, // 65536.0
+            0x7F7F_FFFF, // f32::MAX
+            0x7F80_0000, // inf
+            0x7F80_0001, // sNaN low payload
+            0x7F80_2000, // sNaN top payload bit 0
+            0x7FA0_2000, // sNaN with payload
+            0x7FC0_0000, // canonical qNaN
+            0x7FC0_0001, // qNaN low payload
+            0x7FFF_FFFF, // qNaN max payload
+        ] {
+            check(mag);
+            check(mag | 0x8000_0000);
+        }
+        // Deterministic xorshift32 sweep across the full 32-bit space.
+        let mut state = 0x9E37_79B9u32;
+        for _ in 0..100_000 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            check(state);
+        }
     }
 }
