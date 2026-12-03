@@ -1,8 +1,9 @@
 //! The title's output size and render scale (`VICTORY_OUTPUT`,
-//! `VICTORY_RENDER_SCALE`, `VICTORY_UPSCALER`; the output size 1280x720 on
-//! a Mac without the first, the other two off without theirs): places in
-//! the title's code changed at load, each compared byte for byte first and
-//! left alone, said so, if it differs (another build of the title).
+//! `VICTORY_RENDER_SCALE`, `VICTORY_FFX_SCALE`, `VICTORY_UPSCALER`; the
+//! output size 1280x720 on a Mac without the first, the others off without
+//! theirs): places in the title's code changed at load, each compared byte
+//! for byte first and left alone, said so, if it differs (another build of
+//! the title).
 //!
 //! What the title does (game_scarlett_master.exe 1.0.2.1, image offsets):
 //!
@@ -33,12 +34,14 @@
 //!   +0x28f1e78 (so 2560x1440 for 4K, 1280x720 for 1080p);
 //!   `VICTORY_RENDER_SCALE` replaces that constant (Series X; run res-4 at
 //!   1.0). FidelityFX's (+0x28ef680, Series S) multiplies by 1.0 on Series X,
-//!   2/3 on Series S. More pixels rendered than the console's (2560x1440 on
-//!   Series X) need the title's render target pool and its shared target
-//!   pages made larger ([`crate::target_pool`]). The fork also changes
-//!   FidelityFX's scale (`VICTORY_FFX_SCALE`), but it is left out here: at
-//!   0.5 on Series S FidelityFX's jitter phase count came back 0 and the
-//!   title divided by it (+0x28f03e8).
+//!   2/3 on Series S, picked at +0x28ef6a4; `VICTORY_FFX_SCALE` puts its
+//!   own there for both (1/3: 1280x720 for 4K). More pixels rendered than
+//!   the console's (2560x1440 on Series X) need the title's render target
+//!   pool and its shared target pages made larger ([`crate::target_pool`]),
+//!   which follow the scale asked. At 0.5 on Series S FidelityFX's jitter
+//!   phase count once came back 0 and the title divided by it (+0x28f03e8):
+//!   that divide is clamped ([`DIV_ZERO`], always on), and VIctory's
+//!   FidelityFX answers the phase count itself, never below 8.
 //! - **Upscaler.** `VICTORY_UPSCALER=<kind>` makes the picker return
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
 // Ported from avatarmanz/VIctory-7900XTX (crates/victory-loader/src/resolution.rs,
@@ -180,6 +183,28 @@ pub fn parse_render_scale(spec: &str) -> Option<f32> {
         .filter(|s| (0.5..=1.0).contains(s))
 }
 
+/// `VICTORY_FFX_SCALE=<s>`, 1/3 to 1.0, as a decimal or a fraction (`1/3`:
+/// 1280x720 for 3840x2160; the title truncates, so 0.333 gives 1278x719):
+/// FidelityFX's render scale on either console (1.0 on Series X, 2/3 on
+/// Series S without it). `None` if unset or out of range (said why).
+pub fn asked_ffx_scale() -> Option<f32> {
+    let spec = std::env::var("VICTORY_FFX_SCALE").ok()?;
+    let scale = parse_ffx_scale(&spec);
+    if scale.is_none() {
+        eprintln!("VIctory: VICTORY_FFX_SCALE={spec}: expected 1/3 to 1.0, e.g. 1/3 or 0.5");
+    }
+    scale
+}
+
+pub fn parse_ffx_scale(spec: &str) -> Option<f32> {
+    let spec = spec.trim();
+    let scale = match spec.split_once('/') {
+        Some((a, b)) => a.trim().parse::<f32>().ok()? / b.trim().parse::<f32>().ok()?,
+        None => spec.parse::<f32>().ok()?,
+    };
+    (scale.is_finite() && (1.0 / 3.0 - 1e-6..=1.0).contains(&scale)).then_some(scale)
+}
+
 /// `VICTORY_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX).
 pub fn asked_upscaler() -> Option<u32> {
     let spec = std::env::var("VICTORY_UPSCALER").ok()?;
@@ -200,13 +225,15 @@ pub fn asked_upscaler() -> Option<u32> {
 /// size (the largest mode when the title's own is left, which the settings
 /// carry) times the scale of the upscaler it picks, truncated as the title
 /// does. Its own upscaler (6) renders at 2/3 or `own`, never below 2/3;
-/// FidelityFX (7) at 1.0 on Series X and 2/3 on Series S. Without
-/// `upscaler` Series X picks its own; Series S picks by a flag of the
-/// title's, so the larger of the two is given.
+/// FidelityFX (7) at `ffx` (`VICTORY_FFX_SCALE`, patched in for both
+/// consoles), else 1.0 on Series X and 2/3 on Series S. Without `upscaler`
+/// Series X picks its own; Series S picks by a flag of the title's, so the
+/// larger of the two is given.
 pub fn render_size(
     output: Asked,
     upscaler: Option<u32>,
     own: Option<f32>,
+    ffx: Option<f32>,
     series_s: bool,
 ) -> (u32, u32) {
     let (w, h) = match output {
@@ -214,7 +241,7 @@ pub fn render_size(
         Asked::Title => MODES[MODES.len() - 1],
     };
     let own = own.unwrap_or(2.0 / 3.0).max(2.0 / 3.0);
-    let ffx = if series_s { 2.0 / 3.0 } else { 1.0 };
+    let ffx = ffx.unwrap_or(if series_s { 2.0 / 3.0 } else { 1.0 });
     let scale = match upscaler {
         Some(7) => ffx,
         Some(_) => own,
@@ -284,6 +311,20 @@ pub const OWN_SCALE: Site = Site {
     bytes: &[0xc7, 0x81, 0x90, 0x00, 0x00, 0x00, 0xab, 0xaa, 0x2a, 0x3f],
 };
 
+/// FidelityFX's render size (+0x28ef680, `(this, &w, &h, width, height)`),
+/// from +0x28ef6a4: its scale, 1.0 unless the console is a Series S, then
+/// 2/3; `width` and `height` times it, truncated, follow.
+pub const FFX_SCALE: Site = Site {
+    at: 0x28ef6a4,
+    what: "FidelityFX's render scale",
+    bytes: &[
+        0x84, 0xc0, 0x75, 0x0a, // test al, al ; jne (Series S)
+        0xc5, 0xfa, 0x10, 0x05, 0x28, 0x78, 0x6d, 0x03, // vmovss xmm0, [1.0]
+        0xeb, 0x08, // jmp
+        0xc5, 0xfa, 0x10, 0x05, 0xa2, 0xe2, 0x86, 0x03, // vmovss xmm0, [2/3]
+    ],
+};
+
 /// The upscaler's `divl 0x10c(%rdi)` (a round-robin distributor's divisor),
 /// +0x28f03e8. When the resolution patch shrinks the output the divisor can
 /// be zero, which traps (0xc0000094); the patch redirects it to a trampoline
@@ -339,6 +380,18 @@ pub fn output_code(width: u32, height: u32) -> Vec<u8> {
     c.extend([0xb1, 0x01, 0xe8]); // mov cl, 1 ; call
     c.extend(rel(HEIGHT_CHANGED, at + c.len() + 4));
     c.extend([0xeb, (end - (c.len() + 2)) as u8]); // jmp end
+    c.resize(end, 0xcc);
+    c
+}
+
+/// What goes at [`FFX_SCALE`] for `scale`: `mov eax, scale ; vmovd xmm0,
+/// eax ; jmp` to the end (eax is written again before it is read).
+pub fn ffx_scale_code(scale: f32) -> Vec<u8> {
+    let mut c = vec![0xb8];
+    c.extend(scale.to_bits().to_le_bytes());
+    c.extend([0xc5, 0xf9, 0x6e, 0xc0]);
+    let end = FFX_SCALE.bytes.len();
+    c.extend([0xeb, (end - (c.len() + 2)) as u8]);
     c.resize(end, 0xcc);
     c
 }
@@ -480,7 +533,7 @@ pub unsafe fn apply_asked(base: usize, size: usize, series_s: bool) {
     // and the check gone without a smaller output is pointless.
     let mut asked: Vec<(Group, String)> = Vec::new();
     let output = asked_output();
-    let (own, upscaler) = (asked_render_scale(), asked_upscaler());
+    let (own, ffx, upscaler) = (asked_render_scale(), asked_ffx_scale(), asked_upscaler());
     if let Asked::Size((w, h)) = output {
         let mut group = vec![(&OUTPUT, output_code(w, h))];
         if (w, h) != (3840, 2160) {
@@ -490,6 +543,9 @@ pub unsafe fn apply_asked(base: usize, size: usize, series_s: bool) {
     }
     if let Some(s) = own {
         asked.push((vec![(&OWN_SCALE, own_scale_code(s))], format!("{s}")));
+    }
+    if let Some(s) = ffx {
+        asked.push((vec![(&FFX_SCALE, ffx_scale_code(s))], format!("{s}")));
     }
     if let Some(kind) = upscaler {
         asked.push((
@@ -532,7 +588,7 @@ pub unsafe fn apply_asked(base: usize, size: usize, series_s: bool) {
     // More pixels rendered than the console's need a larger render target
     // pool (a 3840x2160 render stopped at the title's out-of-memory
     // breakpoint).
-    let render = render_size(output, upscaler, own, series_s);
+    let render = render_size(output, upscaler, own, ffx, series_s);
     // SAFETY: the caller's promise.
     unsafe { crate::target_pool::apply_asked(base, size, series_s, render) };
 }
@@ -552,29 +608,94 @@ mod tests {
         assert_eq!(parse_render_scale("1"), Some(1.0));
         assert_eq!(parse_render_scale("0.4"), None);
         assert_eq!(parse_render_scale("1.5"), None);
+        assert_eq!(parse_ffx_scale("1/3"), Some(1.0 / 3.0));
+        assert_eq!(parse_ffx_scale(" 0.5 "), Some(0.5));
+        assert_eq!(parse_ffx_scale("2/3"), Some(2.0 / 3.0));
+        assert_eq!(parse_ffx_scale("1"), Some(1.0));
+        assert_eq!(parse_ffx_scale("0.25"), None);
+        assert_eq!(parse_ffx_scale("1/0"), None);
+        assert_eq!(parse_ffx_scale("x"), None);
+    }
+
+    /// The scale replaces the console's pick with the same length, and the
+    /// title's truncation of it gives 1280x720 for 4K at 1/3.
+    #[test]
+    fn the_fidelityfx_scale_is_loaded_in_place_of_the_consoles() {
+        let scale = parse_ffx_scale("1/3").unwrap();
+        let code = ffx_scale_code(scale);
+        assert_eq!(code.len(), FFX_SCALE.bytes.len());
+        assert_eq!(code[0], 0xb8);
+        let bits = u32::from_le_bytes(code[1..5].try_into().unwrap());
+        assert_eq!(f32::from_bits(bits), scale);
+        assert_eq!(&code[5..9], &[0xc5, 0xf9, 0x6e, 0xc0]);
+        // The jump lands at the site's end, where the original jumps land.
+        assert_eq!(code[9], 0xeb);
+        assert_eq!(11 + usize::from(code[10]), FFX_SCALE.bytes.len());
+        let size = |s: f32| ((3840.0f32 * s) as i32, (2160.0f32 * s) as i32);
+        assert_eq!(size(scale), (1280, 720));
+        assert_eq!(size(0.5), (1920, 1080));
     }
 
     /// The render size the switches give, on either console: FidelityFX's
-    /// own scale (1.0 on Series X, 2/3 on Series S), the title's own
-    /// upscaler at 2/3 and above, and the title's own output size.
+    /// own scale (1.0 on Series X, 2/3 on Series S) or the one
+    /// `VICTORY_FFX_SCALE` patches in, the title's own upscaler at 2/3 and
+    /// above, and the title's own output size.
     #[test]
     fn the_render_size_follows_the_upscaler_and_its_scale() {
         let four_k = Asked::Size((3840, 2160));
         // FidelityFX: 1.0 on Series X, 2/3 on Series S.
-        assert_eq!(render_size(four_k, Some(7), None, false), (3840, 2160));
-        assert_eq!(render_size(four_k, Some(7), None, true), (2560, 1440));
-        // The title's own upscaler: 2/3, the switch's above it, never below.
-        assert_eq!(render_size(four_k, None, None, false), (2560, 1440));
-        assert_eq!(render_size(four_k, Some(6), Some(1.0), false), (3840, 2160));
-        assert_eq!(render_size(four_k, Some(6), Some(0.5), false), (2560, 1440));
-        assert_eq!(render_size(four_k, None, Some(0.9), false), (3456, 1944));
-        // Series S picks by its own flag: the larger of the two.
-        assert_eq!(render_size(four_k, None, None, true), (2560, 1440));
-        assert_eq!(render_size(four_k, None, Some(1.0), true), (3840, 2160));
-        // The title's own output size: at most its largest mode.
-        assert_eq!(render_size(Asked::Title, None, None, false), (2560, 1440));
         assert_eq!(
-            render_size(Asked::Size((1280, 720)), None, None, false),
+            render_size(four_k, Some(7), None, None, false),
+            (3840, 2160)
+        );
+        assert_eq!(render_size(four_k, Some(7), None, None, true), (2560, 1440));
+        // FidelityFX at the scale asked, on either console.
+        let third = parse_ffx_scale("1/3");
+        assert_eq!(
+            render_size(four_k, Some(7), None, third, false),
+            (1280, 720)
+        );
+        assert_eq!(render_size(four_k, Some(7), None, third, true), (1280, 720));
+        assert_eq!(
+            render_size(four_k, Some(7), None, Some(0.5), true),
+            (1920, 1080)
+        );
+        // The title's own upscaler: 2/3, the switch's above it, never below.
+        assert_eq!(render_size(four_k, None, None, None, false), (2560, 1440));
+        assert_eq!(
+            render_size(four_k, Some(6), Some(1.0), None, false),
+            (3840, 2160)
+        );
+        assert_eq!(
+            render_size(four_k, Some(6), Some(0.5), None, false),
+            (2560, 1440)
+        );
+        assert_eq!(
+            render_size(four_k, None, Some(0.9), None, false),
+            (3456, 1944)
+        );
+        // FidelityFX's scale changes nothing when the title's own upscales.
+        assert_eq!(
+            render_size(four_k, Some(6), None, third, true),
+            (2560, 1440)
+        );
+        // Series S picks by its own flag: the larger of the two.
+        assert_eq!(render_size(four_k, None, None, None, true), (2560, 1440));
+        assert_eq!(
+            render_size(four_k, None, Some(1.0), None, true),
+            (3840, 2160)
+        );
+        assert_eq!(
+            render_size(four_k, None, None, Some(1.0), true),
+            (3840, 2160)
+        );
+        // The title's own output size: at most its largest mode.
+        assert_eq!(
+            render_size(Asked::Title, None, None, None, false),
+            (2560, 1440)
+        );
+        assert_eq!(
+            render_size(Asked::Size((1280, 720)), None, None, None, false),
             (853, 480)
         );
     }
