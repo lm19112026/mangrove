@@ -714,6 +714,18 @@ pub(crate) struct HostHeap {
     /// ([`show_after`]): slot, and the title's handle and record. Made at
     /// the next submission ([`HostHeap::show_held`]).
     held: Mutex<HashMap<u32, (u64, u64)>>,
+    /// Slots the view-stride and view-mark tables hold from this heap's
+    /// first slot.
+    tables: u32,
+    /// Records mode (`crate::records`, `VICTORY_RECORDS=1`): the canonical
+    /// slots past `HEAP_VIEWS`, and what the reserved slots view.
+    records: std::sync::OnceLock<Box<RecordsPart>>,
+    /// Records mode: where the view addresses are mapped (0: not made),
+    /// shared by a view heap and the heap over its canonical slots
+    /// ([`HostHeap::records_region`]), which enters its slots there from
+    /// `address_base` on (0 for a heap that is no such region).
+    address_data: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    address_base: u32,
 }
 
 /// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
@@ -778,12 +790,22 @@ impl HostHeap {
             DescriptorHeapKind::Resource
         };
         let make = |count: u32| host.create_descriptor_heap(kind, count, true);
+        // Records mode (`crate::records`, `VICTORY_RECORDS=1`): canonical
+        // and reserved slots past `HEAP_VIEWS`, which the tables cover too.
+        let records = !sampler
+            && crate::records::on()
+            && count + DYNAMIC <= victory_shader::emit::RECORDS_CANON;
+        let floor = if records {
+            victory_shader::emit::RECORDS_BASE
+        } else {
+            victory_shader::emit::HEAP_VIEWS
+        };
         // Every slot a shader can index (title slots, also past a capped
         // heap, and dynamic ones): shaders read the table as a root view,
         // which has no bounds, at indices clamped below `HEAP_VIEWS`.
         let strides = (!sampler)
             .then(|| {
-                let bytes = u64::from(count.max(victory_shader::emit::HEAP_VIEWS)) * 4;
+                let bytes = u64::from(count.max(floor)) * 4;
                 let (buffer, data) = host.upload_buffer(bytes)?;
                 // Every stride 0 until a view is made there: upload memory
                 // is not cleared, and a shader may index a slot never made.
@@ -794,7 +816,7 @@ impl HostHeap {
             .flatten();
         let marks = (!sampler)
             .then(|| {
-                let bytes = u64::from(count.max(victory_shader::emit::HEAP_VIEWS)) * 8;
+                let bytes = u64::from(count.max(floor)) * 8;
                 let (buffer, data) = host.upload_buffer(bytes)?;
                 crate::host::name(&buffer, || "view marks".into());
                 // Every slot unmarked (all ones) until a view is made there.
@@ -810,7 +832,15 @@ impl HostHeap {
         // every title slot; else the smaller one, and the cap after that.
         // Translated shaders clamp their indices below `HEAP_VIEWS` or
         // `HEAP_SAMPLERS`: slots up to there exist and stay null.
-        let (views, samplers) = (victory_shader::emit::HEAP_VIEWS, victory_shader::emit::HEAP_SAMPLERS);
+        let (views, samplers) = (
+            victory_shader::emit::HEAP_VIEWS,
+            victory_shader::emit::HEAP_SAMPLERS,
+        );
+        let views = if records {
+            victory_shader::emit::RECORDS_HEAP_VIEWS
+        } else {
+            views
+        };
         let (heap, count, extra) = if sampler {
             match make(count.max(samplers)) {
                 Ok(heap) => (heap, count, 0),
@@ -891,6 +921,10 @@ impl HostHeap {
             widened: Default::default(),
             uploads: Default::default(),
             held: Default::default(),
+            tables: count.max(floor),
+            records: std::sync::OnceLock::new(),
+            address_data: Default::default(),
+            address_base: 0,
         };
         if !sampler {
             crate::bindless::register(&h.viewed);
@@ -1244,11 +1278,11 @@ impl HostHeap {
 
     fn write_stride(&self, index: u32, stride: u32) {
         let Some((_, data)) = &self.strides else { return };
-        if index >= self.count.max(victory_shader::emit::HEAP_VIEWS) {
+        if index >= self.tables {
             return;
         }
         // SAFETY: a dword of the mapped table, which has one per slot below
-        // the larger of the title's count and `HEAP_VIEWS`.
+        // `tables`.
         unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride) };
     }
 
@@ -1262,12 +1296,12 @@ impl HostHeap {
     /// none for anything else.
     pub(crate) fn set_mark(&self, index: u32, entry: Option<(u32, u32)>) {
         let Some((_, data)) = &self.marks else { return };
-        if index >= self.count.max(victory_shader::emit::HEAP_VIEWS) {
+        if index >= self.tables {
             return;
         }
         let entry = entry.unwrap_or((victory_shader::emit::VIEW_MARK_NONE, 0));
         // SAFETY: two dwords of the mapped table, which has two per slot
-        // below the larger of the title's count and `HEAP_VIEWS`.
+        // below `tables`.
         unsafe {
             let at = (*data as *mut u32).add(2 * index as usize);
             at.write_volatile(entry.0);
@@ -1627,6 +1661,24 @@ impl HostHeap {
                 for i in self.count..slots {
                     write_address(data, i as usize, None);
                 }
+                // Records mode: the canonical slots' entries, entered by
+                // their heap from now on ([`HostHeap::note_address`]).
+                if let Some(part) = self.records.get() {
+                    let region = &part.region;
+                    let _slots = region.made.all();
+                    self.address_data.store(data, Ordering::Release);
+                    for i in 0..region.count {
+                        let key = region.made.get(i).unwrap_or(0);
+                        if key != 0 {
+                            let view = view_at(key as u32, (key >> 32) as u32);
+                            write_address(
+                                data,
+                                (region.address_base + i) as usize,
+                                view.as_deref(),
+                            );
+                        }
+                    }
+                }
                 // SAFETY: a live buffer.
                 let gpu = unsafe { buffer.GetGPUVirtualAddress() };
                 Some((buffer, data, gpu))
@@ -1643,11 +1695,23 @@ impl HostHeap {
     /// The slots the view addresses have an entry for: the title's and the
     /// dynamic ones.
     fn address_slots(&self) -> u32 {
+        // Records mode: programs index them at canonical slots too.
+        if self.records.get().is_some() {
+            return victory_shader::emit::RECORDS_BASE;
+        }
         self.count + self.dynamic
     }
 
     /// Slot `index` now holds `view` (or no view): its view address.
     fn note_address(&self, index: u32, view: Option<&View>) {
+        // Records mode: a canonical slot's entry, in its view heap's table.
+        if self.address_base != 0 {
+            let data = self.address_data.load(Ordering::Acquire);
+            if data != 0 && index < self.count {
+                write_address(data, (self.address_base + index) as usize, view);
+            }
+            return;
+        }
         if index < self.address_slots()
             && let Some(Some((_, data, _))) = self.addresses.get()
         {
@@ -1658,7 +1722,7 @@ impl HostHeap {
     /// The view address entered for slot `index`; none for a slot past the
     /// view addresses' buffer (tests).
     #[cfg(test)]
-    fn address_at(&self, index: u32) -> Option<u64> {
+    pub(crate) fn address_at(&self, index: u32) -> Option<u64> {
         let (_, data, _) = self.addresses.get()?.as_ref()?;
         if index >= self.address_slots() {
             return None;
@@ -3437,7 +3501,8 @@ impl HostHeap {
             self.set_stride(index, Some(&view));
             self.note_address(index, Some(&view));
             if later {
-                // Made once a shader reads it (`crate::shadow::take_reads`).
+                // Made once a shader reads it (`crate::shadow::take_reads`;
+                // records mode: a canonical slot's mark is its number's).
                 crate::shadow::forget_read(index);
             }
             self.made.set(index, key);
@@ -6020,6 +6085,272 @@ pub(crate) fn raw_view_most(long: bool) -> u64 {
 pub(crate) fn raw_views_long() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::under_wine() && !crate::switch::on("VICTORY_RAW_VIEWS_512MIB"))
+}
+
+/// Records mode (`crate::records`, `VICTORY_RECORDS=1`): what a host view
+/// heap keeps for it (after lobomfz/VIctory-xmem 37bb30f96, ported to our
+/// route: the canonical slots lie in every view heap of ours past
+/// `HEAP_VIEWS`, `victory_shader::emit::records_abi`).
+pub(crate) struct RecordsPart {
+    /// The canonical slots and their twins: a heap over this one's slots
+    /// from `RECORDS_CANON` on, with its own holds and census, and the
+    /// stride and mark tables' entries from `RECORDS_CANON` on.
+    pub(crate) region: HostHeap,
+    /// The title heap's memory wrapped in place (what the records view
+    /// reads), held with what keeps it.
+    _title: Option<(ID3D12Resource, crate::host::HostResidency)>,
+    /// Records v2: the title heap's cells (what the cells view reads).
+    _cells: Option<ID3D12Resource>,
+}
+
+/// Records mode: whether `view` is read through a canonical slot (a texture
+/// view or a typed buffer view; raw, structured and constant buffer views
+/// are read by address, the records ABI).
+pub(crate) fn records_canonical(view: &View) -> bool {
+    // Records v2: raw and structured buffer views too. Programs pick them
+    // from the heap itself by data (mt433: 2,500 to 2,900 draws and
+    // dispatches a frame read such buffers by address), and read a view
+    // only at a slot: the canonical one the heap's cells name.
+    match view {
+        View::Constant(..) | View::Sampler(_) | View::ConsoleSampler(_) => false,
+        _ => crate::records::v2() || records_canonical_always(view),
+    }
+}
+
+/// [`records_canonical`] whatever the records' version: a texture view or a
+/// typed buffer view. The others records v2 adds (raw and structured buffer
+/// views) are mostly views of a frame: the title makes some 14,000 to
+/// 18,000 new ones a frame (mt477), so their slots are given up as soon as
+/// no title slot names them (`records::Canon`, its short-lived slots).
+pub(crate) fn records_canonical_always(view: &View) -> bool {
+    const BUFFER: u32 = 1;
+    match view {
+        View::Constant(..) | View::Sampler(_) | View::ConsoleSampler(_) => false,
+        View::Placed(_, resource, _) if resource[0] == BUFFER => view_typed(view),
+        View::Placed(..) => true,
+        View::Shader(r, _) | View::Unordered(r, _, _) => {
+            crate::resource::buffer_bytes(*r as crate::object::This).is_none() || view_typed(view)
+        }
+    }
+}
+
+/// Records mode: `view`'s word in the view-stride table (stride and integer
+/// kind), as a row of the records' rows table carries it.
+pub(crate) fn records_stride_word(view: &View) -> u32 {
+    view_stride(view) | view_kind(view)
+}
+
+impl HostHeap {
+    /// Records mode: makes this view heap's canonical slots (a heap over
+    /// them, [`RecordsPart::region`]) and its reserved slots: the raw view
+    /// over the title heap at `start` of `count` slots, read in place, and
+    /// those over the records' rows and places (`tables`: buffer, bytes),
+    /// and with records v2 the one over the title heap's cells (`cells`;
+    /// a null view without).
+    /// The region, or `None` where it cannot (a heap made without the room,
+    /// title memory the host cannot read in place).
+    pub(crate) fn attach_records(
+        &self,
+        start: u64,
+        count: u32,
+        tables: [Option<(&ID3D12Resource, u64)>; 2],
+        cells: Option<(&ID3D12Resource, u64)>,
+    ) -> Option<&HostHeap> {
+        use victory_shader::emit::{
+            RECORD_SLOTS, RECORDS_BASE, RECORDS_CANON, RECORDS_CELLS, RECORDS_HEAP_VIEWS,
+            RECORDS_PLACES, RECORDS_ROWS, RECORDS_VIEW,
+        };
+        if let Some(made) = self.records.get() {
+            return Some(&made.region);
+        }
+        // SAFETY: a live heap.
+        let total = unsafe { self.heap.GetDesc() }.NumDescriptors;
+        if self.sampler
+            || self.tables < RECORDS_BASE
+            || total < RECORDS_HEAP_VIEWS
+            || self.count + self.dynamic > RECORDS_CANON
+        {
+            tracing::error!(
+                count = self.count,
+                total,
+                "records: a view heap without room for canonical slots; its programs read null views"
+            );
+            return None;
+        }
+        let host = host()?;
+        let made = self.records.get_or_init(|| {
+            // The title heap's memory, in place: whole pages around it.
+            let page = crate::watch::PAGE as u64;
+            let bytes = u64::from(count) * 32;
+            let first = start & !(page - 1);
+            let end = (start + bytes).next_multiple_of(page);
+            // Direct title memory (`crate::direct`): a heap in a span is
+            // read through the span's buffer, as every reader of direct
+            // memory reads it (the title's writes are in the heap tiles it
+            // shows; a remap follows at the next submission). No second
+            // host buffer over memory that is a GPU heap's already (#221),
+            // and whatever lookups get there (`direct::refuses`): the
+            // records view must be the title's own bytes.
+            let span = (crate::direct::active()
+                && crate::direct::covers(first as usize, (end - first) as usize))
+            .then(|| crate::shadow::find_aliased_covering(first, end))
+            .flatten()
+            .filter(|s| s.is_aliased());
+            let (title, at) = match span {
+                Some(span) => (
+                    Some((span.buffer.clone(), crate::host::HostResidency::default())),
+                    span.offset(first),
+                ),
+                None => (
+                    crate::host::open_existing_heap_buffer(&host.device, first as usize, (end - first) as usize)
+                        .map(|t| (t.buffer, t.residency)),
+                    0,
+                ),
+            };
+            match &title {
+                Some((buffer, _)) => {
+                    self.reserved_raw(RECORDS_BASE + RECORDS_VIEW, Some(buffer), at + (start - first), bytes)
+                }
+                None => tracing::error!(
+                    start = format_args!("{start:#x}"),
+                    count,
+                    "records: the title's view heap cannot be read in place; its records read as none"
+                ),
+            }
+            for (k, table) in [RECORDS_ROWS, RECORDS_PLACES].into_iter().zip(tables) {
+                let (buffer, bytes) = table.unzip();
+                self.reserved_raw(RECORDS_BASE + k, buffer, 0, bytes.unwrap_or(0));
+            }
+            let (buffer, bytes) = cells.unzip();
+            self.reserved_raw(RECORDS_BASE + RECORDS_CELLS, buffer, 0, bytes.unwrap_or(0));
+            Box::new(RecordsPart {
+                region: self.records_region(2 * RECORD_SLOTS),
+                _title: title,
+                _cells: buffer.cloned(),
+            })
+        });
+        Some(&made.region)
+    }
+
+    /// The canonical slots' heap, if [`HostHeap::attach_records`] made it.
+    pub(crate) fn records_region_made(&self) -> Option<&HostHeap> {
+        self.records.get().map(|made| &made.region)
+    }
+
+    /// A reserved slot (past every canonical one): a raw view of `bytes` of
+    /// `buffer` from byte `offset`, or a null raw view. Held by the caller.
+    fn reserved_raw(&self, index: u32, buffer: Option<&ID3D12Resource>, offset: u64, bytes: u64) {
+        let Some(host) = host() else { return };
+        let dwords = (bytes / 4).clamp(1, raw_view_most(raw_views_long())) as u32;
+        host.create_raw_buffer_view(buffer, offset / 4, dwords, false, self.cpu(index));
+    }
+
+    /// A heap over this one's `count` slots from `RECORDS_CANON` on, for
+    /// the canonical slots and their twins: slot `i` of it is slot
+    /// `RECORDS_CANON + i` of this one, with the tables' entries there.
+    /// No dynamic slots, pairs or view addresses of its own.
+    fn records_region(&self, count: u32) -> HostHeap {
+        let base = victory_shader::emit::RECORDS_CANON as usize;
+        let from = |table: &Option<(ID3D12Resource, usize)>, bytes: usize| {
+            table
+                .as_ref()
+                .map(|(buffer, data)| (buffer.clone(), data + base * bytes))
+        };
+        let h = HostHeap {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            heap: self.heap.clone(),
+            cpu: self.cpu + base * self.step as usize,
+            step: self.step,
+            count,
+            dynamic: 0,
+            sampler: false,
+            made: SlotKeys::new(count),
+            synced: (0..count).map(|_| AtomicU64::new(0)).collect(),
+            made_nonzero: (0..(count as usize).div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            block_forgot: (0..(count as usize).div_ceil(SYNC_BLOCK_SLOTS as usize))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            ready: (0..count).map(|_| AtomicU64::new(0)).collect(),
+            staging: std::sync::OnceLock::new(),
+            kept: Mutex::new(Holds::new(count as usize, evict_index())),
+            kept_raw: RawHolds::new(count as usize),
+            nulled_unordered: Mutex::new(Vec::new()),
+            next: Mutex::new((0, Vec::new())),
+            pairs: Mutex::new((count, Vec::new())),
+            pairs_end: count,
+            null_root_srv: None,
+            strides: from(&self.strides, 4),
+            marks: from(&self.marks, 8),
+            addresses: std::sync::OnceLock::new(),
+            viewed: Default::default(),
+            widened: Default::default(),
+            uploads: Default::default(),
+            held: Default::default(),
+            tables: self.tables.saturating_sub(base as u32).min(count),
+            records: std::sync::OnceLock::new(),
+            address_data: self.address_data.clone(),
+            address_base: base as u32,
+        };
+        crate::bindless::register(&h.viewed);
+        h
+    }
+
+    /// Records mode: slot `index` made null and made from no record, as
+    /// [`HostHeap::mirror`] leaves a slot whose record names no view: what it
+    /// held let go, its census entry gone, and its stride and mark cleared.
+    pub(crate) fn unmake(&self, index: u32) {
+        if index >= self.count {
+            return;
+        }
+        let slot = self.made.one(index);
+        self.ready[index as usize].store(0, Ordering::Relaxed);
+        self.synced[index as usize].store(0, Ordering::Relaxed);
+        self.made.set(index, 0);
+        self.set_made_nonzero(index, false);
+        self.make_null(index);
+        self.note_address(index, None);
+        drop(slot);
+        if crate::heap_worker::on() {
+            self.uploads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(index);
+        }
+    }
+
+    /// The record (`generation << 32 | index`) slot `index` was last made
+    /// from, also where its view is left null until drawn; 0 for none.
+    pub(crate) fn synced_key(&self, index: u32) -> u64 {
+        self.synced
+            .get(index as usize)
+            .map_or(0, |key| key.load(Ordering::Acquire))
+    }
+
+    /// Records mode, `VICTORY_SHOW_AFTER=1`: slot `to`, not made yet, shows
+    /// the texture view slot `from` shows until its own is made. The view is
+    /// made anew, never copied out of this heap: a shader-visible heap is no
+    /// copy source in D3D12 (after lobomfz/VIctory-xmem d9b983dc3 and
+    /// 65a32a8b4). Whether it did.
+    #[allow(dead_code)] // the records' draw path (R3)
+    pub(crate) fn stand_in(&self, to: u32, from: u32) -> bool {
+        if self.sampler || to >= self.count || from >= self.count || to == from {
+            return false;
+        }
+        let shown = self.made.get(from).unwrap_or(0);
+        if shown == 0 || self.made.get(to).unwrap_or(0) != 0 {
+            return false;
+        }
+        let Some(old) = view_at(shown as u32, (shown >> 32) as u32) else {
+            return false;
+        };
+        if !is_texture_view(&old) {
+            return false;
+        }
+        self.make_at(to, &old);
+        true
+    }
 }
 
 #[cfg(test)]

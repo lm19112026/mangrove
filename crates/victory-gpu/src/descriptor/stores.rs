@@ -52,6 +52,27 @@ pub(super) fn sync_marked(batch_slots: usize) {
         return;
     }
     let step = u64::from(increment(super::VIEWS_KIND).unwrap_or(32));
+    // Records mode (`crate::records`): the round is told of the marked
+    // slots; the title slots themselves are made no more (programs read the
+    // records in place), unless they are checked.
+    if crate::records::on() {
+        let made = crate::records::title_slots_made();
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        if heaps.iter().any(|&(s, _, h)| (s, h) == (start, at)) {
+            let telling = std::time::Instant::now();
+            for &(first, n) in &runs {
+                if !made {
+                    sync_stat(SyncStat::Slots, u64::from(n));
+                }
+                crate::records::tell(at, start, count, first, n);
+            }
+            sync_stat(SyncStat::CheckUs, telling.elapsed().as_micros() as u64);
+        }
+        drop(heaps);
+        if !made {
+            return;
+        }
+    }
     let batched = batch_slots > 0;
     let mut gathered: Vec<(u32, [u32; 3])> = Vec::new();
     let mut buf = BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
@@ -196,7 +217,7 @@ fn by_page(start: u64, step: u64, count: u32, runs: &[(u32, u32)]) -> Vec<(u64, 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::*;
     use super::by_page;
     use crate::object::{S_OK, slot};
@@ -237,9 +258,13 @@ mod tests {
 
     /// What a test writes into both heaps alike.
     #[repr(C)]
-    struct Extended(HeapDesc, Placement);
+    pub(in crate::descriptor) struct Extended(HeapDesc, Placement);
 
-    fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
+    pub(in crate::descriptor) fn create(
+        desc: HeapDesc,
+        placement: Placement,
+        out: &mut This,
+    ) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
     }
@@ -281,17 +306,20 @@ mod tests {
     /// first record store's window, the 128-byte copy's window, a `memcpy`
     /// call's window; hooked by `victory_loader::descriptor_sites::apply`
     /// to mark in `port_descriptors`'s cells, or as they are.
-    struct Writers {
-        store: Store,
-        copy_128: Copy128,
-        copy: CopyFn,
+    pub(in crate::descriptor) struct Writers {
+        pub(in crate::descriptor) store: Store,
+        pub(in crate::descriptor) copy_128: Copy128,
+        pub(in crate::descriptor) copy: CopyFn,
     }
 
-    type Store = unsafe extern "system" fn(u64, *mut u8, *const u8, *mut u8) -> u64;
-    type Copy128 = unsafe extern "system" fn(*mut u8, *const u8, u64) -> u64;
-    type CopyFn = unsafe extern "system" fn(*mut u8, *const u8, usize) -> *mut u8;
+    pub(in crate::descriptor) type Store =
+        unsafe extern "system" fn(u64, *mut u8, *const u8, *mut u8) -> u64;
+    pub(in crate::descriptor) type Copy128 =
+        unsafe extern "system" fn(*mut u8, *const u8, u64) -> u64;
+    pub(in crate::descriptor) type CopyFn =
+        unsafe extern "system" fn(*mut u8, *const u8, usize) -> *mut u8;
 
-    fn writers(hooked: bool) -> Writers {
+    pub(in crate::descriptor) fn writers(hooked: bool) -> Writers {
         use victory_loader::descriptor_sites::{COPY_128, CallSite, Hooked, SITES, Site, apply};
         let place = executable(0x10000);
         let site = SITES[0];

@@ -588,6 +588,33 @@ impl Shared {
     }
 }
 
+/// `VICTORY_RECORDS_WHY=1`: the copy each page table names for the page of
+/// title `address` as its last rewrite left it (`None`: no copy there, or
+/// above the table's reach); one per table.
+#[cfg(windows)]
+pub(crate) fn owners_at(address: u64) -> Vec<Option<Arc<Shadow>>> {
+    let (lo, hi) = (address as u32, (address >> 32) as u32);
+    shared()
+        .iter()
+        .map(|(_, s)| {
+            if hi >= 256 {
+                return None;
+            }
+            // SAFETY: a level-1 dword of the table's mapping (4096 of them).
+            let block = unsafe {
+                ((s.data as *const u32).add((hi << 4 | lo >> 28) as usize)).read_volatile()
+            } as usize;
+            let k = s
+                .layout
+                .owner
+                .get(block * BLOCK + (lo >> 16 & 0xFFF) as usize)
+                .copied()
+                .flatten()?;
+            s.layout.copies.get(k).cloned()
+        })
+        .collect()
+}
+
 /// The copies the page table of view heap `key` names: what programs using
 /// title memory with that heap bound may write, at addresses they compute
 /// (`crate::host::flight` arms them for a flight).

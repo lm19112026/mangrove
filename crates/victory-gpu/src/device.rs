@@ -153,6 +153,25 @@ pub extern "system" fn create(
     if *iid == LEVEL_IIDS[8] {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    // Records mode (`VICTORY_RECORDS`): decided here, before the title makes
+    // a pipeline, so that every program is translated (and cached) for the
+    // mode the host can run.
+    #[cfg(windows)]
+    if victory_shader::emit::records_on() {
+        let on = crate::records::on();
+        // With direct title memory, raw and structured views read by record
+        // go through the page table to the spans, whatever copy a lookup of
+        // the same bytes gets. A typed view over direct memory has a copy of
+        // its own unless typed views are made raw: what shaders write
+        // through it reaches readers by record only at its copy-back.
+        if on && crate::direct::enabled() && !victory_shader::emit::typed_as_raw() {
+            tracing::warn!(
+                "VICTORY_RECORDS with VICTORY_DIRECT_MEMORY and without VICTORY_TYPED_AS_RAW: buffers read by \
+                 record read direct memory, typed views of the same bytes write copies of their own; what they \
+                 write is seen by record only after its submission landed (set VICTORY_TYPED_AS_RAW=1)"
+            );
+        }
+    }
     object::answer(object::DEVICE, iid, Some(device()), out)
 }
 

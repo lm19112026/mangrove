@@ -175,9 +175,9 @@ thread_local! {
 }
 
 /// Whether the hooks' marks are the only source of the adopted heap's
-/// written slots (`VICTORY_STORE_MARKS_ONLY=1`, off by default): a title
-/// store the write tracking hears of as a fault on a page some other tracker
-/// guards marks nothing.
+/// written slots (`VICTORY_STORE_MARKS_ONLY=1`, off by default; implied by
+/// records v2, `VICTORY_RECORDS=2`): a title store the write tracking hears
+/// of as a fault on a page some other tracker guards marks nothing.
 ///
 /// The adopted heap lies in the frame allocator's memory, which holds the
 /// title's per-frame data between its descriptor tables. Buffers there have
@@ -195,7 +195,7 @@ pub(crate) fn marks_only() -> bool {
         return only;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_STORE_MARKS_ONLY"))
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STORE_MARKS_ONLY")) || crate::records::v2()
 }
 
 /// Whether the adopted heap's page notices of title stores are left to the
@@ -563,8 +563,8 @@ pub(crate) fn log(frames: f64) {
     };
     let only = if told_by_marks_only() {
         format!(
-            "; the marks alone (VICTORY_STORE_MARKS_ONLY=1): {:.1} notices of title stores on pages other \
-             trackers guard marked nothing ({:.0} slots left unchecked)",
+            "; the marks alone (VICTORY_STORE_MARKS_ONLY=1 or VICTORY_RECORDS=2): {:.1} notices of title stores on \
+             pages other trackers guard marked nothing ({:.0} slots left unchecked)",
             per(left),
             per(left_slots)
         )

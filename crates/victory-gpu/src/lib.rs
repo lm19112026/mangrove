@@ -132,6 +132,9 @@ mod ray_skip;
 mod read_mostly;
 #[cfg(any(windows, test))]
 mod recent;
+// Records mode (`VICTORY_RECORDS=1`, off by default).
+#[cfg(windows)]
+mod records;
 // The capture format is plain std: read, and tested, everywhere.
 pub mod replay;
 pub mod resource;
@@ -259,6 +262,20 @@ pub fn read_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 
 #[cfg(windows)]
 pub use victory_pipeline::make_dir;
+
+/// Tests: a GPU test that cannot run here (no compiler for its shader, no
+/// such host) says so loudly, counted, and fails instead with
+/// `VICTORY_TEST_NO_SKIP=1`: a skipped test must not read as one that ran.
+#[cfg(test)]
+pub(crate) fn skipped_gpu_test(why: &str) {
+    static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let test = std::thread::current().name().unwrap_or("?").to_string();
+    eprintln!("SKIPPED GPU TEST #{n} {test}: {why}");
+    if std::env::var("VICTORY_TEST_NO_SKIP").is_ok_and(|v| v == "1") {
+        panic!("{test} skipped ({why}) with VICTORY_TEST_NO_SKIP=1");
+    }
+}
 
 #[cfg(test)]
 mod read_file_tests {
