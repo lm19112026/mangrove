@@ -379,6 +379,13 @@ const MISS_NEVER: u64 = u64::MAX;
 /// read or wrote memory with no copy (completions run one at a time).
 static SUBMISSION_MISSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Sets whether the submission being completed missed memory, without
+/// noting the frame as [`note_submission`] does (tests); the value before.
+#[cfg(test)]
+pub(crate) fn set_submission_missed(missed: bool) -> bool {
+    SUBMISSION_MISSED.swap(missed, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A submission's lists ran: whether one using title memory read or wrote
 /// memory with no copy.
 pub(crate) fn note_submission(missed: bool) {

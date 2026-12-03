@@ -1335,6 +1335,10 @@ extern "system" fn copy_texture_region(
         let mut src_footprint = src.footprint;
         #[cfg(feature = "diagnostics")]
         let mut read = None;
+        // A footprint the GPU reads from its buffer's host copy
+        // (`VICTORY_GPU_UPLOADS=1`): a barrier after the copy too, before
+        // what writes there next.
+        let mut read_on_gpu = false;
         let src_resource = if src.kind == FOOTPRINT {
             let Some(bytes) = src.footprint.bytes() else {
                 return;
@@ -1347,16 +1351,24 @@ extern "system" fn copy_texture_region(
             if list.has_footprint_readback() {
                 list = split_before_cpu_copy(this, list);
             }
-            let Some((buffer, at, staging)) = list.upload(bytes) else {
-                return;
+            // `VICTORY_GPU_UPLOADS=1`: the GPU reads the bytes from their
+            // buffer's host copy.
+            let (buffer, at) = if let Some(source) = gpu_upload_source(list, data, bytes) {
+                read_on_gpu = true;
+                source
+            } else {
+                let Some((buffer, at, staging)) = list.upload(bytes) else {
+                    return;
+                };
+                // Bytes a title copy on the GPU wrote earlier in the list, and
+                // direct title memory, are copied on the GPU in the list's order.
+                if !list.copy_in_place(&buffer, at, data as usize, bytes as usize) {
+                    // The list owns this mapped D3D12 upload buffer. Wine can report
+                    // its address as MEM_FREE, so use the host-upload path.
+                    list.defer_fill(staging, data, bytes as usize);
+                }
+                (buffer, at)
             };
-            // Bytes a title copy on the GPU wrote earlier in the list, and
-            // direct title memory, are copied on the GPU in the list's order.
-            if !list.copy_in_place(&buffer, at, data as usize, bytes as usize) {
-                // The list owns this mapped D3D12 upload buffer. Wine can report
-                // its address as MEM_FREE, so use the host-upload path.
-                list.defer_fill(staging, data, bytes as usize);
-            }
             src_footprint.offset = at;
             #[cfg(feature = "diagnostics")]
             {
@@ -1410,9 +1422,159 @@ extern "system" fn copy_texture_region(
             }
         }
         list.copy_texture_region(&to_location, x, y, z, &from_location, copy_box.as_ref());
+        if read_on_gpu {
+            gpu_upload_barrier(list, false);
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
+}
+
+/// `VICTORY_GPU_UPLOADS=1` (off by default): a buffer footprint copied into
+/// a texture is read by the GPU from the buffer's host copy, brought up to
+/// date as for a title copy on the GPU reading it, where the title recorded
+/// the copy. Otherwise its bytes are copied on the CPU into upload memory
+/// when the list is submitted: a read of title memory that waits for the
+/// submission in the air to land when its shaders may write there, and that
+/// sees the bytes as they are at submission, not at the copy's place among
+/// the list's commands.
+#[cfg(windows)]
+fn gpu_uploads() -> bool {
+    #[cfg(test)]
+    if GPU_UPLOADS_ON.with(std::cell::Cell::get) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_GPU_UPLOADS");
+        if on {
+            tracing::info!(
+                "buffer footprints copied into textures are read on the GPU from their host copy (VICTORY_GPU_UPLOADS=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Footprint uploads read on the GPU since the last frame report, and those
+/// left to the CPU with [`gpu_uploads`] on: no host copy of the bytes, an
+/// offset in it not a multiple of the 512 bytes D3D12 asks a placed
+/// footprint for, bytes a title copy on the GPU wrote earlier in the list.
+#[cfg(windows)]
+static GPU_UPLOADS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[cfg(all(test, windows))]
+thread_local! {
+    /// [`gpu_uploads`] on for this thread's lists (tests).
+    pub(crate) static GPU_UPLOADS_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The footprint uploads read on the GPU so far (tests).
+#[cfg(all(test, windows))]
+pub(crate) fn gpu_uploads_read() -> u64 {
+    GPU_UPLOADS[0].load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The frame report's line on [`GPU_UPLOADS`], per frame over `frames`.
+#[cfg(windows)]
+pub(crate) fn log_gpu_uploads(frames: f64) {
+    if !gpu_uploads() {
+        return;
+    }
+    let u = GPU_UPLOADS
+        .each_ref()
+        .map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "footprint uploads read on the GPU per frame (VICTORY_GPU_UPLOADS=1): {:.1}; left to the CPU: no host copy \
+         {:.1}, offset off 512 bytes {:.1}, written by a title copy on the GPU earlier in the list {:.1}",
+        u[0],
+        u[1],
+        u[2],
+        u[3],
+    );
+}
+
+/// The host copy holding `len` bytes of title memory at `at` and their
+/// offset in it, for a footprint the GPU copies from ([`gpu_uploads`]): the
+/// copy is kept by `list`, brought up to date when it is submitted (unless
+/// it is title memory read in place), and readable by copies after the
+/// barrier recorded here. `None` leaves the upload to the CPU.
+#[cfg(windows)]
+fn gpu_upload_source(
+    list: &crate::host::HostList,
+    at: *const u8,
+    len: u64,
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
+    const PLACEMENT: u64 = 512;
+    if !gpu_uploads() {
+        return None;
+    }
+    let note = |k: usize| {
+        GPU_UPLOADS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    };
+    let address = at as u64;
+    // A title copy on the GPU earlier in the list wrote some of them: the
+    // CPU path copies those on the GPU after it (`copy_in_place`).
+    if list.gpu_copied_over(at as usize, len as usize) {
+        note(3);
+        return None;
+    }
+    let Some(copy) = crate::shadow::find(address, len).filter(|c| c.left(address) >= len) else {
+        note(1);
+        return None;
+    };
+    let offset = copy.offset(address);
+    if !offset.is_multiple_of(PLACEMENT) {
+        note(2);
+        return None;
+    }
+    if !copy.is_aliased() {
+        copy.refresh(list, address, len);
+        // That refresh reads title memory when the list is prepared, as a
+        // fill does: after a footprint readback earlier in the piece has
+        // landed (`queue`'s copy order).
+        list.note_footprint_refresh();
+    }
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("footprint upload from {address:#x}, {len} bytes, read on the GPU"));
+    gpu_upload_barrier(list, true);
+    list.keep(&copy.buffer);
+    let buffer = copy.buffer.clone();
+    list.defer_keep(copy);
+    note(0);
+    Some((buffer, offset))
+}
+
+/// The barrier around a footprint upload read on the GPU ([`gpu_uploads`]):
+/// `before` it, what wrote the host copy (shaders, copies) is done; after
+/// it, the copy has read it before what writes there next. A global barrier
+/// where the host has enhanced barriers, naming those accesses (with
+/// `ACCESS_COMMON` there, Windows' D3D12 runtime refused the list: `Close`
+/// failed with `E_INVALIDARG`), else a UAV barrier on every resource, as
+/// title copies on the GPU have (`HostList::copy_in_place`).
+#[cfg(windows)]
+fn gpu_upload_barrier(list: &crate::host::HostList, before: bool) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    match &list.list7 {
+        // SAFETY: an open list.
+        Some(cmd7) => unsafe {
+            let (sync, access) = (
+                [
+                    D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_COPY,
+                ],
+                [
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                ],
+            );
+            let (from, to) = if before { (0, 1) } else { (1, 0) };
+            crate::host::global_barrier(cmd7, sync[from], sync[to], access[from], access[to]);
+        },
+        // SAFETY: an open list.
+        None => unsafe { list.list.ResourceBarrier(&[crate::host::uav_barrier()]) },
+    }
 }
 
 #[cfg(test)]
