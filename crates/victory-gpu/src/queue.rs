@@ -3010,6 +3010,42 @@ pub(crate) fn take_mapping_refusals(frames: f64) -> String {
     }
 }
 
+/// `VICTORY_MAP_OVER_TEXTURES=1` (off by default): [`direct_only`] lets a
+/// page mapping over direct title memory run with flights in the air when
+/// only textures' staging trackers hold its pages; a descriptor heap's
+/// tracker still lands them first. A texture's tracker writes nothing when
+/// a flight lands: the mapping tells it its pages changed
+/// (`watch::title_memory_remapped`, as every mapping does), the work in the
+/// air reads the arena's old tiles and the uploads staged before it, and
+/// what a landing does write on the CPU (bottom-of-pipe writes, read-backs)
+/// [`Host::flights_land_into`](crate::host::Host::flights_land_into) still
+/// refuses. Before, every mapping of streamed texture pages into the
+/// title's tiled heap landed the flights first.
+#[cfg(windows)]
+pub(crate) fn map_over_textures() -> bool {
+    #[cfg(test)]
+    match TEST_MAP_OVER_TEXTURES.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_MAP_OVER_TEXTURES");
+        if on {
+            tracing::info!(
+                "page mappings over direct memory that textures track run with flights in the air (VICTORY_MAP_OVER_TEXTURES=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Tests: [`map_over_textures`] (0 as the environment says, 1 off, 2 on).
+#[cfg(all(windows, test))]
+pub(crate) static TEST_MAP_OVER_TEXTURES: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
 /// [`direct_only`]'s answer with its reason: `None` if the mapping may run
 /// with flights in the air.
 #[cfg(windows)]
@@ -3034,7 +3070,11 @@ fn direct_refusal(batches: &[(u64, Vec<PageRange>)]) -> Option<Refusal> {
                     Some(Refusal::ShownTwice)
                 } else if crate::watch::aliased(at, len) {
                     Some(Refusal::Aliased)
-                } else if crate::watch::tracked_by_others(at, len) {
+                } else if if map_over_textures() {
+                    crate::watch::tracked_by_heaps(at, len)
+                } else {
+                    crate::watch::tracked_by_others(at, len)
+                } {
                     Some(Refusal::Tracked)
                 } else if crate::shadow::over(at, end).iter().any(|s| !s.is_aliased()) {
                     Some(Refusal::HostCopy)

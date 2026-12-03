@@ -2641,9 +2641,22 @@ pub(crate) fn alias_links(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
 /// elsewhere: what writes there and does not fault must tell it before it
 /// reads them. (A host copy's tracker is told when the copy is written.)
 pub(crate) fn tracked_by_others(at: usize, len: usize) -> bool {
+    tracked_by(at, len, |c| !c.3)
+}
+
+/// [`tracked_by_others`] of descriptor heaps' trackers alone (named so by
+/// [`track_heap`]), a texture's staging left out
+/// (`VICTORY_MAP_OVER_TEXTURES`, `crate::queue::direct_only`).
+pub(crate) fn tracked_by_heaps(at: usize, len: usize) -> bool {
+    tracked_by(at, len, |c| !c.3 && c.7)
+}
+
+/// Whether a tracker `which` picks holds a page of `[at, at + len)` or a
+/// page showing the same memory elsewhere.
+fn tracked_by(at: usize, len: usize, which: impl Fn(&Changed) -> bool) -> bool {
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     let g = guards();
-    let other = |p: &usize| g.holders.get(p).is_some_and(|h| h.iter().any(|c| !c.3));
+    let other = |p: &usize| g.holders.get(p).is_some_and(|h| h.iter().any(|c| which(c)));
     (first..last).any(|p| other(&p))
         || g.alias_of
             .range(first..last)
