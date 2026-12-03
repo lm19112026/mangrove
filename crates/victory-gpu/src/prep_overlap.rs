@@ -193,20 +193,15 @@ pub(crate) fn as_ahead<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// One sync ahead, through the gate, counted; none if a sync not made ahead
-/// began since the last kick (it covers what this one would take).
+/// One sync ahead, through the gate; none if a sync not made ahead began
+/// since the last kick (it covers what this one would take). Whether it
+/// synced.
 pub(crate) fn sync_once() -> bool {
-    let started = Instant::now();
     let one = as_ahead(one_at_a_time);
     if one.is_some() && ARRIVED.load(Ordering::Acquire) && !keep_going() {
         return false;
     }
-    let made = made_again();
     crate::descriptor::sync_heaps_held();
-    drop(one);
-    STATS[Stat::Syncs as usize].fetch_add(1, Ordering::Relaxed);
-    STATS[Stat::SyncNs as usize].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    STATS[Stat::Made as usize].fetch_add(made_again().saturating_sub(made), Ordering::Relaxed);
     true
 }
 
@@ -294,9 +289,17 @@ fn run() {
         let kicked = Instant::now();
         loop {
             let started = Instant::now();
+            let made = made_again();
             if !sync_once() {
                 break;
             }
+            // Counted here, so that the line (and the tests) count only
+            // this thread's syncs.
+            STATS[Stat::Syncs as usize].fetch_add(1, Ordering::Relaxed);
+            STATS[Stat::SyncNs as usize]
+                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            STATS[Stat::Made as usize]
+                .fetch_add(made_again().saturating_sub(made), Ordering::Relaxed);
             // Again while the worker is still busy with the rest of its
             // preparation; done once its next sync has begun.
             let Some(every) = again_every() else {
@@ -369,6 +372,14 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 pub(crate) fn take_for_test() -> [u64; 8] {
     take()
+}
+
+/// Tests: the tests that switch the overlap's test hooks on, or read its
+/// counters, one at a time (the hooks and counters are the process's).
+#[cfg(test)]
+pub(crate) fn test_serial() -> MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]

@@ -572,6 +572,7 @@ mod tests {
             eprintln!("skipped: no host GPU");
             return;
         }
+        let _serial = crate::prep_overlap::test_serial();
         let _gate = crate::prep_overlap::test_gate();
         let _going = crate::prep_overlap::test_keep_going();
         const COUNT: u32 = 4096; // two 64 KiB pages of slots

@@ -3252,6 +3252,7 @@ pub(crate) mod tests {
         /// submission that asked for this sync runs.
         #[test]
         fn a_sync_waits_for_one_ahead_in_progress() {
+            let _serial = crate::prep_overlap::test_serial();
             let _gate = crate::prep_overlap::test_gate();
             let (held, holding) = std::sync::mpsc::channel();
             std::thread::scope(|s| {
@@ -3281,6 +3282,7 @@ pub(crate) mod tests {
         /// record written to it, whichever thread took the page.
         #[test]
         fn a_sync_after_syncs_ahead_has_every_record_written_before_it() {
+            let _serial = crate::prep_overlap::test_serial();
             let _gate = crate::prep_overlap::test_gate();
             let _going = crate::prep_overlap::test_keep_going();
             const PAGES: usize = 2;
@@ -3355,6 +3357,7 @@ pub(crate) mod tests {
         /// and none is made ahead after it until the next kick.
         #[test]
         fn a_kick_syncs_ahead_until_the_workers_sync_begins() {
+            let _serial = crate::prep_overlap::test_serial();
             struct Off;
             impl Drop for Off {
                 fn drop(&mut self) {
@@ -3363,31 +3366,48 @@ pub(crate) mod tests {
             }
             crate::prep_overlap::TEST_OVERLAP.store(true, Ordering::Release);
             let _off = Off;
-            let _ = crate::prep_overlap::take_for_test();
-            crate::prep_overlap::kick();
-            let started = Instant::now();
-            // Syncs ahead begin (`VICTORY_PREP_OVERLAP_MS` 1 by default).
-            let mut ran = 0;
-            while started.elapsed() < Duration::from_secs(5) {
-                ran += crate::prep_overlap::take_for_test()[2];
-                if ran >= 2 {
-                    break;
+            // `prep_overlap`'s counters: kicks, and syncs on victory-prep-next.
+            const KICKS: usize = 0;
+            const SYNCS: usize = 2;
+            // Other tests run beside this one: their heap syncs end the syncs
+            // ahead too, and their submissions kick. A round they disturbed
+            // is tried again.
+            let (mut most, mut checked) = (0, false);
+            for _ in 0..20 {
+                let _ = crate::prep_overlap::take_for_test();
+                crate::prep_overlap::kick();
+                // Syncs ahead begin, and are made again
+                // (`VICTORY_PREP_OVERLAP_MS` 1 by default).
+                let started = Instant::now();
+                let mut ran = 0;
+                while ran < 2 && started.elapsed() < Duration::from_secs(2) {
+                    std::thread::sleep(Duration::from_millis(2));
+                    ran += crate::prep_overlap::take_for_test()[SYNCS];
                 }
-                std::thread::sleep(Duration::from_millis(2));
+                most = most.max(ran);
+                if ran < 2 {
+                    continue;
+                }
+                // The worker's own sync ends them (one in progress finishes
+                // first, while the worker waits for it).
+                sync_heaps();
+                std::thread::sleep(Duration::from_millis(30));
+                let _ = crate::prep_overlap::take_for_test();
+                std::thread::sleep(Duration::from_millis(60));
+                let after = crate::prep_overlap::take_for_test();
+                if after[KICKS] > 0 {
+                    continue;
+                }
+                assert_eq!(
+                    after[SYNCS], 0,
+                    "no sync ahead after the worker's began: {after:?}"
+                );
+                checked = true;
+                break;
             }
             assert!(
-                ran >= 2,
-                "victory-prep-next synced again after the kick ({ran})"
-            );
-            // The worker's own sync ends them.
-            sync_heaps();
-            std::thread::sleep(Duration::from_millis(30));
-            let _ = crate::prep_overlap::take_for_test();
-            std::thread::sleep(Duration::from_millis(60));
-            let after = crate::prep_overlap::take_for_test();
-            assert_eq!(
-                after[2], 0,
-                "no sync ahead after the worker's began: {after:?}"
+                checked,
+                "victory-prep-next synced again after a kick (at most {most} syncs in a round)"
             );
         }
 
@@ -3405,6 +3425,7 @@ pub(crate) mod tests {
         #[test]
         #[ignore = "times the submit worker's heap syncs with and without the overlap"]
         fn bench_prep_overlap() {
+            let _serial = crate::prep_overlap::test_serial();
             const SLOTS: u32 = 1 << 18;
             const SUBS: usize = 4;
             const CHANGED: usize = 11_000;
