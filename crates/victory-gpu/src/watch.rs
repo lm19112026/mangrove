@@ -1940,9 +1940,14 @@ fn changed(g: &mut Held, first: usize, last: usize, save: bool, why: Open) -> bo
 /// trackers armed for a page they had taken keep its bytes.
 fn mark_changed(g: &mut Guards, first: usize, last: usize, save: bool) {
     // `VICTORY_DESCRIPTOR_STORES`: the adopted view heap, watched by no
-    // tracker, has its slots there marked.
+    // tracker, has its slots there marked (by a title store's fault: not
+    // with `VICTORY_STORE_MARKS_ONLY`, `port_descriptors::marks_only`).
     #[cfg(windows)]
-    crate::port_descriptors::pages_changed(first.saturating_mul(PAGE), last.saturating_mul(PAGE));
+    crate::port_descriptors::pages_changed(
+        first.saturating_mul(PAGE),
+        last.saturating_mul(PAGE),
+        STORE_FAULT.with(std::cell::Cell::get),
+    );
     for (&page, holders) in g.holders.range(first..last) {
         for c in holders {
             let first_write = {
@@ -2157,7 +2162,7 @@ pub(crate) fn notify_written_runs(runs: &[(usize, usize)]) {
     #[cfg(windows)]
     if crate::port_descriptors::any() {
         for &(at, len) in runs {
-            crate::port_descriptors::pages_changed(at, at.saturating_add(len));
+            crate::port_descriptors::pages_changed(at, at.saturating_add(len), false);
         }
     }
     let mut g = guards();
@@ -2543,11 +2548,34 @@ pub(crate) fn others_over(at: usize, len: usize) -> Vec<(usize, usize, bool, boo
     found
 }
 
+thread_local! {
+    /// Whether this thread is in a title store's fault ([`handle_write_fault`]).
+    static STORE_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`STORE_FAULT`] set for as long as it lives, as it was after.
+struct StoreFault(bool);
+
+impl StoreFault {
+    fn begin() -> Self {
+        Self(STORE_FAULT.with(|s| s.replace(true)))
+    }
+}
+
+impl Drop for StoreFault {
+    fn drop(&mut self) {
+        STORE_FAULT.with(|s| s.set(self.0));
+    }
+}
+
 /// Handles a write access violation at `at`. Returns `true` when execution
 /// should resume (`EXCEPTION_CONTINUE_EXECUTION`), `false` when the fault does
 /// not belong to our guards (`EXCEPTION_CONTINUE_SEARCH`).
 fn handle_write_fault(at: usize) -> bool {
     let _title_split = crate::title_split::fault(at);
+    // `VICTORY_STORE_MARKS_ONLY`: what this fault marks changed is a title
+    // store's ([`mark_changed`]).
+    let _store = StoreFault::begin();
     let page = at / PAGE;
     #[cfg(feature = "diagnostics")]
     let _timed = Timed(std::time::Instant::now(), crate::copystat::C::HandlerUs);

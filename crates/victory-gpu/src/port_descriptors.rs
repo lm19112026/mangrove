@@ -163,6 +163,47 @@ static TOKENS: AtomicU64 = AtomicU64::new(1);
 /// The most slots a heap adopted so far had.
 static MAPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Whether the adopted heap is told by the marks alone ([`marks_only`] when
+/// it was adopted).
+static MARKS_ONLY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// [`marks_only`] for the heaps a test's own thread adopts (`None`: as
+    /// the variables say).
+    pub(crate) static TEST_MARKS_ONLY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the hooks' marks are the only source of the adopted heap's
+/// written slots (`VICTORY_STORE_MARKS_ONLY=1`, off by default): a title
+/// store the write tracking hears of as a fault on a page some other tracker
+/// guards marks nothing.
+///
+/// The adopted heap lies in the frame allocator's memory, which holds the
+/// title's per-frame data between its descriptor tables. Buffers there have
+/// host copies, whose trackers guard the pages: each first store into such a
+/// page faulted, and the notice marked all 2,048 slots of the page (in a
+/// Grand Theft Auto VI world: 116 notices a frame, 239,206 of the 248,596
+/// slots a frame's syncs checked). Every writer of view records is hooked
+/// and marks its slots itself (a check that tracked the heap's pages beside
+/// the marks found the records no mark told of to be data over dead
+/// records), so those notices tell of data. The writes no hook can see (the
+/// kernel's, mappings, shaders') mark as before.
+pub(crate) fn marks_only() -> bool {
+    #[cfg(test)]
+    if let Some(only) = TEST_MARKS_ONLY.with(std::cell::Cell::get) {
+        return only;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STORE_MARKS_ONLY"))
+}
+
+/// Whether the adopted heap's page notices of title stores are left to the
+/// hooks ([`marks_only`], decided when it was adopted).
+pub(crate) fn told_by_marks_only() -> bool {
+    MARKS_ONLY.load(Relaxed)
+}
+
 /// A placed shader-visible view heap of `count` slots at `start`: adopted
 /// if no other is and the hooks work. Its token, for [`let_go`].
 pub(crate) fn adopt(start: u64, count: u32) -> Option<u64> {
@@ -201,6 +242,10 @@ pub(crate) fn adopt(start: u64, count: u32) -> Option<u64> {
     // Every slot is marked to begin with: the first sync checks them all, as
     // a tracker's first take finds every page changed.
     let spans = Mutex::new(std::collections::BTreeMap::from([(0, count as u32)]));
+    // Decided here, on the thread making the heap: a notice comes from a
+    // fault's handler.
+    let only = marks_only();
+    MARKS_ONLY.store(only, Relaxed);
     *adopted = Some(Adopted {
         token,
         start,
@@ -213,7 +258,12 @@ pub(crate) fn adopt(start: u64, count: u32) -> Option<u64> {
         start = format_args!("{start:#x}"),
         count,
         "descriptor stores: the view heap's slots are told by the title's writers and our calls, \
-         not looked for on its pages"
+         not looked for on its pages{}",
+        if only {
+            "; title stores other trackers' pages hear of mark nothing (the marks alone)"
+        } else {
+            ""
+        }
     );
     Some(token)
 }
@@ -327,12 +377,40 @@ pub(crate) fn mark_range(to: u64, n: u64) -> u64 {
     (end - first) as u64
 }
 
+/// Title stores' page notices left to the hooks ([`marks_only`]) since the
+/// last report: notices, and the slots they would have marked.
+static LEFT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The adopted heap's slots with a byte in `[from, to)` (no lock taken).
+fn slots_in(from: u64, to: u64) -> u64 {
+    let len = MARKS.len.load(Acquire);
+    let start = MARKS.start.load(Relaxed);
+    let (lo, hi) = (from.max(start), to.min(start.saturating_add(len)));
+    if len == 0 || lo >= hi {
+        return 0;
+    }
+    (hi - start).div_ceil(SLOT) - (lo - start) / SLOT
+}
+
 /// A write into title memory `[from, to)` the write tracking heard of
-/// (`crate::watch`'s pages marked changed, shaders' writes): the adopted
-/// heap's slots there are marked.
+/// (`crate::watch`'s pages marked changed, a kernel write, a mapping, a
+/// shader's write; `stores`: a title store's fault on a page some tracker
+/// guards): the adopted heap's slots there are marked.
+///
+/// Not with the marks alone ([`marks_only`]) for `stores`: the hooked
+/// writers marked what they wrote of records, and what else the title stores
+/// there is its data; those notices are counted ([`log`]).
 #[inline]
-pub(crate) fn pages_changed(from: usize, to: usize) {
+pub(crate) fn pages_changed(from: usize, to: usize, stores: bool) {
     if !any() || from >= to {
+        return;
+    }
+    if stores && MARKS_ONLY.load(Relaxed) {
+        let n = slots_in(from as u64, to as u64);
+        if n != 0 {
+            LEFT[0].fetch_add(1, Relaxed);
+            LEFT[1].fetch_add(n, Relaxed);
+        }
         return;
     }
     let n = mark_range(from as u64, (to - from) as u64);
@@ -450,6 +528,7 @@ pub(crate) fn log(frames: f64) {
     let [title_calls, title_slots] = TITLE_COPIES.each_ref().map(|c| c.swap(0, Relaxed));
     let [host_calls, host_slots] = HOST_COPIES.each_ref().map(|c| c.swap(0, Relaxed));
     let [notices, noticed] = NOTICES.each_ref().map(|c| c.swap(0, Relaxed));
+    let [left, left_slots] = LEFT.each_ref().map(|c| c.swap(0, Relaxed));
     let per = |n: u64| n as f64 / frames;
     let adopted = ADOPTED
         .read()
@@ -482,12 +561,22 @@ pub(crate) fn log(frames: f64) {
     } else {
         String::new()
     };
+    let only = if told_by_marks_only() {
+        format!(
+            "; the marks alone (VICTORY_STORE_MARKS_ONLY=1): {:.1} notices of title stores on pages other \
+             trackers guard marked nothing ({:.0} slots left unchecked)",
+            per(left),
+            per(left_slots)
+        )
+    } else {
+        String::new()
+    };
     tracing::info!(
         "descriptor stores per frame (VICTORY_DESCRIPTOR_STORES, heap at {start:#x} of {count} \
          slots): {:.0} slots taken in {:.0} runs by {:.1} syncs, {:.3} ms taking; marked by our \
          calls {:.0}, by the title's table memcpy {:.1} calls ({:.0} slots), by the C runtime's \
          memcpy/memmove/memset {:.1} calls ({:.0} slots), by writes the tracking heard of {:.1} \
-         ({:.0} slots){counted}",
+         ({:.0} slots){only}{counted}",
         per(slots),
         per(runs),
         per(takings),
@@ -519,11 +608,19 @@ pub(crate) mod tests {
             TEST_MODE.with(|m| m.set(Some(Mode::On)));
             Self
         }
+
+        /// [`ModeFor::on`], the heaps adopted on this thread told by the
+        /// marks alone ([`marks_only`]) or not.
+        pub(crate) fn marks_only(only: bool) -> Self {
+            TEST_MARKS_ONLY.with(|m| m.set(Some(only)));
+            Self::on()
+        }
     }
 
     impl Drop for ModeFor {
         fn drop(&mut self) {
             TEST_MODE.with(|m| m.set(None));
+            TEST_MARKS_ONLY.with(|m| m.set(None));
             if std::thread::panicking() {
                 let token = ADOPTED
                     .read()
@@ -608,7 +705,11 @@ pub(crate) mod tests {
         store(299);
         store(600);
         copied((start + 32 * 700) as usize, 32);
-        pages_changed((start + 32 * 800) as usize, (start + 32 * 802) as usize);
+        pages_changed(
+            (start + 32 * 800) as usize,
+            (start + 32 * 802) as usize,
+            false,
+        );
         // 300..500, 400..550 and 320..460 are one span, 299 joins it.
         assert_eq!(
             take(start).unwrap(),
@@ -616,6 +717,54 @@ pub(crate) mod tests {
         );
         let_go(token);
         assert_eq!(mark_range(start, 32), 0);
+    }
+
+    /// With the marks alone, a title store the write tracking hears of (a
+    /// fault on a page another tracker guards) marks nothing and is counted;
+    /// the hooks' marks, the copies' and the writes no hook can see (the
+    /// kernel's, mappings, shaders') mark as before. Without the switch the
+    /// store's notice marks its whole page.
+    #[test]
+    fn with_the_marks_alone_a_title_stores_page_notice_marks_nothing() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let start = 0x5000_0000u64;
+        let page = |n: u64| {
+            (
+                (start + n * 65536) as usize,
+                (start + (n + 1) * 65536) as usize,
+            )
+        };
+        for only in [false, true] {
+            let _on = ModeFor::marks_only(only);
+            let token = adopt(start, 8192).unwrap();
+            assert_eq!(told_by_marks_only(), only);
+            take(start);
+            LEFT[0].store(0, Relaxed);
+            LEFT[1].store(0, Relaxed);
+            // A hooked store and a copy on the page a title store faults on.
+            store(2050);
+            copied((start + 32 * 2100) as usize, 64);
+            pages_changed(page(1).0, page(1).1, true);
+            // A write no hook sees, on another page.
+            pages_changed(page(3).0, page(3).0 + 96, false);
+            let taken = take(start).unwrap();
+            if only {
+                assert_eq!(taken, [(2050, 1), (2100, 2), (6144, 3)], "the marks alone");
+                assert_eq!(
+                    [LEFT[0].load(Relaxed), LEFT[1].load(Relaxed)],
+                    [1, 2048],
+                    "the notice counted"
+                );
+            } else {
+                assert_eq!(taken, [(2048, 2048), (6144, 3)], "the store's page whole");
+                assert_eq!(LEFT[0].load(Relaxed), 0);
+            }
+            // Outside the heap nothing is counted.
+            pages_changed((start - 65536) as usize, start as usize, true);
+            assert_eq!(LEFT[0].load(Relaxed), u64::from(only));
+            let_go(token);
+        }
+        assert!(!told_by_marks_only() || !any());
     }
 
     /// Slots marked as the stores mark them, and by our calls, come out once
