@@ -3373,7 +3373,7 @@ pub(crate) mod tests {
             // ahead too, and their submissions kick. A round they disturbed
             // is tried again.
             let (mut most, mut checked) = (0, false);
-            for _ in 0..20 {
+            for _ in 0..50 {
                 let _ = crate::prep_overlap::take_for_test();
                 crate::prep_overlap::kick();
                 // Syncs ahead begin, and are made again
@@ -3389,13 +3389,18 @@ pub(crate) mod tests {
                     continue;
                 }
                 // The worker's own sync ends them (one in progress finishes
-                // first, while the worker waits for it).
+                // first, while the worker waits for it; its count may come
+                // a little later).
                 sync_heaps();
+                let early = crate::prep_overlap::take_for_test();
                 std::thread::sleep(Duration::from_millis(30));
-                let _ = crate::prep_overlap::take_for_test();
+                let late = crate::prep_overlap::take_for_test();
                 std::thread::sleep(Duration::from_millis(60));
                 let after = crate::prep_overlap::take_for_test();
-                if after[KICKS] > 0 {
+                // A kick since then (another test's submission) starts
+                // syncs ahead again, as it should.
+                if early[KICKS] + late[KICKS] + after[KICKS] > 0 {
+                    eprintln!("kicked again by another test: {early:?} {late:?} {after:?}");
                     continue;
                 }
                 assert_eq!(
