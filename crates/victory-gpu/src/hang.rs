@@ -292,6 +292,22 @@ pub(crate) fn dump(quiet: Duration) {
     tracing::error!("{text}");
     eprintln!("{text}");
     d3d12_report();
+    let reporters = REPORTERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for report in reporters {
+        report();
+    }
+}
+
+/// What every dump runs after its own lines: other crates' reports, such
+/// as the loader's read of the title's spinning threads (`VICTORY_HANG_SPIN`).
+static REPORTERS: std::sync::Mutex<Vec<fn()>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds `report` to what every hang dump runs (`VICTORY_HANG_DUMP=1`).
+pub fn add_reporter(report: fn()) {
+    REPORTERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(report);
 }
 
 /// The states of the queues, flights and syncs, read without waiting.
@@ -395,8 +411,16 @@ mod tests {
 
     static L: Label = Label("a test lock");
 
+    /// The tests share the switch and the table: one at a time.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn marks_name_their_thread_and_go_when_dropped() {
+        let _serial = serial();
         TEST_ON.store(true, Ordering::Relaxed);
         let m = std::sync::Mutex::new(5u32);
         {
@@ -421,10 +445,26 @@ mod tests {
         TEST_ON.store(false, Ordering::Relaxed);
     }
 
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+
+    fn note_report() {
+        REPORTED.store(true, Ordering::SeqCst);
+    }
+
+    /// Another crate's reporter runs after the dump's own lines.
+    #[test]
+    fn a_dump_runs_the_reporters_added() {
+        let _serial = serial();
+        add_reporter(note_report);
+        dump(Duration::from_secs(11));
+        assert!(REPORTED.load(Ordering::SeqCst));
+    }
+
     /// A dump with marks held reads every state without waiting and
     /// returns (our D3D12's report too, where it is loaded).
     #[test]
     fn a_dump_with_marks_held_returns() {
+        let _serial = serial();
         TEST_ON.store(true, Ordering::Relaxed);
         let m = std::sync::Mutex::new(());
         let held = lock(&m, &L);

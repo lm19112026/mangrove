@@ -88,6 +88,7 @@ mod heap_worker;
 #[cfg(any(windows, test))]
 mod heap_fit;
 mod hang;
+pub use hang::add_reporter as add_hang_reporter;
 #[cfg(any(windows, test))]
 mod hdr_probe;
 mod hold;
