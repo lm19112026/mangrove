@@ -522,6 +522,9 @@ pub(crate) fn sync_batch_slots() -> usize {
 /// heap at indices in their data, where a slot never mirrored reads nothing.
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
+    if gpu::enabled() {
+        crate::host::wait_until_head_drained();
+    }
     /// A heap's start, its address, and the ranges written since the last sync.
     type Written = (u64, usize, Vec<(usize, usize)>);
     // The written ranges of every heap, taken in one short hold of the lock.

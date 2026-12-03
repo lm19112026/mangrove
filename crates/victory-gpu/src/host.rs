@@ -13,7 +13,9 @@ mod direct_tests;
 #[cfg(test)]
 mod present_probe;
 pub(crate) mod same_copy;
-pub(crate) use flight::{async_submit_enabled, flight1_enabled, probe_marked};
+pub(crate) use flight::{
+    async_submit_enabled, flight1_enabled, probe_marked, wait_until_head_drained,
+};
 #[cfg(test)]
 pub(crate) use flight::{Gate, ModeGuard};
 
