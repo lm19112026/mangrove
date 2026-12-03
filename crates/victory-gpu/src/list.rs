@@ -1525,6 +1525,17 @@ fn gpu_upload_source(
         return None;
     };
     let offset = copy.offset(address);
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "DIAG gpu_upload_source: aliased {} start {:#x} len {:#x} address {address:#x} len {len:#x} offset {offset:#x} list7 {}",
+            copy.is_aliased(),
+            copy.range().0,
+            copy.range().1,
+            list.list7.is_some()
+        );
+    }
     if !offset.is_multiple_of(PLACEMENT) {
         note(2);
         return None;
