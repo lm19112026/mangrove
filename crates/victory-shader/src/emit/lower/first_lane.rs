@@ -7,8 +7,9 @@
 //!
 //! 1. **The value is the same in every lane EXEC has at the read.** Every
 //!    instruction that made it ran under the read's EXEC, or before the
-//!    `s_and_saveexec_b64` that narrowed it in the same block. It computed it from constants
-//!    and scalar registers alone, by plain VALU operations, so every active
+//!    chain of `s_and_saveexec_b64` instructions that narrowed it in the
+//!    same block. Plain VALU operations compute it from constants and
+//!    scalar registers alone, so every active
 //!    lane holds the same function of the same scalars. The scalars are
 //!    root parameters and what scalar loads and scalar ALU operations make
 //!    of them: what each host half computes for itself in every halves
@@ -146,22 +147,33 @@ impl Analysis<'_, '_> {
     }
 
     /// The producer ran in every lane the read may select. Match the same
-    /// EXEC pair or a direct narrowing after the producer in its own block.
-    fn producer_covers_exec(&self, producer: (usize, usize), read: (Value, Value)) -> bool {
+    /// EXEC pair or a chain of narrowings after the producer in its own block.
+    fn producer_covers_exec(&self, producer: (usize, usize), mut read: (Value, Value)) -> bool {
         let Some(written_under) = self.exec(self.inst(producer)) else {
             return false;
         };
-        if written_under == read {
-            return true;
+        let mut before = usize::MAX;
+        while written_under != read {
+            let Some(&site) = self.def.get(&read.0) else {
+                return false;
+            };
+            if self.def.get(&read.1) != Some(&site)
+                || producer.0 != site.0
+                || !(producer.1 < site.1 && site.1 < before)
+            {
+                return false;
+            }
+            let narrow = self.inst(site);
+            if narrow.name() != "s_and_saveexec_b64" {
+                return false;
+            }
+            let Some(parent) = self.exec(narrow) else {
+                return false;
+            };
+            before = site.1;
+            read = parent;
         }
-        let Some(&site) = self.def.get(&read.0) else {
-            return false;
-        };
-        if self.def.get(&read.1) != Some(&site) || producer.0 != site.0 || producer.1 >= site.1 {
-            return false;
-        }
-        let narrow = self.inst(site);
-        narrow.name() == "s_and_saveexec_b64" && self.exec(narrow) == Some(written_under)
+        true
     }
 
     fn on_cycle(&self, b: usize) -> bool {

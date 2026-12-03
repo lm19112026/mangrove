@@ -5252,6 +5252,31 @@ fn readfirstlane_after_an_unrelated_narrowing() -> Vec<u32> {
     words
 }
 
+fn readfirstlane_under_two_narrowings(mask: &[u32], inside: bool) -> Vec<u32> {
+    let mut nested = vec![
+        0x7D88_00B0, // v_cmp_gt_u32 vcc, 48, v0
+        0xBE98_246A, // s_and_saveexec_b64 s[24:25], vcc
+    ];
+    nested.extend(mask);
+    let mut words = readfirstlane_of_a_scalar_in_branch(&nested, false, inside, true);
+    let restore = words.iter().position(|&word| word == 0xBEFE_0400).unwrap();
+    words.insert(restore + 1, 0xBEFE_0418); // s_mov_b64 exec, s[24:25]
+    words
+}
+
+#[test]
+fn first_lane_under_two_narrowings_uses_the_wider_producer() {
+    for mask in [&MASK_LANES_8_9, &MASK_LANES_40_41, &MASK_LANES_12_44] {
+        let lower = |inside| {
+            let words = readfirstlane_under_two_narrowings(mask, inside);
+            lowered(&native(&words, true, 64, 0), true).expect("translated shader")
+        };
+        let contained = lower(true);
+        assert_eq!((contained.wave_size, contained.barriers), (None, 0));
+        assert!(lower(false).barriers > 0);
+    }
+}
+
 /// The VALU producer runs under the EXEC saved by the read's narrowing
 /// instruction. The read is safe within each half only where all its users
 /// still run under the narrower EXEC.
@@ -5297,6 +5322,7 @@ fn a_first_lane_read_under_narrower_exec_matches_the_console_on_every_gpu() {
         (&MASK_EMPTY, |_| false),
     ];
     for (mask, active) in cases {
+        let nested = readfirstlane_under_two_narrowings(mask, true);
         for with_mbcnt in [false, true] {
             let words = readfirstlane_of_a_scalar_in_branch(mask, with_mbcnt, true, true);
             let expected: Vec<_> = (0..64)
@@ -5315,6 +5341,21 @@ fn a_first_lane_read_under_narrower_exec_matches_the_console_on_every_gpu() {
             );
             assert!(diffs.is_empty(), "{}", diffs.join("\n"));
         }
+        let expected: Vec<_> = (0..64)
+            .map(|lane| if lane < 48 && active(lane) { value } else { 0 })
+            .collect();
+        let diffs = differences_with_buffer(
+            true,
+            &nested,
+            64,
+            1,
+            &expected,
+            0,
+            false,
+            false,
+            &[41, 0, 0, 0],
+        );
+        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
     }
     let unrelated = readfirstlane_after_an_unrelated_narrowing();
     let expected: Vec<_> = (0..64)
