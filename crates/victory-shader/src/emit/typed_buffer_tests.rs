@@ -127,6 +127,7 @@ fn lowered_with_marks(view_marks: bool) -> lower::Lowered {
         uav_size_level0: false,
         host_wave32: false,
         view_marks,
+        write_marks: Default::default(),
     })
     .expect("lower")
 }

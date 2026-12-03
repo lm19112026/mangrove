@@ -287,6 +287,7 @@ mod tests {
                 halves_wide_meet: false,
                 host_wave32: false,
                 view_marks: false,
+                write_marks: Default::default(),
             },
             None,
             per_vertex_center,

@@ -116,6 +116,7 @@ fn dxil(words: &[u32]) -> Vec<u8> {
         narrow_waves: false,
         uav_size_level0: false,
         view_marks: false,
+        write_marks: Default::default(),
     })
     .expect("lower");
     lowered.dxil

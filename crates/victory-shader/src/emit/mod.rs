@@ -181,7 +181,11 @@
 //!   title memory a run of bits, one per 64 KiB title page it touches, and
 //!   a view the bit of its first byte's page as base with that byte's
 //!   offset in its page as phase. Writes at computed addresses mark the
-//!   page-table bitmap instead ("Title memory").
+//!   page-table bitmap instead ("Title memory"). With
+//!   [`WriteMarks::HeapOnly`] (added 2026-12-02) only stores through views
+//!   no table names mark: views from the heap itself and root views; a
+//!   program whose stores all go through tables' views marks no write
+//!   (it still marks its reads, below).
 //! * **Atomic locks** ([`Options::atomic_locks`]; added 2026-11-25): a
 //!   64-bit image atomic (an R32G32_UINT view) takes a lock word, reads
 //!   the texel, writes the result and frees the lock, in a loop each lane
@@ -611,13 +615,37 @@ fn cap_barriers_from(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
+/// Which stores through buffer views mark the pages they write, with
+/// [`Options::view_marks`] (module notes, "Write marks").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum WriteMarks {
+    /// Every store through a heap view: a table's, one the program takes
+    /// from the heap itself, a root view's.
+    #[default]
+    All,
+    /// Only stores through views no table names: views the program takes
+    /// from the heap itself, whose writes no list declares, and root views
+    /// (heap views at slots the host gives them), whose writes a list
+    /// declares only for 1 MiB from the root address without marks. A
+    /// store through a table's view marks nothing: the host declares what
+    /// such a view reaches and takes the declaration's range as written
+    /// (the host's `VICTORY_DIRECT_WRITE_MARKS=heap-only`).
+    HeapOnly,
+}
+
 /// How a translation is made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
     /// Writes through buffer views mark the pages they write (module notes,
-    /// "Write marks"); the host must then bind the view-mark table and the
-    /// bitmap ([`HostShader::view_marks`]).
+    /// "Write marks"; which writes: [`Options::write_marks`]) and reads of
+    /// texture views from the heap itself their slots ("Read marks"); the
+    /// host must then bind the view-mark table and the bitmap
+    /// ([`HostShader::view_marks`]).
     pub view_marks: bool,
+    /// With [`Options::view_marks`]: which writes through buffer views
+    /// mark their pages ([`WriteMarks`]; read marks are not affected). The
+    /// translation differs, so the shader cache keys on it.
+    pub write_marks: WriteMarks,
     /// 64-bit image atomics run as 32-bit locks around plain loads and
     /// stores (module notes, "Atomic locks"), for hosts that claim the
     /// 64-bit atomics and leave the texels untouched (D3DMetal).
@@ -1210,6 +1238,7 @@ fn emit_pruned(
         prims: prims.clone(),
         mesh_stride,
         view_marks: options.view_marks,
+        write_marks: options.write_marks,
         atomic_locks: options.atomic_locks,
         atomic_lock_rounds: options.atomic_lock_rounds,
         atomic_umax: options.atomic_umax,

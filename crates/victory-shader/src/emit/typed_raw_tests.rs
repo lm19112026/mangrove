@@ -500,6 +500,7 @@ fn stage(
             uav_size_level0: false,
             host_wave32: false,
             view_marks: false,
+            write_marks: Default::default(),
         })
         .expect("lower");
         HostShader {
