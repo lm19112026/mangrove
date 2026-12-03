@@ -282,7 +282,8 @@ fn halves_wide_meet() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_HALVES_WIDE_MEET"))
 }
 
-/// Whether 64-thread wave64 shaders keep only the per-lane translation.
+/// Whether wave64 compute shaders whose group is one console wave (33 to 64
+/// threads) keep only the per-lane translation.
 fn literal_halves_disabled() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
     *OFF.get_or_init(|| std::env::var("VICTORY_LITERAL_HALVES").as_deref() == Ok("0"))
