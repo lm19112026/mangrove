@@ -1,0 +1,580 @@
+{
+ "what": "Benchmarks of Grand Theft Auto VI in the prologue cell on a fanless MacBook Air, 2 and 3 December 2026; findings in docs/m5-air.md",
+ "mac": "MacBook Air (Mac17,3), Apple M5 (10 cores), 16 GB, macOS 27.0 (26A428), with the CrossOver Wine, D3DMetal, winemetal and victorymsc that VICTORY_WINEMETAL=1 ./setup.sh builds",
+ "build": "per run",
+ "method": "As in m5air-world-20261129.json: VICTORY_KEYS='2-150/1:Enter', VICTORY_INPUT_REPLAY=tools/macos/bench/stand-still.json, VICTORY_BENCH_WARMUP=900, a guard that stops the game below 5 % free system memory (it never fired). Every run set VICTORY_SET=m5air-16gb unless 'switches' says otherwise; 'switches' lists what a run set beyond or instead of that. Runs within a round followed each other with 90-120 s between them. world_reports_settled are medians of the last 24 frame-rate lines with at least 90 % of the run's average draws.",
+ "runs": [
+  {
+   "label": "pr1083-A1",
+   "round": "H: PR #1083 (PtrHasher upload sets), A B B A",
+   "build": "main e36709c",
+   "console": "series-x",
+   "warmup_frames_asked": 900,
+   "frames_asked": 180,
+   "switches": {},
+   "world_reports_settled": {
+    "frame_ms": 320.1,
+    "preparing_ms": 89.2,
+    "gpu_ms": 184.6,
+    "copy_back_ms": 33.5,
+    "draws": 4778.0,
+    "waiting_for_last_to_land_ms": 154.1,
+    "submit_preparing_ms": 92.1,
+    "launching_ms": 2.5,
+    "evicting_ms": 5.0,
+    "heap_sync_ms": 21.5,
+    "uploads_ms": 14.4,
+    "list_steps_ms": 15.4,
+    "refreshes_ms": 28.1,
+    "reports": 24
+   },
+   "bench": {
+    "world_frames": 180,
+    "warmup_frames": 900,
+    "frame_ms": {
+     "avg": 323.797,
+     "median": 320.049,
+     "p95": 375.894,
+     "p99": 475.597,
+     "low_5pct_fps": 2.184,
+     "low_1pct_fps": 1.766
+    },
+    "draws": {
+     "avg": 4778.933,
+     "min": 588,
+     "max": 9283
+    },
+    "zero_draw_world_frames": 0,
+    "black_frames": 0,
+    "device_removed": false,
+    "vram_used_peak_mb": 7128.375,
+    "vram_budget_mb": 12124.172,
+    "ram_working_set_peak_mb": 4569.438,
+    "input_script_sha256": "bb0d15bcbbaa69d7fb51de6a017437cf69cec478ba629e45a5ec904671e20a23"
+   }
+  },
+  {
+   "label": "pr1083-B1",
+   "round": "H",
+   "build": "main e36709c + #1083",
+   "console": "series-x",
+   "warmup_frames_asked": 900,
+   "frames_asked": 180,
+   "switches": {},
+   "world_reports_settled": {
+    "frame_ms": 298.6,
+    "preparing_ms": 85.9,
+    "gpu_ms": 162.8,
+    "copy_back_ms": 32.2,
+    "draws": 4740.5,
+    "waiting_for_last_to_land_ms": 140.3,
+    "submit_preparing_ms": 89.8,
+    "launching_ms": 2.9,
+    "evicting_ms": 3.8,
+    "heap_sync_ms": 23.2,
+    "uploads_ms": 12.7,
+    "list_steps_ms": 15.2,
+    "refreshes_ms": 26.4,
+    "reports": 24
+   },
+   "bench": {
+    "world_frames": 180,
+    "warmup_frames": 900,
+    "frame_ms": {
+     "avg": 301.609,
+     "median": 299.51,
+     "p95": 357.615,
+     "p99": 499.851,
+     "low_5pct_fps": 2.34,
+     "low_1pct_fps": 1.965
+    },
+    "draws": {
+     "avg": 4751.694,
+     "min": 875,
+     "max": 8838
+    },
+    "zero_draw_world_frames": 0,
+    "black_frames": 0,
+    "device_removed": false,
+    "vram_used_peak_mb": 7069.688,
+    "vram_budget_mb": 12124.172,
+    "ram_working_set_peak_mb": 4536.562,
+    "input_script_sha256": "bb0d15bcbbaa69d7fb51de6a017437cf69cec478ba629e45a5ec904671e20a23"
+   }
+  },
+  {
+   "label": "pr1083-B2",
+   "round": "H",
+   "build": "main e36709c + #1083",
+   "console": "series-x",
+   "warmup_frames_asked": 900,
+   "frames_asked": 180,
+   "switches": {},
+   "world_reports_settled": {
+    "frame_ms": 311.8,
+    "preparing_ms": 92.8,
+    "gpu_ms": 167.9,
+    "copy_back_ms": 35.2,
+    "draws": 4782.0,
+    "waiting_for_last_to_land_ms": 142.2,
+    "submit_preparing_ms": 94.3,
+    "launching_ms": 3.0,
+    "evicting_ms": 6.8,
+    "heap_sync_ms": 23.8,
+    "uploads_ms": 13.0,
+    "list_steps_ms": 15.8,
+    "refreshes_ms": 29.9,
+    "reports": 24
+   },
+   "bench": {
+    "world_frames": 180,
+    "warmup_frames": 901,
+    "frame_ms": {
+     "avg": 322.207,
+     "median": 313.707,
+     "p95": 448.921,
+     "p99": 558.078,
+     "low_5pct_fps": 1.849,
+     "low_1pct_fps": 1.738
+    },
+    "draws": {
+     "avg": 4787.894,
+     "min": 677,
+     "max": 9527
+    },
+    "zero_draw_world_frames": 0,
+    "black_frames": 0,
+    "device_removed": false,
+    "vram_used_peak_mb": 6986.562,
+    "vram_budget_mb": 12124.172,
+    "ram_working_set_peak_mb": 4545.562,
+    "input_script_sha256": "bb0d15bcbbaa69d7fb51de6a017437cf69cec478ba629e45a5ec904671e20a23"
+   }
+  },
+  {
+   "label": "pr1083-A2",
+   "round": "H",
+   "build": "main e36709c",
+   "console": "series-x",
+   "warmup_frames_asked": 900,
+   "frames_asked": 180,
+   "switches": {},
+   "world_reports_settled": {
+    "frame_ms": 333.9,
+    "preparing_ms": 105.0,
+    "gpu_ms": 177.1,
+    "copy_back_ms": 38.4,
+    "draws": 4833.5,
+    "waiting_for_last_to_land_ms": 148.2,
+    "submit_preparing_ms": 100.9,
+    "launching_ms": 2.6,
+    "evicting_ms": 12.5,
+    "heap_sync_ms": 23.1,
+    "uploads_ms": 19.2,
+    "list_steps_ms": 16.1,
+    "refreshes_ms": 29.0,
+    "reports": 24
+   },
+   "bench": {
+    "world_frames": 180,
+    "warmup_frames": 900,
+    "frame_ms": {
+     "avg": 331.374,
+     "median": 330.383,
+     "p95": 376.67,
+     "p99": 394.168,
+     "low_5pct_fps": 2.366,
+     "low_1pct_fps": 1.803
+    },
+    "draws": {
+     "avg": 4836.717,
+     "min": 1170,
+     "max": 9400
+    },
+    "zero_draw_world_frames": 0,
+    "black_frames": 0,
+    "device_removed": false,
+    "vram_used_peak_mb": 7372.719,
+    "vram_budget_mb": 12124.172,
+    "ram_working_set_peak_mb": 4471.48,
+    "input_script_sha256": "bb0d15bcbbaa69d7fb51de6a017437cf69cec478ba629e45a5ec904671e20a23"
+   }
+  },
+  {
+   "label": "overlap-A",
+   "round": "I: overlap switches",
+   "build": "main e36709c",
+   "console": "series-x",
+   "warmup_frames_asked": 900,
+   "frames_asked": 150,
+   "switches": {},
+   "world_reports_settled": {
+    "frame_ms": 306.5,
+    "preparing_ms": 95.9,
+    "gpu_ms": 169.2,
+    "copy_back_ms": 32.5,
+    "draws": 4747.0,
+    "waiting_for_last_to_land_ms": 135.3,
+    "submit_preparing_ms": 92.0,
+    "launching_ms": 2.4,
+    "evicting_ms": 11.6,
+    "heap_sync_ms": 19.7,
+    "uploads_ms": 20.7,
+    "list_steps_ms": 14.4,
+    "refreshes_ms": 25.4,
+    "reports": 24
+   },
+   "bench": {
+    "world_frames": 150,
+    "warmup_frames": 900,
+    "frame_ms": {
+     "avg": 304.784,
+     "median": 304.709,
+     "p95": 353.097,
+     "p99": 362.122,
+     "low_5pct_fps": 2.647,
+     "low_1pct_fps": 2.262
+    },
+    "draws": {
+     "avg": 4743.207,
+     "min": 678,
+     "max": 9219
+    },
+    "zero_draw_world_frames": 0,
+    "black_frames": 0,
+    "device_removed": false,
+    "vram_used_peak_mb": 7287.875,
+    "vram_budget_mb": 12124.172,
+    "ram_working_set_peak_mb": 4630.496,
+    "input_script_sha256": "bb0d15bcbbaa69d7fb51de6a017437cf69cec478ba629e45a5ec904671e20a23"
+   }
+  },
+  {
+   "label": "overlap-B",
+   "round": "I",
+   "build": "main e36709c",
+   "console": "series-x",
+   "warmup_frames_asked": 900,
+   "frames_asked": 150,
+   "switches": {
+    "VICTORY_SYNC_EARLY": "1",
+    "VICTORY_PREP_AHEAD": "ranges"
+   },
+   "world_reports_settled": {
+    "frame_ms": 338.2,
+    "preparing_ms": 98.0,
+    "gpu_ms": 217.3,
+    "copy_back_ms": 31.1,
+    "draws": 4808.0,
+    "waiting_for_last_to_land_ms": 157.8,
+    "submit_preparing_ms": 106.0,
+    "launching_ms": 2.6,
+    "evicting_ms": 10.1,
+    "heap_sync_ms": 16.4,
+    "uploads_ms": 16.4,
+    "list_steps_ms": 14.5,
+    "refreshes_ms": 26.1,
+    "reports": 24
+   },
+   "note": "Probe: 8.7 of 31 submissions prepared ahead, 0.7 launched ahead; landed first for not quiet at landing 18.8, title copies 7.0.",
+   "bench": {
+    "world_frames": 150,
+    "warmup_frames": 900,
+    "frame_ms": {
+     "avg": 334.769,
+     "median": 334.823,
+     "p95": 382.115,
+     "p99": 396.692,
+     "low_5pct_fps": 2.562,
+     "low_1pct_fps": 2.504
+    },
+    "draws": {
+     "avg": 4807.92,
+     "min": 3915,
+     "max": 5976
+    },
+    "zero_draw_world_frames": 0,
+    "black_frames": 0,
+    "device_removed": false,
+    "vram_used_peak_mb": 6964.453,
+    "vram_budget_mb": 12124.172,
+    "ram_working_set_peak_mb": 4562.676,
+    "input_script_sha256": "bb0d15bcbbaa69d7fb51de6a017437cf69cec478ba629e45a5ec904671e20a23"
+   }
+  },
+  {
+   "label": "metal",
+   "round": "J: VIctory's own D3D12 on Metal",
+   "build": "main 3130dc0",
+   "console": "series-x",
+   "warmup_frames_asked": 900,
+   "frames_asked": 120,
+   "switches": {
+    "VICTORY_HOST": "metal"
+   },
+   "world_reports_settled": {
+    "frame_ms": 242.8,
+    "preparing_ms": 52.5,
+    "gpu_ms": 150.9,
+    "copy_back_ms": 28.7,
+    "draws": 4809.5,
+    "waiting_for_last_to_land_ms": 100.1,
+    "submit_preparing_ms": 56.2,
+    "launching_ms": 22.1,
+    "evicting_ms": 1.6,
+    "heap_sync_ms": 14.5,
+    "uploads_ms": 8.6,
+    "list_steps_ms": 13.1,
+    "refreshes_ms": 14.0,
+    "reports": 24
+   },
+   "bench": {
+    "world_frames": 120,
+    "warmup_frames": 900,
+    "frame_ms": {
+     "avg": 242.734,
+     "median": 240.516,
+     "p95": 271.51,
+     "p99": 291.167,
+     "low_5pct_fps": 3.516,
+     "low_1pct_fps": 3.42
+    },
+    "draws": {
+     "avg": 4787.342,
+     "min": 4524,
+     "max": 5156
+    },
+    "zero_draw_world_frames": 0,
+    "black_frames": 0,
+    "device_removed": false,
+    "vram_used_peak_mb": 6192.312,
+    "vram_budget_mb": 12124.172,
+    "ram_working_set_peak_mb": 4213.691,
+    "input_script_sha256": "bb0d15bcbbaa69d7fb51de6a017437cf69cec478ba629e45a5ec904671e20a23"
+   }
+  },
+  {
+   "label": "metal-order-A",
+   "round": "K: Metal encoder ordering",
+   "build": "main 3130dc0",
+   "console": "series-x",
+   "warmup_frames_asked": 900,
+   "frames_asked": 120,
+   "switches": {
+    "VICTORY_HOST": "metal"
+   },
+   "world_reports_settled": {
+    "frame_ms": 255.9,
+    "preparing_ms": 57.9,
+    "gpu_ms": 153.7,
+    "copy_back_ms": 32.7,
+    "draws": 4770.5,
+    "waiting_for_last_to_land_ms": 105.3,
+    "submit_preparing_ms": 61.6,
+    "launching_ms": 24.4,
+    "evicting_ms": 1.9,
+    "heap_sync_ms": 16.4,
+    "uploads_ms": 8.9,
+    "list_steps_ms": 14.8,
+    "refreshes_ms": 15.5,
+    "reports": 24
+   },
+   "bench": {
+    "world_frames": 120,
+    "warmup_frames": 900,
+    "frame_ms": {
+     "avg": 251.545,
+     "median": 252.581,
+     "p95": 291.914,
+     "p99": 301.706,
+     "low_5pct_fps": 3.224,
+     "low_1pct_fps": 2.992
+    },
+    "draws": {
+     "avg": 4766.0,
+     "min": 885,
+     "max": 6828
+    },
+    "zero_draw_world_frames": 0,
+    "black_frames": 0,
+    "device_removed": false,
+    "vram_used_peak_mb": 6158.141,
+    "vram_budget_mb": 12124.172,
+    "ram_working_set_peak_mb": 4183.215,
+    "input_script_sha256": "bb0d15bcbbaa69d7fb51de6a017437cf69cec478ba629e45a5ec904671e20a23"
+   }
+  },
+  {
+   "label": "metal-order-B",
+   "round": "K",
+   "build": "main 3130dc0",
+   "console": "series-x",
+   "warmup_frames_asked": 900,
+   "frames_asked": 120,
+   "switches": {
+    "VICTORY_HOST": "metal",
+    "VICTORY_D3D12_ENCODER_ORDER": "d3d12",
+    "VICTORY_D3D12_COPY_ENCODERS": "merge"
+   },
+   "world_reports_settled": {
+    "frame_ms": 265.4,
+    "preparing_ms": 61.2,
+    "gpu_ms": 158.8,
+    "copy_back_ms": 35.9,
+    "draws": 4774.0,
+    "waiting_for_last_to_land_ms": 111.0,
+    "submit_preparing_ms": 65.2,
+    "launching_ms": 26.1,
+    "evicting_ms": 2.5,
+    "heap_sync_ms": 17.5,
+    "uploads_ms": 9.2,
+    "list_steps_ms": 15.8,
+    "refreshes_ms": 16.2,
+    "reports": 24
+   },
+   "bench": {
+    "world_frames": 120,
+    "warmup_frames": 901,
+    "frame_ms": {
+     "avg": 274.204,
+     "median": 263.573,
+     "p95": 334.811,
+     "p99": 444.41,
+     "low_5pct_fps": 2.466,
+     "low_1pct_fps": 2.21
+    },
+    "draws": {
+     "avg": 4776.133,
+     "min": 2704,
+     "max": 6545
+    },
+    "zero_draw_world_frames": 0,
+    "black_frames": 0,
+    "device_removed": false,
+    "vram_used_peak_mb": 6396.422,
+    "vram_budget_mb": 12124.172,
+    "ram_working_set_peak_mb": 4002.664,
+    "input_script_sha256": "bb0d15bcbbaa69d7fb51de6a017437cf69cec478ba629e45a5ec904671e20a23"
+   }
+  },
+  {
+   "label": "fps30-m1max",
+   "round": "L: the 30 fps plan (#1121)",
+   "build": "main 3f4f3b02",
+   "console": "series-s",
+   "warmup_frames_asked": 900,
+   "frames_asked": 120,
+   "switches": {
+    "VICTORY_SET": "m1max instead of m5air-16gb",
+    "VICTORY_UPSCALER": "6"
+   },
+   "world_reports_settled": {
+    "frame_ms": 234.7,
+    "preparing_ms": 41.2,
+    "gpu_ms": 161.4,
+    "copy_back_ms": 24.2,
+    "draws": 4377.0,
+    "waiting_for_last_to_land_ms": 128.4,
+    "submit_preparing_ms": 43.7,
+    "launching_ms": 2.2,
+    "evicting_ms": 2.2,
+    "heap_sync_ms": 13.0,
+    "uploads_ms": 4.1,
+    "list_steps_ms": 5.1,
+    "refreshes_ms": 12.6,
+    "reports": 24
+   },
+   "bench": {
+    "world_frames": 120,
+    "warmup_frames": 917,
+    "frame_ms": {
+     "avg": 229.822,
+     "median": 227.153,
+     "p95": 263.594,
+     "p99": 275.676,
+     "low_5pct_fps": 3.672,
+     "low_1pct_fps": 3.583
+    },
+    "draws": {
+     "avg": 4374.675,
+     "min": 4363,
+     "max": 4387
+    },
+    "zero_draw_world_frames": 0,
+    "black_frames": 0,
+    "device_removed": false,
+    "vram_used_peak_mb": 6633.719,
+    "vram_budget_mb": 12124.172,
+    "ram_working_set_peak_mb": 2870.012,
+    "input_script_sha256": "bb0d15bcbbaa69d7fb51de6a017437cf69cec478ba629e45a5ec904671e20a23"
+   }
+  },
+  {
+   "label": "fps30",
+   "round": "L",
+   "build": "main 3f4f3b02",
+   "console": "series-s",
+   "warmup_frames_asked": 900,
+   "frames_asked": 120,
+   "switches": {
+    "VICTORY_SET": "fps30 instead of m5air-16gb",
+    "VICTORY_UPSCALER": "6"
+   },
+   "world_reports_settled": {
+    "frame_ms": 272.7,
+    "preparing_ms": 48.6,
+    "gpu_ms": 189.1,
+    "copy_back_ms": 25.8,
+    "draws": 4432.0,
+    "waiting_for_last_to_land_ms": 153.6,
+    "submit_preparing_ms": 51.5,
+    "launching_ms": 2.2,
+    "evicting_ms": 1.1,
+    "heap_sync_ms": 12.9,
+    "uploads_ms": 2.4,
+    "list_steps_ms": 5.2,
+    "refreshes_ms": 17.5,
+    "reports": 24
+   },
+   "note": "Direct memory off below 32 GiB as designed; free system memory 14-17 %, swap about 7.3 GB during the run.",
+   "bench": {
+    "world_frames": 120,
+    "warmup_frames": 914,
+    "frame_ms": {
+     "avg": 278.29,
+     "median": 271.485,
+     "p95": 346.985,
+     "p99": 381.499,
+     "low_5pct_fps": 2.688,
+     "low_1pct_fps": 2.527
+    },
+    "draws": {
+     "avg": 4430.258,
+     "min": 4422,
+     "max": 4441
+    },
+    "zero_draw_world_frames": 0,
+    "black_frames": 0,
+    "device_removed": false,
+    "vram_used_peak_mb": 7363.203,
+    "vram_budget_mb": 12124.172,
+    "ram_working_set_peak_mb": 3492.059,
+    "input_script_sha256": "bb0d15bcbbaa69d7fb51de6a017437cf69cec478ba629e45a5ec904671e20a23"
+   }
+  },
+  {
+   "label": "fps30-force",
+   "round": "L",
+   "build": "main 3f4f3b02",
+   "console": "series-s",
+   "warmup_frames_asked": 900,
+   "frames_asked": null,
+   "switches": {
+    "VICTORY_SET": "fps30 instead of m5air-16gb",
+    "VICTORY_UPSCALER": "6",
+    "VICTORY_DIRECT_MEMORY": "force"
+   },
+   "note": "No bench report: free memory 85 % -> 7 % within about 50 s, then 10 kIOGPUCommandBufferCallbackErrorOutOfMemory and 'the host queue stopped running work', still in the menus."
+  }
+ ]
+}
