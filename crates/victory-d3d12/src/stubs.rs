@@ -930,7 +930,33 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         patches::apply(&mut batch);
         let mut exec_state = exec::State::default();
         HEAD_DRAINED.fetch_add(1, std::sync::atomic::Ordering::Release);
-        for list in lists.iter().flatten() {
+        // Where passes' attachments are counted (`actions`), the lists'
+        // commands are taken first: what follows a pass's last draw in the
+        // submission decides its store actions.
+        if actions::counting() {
+            let all: Vec<std::sync::Arc<Recorded>> = lists
+                .iter()
+                .flatten()
+                .filter_map(|l| l.cast_object_ref::<List>().ok())
+                .map(|list| {
+                    let rec = list.cmds.lock().unwrap_or_else(|e| e.into_inner());
+                    if submit::lean() {
+                        std::sync::Arc::clone(&rec)
+                    } else {
+                        std::sync::Arc::new(rec.as_ref().clone())
+                    }
+                })
+                .collect();
+            batch.cursor.lists(&all);
+            for (i, recorded) in all.iter().enumerate() {
+                repeat::executed(&recorded.cmds);
+                let _t = prof::time(prof::P::Run);
+                batch.cursor.list = i;
+                exec::run(recorded, &mut exec_state, &mut batch);
+                submit::add(submit::S::Lists, 1);
+            }
+        }
+        for list in lists.iter().flatten().filter(|_| !actions::counting()) {
             if let Ok(list) = list.cast_object_ref::<List>() {
                 // A closed list may be executed again, so it keeps its
                 // commands: shared with this encoding where lean, else
@@ -1288,6 +1314,7 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
         srcsubresource: u32,
         format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
     ) {
+        actions::resolve();
         stub("ID3D12GraphicsCommandList::ResolveSubresource");
     }
     fn IASetPrimitiveTopology(
@@ -1329,7 +1356,93 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
         let aliasing = barriers
             .iter()
             .any(|b| b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING);
-        self.push(Cmd::Barrier { aliasing });
+        let mut buffers = Vec::new();
+        let mut every = false;
+        // `Cmd::Barrier::named`: every barrier beside unordered writes
+        // names a buffer whole.
+        let mut ranges: Vec<(u64, u64, Handle)> = Vec::new();
+        let mut nameable = !aliasing;
+        for b in barriers {
+            // SAFETY: the union's member its type names; a borrowed pointer.
+            let named = unsafe {
+                if b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+                    Some(b.Anonymous.Transition.pResource.as_ref())
+                } else if b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV {
+                    Some(b.Anonymous.UAV.pResource.as_ref())
+                } else {
+                    None
+                }
+            };
+            // Whether this one stands beside what a shader may write through
+            // an unordered view: anything but a whole transition between two
+            // states other than `UNORDERED_ACCESS` and `COMMON` (buffers are
+            // written from there without a transition).
+            let beside_writes = b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+                || b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE
+                || {
+                    // SAFETY: the union's member its type names.
+                    let (before, after) = unsafe {
+                        (
+                            b.Anonymous.Transition.StateBefore,
+                            b.Anonymous.Transition.StateAfter,
+                        )
+                    };
+                    [before, after].iter().any(|s| {
+                        *s == D3D12_RESOURCE_STATE_COMMON
+                            || s.0 & D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 != 0
+                    })
+                };
+            match named {
+                Some(Some(r)) => {
+                    let buffer = resource::of(Some(r))
+                        .filter(|r| r.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+                    if let Some(r) = buffer {
+                        buffers.push(std::ptr::from_ref(r) as usize);
+                    }
+                    if beside_writes {
+                        // A whole buffer with an address, or the call is
+                        // not one of named buffers only.
+                        match buffer
+                            .filter(|r| r.gpu != 0 && b.Flags == D3D12_RESOURCE_BARRIER_FLAG_NONE)
+                        {
+                            Some(r) => ranges.push((
+                                r.gpu,
+                                r.gpu.saturating_add(r.desc.Width.max(1)),
+                                // The buffer views and addresses both name
+                                // (else it is not taken per buffer).
+                                buffer_at(r.gpu).filter(|h| *h == r.buffer).unwrap_or(0),
+                            )),
+                            None => nameable = false,
+                        }
+                    }
+                }
+                // No resource: every unordered access (a transition
+                // without one is not valid; taken the same way).
+                Some(None) => {
+                    every = true;
+                    nameable = false;
+                }
+                None => nameable = false,
+            }
+        }
+        if !nameable || ranges.iter().any(|n| n.2 == 0) {
+            ranges.clear();
+        }
+        // Taken by their states where encoders are ordered exactly, and by
+        // the look ahead of dispatches past transitions
+        // (`exec::dispatches_ahead_level`).
+        let transitions = if !aliasing && (order::exact() || exec::dispatches_ahead_level() >= 2) {
+            exact_transitions(barriers)
+        } else {
+            Vec::new()
+        };
+        self.push(Cmd::Barrier {
+            aliasing,
+            buffers,
+            every,
+            named: ranges,
+            transitions,
+        });
     }
     fn ExecuteBundle(&self, pcommandlist: windows_core::Ref<ID3D12GraphicsCommandList>) {
         stub("ID3D12GraphicsCommandList::ExecuteBundle");
@@ -1631,6 +1744,16 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
         presource: windows_core::Ref<ID3D12Resource>,
         pregion: *const D3D12_DISCARD_REGION,
     ) {
+        // A whole texture's: its next render pass need not load it
+        // (`draw::discards`), nor its last pass store it
+        // (`actions`); regions and buffers are not taken.
+        if (draw::discards() || actions::counting())
+            && pregion.is_null()
+            && let Some(r) = resource::of(presource.as_ref()).filter(|r| r.texture != 0)
+        {
+            self.push(Cmd::Discard { texture: r.texture });
+            return;
+        }
         stub("ID3D12GraphicsCommandList::DiscardResource");
     }
     fn BeginQuery(
@@ -1759,6 +1882,7 @@ impl ID3D12GraphicsCommandList1_Impl for List_Impl {
         format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
         resolvemode: D3D12_RESOLVE_MODE,
     ) {
+        actions::resolve();
         stub("ID3D12GraphicsCommandList1::ResolveSubresourceRegion");
     }
     fn SetViewInstanceMask(&self, mask: u32) {
@@ -2165,4 +2289,42 @@ impl ID3D12PipelineState_Impl for Pipeline_Impl {
         stub("ID3D12PipelineState::GetCachedBlob");
         Err(E_NOTIMPL.into())
     }
+}
+
+/// `order::exact`: the transitions of `barriers`, where every one is a
+/// whole (not split) transition of a texture whose before or after state is
+/// a known one (`order::known_state`); none otherwise, and the call is a
+/// barrier of everything.
+fn exact_transitions(barriers: &[D3D12_RESOURCE_BARRIER]) -> Vec<order::Transition> {
+    let mut out = Vec::with_capacity(barriers.len());
+    for b in barriers {
+        if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+            || b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE
+        {
+            return Vec::new();
+        }
+        // SAFETY: the union's member its type names; a borrowed pointer.
+        let (r, before, after) = unsafe {
+            let t = &b.Anonymous.Transition;
+            (
+                resource::of(t.pResource.as_ref()),
+                t.StateBefore,
+                t.StateAfter,
+            )
+        };
+        let Some(r) = r.filter(|r| r.texture != 0) else {
+            return Vec::new();
+        };
+        let (before_known, after_known) =
+            (order::known_state(before.0), order::known_state(after.0));
+        if !before_known && !after_known {
+            return Vec::new();
+        }
+        out.push(order::Transition {
+            handle: r.texture,
+            before_known,
+            after_known,
+        });
+    }
+    out
 }

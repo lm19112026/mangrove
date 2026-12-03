@@ -726,6 +726,7 @@ impl SwapChain {
         submit::add(submit::S::Presents, 1);
         submit::report();
         repeat::frame();
+        actions::log_frame();
         submit::log_command_buffers();
         s.index = (s.index + 1) % s.desc.BufferCount;
         if !self.waitable.is_invalid() {

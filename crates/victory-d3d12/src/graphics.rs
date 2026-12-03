@@ -36,6 +36,8 @@ pub(crate) struct Graphics {
     pub raster: victory_metal::render::SetRasterizerState,
     /// The depth attachment's Metal format (0: none).
     pub depth: u32,
+    /// It tests or writes stencil (`actions`, counted).
+    pub stencil: bool,
     pub mesh_threads: [u64; 3],
     pub object_threads: [u64; 3],
     pub has_object: bool,
@@ -737,6 +739,7 @@ pub(crate) fn pipeline(
             n.get(2).copied().unwrap_or(1).max(1),
         ]
     };
+    let stencil = d.depth.StencilEnable.as_bool() && params.stencil != 0;
     let g = Graphics {
         mesh,
         params,
@@ -745,6 +748,7 @@ pub(crate) fn pipeline(
         dsso,
         raster,
         depth,
+        stencil,
         mesh_threads: if mesh { threads(&first) } else { [1; 3] },
         object_threads: object.as_ref().map_or([1; 3], threads),
         has_object: object.is_some(),
@@ -941,6 +945,7 @@ fn geometry_pipeline(
             return Err(fail(&why));
         }
     };
+    let stencil = d.depth.StencilEnable.as_bool() && params.stencil != 0;
     let g = Graphics {
         mesh: false,
         params,
@@ -949,6 +954,7 @@ fn geometry_pipeline(
         dsso,
         raster,
         depth,
+        stencil,
         mesh_threads: [1; 3],
         object_threads: [1; 3],
         has_object: false,

@@ -5,6 +5,7 @@
 //! overlap them with per-submission fences once more than clears run.
 
 mod calls;
+mod clamp_named;
 mod descriptors;
 mod flight;
 mod known;
@@ -2881,6 +2882,8 @@ struct HoistedClamps {
     group_used: u64,
     /// Group passes recorded since the list was made.
     group_passes: u64,
+    /// Of them behind a barrier naming the budget, and of everything.
+    group_named: [u64; 2],
 }
 
 /// The bytes of one group pass's output: a slot for each of its jobs.
@@ -6705,6 +6708,7 @@ impl HostList {
             });
             clamps.group_used = 0;
         }
+        let unwritten = clamps.hazard.none();
         let chunk = clamps.group_current;
         let out = &mut clamps.group_chunks[chunk];
         let before = if out.readable {
@@ -6714,6 +6718,7 @@ impl HostList {
         };
         let pass = (&out.buffer, before);
         let cmd7 = self.narrow_clamp_sync_list();
+        let budget = (budget, self.budget_named(unwritten));
         if !crate::indirect::record_group(&self.list, cmd7, pass, budget, table_gpu, &sources) {
             return None;
         }
@@ -6721,6 +6726,7 @@ impl HostList {
         out.readable |= cmd7.is_none();
         let base = clamps.group_used;
         clamps.group_used += GROUP_OUT;
+        clamps.group_named[usize::from(budget.1.is_none() || cmd7.is_some())] += 1;
         clamps.group_passes += 1;
         let pass = clamps.group_passes;
         // Later clamps stay out of the prelude, where they would be charged
@@ -9678,6 +9684,7 @@ impl Meter {
             ] = crate::indirect::take_groups().map(|n| n as f64 / report_frames);
             let [barrier_calls, barriers] =
                 crate::indirect::take_barriers().map(|n| n as f64 / report_frames);
+            crate::indirect::log_named(report_frames);
             let switches = take_work_switches() as f64 / report_frames;
             let [past_half, most_spent] = take_budget_spent();
             let past_half = past_half as f64 / report_frames;

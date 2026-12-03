@@ -31,7 +31,7 @@ enum ExtraRoot {
 
 /// Reusable storage for one inline root parameter (`0..64`), keeping its
 /// `constants` buffer across resets and VA/constant transitions.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct RootSlot {
     is_va: bool,
     va: u64,
@@ -41,7 +41,7 @@ struct RootSlot {
 /// Flat root-argument table indexed directly by root parameter `0..64` with a
 /// bitmask of currently set parameters (O(1) update, O(set bits) iteration,
 /// zero `BTreeMap` or `Vec` churn across command lists).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Roots {
     present: u64,
     slots: Vec<RootSlot>,
@@ -191,6 +191,9 @@ mod why {
     pub(super) const INDIRECT: u8 = 4;
     /// The list's start.
     pub(super) const LIST: u8 = 8;
+    /// A barrier naming a buffer this dispatch and one before it bind
+    /// (`VICTORY_D3D12_NAMED_BARRIERS`).
+    pub(super) const NAMED: u8 = 16;
 }
 
 /// The first 16 bytes at `offset` in the Metal buffer `buffer`, where the
@@ -323,7 +326,7 @@ fn describe(cmd: &Cmd) -> String {
         Cmd::DispatchMesh(g) => format!("dispatch mesh {g:?}"),
         Cmd::Indirect { max, offset, .. } => format!("indirect max {max} at {offset:#x}"),
         Cmd::ClearUav { va, len, words, .. } => format!("clear uav {va:#x} {len:#x} {words:x?}"),
-        Cmd::Barrier { aliasing } => {
+        Cmd::Barrier { aliasing, .. } => {
             if *aliasing {
                 "barrier (aliasing)".into()
             } else {
@@ -357,6 +360,8 @@ fn run_blit(gpu: &Gpu, c: &CmdBase) {
 /// For the trace's looks at what a command wrote: commits what `batch`
 /// holds and waits until the GPU did everything committed.
 fn trace_finish(batch: &mut Batch) {
+    // Clears kept for the next pass first (`VICTORY_D3D12_CLEARS_AHEAD`).
+    batch.settle_clears();
     batch.commit();
     submit::wait_idle();
 }
@@ -391,7 +396,7 @@ fn part(cmd: &Cmd) -> prof::P {
         Cmd::ClearColor { .. } | Cmd::ClearDepth { .. } => P::Clear,
         Cmd::ClearUav { .. } => P::ClearUav,
         Cmd::Barrier { .. } => P::Barrier,
-        Cmd::Translate(_) | Cmd::Metal(_) | Cmd::Queue(_) => P::Other,
+        Cmd::Translate(_) | Cmd::Metal(_) | Cmd::Queue(_) | Cmd::Discard { .. } => P::Other,
     }
 }
 
@@ -419,20 +424,35 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
     // A row of heap translations since its last barrier (`heaps::encode`).
     let mut translations = Vec::new();
     let timed = queues::on();
+    // The title's dispatches encoded ahead of the pass they stood in
+    // (`dispatches_ahead`), by command.
+    let mut hoisted: Vec<usize> = Vec::new();
+    let counting = actions::counting();
     for (at, cmd) in cmds.iter().enumerate() {
-        if has_geometry
-            && at >= scanned
-            && matches!(
-                cmd,
-                Cmd::Draw { .. }
-                    | Cmd::DrawIndexed { .. }
-                    | Cmd::DispatchMesh(_)
-                    | Cmd::Indirect { .. }
-            )
+        if counting {
+            batch.cursor.at = at;
+        }
+        let draw_like = matches!(
+            cmd,
+            Cmd::Draw { .. }
+                | Cmd::DrawIndexed { .. }
+                | Cmd::DispatchMesh(_)
+                | Cmd::Indirect { .. }
+        );
+        // `VICTORY_D3D12_DISPATCHES_AHEAD`: at a draw that opens a pass.
+        if draw_like
+            && dispatches_ahead()
+            && !matches!(batch.open, Open::Render(_))
+            && !matches!(cmd, Cmd::Indirect { signature, .. }
+                if signature.cast_object_ref::<indirect::Signature>().is_ok_and(|sig| sig.op == indirect::Op::Dispatch))
         {
             let _t = prof::time(prof::P::Scan);
+            hoist_dispatches(gpu, batch, s, cmds, at, &mut hoisted);
+        }
+        if has_geometry && at >= scanned && draw_like {
+            let _t = prof::time(prof::P::Scan);
             let mut groups = std::mem::take(&mut s.groups);
-            scanned = geometry_groups(batch, s, cmds, at, &mut groups);
+            scanned = geometry_groups(batch, s, cmds, at, &mut groups, &hoisted);
             s.groups = groups;
         }
         let _t = if prof::on() {
@@ -487,7 +507,10 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                 }
             }
             Cmd::Dispatch(_) if debug::skip("dispatch") => {}
+            // Encoded ahead of the pass it stood in.
+            Cmd::Dispatch(_) if hoisted.contains(&at) => {}
             Cmd::Dispatch(groups) => {
+                batch.note_title_dispatch(true);
                 dispatch(gpu, batch, s, *groups, None);
                 if trace_on() {
                     trace_finish(batch);
@@ -760,6 +783,9 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                 let Ok(sig) = signature.cast_object_ref::<indirect::Signature>() else {
                     continue;
                 };
+                if sig.op == indirect::Op::Dispatch {
+                    batch.note_title_dispatch(false);
+                }
                 let counted = count.as_ref().map(|c| (c, *count_offset));
                 let geometry = if has_geometry {
                     s.groups.get(&at).copied()
@@ -831,10 +857,36 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                     }
                 }
             }
-            Cmd::Barrier { aliasing } => {
-                s.barrier = true;
-                s.barrier_why |= why::BARRIER;
-                batch.barrier(*aliasing);
+            Cmd::Barrier {
+                aliasing,
+                named,
+                transitions,
+                ..
+            } => {
+                // `VICTORY_D3D12_NAMED_BARRIERS=1`: of buffers only root
+                // views and indirect arguments reach: it stands before the
+                // next dispatch that binds one a dispatch since the last
+                // memory barrier bound, and before no other.
+                let scoped = !named.is_empty()
+                    && crate::named_barriers()
+                    && batch.named.complete()
+                    && named.iter().all(|n| !crate::maybe_viewed(n.2));
+                if scoped {
+                    submit::add_kept(submit::S::NamedBarriers, 1);
+                    if !batch.named.barrier(named) {
+                        submit::add_kept(submit::S::NamedBarriersApart, 1);
+                    }
+                } else {
+                    s.barrier = true;
+                    s.barrier_why |= why::BARRIER;
+                }
+                // `VICTORY_D3D12_ENCODER_ORDER=exact`: transitions taken by
+                // their states.
+                if transitions.is_empty() || !order::exact() {
+                    batch.barrier_of(*aliasing, transitions);
+                } else {
+                    batch.transitions(transitions);
+                }
             }
             Cmd::Translate(t) => {
                 let last = !matches!(cmds.get(at + 1), Some(Cmd::Translate(_)));
@@ -842,10 +894,14 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
             }
             Cmd::Metal(work) => external::run(batch, work),
             Cmd::Queue(kind) => batch.title_queue(*kind),
+            Cmd::Discard { texture } => batch.discard(*texture),
         }
         if timed && batch.tag == queues::COMPUTE {
             queues::counted(cmd);
         }
+    }
+    if counting {
+        batch.cursor.at = cmds.len();
     }
     // The next list's queue is its own.
     if timed {
@@ -901,6 +957,19 @@ fn indirect_on_gpu(
     };
     if n == 0 {
         return true;
+    }
+    // `VICTORY_D3D12_NAMED_BARRIERS=1`: whatever runs from these records
+    // (the dispatches, or a kernel of ours that reads them first) binds
+    // them and their count.
+    if crate::named_barriers() {
+        let count_va = count.and_then(|(c, o)| resource::of(Some(c)).map(|c| c.gpu + o));
+        for va in [Some(r.gpu + offset), count_va].into_iter().flatten() {
+            if sig.op == indirect::Op::Dispatch && batch.named.waits_for(va) {
+                s.barrier = true;
+                s.barrier_why |= why::NAMED;
+            }
+            batch.named.bind(va);
+        }
     }
     if let Some((c, c_offset)) = count.filter(|_| geometry.is_none()) {
         if n > counted_max() || !stride.is_multiple_of(4) {
@@ -1098,13 +1167,218 @@ fn count_pipeline(gpu: &Gpu) -> Option<Handle> {
 /// (`draw::geometry_draw` binds that as the draw's arguments).
 pub(crate) const GROUPS_RECORD: u64 = 32;
 
+/// `VICTORY_D3D12_DISPATCHES_AHEAD=1` (off by default): the title's direct
+/// dispatches that stand among the draws of a pass, with no barrier between
+/// the draw that opens the pass and them, are encoded ahead of the pass
+/// ([`hoist_dispatches`]), so the pass does not end at them and open again
+/// on the same targets (on a tile-based GPU a store and a load of every
+/// attachment's touched tiles: 150-350 us a pass at 2560x1440 with six
+/// targets on our fork's bench). D3D12 orders a dispatch against draws only
+/// across a barrier: with none between them, the dispatch may run before
+/// the draws that came before it, and what came before the pass (behind
+/// the barriers before it) it still runs after. Draws after it, behind a
+/// barrier or not, see what it wrote: it ran before their pass.
+pub(crate) fn dispatches_ahead() -> bool {
+    dispatches_ahead_level() >= 1
+}
+
+/// `VICTORY_D3D12_DISPATCHES_AHEAD=2`: as `1`, and the look ahead goes on
+/// past transitions of textures the pass does not have attached whose
+/// before or after state only passes and copies reach (`order::known_state`;
+/// `Cmd::Barrier::transitions`). What such a transition orders a dispatch
+/// after is a pass or copy that touched the texture in that state, and none
+/// between the pass's opening and the dispatch can (the texture is not
+/// attached, a copy ends the look ahead): it ran before the pass. What it
+/// orders after it, a pass or copy of the texture, is no dispatch.
+pub(crate) fn dispatches_ahead_level() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(
+        || match std::env::var("VICTORY_D3D12_DISPATCHES_AHEAD").as_deref() {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        },
+    )
+}
+
+/// Whether the transitions `t` (none: a barrier of everything) leave the
+/// pass over `colors` and `depth` alone: every one is of a texture it does
+/// not have attached.
+pub(crate) fn transitions_beside(
+    t: &[order::Transition],
+    colors: &[views::Target],
+    depth: Option<&views::Target>,
+) -> bool {
+    !t.is_empty()
+        && t.iter().all(|t| {
+            !colors
+                .iter()
+                .chain(depth)
+                .any(|a| textures::base_of(a.texture) == t.handle)
+        })
+}
+
+/// At the draw `cmds[from]` that opens a pass on the targets of `s`: the
+/// title's direct dispatches up to the first barrier (with `=2`, past
+/// transitions of textures the pass has not attached), target change,
+/// copy, clear or other work (draws and state between them), each with the
+/// compute state it was recorded with, encoded now; their commands into
+/// `hoisted`. Kept clears stay kept (a dispatch cannot reach a render
+/// target without a barrier between).
+fn hoist_dispatches(
+    gpu: &Gpu,
+    batch: &mut Batch,
+    s: &State,
+    cmds: &[Cmd],
+    from: usize,
+    hoisted: &mut Vec<usize>,
+) {
+    let mut found = Vec::new();
+    for (i, cmd) in cmds.iter().enumerate().skip(from) {
+        match cmd {
+            Cmd::Draw { .. } | Cmd::DrawIndexed { .. } | Cmd::DispatchMesh(_) => {}
+            Cmd::Indirect { signature, .. } => {
+                // An indirect dispatch ends it (its records are read when
+                // it runs).
+                if signature
+                    .cast_object_ref::<indirect::Signature>()
+                    .map_or(true, |sig| sig.op == indirect::Op::Dispatch)
+                {
+                    break;
+                }
+            }
+            Cmd::Targets { colors, depth } => {
+                if *colors != s.gfx.colors || *depth != s.gfx.depth {
+                    break;
+                }
+            }
+            Cmd::Pipeline(_)
+            | Cmd::Constants { .. }
+            | Cmd::Table { .. }
+            | Cmd::RootView { .. }
+            | Cmd::Heaps(_)
+            | Cmd::Topology(_)
+            | Cmd::Viewports(_)
+            | Cmd::Scissors(_)
+            | Cmd::VertexBuffers { .. }
+            | Cmd::IndexBuffer(_)
+            | Cmd::BlendFactor(_)
+            | Cmd::StencilRef(_) => {}
+            Cmd::Dispatch(groups) => found.push((i, *groups)),
+            Cmd::Barrier { transitions, .. }
+                if dispatches_ahead_level() >= 2
+                    && transitions_beside(transitions, &s.gfx.colors, s.gfx.depth.as_ref()) => {}
+            // A barrier, a copy, a clear, a heap translation, Metal work.
+            _ => break,
+        }
+    }
+    let Some(&(last, _)) = found.last() else {
+        return;
+    };
+    let mut sim = State {
+        heaps: s.heaps.clone(),
+        pipeline: s.pipeline.clone(),
+        roots: s.roots.clone(),
+        roots_generation: s.roots_generation,
+        barrier: s.barrier,
+        barrier_why: s.barrier_why,
+        ..Default::default()
+    };
+    let mut next = found.iter().peekable();
+    // The compute state at each, as the commands before it set it.
+    batch.kernel_of_ours = true;
+    for (i, cmd) in cmds.iter().enumerate().take(last + 1).skip(from) {
+        match cmd {
+            Cmd::Heaps(h) => {
+                sim.heaps.clear();
+                sim.heaps.extend_from_slice(h);
+            }
+            Cmd::Pipeline(p) => sim.pipeline = Some(p.clone()),
+            Cmd::Constants {
+                graphics: false,
+                param,
+                offset,
+                values,
+            } => {
+                sim.roots_generation = batch.next_generation();
+                sim.roots.set_constants(*param, *offset, values);
+            }
+            Cmd::Table {
+                graphics: false,
+                param,
+                gpu: va,
+            }
+            | Cmd::RootView {
+                graphics: false,
+                param,
+                va,
+            } => {
+                sim.roots_generation = batch.next_generation();
+                sim.roots.set_va(*param, *va);
+            }
+            Cmd::Dispatch(_) if next.peek().is_some_and(|f| f.0 == i) => {
+                let (_, groups) = next.next().copied().unwrap_or((i, [0; 3]));
+                dispatch(gpu, batch, &mut sim, groups, None);
+                hoisted.push(i);
+                submit::add(submit::S::DispatchesHoisted, 1);
+            }
+            _ => {}
+        }
+    }
+    batch.kernel_of_ours = false;
+}
+
+/// `VICTORY_D3D12_GROUPS_AHEAD=1` (off by default): [`geometry_groups`]
+/// looks ahead past resource barriers. A barrier writes nothing, so the
+/// records of a draw behind it are what they were ahead of it, unless
+/// something between writes them: a dispatch, a copy or a clear, where the
+/// look ahead ends as before, or a draw's own shaders through an unordered
+/// view, which D3D12 lets a later draw read as records only behind a
+/// barrier that names the buffer. So the look ahead goes on past a barrier
+/// and ends at the first indirect draw whose records or count lie in a
+/// buffer a barrier it passed names (any buffer barrier, whatever its
+/// states), at an aliasing barrier, and at an unordered-access barrier
+/// naming no resource. Without it every barrier ended the look ahead, and
+/// the kernel run for the draws behind it ended the render pass they share
+/// with the draws before it: in Grand Theft Auto VI 111 of 195 draw passes
+/// a frame opened again on the targets of the pass before, each a store and
+/// a load of every attachment.
+pub(crate) fn groups_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_D3D12_GROUPS_AHEAD").is_ok_and(|v| v == "1"))
+}
+
+/// Whether the look ahead goes on past a barrier of `buffers` (`aliasing`,
+/// `every`: see `Cmd::Barrier`), which it then keeps in `named`.
+fn past_barrier(named: &mut Vec<usize>, aliasing: bool, every: bool, buffers: &[usize]) -> bool {
+    past_barrier_when(groups_ahead(), named, aliasing, every, buffers)
+}
+
+fn past_barrier_when(
+    ahead: bool,
+    named: &mut Vec<usize>,
+    aliasing: bool,
+    every: bool,
+    buffers: &[usize],
+) -> bool {
+    if !ahead || aliasing || every {
+        return false;
+    }
+    for b in buffers {
+        if !named.contains(b) {
+            named.push(*b);
+        }
+    }
+    true
+}
+
 /// Before the pass that starts at `cmds[from]`: for each indirect draw of
 /// a geometry pipeline in it, its records' mesh groups, worked out on the
 /// GPU by a kernel of ours into memory of the batch ([`GROUPS_RECORD`] a record,
 /// nothing for records past a count), into `out` by command. The pass runs
 /// up to the next compute work, copy or resource barrier (the records are
-/// final by then: nothing before that in the pass writes them); its index
-/// is returned. Nothing is encoded, and no pass is ended, where the pass
+/// final by then: nothing before that in the pass writes them; past
+/// barriers with [`groups_ahead`]); its index is returned. Nothing is encoded, and no pass is ended, where the pass
 /// has none of them.
 fn geometry_groups(
     batch: &mut Batch,
@@ -1112,6 +1386,7 @@ fn geometry_groups(
     cmds: &[Cmd],
     from: usize,
     out: &mut HashMap<usize, (Handle, u64)>,
+    hoisted: &[usize],
 ) -> usize {
     struct Job {
         at: usize,
@@ -1130,10 +1405,14 @@ fn geometry_groups(
     let mut topology = s.gfx.topology;
     let mut jobs = Vec::new();
     let mut end = cmds.len();
+    // Buffers the barriers looked past name (`past_barrier`).
+    let mut named: Vec<usize> = Vec::new();
     for (i, cmd) in cmds.iter().enumerate().skip(from) {
         match cmd {
             Cmd::Pipeline(p) => pipeline = Some(p),
             Cmd::Topology(t) => topology = *t,
+            // Encoded ahead of the pass already (`dispatches_ahead`).
+            Cmd::Dispatch(_) if hoisted.contains(&i) => {}
             Cmd::Dispatch(_)
             | Cmd::CopyBuffer { .. }
             | Cmd::BufferToTexture { .. }
@@ -1141,10 +1420,31 @@ fn geometry_groups(
             | Cmd::TextureToTexture { .. }
             | Cmd::ClearUav { .. }
             | Cmd::Translate(_)
-            | Cmd::Metal(_)
-            | Cmd::Barrier { .. } => {
+            | Cmd::Metal(_) => {
                 end = i;
                 break;
+            }
+            // `VICTORY_D3D12_GROUPS_AHEAD=1`: a barrier writes nothing; the
+            // look ahead goes on past it and stops only at a draw whose
+            // records a barrier since names (below).
+            Cmd::Barrier {
+                aliasing,
+                buffers,
+                every,
+                ..
+            } => {
+                if !past_barrier(&mut named, *aliasing, *every, buffers) {
+                    // What ends the look aheads, for the frame line: a
+                    // barrier the switch would pass, or one it must not.
+                    let why = if *aliasing || *every {
+                        submit::S::GroupsEndedByEvery
+                    } else {
+                        submit::S::GroupsEndedByBarrier
+                    };
+                    submit::add(why, 1);
+                    end = i;
+                    break;
+                }
             }
             Cmd::Indirect {
                 signature,
@@ -1158,6 +1458,19 @@ fn geometry_groups(
                     continue;
                 };
                 if sig.op == indirect::Op::Dispatch {
+                    end = i;
+                    break;
+                }
+                // Its records, or its count, in a buffer a barrier since
+                // the pass's start names: they are read behind that
+                // barrier, by the look ahead that starts at this draw.
+                if !named.is_empty()
+                    && [Some(args), count.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|r| resource::of(Some(r)))
+                        .any(|r| named.contains(&(std::ptr::from_ref(r) as usize)))
+                {
                     end = i;
                     break;
                 }
@@ -1187,6 +1500,7 @@ fn geometry_groups(
                 let Some(records) = buffer_span(r.gpu + offset) else {
                     continue;
                 };
+                let count_va = resource::of(count.as_ref()).map(|c| c.gpu + count_offset);
                 let count = match count {
                     Some(c) => {
                         let Some(span) = resource::of(Some(c))
@@ -1200,6 +1514,14 @@ fn geometry_groups(
                     None => None,
                 };
                 if n > 0 && stride.is_multiple_of(4) {
+                    // `VICTORY_D3D12_NAMED_BARRIERS=1`: the kernel binds
+                    // the records and their count.
+                    if crate::named_barriers() {
+                        batch.named.bind(r.gpu + offset);
+                        if let Some(va) = count_va {
+                            batch.named.bind(va);
+                        }
+                    }
                     jobs.push(Job {
                         at: i,
                         records,
@@ -1227,6 +1549,11 @@ fn geometry_groups(
     if order::mode() == order::Mode::D3d12 {
         batch.full_barrier();
     }
+    submit::add_kept(submit::S::GeometryGroupRuns, 1);
+    // It reads the records and writes memory of the batch: clears kept for
+    // the next pass stay kept (`VICTORY_D3D12_CLEARS_AHEAD`); its encoder is
+    // ended below, before anything else is encoded.
+    batch.kernel_of_ours = true;
     for job in jobs {
         let Some((groups, groups_at, _)) = batch.arena.take(gpu, job.n * GROUPS_RECORD) else {
             continue;
@@ -1293,6 +1620,7 @@ fn geometry_groups(
         submit::add(submit::S::GeometryGroups, 1);
         out.insert(job.at, (groups, groups_at));
     }
+    batch.kernel_of_ours = false;
     // The draws read the groups behind the fence.
     batch.full_barrier();
     end
@@ -1397,6 +1725,25 @@ fn dispatch(
     };
     let encoder = batch.compute_for_dispatch();
     let before = batch.dispatch_in_encoder();
+    // `VICTORY_D3D12_NAMED_BARRIERS=1`: behind a memory barrier where it
+    // binds a buffer a barrier since the last one is about. A new encoder
+    // starts behind everything before it.
+    let named = crate::named_barriers();
+    if named {
+        if before == 0 {
+            batch.named.clear();
+        }
+        let mut waits = false;
+        s.roots.for_each(|_, r| {
+            if let RootRef::Va(va) = r {
+                waits |= batch.named.waits_for(va);
+            }
+        });
+        if waits {
+            s.barrier = true;
+            s.barrier_why |= why::NAMED;
+        }
+    }
     let barrier = std::mem::take(&mut s.barrier);
     let barrier_why = std::mem::take(&mut s.barrier_why);
     let resident = residency::active();
@@ -1453,9 +1800,18 @@ fn dispatch(
             submit::Cause::Indirect
         } else if barrier_why & why::LIST != 0 {
             submit::Cause::List
+        } else if barrier_why & why::NAMED != 0 {
+            submit::Cause::Named
         } else {
             submit::Cause::Every
         });
+        if barrier_why & why::NAMED != 0 {
+            submit::add_kept(submit::S::NamedWaits, 1);
+        }
+        // Everything before is behind it: nothing bound before matters.
+        if named {
+            batch.named.clear();
+        }
         chain.push(CmdMemoryBarrier {
             base: CmdBase::new(compute::MEMORY_BARRIER),
             scope: scope::BUFFERS | scope::TEXTURES,
@@ -1508,6 +1864,14 @@ fn dispatch(
     }
     if resident {
         used.clear();
+    }
+    if named {
+        let bound = &mut batch.named;
+        s.roots.for_each(|_, r| {
+            if let RootRef::Va(va) = r {
+                bound.bind(va);
+            }
+        });
     }
     for (resource, usage) in used {
         chain.push(CmdUseResource {
@@ -2196,5 +2560,39 @@ mod clear_tests {
         assert!(snapshot(&roots).is_empty());
         roots.set_constants(0, 1, &[9]);
         assert_eq!(snapshot(&roots), vec![(0, Err(vec![0, 9]))]);
+    }
+}
+
+#[cfg(test)]
+mod groups_ahead_tests {
+    use super::past_barrier_when;
+
+    /// The look ahead for a geometry pipeline's groups passes a barrier
+    /// only with the switch, never an aliasing one or one of every
+    /// unordered access, and keeps the buffers the passed ones name.
+    #[test]
+    fn the_look_ahead_passes_only_barriers_that_name_what_they_change() {
+        let mut named = Vec::new();
+        assert!(
+            !past_barrier_when(false, &mut named, false, false, &[1]),
+            "off: every barrier ends it"
+        );
+        assert!(named.is_empty());
+        assert!(
+            past_barrier_when(true, &mut named, false, false, &[]),
+            "a texture barrier"
+        );
+        assert!(past_barrier_when(true, &mut named, false, false, &[7, 9]));
+        assert!(past_barrier_when(true, &mut named, false, false, &[9, 11]));
+        assert_eq!(named, [7, 9, 11], "each named buffer once");
+        assert!(
+            !past_barrier_when(true, &mut named, true, false, &[]),
+            "aliasing"
+        );
+        assert!(
+            !past_barrier_when(true, &mut named, false, true, &[]),
+            "every unordered access"
+        );
+        assert_eq!(named, [7, 9, 11]);
     }
 }

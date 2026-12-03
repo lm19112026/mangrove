@@ -475,6 +475,34 @@ pub(crate) enum Cmd {
     /// barrier (two resources in the same memory).
     Barrier {
         aliasing: bool,
+        /// The buffers its transitions and unordered-access barriers name
+        /// (`resource::Resource` addresses), for what looks ahead past it
+        /// (`VICTORY_D3D12_GROUPS_AHEAD`): only they may hold other bytes
+        /// behind it than a reader ahead of it would find.
+        buffers: Vec<usize>,
+        /// An unordered-access barrier naming no resource: any of them.
+        every: bool,
+        /// Where every barrier of the call that stands beside unordered
+        /// writes (an unordered-access barrier, a transition out of or into
+        /// `UNORDERED_ACCESS` or `COMMON`, half of a split one) names a
+        /// buffer, whole, and none is of everything or aliasing: those
+        /// buffers' address ranges `[from, to)` and Metal buffers
+        /// (`VICTORY_D3D12_NAMED_BARRIERS`). Empty otherwise, and where no
+        /// barrier of the call stands beside unordered writes.
+        named: Vec<(u64, u64, Handle)>,
+        /// The call's transitions, where every barrier of it is a whole
+        /// transition of a texture with a known state on a side
+        /// (`order::known_state`), for `VICTORY_D3D12_ENCODER_ORDER=exact`
+        /// and `VICTORY_D3D12_DISPATCHES_AHEAD=2`; empty otherwise (a
+        /// barrier of everything), and without either switch.
+        transitions: Vec<order::Transition>,
+    },
+    /// `DiscardResource` of a whole texture (its own Metal texture): what it
+    /// holds is undefined until written again (`VICTORY_D3D12_DISCARDS`,
+    /// `VICTORY_D3D12_DISCARD_STORES`; recorded only with either, or where
+    /// passes are counted).
+    Discard {
+        texture: Handle,
     },
     /// A title's heap translated into a heap of ours on the GPU
     /// (`heaps::VictoryTranslateHeap`).
@@ -604,6 +632,7 @@ impl ID3DBlob_Impl for Blob_Impl {
 
 mod alias;
 pub mod archive;
+mod actions;
 mod cache;
 pub mod queues;
 mod cmds;
@@ -886,11 +915,46 @@ pub(crate) fn indirect_scope() -> bool {
 
 /// The memory barriers put between two dispatches of one compute encoder so
 /// far, by cause: behind a kernel of ours, a resource barrier, a UAV clear,
-/// an indirect dispatch's own (for its records), a list's start, every
-/// dispatch (`VICTORY_D3D12_DISPATCH_BARRIERS` other than `d3d12`). For
-/// tests.
-pub fn dispatch_barriers_by_cause() -> [u64; 6] {
+/// an indirect dispatch's own (for its records), a list's start, a barrier
+/// naming a buffer the dispatch binds (`VICTORY_D3D12_NAMED_BARRIERS`),
+/// every dispatch (`VICTORY_D3D12_DISPATCH_BARRIERS` other than `d3d12`).
+/// For tests.
+pub fn dispatch_barriers_by_cause() -> [u64; 7] {
     submit::dispatch_barriers_ever()
+}
+
+/// The render passes' counts so far, for tests: clear-only passes, clears a
+/// pass took as its load action and kept clears made passes that share them
+/// (`VICTORY_D3D12_CLEARS_AHEAD`), kernel runs for geometry pipelines'
+/// groups (`VICTORY_D3D12_GROUPS_AHEAD`), draw passes opened again on the
+/// targets of the pass before, and those of them behind compute.
+#[doc(hidden)]
+pub fn test_pass_counts() -> [u64; 6] {
+    use submit::{S, ever};
+    [
+        ever(S::ClearPasses),
+        ever(S::ClearsFolded),
+        ever(S::ClearsMerged),
+        ever(S::GeometryGroupRuns),
+        ever(S::PassesReopened),
+        ever(S::ReopenedAfterCompute),
+    ]
+}
+
+/// Tests: attachments of passes so far that nothing read before a discard
+/// or clear replaced them, and of them those left unstored
+/// (`VICTORY_D3D12_DISCARD_STORES`; counted where it or
+/// `VICTORY_FRAME_BUDGET` is on).
+#[doc(hidden)]
+pub fn test_stores_unneeded() -> (u64, u64) {
+    actions::totals()
+}
+
+/// Tests: nanoseconds the GPU ran our command buffers so far (those whose
+/// completion was seen).
+#[doc(hidden)]
+pub fn test_gpu_busy_ns() -> u64 {
+    submit::ever(submit::S::GpuBusyNs)
 }
 
 /// Committed buffers taken again from the pool so far
@@ -909,4 +973,98 @@ pub fn buffer_counts() -> String {
         recycle::ZEROED_BYTES_TOTAL.load(Relaxed) as f64 / (1 << 20) as f64,
         recycle::ZEROED_NS_TOTAL.load(Relaxed) as f64 / 1e6
     )
+}
+
+/// Tests: so far, barriers of named buffers taken per buffer
+/// (`VICTORY_D3D12_NAMED_BARRIERS=1`), those of them whose buffers no
+/// dispatch since the encoder's last memory barrier had bound, and the
+/// dispatches such a barrier put behind a memory barrier; and whether the
+/// switch is on.
+#[doc(hidden)]
+pub fn test_named_barriers() -> ([u64; 3], bool) {
+    use submit::{S, ever};
+    (
+        [
+            ever(S::NamedBarriers),
+            ever(S::NamedBarriersApart),
+            ever(S::NamedWaits),
+        ],
+        named_barriers(),
+    )
+}
+
+/// Metal buffers a descriptor was ever written over ([`views::write`]), as
+/// bits by a hash of the handle: a buffer whose bit is clear is reached by
+/// shaders only through root views and as indirect arguments. Bits are
+/// never cleared and two buffers may share one, which only makes a buffer
+/// count as viewed that is not.
+static VIEWED: [std::sync::atomic::AtomicU64; 1 << 14] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 1 << 14];
+
+fn viewed_bit(buffer: Handle) -> (usize, u64) {
+    let h = (buffer >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 44;
+    ((h >> 6) as usize & ((1 << 14) - 1), 1 << (h & 63))
+}
+
+/// A descriptor names `buffer` from now on.
+pub(crate) fn note_viewed(buffer: Handle) {
+    if buffer != 0 {
+        let (word, bit) = viewed_bit(buffer);
+        if VIEWED[word].load(std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+            VIEWED[word].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether a descriptor may name `buffer` ([`VIEWED`]).
+pub(crate) fn maybe_viewed(buffer: Handle) -> bool {
+    let (word, bit) = viewed_bit(buffer);
+    VIEWED[word].load(std::sync::atomic::Ordering::Relaxed) & bit != 0
+}
+
+/// `VICTORY_D3D12_NAMED_BARRIERS=1` (off by default): a resource barrier
+/// that names buffers (their transitions, or unordered-access barriers of
+/// them, and nothing else beside unordered writes) orders only the
+/// dispatches that bind one of those buffers, where no descriptor was ever
+/// written over them: such a buffer is reached only through root views and
+/// as indirect arguments, both of which a dispatch names by address. The
+/// barrier then puts a memory barrier before the next dispatch that binds
+/// one of the buffers, and only if a dispatch since the last memory
+/// barrier of the encoder bound it; every other dispatch goes on beside
+/// the ones before. So two dispatches that touch a named buffer still have
+/// the barrier between them, as D3D12 orders them; the host layer's own
+/// kernels (indirect clamp passes), whose buffers no title shader reaches,
+/// no longer end the run of the title's dispatches. Only where every
+/// encoder waits for the one before (`order::Mode::Chain`), and not where
+/// heap entries are also written on the GPU (`patches::on`), which are not
+/// seen here.
+pub(crate) fn named_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_D3D12_NAMED_BARRIERS").is_ok_and(|v| v == "1")
+            && order::mode() == order::Mode::Chain
+            && !patches::on();
+        if on {
+            let line = "victory-d3d12: a barrier naming buffers no descriptor names orders only the dispatches that bind them (VICTORY_D3D12_NAMED_BARRIERS=1)";
+            tracing::info!("{line}");
+            eprintln!("{line}");
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+mod viewed_tests {
+    /// A buffer a descriptor was written over counts as viewed from then
+    /// on; one that was not does not (unless it shares the other's bit).
+    #[test]
+    fn a_buffer_a_descriptor_names_counts_as_viewed() {
+        let (a, b) = (0x7f00_1234_5670u64, 0x7f00_9abc_def0u64);
+        assert_ne!(super::viewed_bit(a), super::viewed_bit(b));
+        assert!(!super::maybe_viewed(a));
+        super::note_viewed(a);
+        assert!(super::maybe_viewed(a));
+        assert!(!super::maybe_viewed(b));
+        super::note_viewed(0);
+    }
 }

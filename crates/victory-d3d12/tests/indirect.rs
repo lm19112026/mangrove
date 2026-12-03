@@ -200,7 +200,7 @@ fn run(
     root: &ID3D12RootSignature,
     pso: &ID3D12PipelineState,
     record: impl FnOnce(&ID3D12GraphicsCommandList),
-) -> [u64; 6] {
+) -> [u64; 7] {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let before = victory_d3d12::dispatch_barriers_by_cause();
     // SAFETY: plain D3D12 calls on objects that outlive them.
@@ -356,9 +356,148 @@ fn records_and_counts_written_before_are_read() {
     }
 }
 
+/// The same with the barrier D3D12 asks for between them in place of one
+/// of every unordered access: a transition of the records' buffer out of
+/// unordered access into indirect arguments. The buffer has no descriptor
+/// over it, so with `VICTORY_D3D12_NAMED_BARRIERS=1` the barrier stands
+/// only before a dispatch that binds it: the ExecuteIndirect does.
+#[test]
+fn records_written_before_are_read_behind_a_barrier_naming_their_buffer() {
+    let Some(device) = device() else { return };
+    let (root, counter) = pipeline(&device, COUNTER, &[root_uav(0), root_uav(1)]);
+    let (_, writer) = pipeline(&device, WRITER, &[root_uav(0), root_uav(1)]);
+    let (marks, args) = (buffer(&device, 256), buffer(&device, 256));
+    let sig = signature(&device);
+    for round in 0..3 {
+        fill(&marks, &[0]);
+        fill(&args, &[9, 9, 9, 0]);
+        run(&device, &root, &writer, |l| {
+            // SAFETY: an open list; buffers that outlive the run.
+            unsafe {
+                l.SetComputeRootUnorderedAccessView(0, marks.GetGPUVirtualAddress());
+                l.SetComputeRootUnorderedAccessView(1, args.GetGPUVirtualAddress());
+                l.Dispatch(1, 1, 1);
+                let barrier = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(
+                            D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: std::mem::transmute_copy(&args),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                StateAfter: D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                            },
+                        ),
+                    },
+                };
+                l.ResourceBarrier(&[barrier]);
+                l.SetPipelineState(&counter);
+                l.ExecuteIndirect(&sig, 1, &args, 0, None, 0);
+            }
+        });
+        assert_eq!(words(&marks, 1)[0], 3, "round {round}");
+    }
+}
+
+/// Writes the record as [`WRITER`] does, after a long loop on its one
+/// thread (its seed and a zero read from u0, so that nothing folds it).
+const SLOW_WRITER: &str = r#"
+RWStructuredBuffer<uint> marks : register(u0);
+RWByteAddressBuffer target : register(u1);
+[numthreads(1, 1, 1)]
+void main() {
+    uint h = marks[1];
+    uint zero = marks[2];
+    for (uint k = 0; k < 4000000u; k++) { h = h * 1664525u + 1013904223u; }
+    target.Store3(0, uint3(3 + (h & zero), 1, 1));
+    target.Store(12, 1);
+}
+"#;
+
+/// An indirect dispatch whose records a slow dispatch writes, behind a
+/// barrier naming the records' buffer (an unordered-access barrier of it,
+/// then the transition D3D12 asks for), with a dispatch on another buffer
+/// between: it runs from the records written, with
+/// `VICTORY_D3D12_NAMED_BARRIERS=1` and `VICTORY_D3D12_INDIRECT_SCOPE=1` as
+/// without.
+#[test]
+fn an_indirect_dispatch_waits_for_a_barrier_naming_its_records() {
+    let Some(device) = device() else { return };
+    let (root, counter) = pipeline(&device, COUNTER, &[root_uav(0), root_uav(1)]);
+    let (_, writer) = pipeline(&device, SLOW_WRITER, &[root_uav(0), root_uav(1)]);
+    let (marks, args, other) = (
+        buffer(&device, 256),
+        buffer(&device, 256),
+        buffer(&device, 256),
+    );
+    let sig = signature(&device);
+    let (before, on) = victory_d3d12::test_named_barriers();
+    for round in 0..4 {
+        fill(&marks, &[0, 12345, 0]);
+        fill(&other, &[0]);
+        // Stale records: nine groups, where the writer writes three.
+        fill(&args, &[9, 1, 1, 0]);
+        run(&device, &root, &writer, |l| {
+            // SAFETY: an open list; buffers that outlive the run.
+            unsafe {
+                l.SetComputeRootUnorderedAccessView(0, marks.GetGPUVirtualAddress());
+                l.SetComputeRootUnorderedAccessView(1, args.GetGPUVirtualAddress());
+                l.Dispatch(1, 1, 1);
+                let uav = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::transmute_copy(&args),
+                        }),
+                    },
+                };
+                let transition = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(
+                            D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: std::mem::transmute_copy(&args),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                StateAfter: D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                            },
+                        ),
+                    },
+                };
+                l.ResourceBarrier(&[if round % 2 == 0 { uav } else { transition }]);
+                l.SetPipelineState(&counter);
+                if round >= 2 {
+                    // On another buffer: it does not wait, what follows does.
+                    l.SetComputeRootUnorderedAccessView(0, other.GetGPUVirtualAddress());
+                    l.SetComputeRootUnorderedAccessView(1, other.GetGPUVirtualAddress());
+                    l.Dispatch(1, 1, 1);
+                    l.SetComputeRootUnorderedAccessView(0, marks.GetGPUVirtualAddress());
+                }
+                l.ExecuteIndirect(&sig, 1, &args, 0, None, 0);
+            }
+        });
+        assert_eq!(
+            words(&marks, 1)[0],
+            3,
+            "round {round}: three groups, as the writer wrote"
+        );
+    }
+    let (after, _) = victory_d3d12::test_named_barriers();
+    if on {
+        assert!(
+            after[0] >= before[0] + 4,
+            "the barriers were taken per buffer: {before:?} {after:?}"
+        );
+    }
+}
+
 /// The causes in `victory_d3d12::dispatch_barriers_by_cause`.
 const BARRIER: usize = 1;
-const INDIRECT: usize = 4;
+const INDIRECT: usize = 3;
+const NAMED: usize = 5;
 
 /// An indirect dispatch right behind a dispatch in one list: with nothing
 /// between them (records the CPU wrote), behind an unordered-access
@@ -385,6 +524,9 @@ fn an_indirect_dispatch_waits_for_a_barrier_only_where_one_came() {
         && env("VICTORY_D3D12_INDIRECT") != "cpu"
         && env("VICTORY_D3D12_SYNC") != "1";
     let scope = env("VICTORY_D3D12_INDIRECT_SCOPE") == "1";
+    // `VICTORY_D3D12_NAMED_BARRIERS=1`: the transition of the records'
+    // buffer orders the dispatch that binds it, as a barrier naming it.
+    let named = victory_d3d12::test_named_barriers().1;
     let uav = D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         ..Default::default()
@@ -448,7 +590,15 @@ fn an_indirect_dispatch_waits_for_a_barrier_only_where_one_came() {
     let (ran, barriers) = case(&writer, Some(transition));
     assert_eq!(ran, 3, "the record the writer wrote, behind a transition");
     if shared {
-        assert_eq!(barriers[BARRIER], 1, "the transition's ({barriers:?})");
+        // A barrier naming the records' buffer is no resource barrier of
+        // the dispatches': the indirect dispatch's own comes first where it
+        // still has one.
+        let cause = match (named, scope) {
+            (false, _) => BARRIER,
+            (true, true) => NAMED,
+            (true, false) => INDIRECT,
+        };
+        assert_eq!(barriers[cause], 1, "the transition's ({barriers:?})");
         assert_eq!(barriers.iter().sum::<u64>(), 1);
     }
 }
