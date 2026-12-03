@@ -487,6 +487,12 @@ pub(crate) enum Cmd {
         /// (`VICTORY_D3D12_NAMED_BARRIERS`). Empty otherwise, and where no
         /// barrier of the call stands beside unordered writes.
         named: Vec<(u64, u64, Handle)>,
+        /// The call's transitions, where every barrier of it is a whole
+        /// transition of a texture with a known state on a side
+        /// (`order::known_state`), for `VICTORY_D3D12_ENCODER_ORDER=exact`
+        /// and `VICTORY_D3D12_DISPATCHES_AHEAD=2`; empty otherwise (a
+        /// barrier of everything), and without either switch.
+        transitions: Vec<order::Transition>,
     },
     /// A title's heap translated into a heap of ours on the GPU
     /// (`heaps::VictoryTranslateHeap`).

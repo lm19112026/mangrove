@@ -1370,11 +1370,20 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
         if !nameable || ranges.iter().any(|n| n.2 == 0) {
             ranges.clear();
         }
+        // Taken by their states where encoders are ordered exactly, and by
+        // the look ahead of dispatches past transitions
+        // (`exec::dispatches_ahead_level`).
+        let transitions = if !aliasing && (order::exact() || exec::dispatches_ahead_level() >= 2) {
+            exact_transitions(barriers)
+        } else {
+            Vec::new()
+        };
         self.push(Cmd::Barrier {
             aliasing,
             buffers,
             every,
             named: ranges,
+            transitions,
         });
     }
     fn ExecuteBundle(&self, pcommandlist: windows_core::Ref<ID3D12GraphicsCommandList>) {
@@ -2208,4 +2217,42 @@ impl ID3D12PipelineState_Impl for Pipeline_Impl {
         stub("ID3D12PipelineState::GetCachedBlob");
         Err(E_NOTIMPL.into())
     }
+}
+
+/// `order::exact`: the transitions of `barriers`, where every one is a
+/// whole (not split) transition of a texture whose before or after state is
+/// a known one (`order::known_state`); none otherwise, and the call is a
+/// barrier of everything.
+fn exact_transitions(barriers: &[D3D12_RESOURCE_BARRIER]) -> Vec<order::Transition> {
+    let mut out = Vec::with_capacity(barriers.len());
+    for b in barriers {
+        if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+            || b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE
+        {
+            return Vec::new();
+        }
+        // SAFETY: the union's member its type names; a borrowed pointer.
+        let (r, before, after) = unsafe {
+            let t = &b.Anonymous.Transition;
+            (
+                resource::of(t.pResource.as_ref()),
+                t.StateBefore,
+                t.StateAfter,
+            )
+        };
+        let Some(r) = r.filter(|r| r.texture != 0) else {
+            return Vec::new();
+        };
+        let (before_known, after_known) =
+            (order::known_state(before.0), order::known_state(after.0));
+        if !before_known && !after_known {
+            return Vec::new();
+        }
+        out.push(order::Transition {
+            handle: r.texture,
+            before_known,
+            after_known,
+        });
+    }
+    out
 }

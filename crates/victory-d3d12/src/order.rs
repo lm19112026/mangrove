@@ -34,6 +34,12 @@
 //! between dispatches); where other encoders since the last barrier run
 //! beside it, it is ended, so that the work after the barrier waits for them.
 
+//!
+//! `exact` is `d3d12` with transitions taken by the states they are between
+//! ([`exact`]): where one side's accessors are known to us (render passes
+//! with the resource attached, copies of it), the barrier orders only those
+//! against the other side, not everything against everything.
+
 use super::*;
 
 /// How encoders are ordered on the GPU.
@@ -44,8 +50,8 @@ pub(crate) enum Mode {
     None,
 }
 
-/// `VICTORY_D3D12_ENCODER_ORDER`: `chain` (the default), `d3d12` or `none`
-/// (tests only). Waiting for every piece of work (`VICTORY_D3D12_SYNC=1`)
+/// `VICTORY_D3D12_ENCODER_ORDER`: `chain` (the default), `d3d12`, `exact`
+/// (`d3d12`, and [`exact`]) or `none` (tests only). Waiting for every piece of work (`VICTORY_D3D12_SYNC=1`)
 /// and the profile (`VICTORY_D3D12_PROFILE=1`) keep `chain`.
 pub(crate) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
@@ -54,11 +60,67 @@ pub(crate) fn mode() -> Mode {
             return Mode::Chain;
         }
         match std::env::var("VICTORY_D3D12_ENCODER_ORDER").as_deref() {
-            Ok("d3d12") => Mode::D3d12,
+            Ok("d3d12" | "exact") => Mode::D3d12,
             Ok("none") => Mode::None,
             _ => Mode::Chain,
         }
     })
+}
+
+/// `VICTORY_D3D12_ENCODER_ORDER=exact`: [`Mode::D3d12`], and a transition
+/// whose before or after state only work we know of reaches is not a
+/// barrier of everything. A texture in such a state ([`known_state`]:
+/// render target, depth, copy or resolve states) is touched only by render
+/// passes that have it attached and by copies; in any other state any
+/// shader may read or write it. So a transition
+///
+/// - out of a known state into another (`RENDER_TARGET` to
+///   `PIXEL_SHADER_RESOURCE`, say) orders the passes and copies that touched
+///   the texture before it against everything after it: what comes after
+///   waits for those, not for all before;
+/// - out of another state into a known one (`PIXEL_SHADER_RESOURCE` to
+///   `RENDER_TARGET`) orders everything before it against the passes and
+///   copies that touch the texture after it, and nothing else;
+/// - between known states orders the passes and copies on either side;
+/// - between two other states (and every unordered-access, aliasing or
+///   split barrier, every barrier of a buffer, and every one of a resource
+///   without a Metal texture) orders everything against everything, as
+///   `d3d12` does.
+///
+/// Render passes still wait for everything before them (else a barrier
+/// inside an open pass would have to end it). A fence taken again from the
+/// pool is waited for first by the encoder that takes it, so a fence a
+/// texture's known accessors were noted by never stands for less than the
+/// encoder it was noted for. Views of a texture count as the texture
+/// (`textures::base_of`).
+pub(crate) fn exact() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        mode() == Mode::D3d12
+            && std::env::var("VICTORY_D3D12_ENCODER_ORDER").is_ok_and(|v| v == "exact")
+    })
+}
+
+/// Whether only render passes with the resource attached and copies reach
+/// a resource in `state` (`D3D12_RESOURCE_STATES` bits): render target,
+/// depth write, depth read (alone or with copy states), copy and resolve
+/// states. `COMMON` (0) and every state a shader reads or writes through
+/// are not.
+pub(crate) fn known_state(state: i32) -> bool {
+    // RENDER_TARGET, DEPTH_WRITE, DEPTH_READ, COPY_DEST, COPY_SOURCE,
+    // RESOLVE_DEST, RESOLVE_SOURCE.
+    const KNOWN: i32 = 0x4 | 0x10 | 0x20 | 0x400 | 0x800 | 0x1000 | 0x2000;
+    state != 0 && state & !KNOWN == 0
+}
+
+/// A transition [`exact`] takes by its states: the texture's own Metal
+/// object (never a view), and whether its before and after states are
+/// known ones ([`known_state`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Transition {
+    pub handle: Handle,
+    pub before_known: bool,
+    pub after_known: bool,
 }
 
 /// Whether a copy's hazards with the copies before it are told by the
@@ -176,6 +238,21 @@ pub(crate) struct Order {
     /// What copies since the last barrier read and wrote.
     copy_reads: Vec<Span>,
     copy_writes: Vec<Span>,
+    /// [`exact`]: by texture (its Metal object), the fences of the passes
+    /// and copies that touched it in a known state since the last barrier of
+    /// everything (and what a transition between known states carried).
+    known: Vec<(Handle, Vec<Handle>)>,
+    /// By texture, what a pass or copy that touches it next waits for (a
+    /// transition into a known state put it there).
+    pending: Vec<(Handle, Vec<Handle>)>,
+    /// What the open encoder waited for (all before it, or these), and the
+    /// textures it touches in a known state.
+    open_all: bool,
+    open_waits: Vec<Handle>,
+    open_touch: Vec<Handle>,
+    /// Pool fences an encoder has updated (a fence taken again waits for
+    /// its last update first).
+    used: Vec<Handle>,
 }
 
 static ORDER: Mutex<Order> = Mutex::new(Order {
@@ -187,6 +264,12 @@ static ORDER: Mutex<Order> = Mutex::new(Order {
     open: None,
     copy_reads: Vec::new(),
     copy_writes: Vec::new(),
+    known: Vec::new(),
+    pending: Vec::new(),
+    open_all: false,
+    open_waits: Vec::new(),
+    open_touch: Vec::new(),
+    used: Vec::new(),
 });
 
 pub(crate) fn order() -> std::sync::MutexGuard<'static, Order> {
@@ -197,11 +280,14 @@ impl Order {
     /// Fills `waits` with the fences an encoder opened now waits for, and
     /// returns the fence it updates at its end (0: none); with `all`, it waits
     /// for every encoder before it. `chain` is the one fence of [`Mode::Chain`].
+    /// [`exact`]: `touches` are the textures (Metal objects) the encoder
+    /// reaches in a known state, whose pending waits it takes.
     pub(crate) fn open_into(
         &mut self,
         gpu: &Gpu,
         chain: Handle,
         all: bool,
+        touches: &[Handle],
         waits: &mut Vec<Handle>,
     ) -> Handle {
         waits.clear();
@@ -215,7 +301,8 @@ impl Order {
             }
             Mode::D3d12 => {
                 waits.extend(self.before.iter().copied().filter(|&f| f != 0));
-                if all || self.since.len() >= SIBLINGS {
+                let everything = all || self.since.len() >= SIBLINGS;
+                if everything {
                     waits.extend(self.since.drain(..).filter(|&f| f != 0));
                 }
                 let f = self.fresh(gpu, chain);
@@ -229,7 +316,28 @@ impl Order {
                     self.before.clear();
                     self.before.push(chain);
                     self.open = None;
+                    self.forget_known();
                     return chain;
+                }
+                if exact() {
+                    for t in touches {
+                        if let Some((_, p)) = self.pending.iter().find(|(h, _)| h == t) {
+                            waits.extend_from_slice(p);
+                        }
+                    }
+                    // The fence's last update first (see [`exact`]).
+                    if self.used.contains(&f) {
+                        waits.push(f);
+                    } else {
+                        self.used.push(f);
+                    }
+                    waits.retain(|&w| w != 0);
+                    waits.sort_unstable();
+                    waits.dedup();
+                    self.open_all = everything;
+                    self.open_waits.clone_from(waits);
+                    self.open_touch.clear();
+                    self.open_touch.extend_from_slice(touches);
                 }
                 self.open = Some(f);
                 f
@@ -237,11 +345,124 @@ impl Order {
         }
     }
 
+    /// [`exact`]: whether work touching `touches` in a known state may go in
+    /// the open encoder: it waited for what is pending for them. Notes them
+    /// as the open encoder's where it may.
+    pub(crate) fn open_takes(&mut self, touches: &[Handle]) -> bool {
+        if !exact() || self.open.is_none() {
+            return true;
+        }
+        let covered = touches.iter().all(|t| {
+            self.pending
+                .iter()
+                .find(|(h, _)| h == t)
+                .is_none_or(|(_, p)| self.open_all || p.iter().all(|f| self.open_waits.contains(f)))
+        });
+        if covered {
+            for t in touches {
+                if !self.open_touch.contains(t) {
+                    self.open_touch.push(*t);
+                }
+            }
+        }
+        covered
+    }
+
+    /// [`exact`]: a transition of each of `transitions` (none of them
+    /// between two states other work reaches): what comes after waits as
+    /// [`exact`] says. Whether the open encoder must end first (it did not
+    /// wait for what work after the barrier must).
+    pub(crate) fn transitions(&mut self, transitions: &[Transition]) -> bool {
+        let mut end_open = false;
+        for t in transitions {
+            // The known accessors so far, the open encoder among them where
+            // it touches the texture.
+            let mut touched: Vec<Handle> = self
+                .known
+                .iter()
+                .find(|(h, _)| *h == t.handle)
+                .map(|(_, k)| k.clone())
+                .unwrap_or_default();
+            if let Some(f) = self.open.filter(|_| self.open_touch.contains(&t.handle)) {
+                touched.push(f);
+            }
+            match (t.before_known, t.after_known) {
+                (true, false) => {
+                    // Everything after waits for those.
+                    if self.open.is_some()
+                        && !self.open_all
+                        && !touched
+                            .iter()
+                            .all(|f| self.open_waits.contains(f) || Some(*f) == self.open)
+                    {
+                        end_open = true;
+                    }
+                    for f in touched {
+                        if !self.before.contains(&f) {
+                            self.before.push(f);
+                        }
+                    }
+                }
+                (false, true) => {
+                    // What touches it next waits for everything before.
+                    let mut all = self.before.clone();
+                    all.extend_from_slice(&self.since);
+                    all.extend(self.open);
+                    all.extend(touched);
+                    self.put_pending(t.handle, all);
+                }
+                (true, true) => self.put_pending(t.handle, touched),
+                // Not given: taken as a barrier of everything.
+                (false, false) => {}
+            }
+        }
+        end_open
+    }
+
+    /// Adds `fences` to what the next pass or copy touching `handle` waits
+    /// for, and to its known accessors (which a transition out of the
+    /// known state then orders the work after against).
+    fn put_pending(&mut self, handle: Handle, mut fences: Vec<Handle>) {
+        fences.retain(|&f| f != 0);
+        fences.sort_unstable();
+        fences.dedup();
+        for list in [&mut self.pending, &mut self.known] {
+            match list.iter_mut().find(|(h, _)| *h == handle) {
+                Some((_, p)) => {
+                    p.extend_from_slice(&fences);
+                    p.sort_unstable();
+                    p.dedup();
+                }
+                None => list.push((handle, fences.clone())),
+            }
+        }
+    }
+
+    /// Everything after waits for everything before (a barrier of
+    /// everything, a join): what [`exact`] kept by texture is behind that.
+    fn forget_known(&mut self) {
+        self.known.clear();
+        self.pending.clear();
+    }
+
     /// The open encoder ended.
     pub(crate) fn close(&mut self) {
         if let Some(f) = self.open.take() {
             self.since.push(f);
+            // Its known accessors' fence, by texture.
+            for t in std::mem::take(&mut self.open_touch) {
+                match self.known.iter_mut().find(|(h, _)| *h == t) {
+                    Some((_, k)) => {
+                        if !k.contains(&f) {
+                            k.push(f);
+                        }
+                    }
+                    None => self.known.push((t, vec![f])),
+                }
+            }
         }
+        self.open_all = false;
+        self.open_waits.clear();
     }
 
     /// Whether a barrier now must end the open encoder first: it did not
@@ -278,6 +499,7 @@ impl Order {
         }
         self.copy_reads.clear();
         self.copy_writes.clear();
+        self.forget_known();
     }
 
     /// Whether a copy that reads `reads` and writes `writes` must wait for
@@ -321,10 +543,12 @@ impl Order {
         debug_assert!(self.open.is_none());
         let mut waits = std::mem::take(&mut self.before);
         waits.append(&mut self.since);
+        waits.sort_unstable();
         waits.dedup();
         self.before.push(chain);
         self.copy_reads.clear();
         self.copy_writes.clear();
+        self.forget_known();
         if waits.is_empty() || waits == [chain] {
             return None;
         }

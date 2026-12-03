@@ -128,6 +128,22 @@ pub(crate) fn usage(desc: &D3D12_RESOURCE_DESC, metal: u32) -> u32 {
 type ViewKey = (Handle, u32, u32, u32, u32, u32, u32, [u8; 4]);
 static VIEWS: Mutex<Option<HashMap<ViewKey, (Handle, u64)>>> = Mutex::new(None);
 
+/// Each view made ([`view_of`]), where encoders are ordered exactly: the
+/// texture it views (`order::exact` tells a texture's passes and copies
+/// apart by its own Metal object).
+static VIEW_BASE: Mutex<Option<HashMap<Handle, Handle>>> = Mutex::new(None);
+
+/// The texture `h` views where it is a view of ours, else `h`
+/// (`order::exact` only).
+pub(crate) fn base_of(h: Handle) -> Handle {
+    VIEW_BASE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&h).copied())
+        .unwrap_or(h)
+}
+
 /// The resource ID of a view of `r` as `format` and `kind`, of `levels` from
 /// `level` and `count` slices from `slice`, its channels as D3D12's
 /// `mapping` (`Shader4ComponentMapping`) picks them (the texture's own
@@ -282,6 +298,13 @@ fn view_of(
     // texture's memory.
     residency::add(v);
     views.insert(key, (v, id));
+    if order::exact() {
+        VIEW_BASE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(v, r.texture);
+    }
     (v, id)
 }
 
@@ -1120,6 +1143,13 @@ pub(crate) fn forget_views(texture: Handle, buffer: Handle) {
             }
             keep
         });
+    }
+    if order::exact()
+        && let Some(base) = VIEW_BASE.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        for v in &gone {
+            base.remove(v);
+        }
     }
     for v in gone {
         if v != 0 && v != texture {

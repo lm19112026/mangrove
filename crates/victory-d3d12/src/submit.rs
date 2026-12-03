@@ -287,6 +287,17 @@ pub(crate) struct Batch {
     /// ([`Batch::note_pass`]).
     last_pass: Option<(Vec<views::Target>, Option<views::Target>, bool)>,
     since_pass: u8,
+    /// For the count of passes opened again that only the title's own
+    /// direct dispatches broke with no barrier since the pass before opened
+    /// (what `VICTORY_D3D12_DISPATCHES_AHEAD` could encode before that
+    /// pass): no barrier since the last pass opened; and the compute since
+    /// it (0 none, 1 only such dispatches, 2 anything else). The same with
+    /// only transitions of textures that pass has not attached between
+    /// (`=2`).
+    pass_clean: bool,
+    run_ok: u8,
+    pass_beside: bool,
+    run_beside: u8,
     /// `VICTORY_D3D12_NAMED_BARRIERS=1`: what the open compute encoder's
     /// dispatches bound since its last memory barrier ([`Named`]).
     pub named: Named,
@@ -377,6 +388,10 @@ impl Batch {
             kernel_of_ours: false,
             last_pass: None,
             since_pass: 0,
+            pass_clean: false,
+            run_ok: 0,
+            pass_beside: false,
+            run_beside: 0,
             named: Named::default(),
             arena: draw::Arena::default(),
             keep: Vec::new(),
@@ -454,6 +469,8 @@ impl Batch {
     /// [`Batch::compute_pending`] so `WAIT_FOR_FENCE`, helper dispatches, and
     /// `UPDATE_FENCE` share a single Wine-to-Metal `encodeCommands` call.
     pub(crate) fn encode_compute_helper(&mut self, encode: impl FnOnce(&mut cmds::Cmds, u32)) {
+        // Work of ours: not the title's dispatch a look ahead could move.
+        (self.run_ok, self.run_beside) = (2, 2);
         let encoder = self.compute_for_dispatch();
         let before = self.dispatch_in_encoder();
         self.compute_bound = [None; 3];
@@ -500,7 +517,7 @@ impl Batch {
         // held by the batch's pool until it is ended.
         let encoder =
             unsafe { (wm.MTLCommandBuffer_computeCommandEncoder)(cmdbuf, concurrent_dispatches()) };
-        self.begin(encoder, Kind::Compute, false);
+        self.begin(encoder, Kind::Compute, false, &[]);
         if let Some(m) = debug::msc(self.gpu) {
             let label = format!("compute {}", debug::next());
             m.label(encoder, &label);
@@ -542,8 +559,24 @@ impl Batch {
             return None;
         }
         // Behind everything before it: draws and clears of the same targets
-        // are ordered without a barrier in D3D12.
-        self.begin(encoder, Kind::Render, true);
+        // are ordered without a barrier in D3D12. `order::exact`: the
+        // textures it touches in a known state.
+        let touches: Vec<Handle> = if order::exact() {
+            let mut t: Vec<Handle> = info
+                .colors
+                .iter()
+                .map(|c| c.texture)
+                .chain([info.depth.texture, info.stencil.texture])
+                .filter(|&h| h != 0)
+                .map(textures::base_of)
+                .collect();
+            t.sort_unstable();
+            t.dedup();
+            t
+        } else {
+            Vec::new()
+        };
+        self.begin(encoder, Kind::Render, true, &touches);
         add(S::RenderEncoders, 1);
         Some(encoder)
     }
@@ -564,6 +597,37 @@ impl Batch {
     /// pass before it, by what came between (a clear-only pass just before
     /// it, or compute or blit encoders), for the frame line.
     pub(crate) fn note_pass(
+        &mut self,
+        colors: &[views::Target],
+        depth: Option<views::Target>,
+        clear: bool,
+    ) {
+        let (run_ok, run_beside) = (self.run_ok, self.run_beside);
+        self.note_pass_again(colors, depth, clear);
+        if clear {
+            (self.run_ok, self.run_beside) = (run_ok, run_beside);
+        } else {
+            (self.pass_clean, self.pass_beside) = (true, true);
+            (self.run_ok, self.run_beside) = (0, 0);
+        }
+    }
+
+    /// A dispatch of the title's (`direct`: not an indirect one): whether
+    /// it keeps the compute since the last pass one a look ahead could
+    /// encode before that pass ([`Batch::note_pass`]).
+    pub(crate) fn note_title_dispatch(&mut self, direct: bool) {
+        let ok = |run: u8, clean: bool| {
+            if run != 2 && direct && clean && self.last_pass.is_some() {
+                1
+            } else {
+                2
+            }
+        };
+        self.run_ok = ok(self.run_ok, self.pass_clean);
+        self.run_beside = ok(self.run_beside, self.pass_beside);
+    }
+
+    fn note_pass_again(
         &mut self,
         colors: &[views::Target],
         depth: Option<views::Target>,
@@ -598,6 +662,12 @@ impl Batch {
         add_kept(S::PassesReopened, 1);
         if between & 1 != 0 {
             add_kept(S::ReopenedAfterCompute, 1);
+            if between == 1 && std::mem::take(&mut self.run_ok) == 1 {
+                add(S::ReopenedHoistable, 1);
+            }
+            if between == 1 && std::mem::take(&mut self.run_beside) == 1 {
+                add(S::ReopenedHoistableBeside, 1);
+            }
         }
         if between & 2 != 0 {
             add_kept(S::ReopenedAfterBlit, 1);
@@ -648,9 +718,13 @@ impl Batch {
         self.settle_clears();
         let wm = self.gpu.wm;
         let each = copy_encoder_each() || sync() || profile();
+        // `order::exact`: the textures it touches, whose pending waits the
+        // open encoder must have waited for to take it.
+        let touches = copy_touches(&[reads], &[writes]);
         let can_join = !each
             && matches!(&self.open, Open::Blit { reads: r, writes: w, .. }
-            if !order::depends(&reads, &writes, r, w));
+            if !order::depends(&reads, &writes, r, w))
+            && (touches.is_empty() || order::order().open_takes(&touches));
         // Behind copies since the last barrier that it depends on, which
         // may run beside the work after them (`order`).
         let (conflicts, noted) = if can_join {
@@ -678,7 +752,7 @@ impl Batch {
             // SAFETY: a winemetal call on our command buffer; the encoder is
             // held by the batch's pool until it is ended.
             let encoder = unsafe { (wm.MTLCommandBuffer_blitCommandEncoder)(cmdbuf) };
-            self.begin(encoder, Kind::Blit, false);
+            self.begin(encoder, Kind::Blit, false, &touches);
             if let Some(m) = debug::msc(self.gpu) {
                 let label = format!("copies {}", debug::next());
                 m.label(encoder, &label);
@@ -787,8 +861,43 @@ impl Batch {
     /// everything before them (`order`).
     pub(crate) fn barrier(&mut self, aliasing: bool) {
         add(S::Barriers, 1);
+        self.pass_clean = false;
         let blit_stays = !aliasing && copy_encoders_merge();
         self.order_barrier(blit_stays);
+    }
+
+    /// A barrier (`transitions`: its transitions where every one is a
+    /// texture's with a known state on a side, else none): see
+    /// [`Batch::barrier`]; for the count of passes a look ahead past such
+    /// transitions could keep, whether it leaves the last pass's targets
+    /// alone.
+    pub(crate) fn barrier_of(&mut self, aliasing: bool, transitions: &[order::Transition]) {
+        let keep = self.pass_beside && self.beside_last_pass(transitions);
+        self.barrier(aliasing);
+        self.pass_beside = keep;
+    }
+
+    /// Whether `transitions` are all of textures the last pass did not have
+    /// attached (none: no).
+    fn beside_last_pass(&self, transitions: &[order::Transition]) -> bool {
+        self.last_pass
+            .as_ref()
+            .is_some_and(|(c, d, _)| crate::exec::transitions_beside(transitions, c, d.as_ref()))
+    }
+
+    /// Transitions `order::exact` takes by their states (none between two
+    /// states other work reaches): no barrier of everything; the open
+    /// encoder ends only where work after them in it would have to wait for
+    /// what it did not.
+    pub(crate) fn transitions(&mut self, transitions: &[order::Transition]) {
+        add(S::Barriers, 1);
+        add(S::ExactBarriers, 1);
+        self.pass_clean = false;
+        self.pass_beside &= self.beside_last_pass(transitions);
+        if order::order().transitions(transitions) {
+            add(S::ExactEnded, 1);
+            self.end();
+        }
     }
 
     /// A barrier in the order of encoders; an open blit encoder stays open
@@ -919,7 +1028,7 @@ impl Batch {
     /// commands are buffered at the head of the encoder's pending command
     /// buffer so they ride in the first batched `encodeCommands` call rather
     /// than paying a dedicated Wine-to-Metal call per encoder.
-    fn begin(&mut self, encoder: Handle, kind: Kind, all: bool) {
+    fn begin(&mut self, encoder: Handle, kind: Kind, all: bool, touches: &[Handle]) {
         let chain = fence(self.gpu);
         if encoder == 0 {
             return;
@@ -929,7 +1038,8 @@ impl Batch {
             Kind::Blit => 2,
             Kind::Render => 0,
         };
-        let update = order::order().open_into(self.gpu, chain, all, &mut self.waits_scratch);
+        let update =
+            order::order().open_into(self.gpu, chain, all, touches, &mut self.waits_scratch);
         self.update = update;
         if self.waits_scratch.is_empty() {
             return;
@@ -1182,6 +1292,25 @@ impl Batch {
         add(n, 1);
         add(us, started.elapsed().as_micros() as u64);
     }
+}
+
+/// `order::exact`: the textures copies of `reads` and `writes` touch (their
+/// own Metal objects): none where not exact. Buffers are not tracked by
+/// resource (a transition of one is a barrier of everything).
+fn copy_touches(reads: &[order::Span], writes: &[order::Span]) -> Vec<Handle> {
+    if !order::exact() {
+        return Vec::new();
+    }
+    let mut t: Vec<Handle> = reads
+        .iter()
+        .chain(writes)
+        .map(|s| s.handle)
+        .filter(|&h| h != 0)
+        .map(textures::base_of)
+        .collect();
+    t.sort_unstable();
+    t.dedup();
+    t
 }
 
 /// What kind of encoder a fence command goes to.
@@ -1864,6 +1993,18 @@ pub(crate) enum S {
     NamedBarriers,
     NamedBarriersApart,
     NamedWaits,
+    /// Barriers taken by their states (`order::exact`), and those of them
+    /// that ended the open encoder.
+    ExactBarriers,
+    ExactEnded,
+    /// Draw passes opened again behind the title's own direct dispatches
+    /// only, with no barrier since the pass before opened; the same with
+    /// only transitions of textures that pass had not attached since
+    /// (`VICTORY_D3D12_DISPATCHES_AHEAD=2`); and the title's dispatches
+    /// encoded ahead of the pass they stood in (`=1` or `2`).
+    ReopenedHoistable,
+    ReopenedHoistableBeside,
+    DispatchesHoisted,
     Errors,
 }
 
@@ -2150,7 +2291,8 @@ pub(crate) fn report() {
          memory barriers between dispatches of one encoder {:.1} (VICTORY_D3D12_INDIRECT_SCOPE {}): behind a kernel \
          of ours {:.1}, a resource barrier {:.1}, a UAV clear {:.1}, an indirect dispatch's own {:.1}, a list's start \
          {:.1}, a barrier naming a buffer it binds {:.1}, every dispatch {:.1}; barriers of named buffers taken so \
-         {:.1}, {:.1} of them with no dispatch before that bound one (VICTORY_D3D12_NAMED_BARRIERS {})",
+         {:.1}, {:.1} of them with no dispatch before that bound one (VICTORY_D3D12_NAMED_BARRIERS {}); barriers \
+         taken by their states {:.1}, {:.1} of them ending the open encoder (VICTORY_D3D12_ENCODER_ORDER exact {})",
         order::mode(),
         n(S::Barriers),
         n(S::BlitsKept),
@@ -2175,13 +2317,18 @@ pub(crate) fn report() {
         n(S::NamedBarriers),
         n(S::NamedBarriersApart),
         if crate::named_barriers() { "on" } else { "off" },
+        n(S::ExactBarriers),
+        n(S::ExactEnded),
+        if order::exact() { "on" } else { "off" },
     );
     tracing::info!("{line}");
     eprintln!("{line}");
     let line = format!(
         "victory-d3d12: render passes per {unit}: {:.1} that only clear, {:.1} draw passes on what the clear-only pass \
-         just before cleared, {:.1} on the targets of the draw pass before them again (compute between {:.1}, copies \
-         {:.1}); geometry pipelines' groups worked out in {:.1} kernel runs (VICTORY_D3D12_GROUPS_AHEAD {}), the look \
+         just before cleared, {:.1} on the targets of the draw pass before them again (compute between {:.1}, of it \
+         only the title's dispatches with no barrier since the pass before opened {:.1}, with only transitions of \
+         other textures {:.1}; copies {:.1}); the title's dispatches encoded ahead of their pass {:.1} \
+         (VICTORY_D3D12_DISPATCHES_AHEAD {}); geometry pipelines' groups worked out in {:.1} kernel runs (VICTORY_D3D12_GROUPS_AHEAD {}), the look \
          aheads for them ended at a barrier of named resources {:.1}, at an aliasing barrier or one of every unordered \
          access {:.1}; clears taken by the next pass as its load action {:.1}, made passes that share them {:.1} \
          (VICTORY_D3D12_CLEARS_AHEAD {})",
@@ -2189,7 +2336,11 @@ pub(crate) fn report() {
         n(S::PassesAfterClear),
         n(S::PassesReopened),
         n(S::ReopenedAfterCompute),
+        n(S::ReopenedHoistable),
+        n(S::ReopenedHoistableBeside),
         n(S::ReopenedAfterBlit),
+        n(S::DispatchesHoisted),
+        crate::exec::dispatches_ahead_level(),
         n(S::GeometryGroupRuns),
         if crate::exec::groups_ahead() {
             "on"
