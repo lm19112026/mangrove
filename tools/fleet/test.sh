@@ -354,6 +354,23 @@ for checkout in '/Users/worker/Project (copy)' '/Users/worker/Project (nested (c
     sed "s|target/|$checkout/target/|g" "$tmp/native.log" > "$tmp/parenthesized.log"
     eq "Cargo parsing preserves binary names under $checkout" "$parsed" "$(parse_cargo "$tmp/parenthesized.log")"
 done
+cat > "$tmp/child.log" << 'EOF'
+     Running unittests src/lib.rs (target/x86_64-pc-windows-gnullvm/debug/deps/victory_hle-0f1e.exe)
+
+running 2 tests
+
+running 1 test
+test host::tests::in_a_child ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.51s
+
+test host::tests::in_a_child ... ok
+test host::tests::other ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.13s
+EOF
+eq "a child's result line does not stand for its binary" "victory_hle 8.13" \
+    "$(parse_cargo "$tmp/child.log" | grep '^B' | cut -f 2,3 | tr '\t' ' ' | paste -sd '|' -)"
 eq "signature lines keep the text locally" "native/victory_gpu::tests::two" "$(signature_lines "$parsed" native | head -n 1 | cut -f 2)"
 eq "topic: timeout wins" timeout "$(failure_topic "victory_gpu::x" "timed out after #s")"
 eq "topic: crate" shader "$(failure_topic "victory_shader::t" "assertion failed")"
