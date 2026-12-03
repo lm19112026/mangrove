@@ -3717,6 +3717,7 @@ void main() {
     static MAPPED: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
     mod direct_mapping_tests;
+    mod held_tests;
     mod mapping_tests;
     mod present_tests;
 
