@@ -1298,7 +1298,38 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
         let aliasing = barriers
             .iter()
             .any(|b| b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING);
-        self.push(Cmd::Barrier { aliasing });
+        let mut buffers = Vec::new();
+        let mut every = false;
+        for b in barriers {
+            // SAFETY: the union's member its type names; a borrowed pointer.
+            let named = unsafe {
+                if b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+                    Some(b.Anonymous.Transition.pResource.as_ref())
+                } else if b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV {
+                    Some(b.Anonymous.UAV.pResource.as_ref())
+                } else {
+                    None
+                }
+            };
+            match named {
+                Some(Some(r)) => {
+                    if let Some(r) = resource::of(Some(r))
+                        && r.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+                    {
+                        buffers.push(std::ptr::from_ref(r) as usize);
+                    }
+                }
+                // No resource: every unordered access (a transition
+                // without one is not valid; taken the same way).
+                Some(None) => every = true,
+                None => {}
+            }
+        }
+        self.push(Cmd::Barrier {
+            aliasing,
+            buffers,
+            every,
+        });
     }
     fn ExecuteBundle(&self, pcommandlist: windows_core::Ref<ID3D12GraphicsCommandList>) {
         stub("ID3D12GraphicsCommandList::ExecuteBundle");

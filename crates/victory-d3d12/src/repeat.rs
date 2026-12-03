@@ -425,7 +425,7 @@ fn hashes(cmd: &Cmd) -> (usize, u64, u64) {
             }
             8
         }
-        Cmd::Barrier { aliasing } => {
+        Cmd::Barrier { aliasing, .. } => {
             both(&mut whole, &mut shape, 26 | u64::from(*aliasing) << 8);
             10
         }

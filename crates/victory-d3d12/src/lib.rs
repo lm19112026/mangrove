@@ -472,6 +472,13 @@ pub(crate) enum Cmd {
     /// barrier (two resources in the same memory).
     Barrier {
         aliasing: bool,
+        /// The buffers its transitions and unordered-access barriers name
+        /// (`resource::Resource` addresses), for what looks ahead past it
+        /// (`VICTORY_D3D12_GROUPS_AHEAD`): only they may hold other bytes
+        /// behind it than a reader ahead of it would find.
+        buffers: Vec<usize>,
+        /// An unordered-access barrier naming no resource: any of them.
+        every: bool,
     },
     /// A title's heap translated into a heap of ours on the GPU
     /// (`heaps::VictoryTranslateHeap`).
@@ -813,6 +820,24 @@ pub(crate) fn indirect_scope() -> bool {
 /// tests.
 pub fn dispatch_barriers_by_cause() -> [u64; 6] {
     submit::dispatch_barriers_ever()
+}
+
+/// The render passes' counts so far, for tests: clear-only passes, clears a
+/// pass took as its load action and kept clears made passes that share them
+/// (`VICTORY_D3D12_CLEARS_AHEAD`), kernel runs for geometry pipelines'
+/// groups (`VICTORY_D3D12_GROUPS_AHEAD`), draw passes opened again on the
+/// targets of the pass before, and those of them behind compute.
+#[doc(hidden)]
+pub fn test_pass_counts() -> [u64; 6] {
+    use submit::{S, ever};
+    [
+        ever(S::ClearPasses),
+        ever(S::ClearsFolded),
+        ever(S::ClearsMerged),
+        ever(S::GeometryGroupRuns),
+        ever(S::PassesReopened),
+        ever(S::ReopenedAfterCompute),
+    ]
 }
 
 /// Committed buffers taken again from the pool so far

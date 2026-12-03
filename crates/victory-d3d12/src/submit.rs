@@ -269,6 +269,24 @@ pub(crate) struct Batch {
     pool: Handle,
     cmdbuf: Handle,
     pub open: Open,
+    /// `VICTORY_D3D12_CLEARS_AHEAD`: clears of whole targets not yet
+    /// encoded (`draw::clear`), in order; no encoder is open while there
+    /// are any (but a kernel of ours, [`Batch::kernel_of_ours`]). The next
+    /// render pass takes those of its attachments as their load action;
+    /// whatever else comes first makes them passes of their own before it
+    /// ([`Batch::settle_clears`]).
+    pub pending_clears: Vec<(views::Target, draw::Clear)>,
+    /// A kernel of ours that reads and writes buffers only is being
+    /// encoded (a geometry pipeline's groups): the compute encoder it opens
+    /// leaves the kept clears kept, and is ended before anything else is
+    /// encoded.
+    pub kernel_of_ours: bool,
+    /// The targets of the last render pass (and whether it only cleared
+    /// them), and the kinds of encoder opened since (1 compute, 2 blit),
+    /// for the count of passes that open on the same targets again
+    /// ([`Batch::note_pass`]).
+    last_pass: Option<(Vec<views::Target>, Option<views::Target>, bool)>,
+    since_pass: u8,
     /// Memory of the command buffer's argument buffers and draw parameters.
     pub arena: draw::Arena,
     /// Objects released once the command buffer is done.
@@ -352,6 +370,10 @@ impl Batch {
             pool,
             cmdbuf: 0,
             open: Open::None,
+            pending_clears: Vec::new(),
+            kernel_of_ours: false,
+            last_pass: None,
+            since_pass: 0,
             arena: draw::Arena::default(),
             keep: Vec::new(),
             work: 0,
@@ -457,6 +479,7 @@ impl Batch {
         if let Open::Compute { encoder, .. } = self.open {
             return encoder;
         }
+        self.settle_clears();
         add(
             match self.open {
                 Open::Blit { .. } => S::ComputeAfterBlit,
@@ -521,6 +544,62 @@ impl Batch {
         Some(encoder)
     }
 
+    /// Clears kept for the next render pass (`VICTORY_D3D12_CLEARS_AHEAD`)
+    /// are made passes of their own now: before anything that is not a
+    /// render pass (compute, copies, recorded Metal work, the batch's end),
+    /// which may read what they clear. A kernel of ours that reads and
+    /// writes buffers only ([`Batch::kernel_of_ours`]) leaves them kept.
+    pub(crate) fn settle_clears(&mut self) {
+        if !self.pending_clears.is_empty() && !self.kernel_of_ours {
+            draw::flush_clears(self);
+        }
+    }
+
+    /// A render pass opened on `colors` and `depth` (only clearing them
+    /// where `clear`): counts it where it is on exactly the targets of the
+    /// pass before it, by what came between (a clear-only pass just before
+    /// it, or compute or blit encoders), for the frame line.
+    pub(crate) fn note_pass(
+        &mut self,
+        colors: &[views::Target],
+        depth: Option<views::Target>,
+        clear: bool,
+    ) {
+        if clear {
+            add_kept(S::ClearPasses, 1);
+        }
+        let between = std::mem::take(&mut self.since_pass);
+        let same = self
+            .last_pass
+            .as_ref()
+            .is_some_and(|(c, d, _)| c.as_slice() == colors && *d == depth);
+        let was_clear = self.last_pass.as_ref().is_some_and(|p| p.2);
+        match &mut self.last_pass {
+            Some((c, d, cl)) => {
+                c.clear();
+                c.extend_from_slice(colors);
+                (*d, *cl) = (depth, clear);
+            }
+            None => self.last_pass = Some((colors.to_vec(), depth, clear)),
+        }
+        if !same || clear {
+            return;
+        }
+        if was_clear {
+            if between == 0 {
+                add_kept(S::PassesAfterClear, 1);
+            }
+            return;
+        }
+        add_kept(S::PassesReopened, 1);
+        if between & 1 != 0 {
+            add_kept(S::ReopenedAfterCompute, 1);
+        }
+        if between & 2 != 0 {
+            add_kept(S::ReopenedAfterBlit, 1);
+        }
+    }
+
     /// Notes `n` draws.
     pub(crate) fn drew_many(&mut self, n: u64) {
         self.work += n as u32;
@@ -562,6 +641,7 @@ impl Batch {
         reads: order::Span,
         writes: order::Span,
     ) {
+        self.settle_clears();
         let wm = self.gpu.wm;
         let each = copy_encoder_each() || sync() || profile();
         let can_join = !each
@@ -654,6 +734,7 @@ impl Batch {
     /// too. The command buffer's GPU time is kept under `label`
     /// ([`metal_timed`]).
     pub(crate) fn metal(&mut self, label: Option<&Arc<str>>, run: impl FnOnce(Handle, Handle)) {
+        self.settle_clears();
         // Behind everything before it (where encoders overlap, a join puts
         // it all behind the one fence).
         self.join();
@@ -754,6 +835,7 @@ impl Batch {
         if order::mode() != order::Mode::D3d12 {
             return;
         }
+        self.settle_clears();
         self.end_encoder();
         let chain = fence(self.gpu);
         // Without the scratch buffer, everything stays as it is: encoders
@@ -838,6 +920,11 @@ impl Batch {
         if encoder == 0 {
             return;
         }
+        self.since_pass |= match kind {
+            Kind::Compute => 1,
+            Kind::Blit => 2,
+            Kind::Render => 0,
+        };
         let update = order::order().open_into(self.gpu, chain, all, &mut self.waits_scratch);
         self.update = update;
         if self.waits_scratch.is_empty() {
@@ -1015,6 +1102,11 @@ impl Batch {
     /// alive, given back once it is done (and with it every command buffer
     /// before it), or once those are done where nothing is left to commit.
     fn commit_as(&mut self, last: bool) {
+        // Kept clears stay kept across a command buffer's end (whatever
+        // reads their targets settles them first), not past the batch's.
+        if last {
+            self.settle_clears();
+        }
         self.end_encoder();
         let holds = last && (!self.keep.is_empty() || self.arena.holds());
         if self.cmdbuf == 0 && !holds {
@@ -1738,11 +1830,35 @@ pub(crate) enum S {
     ComputeAfterNone,
     HeapPatches,
     HeapPatchUs,
+    /// Kernel runs that worked out geometry pipelines' groups (each ends an
+    /// open render pass).
+    GeometryGroupRuns,
+    /// Look aheads for them ended by a barrier naming textures or buffers
+    /// (`VICTORY_D3D12_GROUPS_AHEAD` passes it), and by an aliasing one or
+    /// one of every unordered access (never passed).
+    GroupsEndedByBarrier,
+    GroupsEndedByEvery,
+    /// Render passes that only clear; draw passes on exactly the targets
+    /// of a clear-only pass just before them; draw passes on exactly the
+    /// targets of the draw pass before them, with compute or blit encoders
+    /// between (by which) ([`Batch::note_pass`]).
+    ClearPasses,
+    PassesAfterClear,
+    PassesReopened,
+    ReopenedAfterCompute,
+    ReopenedAfterBlit,
+    /// Clears a render pass took as its attachments' load action
+    /// (`VICTORY_D3D12_CLEARS_AHEAD`), and kept clears made passes that
+    /// share them (`=2`).
+    ClearsFolded,
+    ClearsMerged,
     Errors,
 }
 
 const COUNTS: usize = S::Errors as usize + 1;
 static STATS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+/// The counts [`add_kept`] adds to, never zeroed ([`ever`], for tests).
+static EVER: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 /// Why a memory barrier stands between two dispatches of one compute
 /// encoder (`exec::dispatch`), the first that holds.
@@ -1785,6 +1901,17 @@ pub(crate) fn dispatch_barriers_ever() -> [u64; CAUSES] {
 
 pub(crate) fn add(s: S, n: u64) {
     STATS[s as usize].fetch_add(n, Ordering::Relaxed);
+}
+
+/// [`add`], also to the count kept since the start ([`ever`]).
+pub(crate) fn add_kept(s: S, n: u64) {
+    add(s, n);
+    EVER[s as usize].fetch_add(n, Ordering::Relaxed);
+}
+
+/// What [`add_kept`] added to `s` so far.
+pub(crate) fn ever(s: S) -> u64 {
+    EVER[s as usize].load(Ordering::Relaxed)
 }
 
 /// Adds the microseconds since `started` to `s`.
@@ -1962,6 +2089,35 @@ pub(crate) fn report() {
         causes[Cause::Indirect as usize],
         causes[Cause::List as usize],
         causes[Cause::Every as usize],
+    );
+    tracing::info!("{line}");
+    eprintln!("{line}");
+    let line = format!(
+        "victory-d3d12: render passes per {unit}: {:.1} that only clear, {:.1} draw passes on what the clear-only pass \
+         just before cleared, {:.1} on the targets of the draw pass before them again (compute between {:.1}, copies \
+         {:.1}); geometry pipelines' groups worked out in {:.1} kernel runs (VICTORY_D3D12_GROUPS_AHEAD {}), the look \
+         aheads for them ended at a barrier of named resources {:.1}, at an aliasing barrier or one of every unordered \
+         access {:.1}; clears taken by the next pass as its load action {:.1}, made passes that share them {:.1} \
+         (VICTORY_D3D12_CLEARS_AHEAD {})",
+        n(S::ClearPasses),
+        n(S::PassesAfterClear),
+        n(S::PassesReopened),
+        n(S::ReopenedAfterCompute),
+        n(S::ReopenedAfterBlit),
+        n(S::GeometryGroupRuns),
+        if crate::exec::groups_ahead() {
+            "on"
+        } else {
+            "off"
+        },
+        n(S::GroupsEndedByBarrier),
+        n(S::GroupsEndedByEvery),
+        n(S::ClearsFolded),
+        n(S::ClearsMerged),
+        std::env::var("VICTORY_D3D12_CLEARS_AHEAD")
+            .ok()
+            .filter(|_| crate::draw::clears_ahead())
+            .unwrap_or_else(|| "off".into()),
     );
     tracing::info!("{line}");
     eprintln!("{line}");
