@@ -627,11 +627,14 @@ pub(crate) enum Early {
     /// `VICTORY_MEMORY_READS_KNOWN`: the new flight's preparation rewrites a
     /// page table that programs of the flight in the air read.
     Tables,
+    /// `VICTORY_MARKS_BEHIND`: the new flight indexes a heap owing first
+    /// reads, which a landing ahead of it could make ([`owing_blocks`]).
+    Owing,
 }
 
 /// [`AHEAD`]'s slots: flights prepared while one was in the air, of them
 /// launched while it still was, then one per [`Early`].
-const AHEAD_SLOTS: usize = 2 + Early::Tables as usize + 1;
+const AHEAD_SLOTS: usize = 2 + Early::Owing as usize + 1;
 
 /// Fence-wait microseconds incurred by preparation, indexed by the early
 /// landing reason. Copy-back and callbacks after the fence are excluded.
@@ -1120,7 +1123,8 @@ fn fly_behind_asked() -> bool {
 }
 
 /// `VICTORY_FLY_BEHIND=1` (off by default; with `VICTORY_PREP_AHEAD=ranges`):
-/// every [`Known`] rule on unless set to `0`, and the frame report's line
+/// every [`Known`] rule, [`marks_behind_enabled`] and [`owing_exact`] on
+/// unless set to `0`, and the frame report's line
 /// of what kept each flight from launching behind the one in the air
 /// ([`Blocked`]).
 pub(crate) fn fly_behind_enabled() -> bool {
@@ -1146,9 +1150,255 @@ pub(crate) struct KnownGuard(u8);
 #[cfg(test)]
 impl KnownGuard {
     pub(crate) fn set(on: &[Known]) -> Self {
-        let bits = on.iter().fold(TEST_KNOWN_SET, |b, &k| b | 1 << k as u8);
+        Self::with_marks(on, false, false)
+    }
+
+    /// [`Self::set`], with [`marks_behind_enabled`] and [`owing_exact`] as
+    /// given.
+    pub(crate) fn with_marks(on: &[Known], marks_behind: bool, owing_exact: bool) -> Self {
+        let bits = on.iter().fold(TEST_KNOWN_SET, |b, &k| b | 1 << k as u8)
+            | u8::from(marks_behind) << TEST_MARKS_BEHIND
+            | u8::from(owing_exact) << TEST_OWING_EXACT;
         Self(TEST_KNOWN.swap(bits, Ordering::AcqRel))
     }
+}
+
+/// [`TEST_KNOWN`]'s bits of [`marks_behind_enabled`] and [`owing_exact`].
+#[cfg(test)]
+const TEST_MARKS_BEHIND: u8 = 3;
+#[cfg(test)]
+const TEST_OWING_EXACT: u8 = 4;
+
+/// A switch on with `VICTORY_FLY_BEHIND=1` unless set to `0`, off by
+/// default; with `VICTORY_PREP_AHEAD=ranges`. `bit`: its test bit in
+/// [`TEST_KNOWN`].
+fn fly_rule(on: &'static std::sync::OnceLock<bool>, name: &str, what: &str, _bit: u8) -> bool {
+    #[cfg(test)]
+    {
+        let set = TEST_KNOWN.load(Ordering::Acquire);
+        if set & TEST_KNOWN_SET != 0 {
+            return set & (1 << _bit) != 0 && prep_ranges_enabled();
+        }
+    }
+    let asked = *on.get_or_init(|| {
+        let on = match std::env::var_os(name) {
+            Some(v) => crate::switch::value_is_on(Some(&v)),
+            None => fly_behind_asked(),
+        };
+        if on && !prep_ranges_enabled() {
+            tracing::warn!("{name} needs VICTORY_PREP_AHEAD=ranges (and Flight-1): off");
+        } else if on {
+            tracing::info!("{name} on: {what}");
+        }
+        on
+    });
+    asked && prep_ranges_enabled()
+}
+
+/// `VICTORY_MARKS_BEHIND=1` (off by default; with `VICTORY_PREP_AHEAD=ranges`;
+/// on with `VICTORY_FLY_BEHIND=1` unless `0`): a flight whose shaders mark
+/// what they write is launched behind the flights in the air instead of
+/// landing them first, where its marked writes and theirs reach memory read
+/// in place only ([`marks_in_place`]).
+///
+/// Without it every marking flight lands the flights ahead at its launch
+/// (`Early::Marks`): the two view-write bitmaps are global, and a landing
+/// takes (reads and zeroes) them whole, which would zero words the later
+/// flight's shaders are setting bits in and hand its marks to the wrong
+/// landing; and arming and the bytes kept for a marked copy-back are by
+/// host copy, not by flight.
+///
+/// With it, a landing with a marking flight launched after it still in the
+/// air only peeks ([`InFlight::peeks_marks`], `shadow::peek_marks`): it
+/// reads the bits and tells the trackers of the in-place pages set, and
+/// leaves every bit, the read marks and the counts to the last lander,
+/// which takes them as before. Exact because:
+/// - the GPU runs submissions in launch order: a later flight reads an
+///   earlier one's writes into in-place memory as it does now; only the
+///   CPU's take of the marks moves, to a landing in launch order with no
+///   flight that could set a bit in the air;
+/// - a peek tells a superset of the pages its flight wrote, and telling a
+///   tracker early or twice only makes it look again; each mark is taken
+///   and counted once, by the last lander;
+/// - none of these flights' marked writes reaches a host copy, so no
+///   copy-back by marks, no arming of undeclared writes and no kept bytes
+///   are shared between flights in the air; none has programs using title
+///   memory (whose withheld writes are by landing);
+/// - a preparation that reads what a flight in the air writes lands it
+///   first by the ranges rules (its marks span every copy owning mark
+///   bits);
+/// - no slot was left null since the read marks were last taken
+///   (`shadow::forgets_pending`): the take after both flights would clear
+///   the later one's read of it, which the earlier one's take leaves;
+/// - no flight is launched behind a landing that could make a view it
+///   reads at a slot left for its first read ([`owing_blocks`]); this holds
+///   for flights that mark nothing too, while the switch is on.
+pub(crate) fn marks_behind_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    let bit = TEST_MARKS_BEHIND;
+    #[cfg(not(test))]
+    let bit = 0;
+    fly_rule(
+        &ON,
+        "VICTORY_MARKS_BEHIND",
+        "a marking flight is launched behind flights whose marked writes reach in-place memory only; their \
+         landings peek at the marks, the last lander takes them",
+        bit,
+    )
+}
+
+/// `VICTORY_OWING_EXACT=1` (with `VICTORY_MARKS_BEHIND`; on with
+/// `VICTORY_FLY_BEHIND=1` unless `0`): which flights a heap owing first
+/// reads keeps from flying behind ([`owing_blocks`]). A program takes a view
+/// at an index it computes from a heap (a flight's heap steps; a draw's
+/// table slots are made at the draw), and a heap owes a slot whose view was
+/// left for its first read (`bindless::Viewed::owe`): a shader reading it
+/// reads null, marks the read, and the landing that takes the read marks
+/// makes the view in every heap at that index
+/// (`crate::descriptor::make_read`).
+/// - Without it, a flight indexing an owing heap flies behind nothing.
+/// - With it, it flies behind flights none of which marks reads of a heap
+///   it indexes, if no landing since the read marks were last taken peeked
+///   behind one that did: no landing ahead of it can make a view it reads.
+///   In launch order alone the first read of such a slot is null as well,
+///   and its own landing (or the last lander behind it) makes it.
+/// - A flight indexing no owing heap reads no slot left for a first read
+///   and flies behind any flight.
+pub(crate) fn owing_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    let bit = TEST_OWING_EXACT;
+    #[cfg(not(test))]
+    let bit = 0;
+    marks_behind_enabled()
+        && fly_rule(
+            &ON,
+            "VICTORY_OWING_EXACT",
+            "a flight indexing a heap owing first reads flies behind flights that mark no heap reads",
+            bit,
+        )
+}
+
+/// Whether a flight that indexes a heap owing first reads (`indexes_owing`)
+/// must land the flights in the air first ([`owing_exact`]): `ahead_reads`
+/// whether one of them, or a landing that peeked since the read marks were
+/// last taken, marks reads of slots of a heap.
+pub(super) fn owing_blocks(indexes_owing: bool, ahead_reads: bool, exact: bool) -> bool {
+    indexes_owing && (!exact || ahead_reads)
+}
+
+/// Whether a landing peeked behind a flight whose programs mark reads of a
+/// heap's slots since the read marks were last taken ([`owing_exact`]).
+static READS_LEFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Why a marking flight was not launched behind the flights in the air
+/// (`VICTORY_MARKS_BEHIND`): it landed them first, as without the switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotBehind {
+    /// A marked write of its lists, or an unordered view of a heap its
+    /// programs write through, reaches a host copy or memory with widened
+    /// views.
+    HostCopy,
+    /// It has programs using title memory.
+    TitleMemory,
+    /// A flight in the air is not one whose marked writes all reach memory
+    /// read in place.
+    Ahead,
+    /// A slot was left null since the read marks were last taken.
+    Forgets,
+    /// It indexes a heap owing first reads ([`owing_blocks`]).
+    Owing,
+}
+
+/// Since the last frame report: marking flights launched behind flights in
+/// the air for their marks being in place, those that landed them first by
+/// [`NotBehind`], landings that peeked, landings that took, and the pages
+/// peeks told.
+static MARKS_BEHIND: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// `VICTORY_MARKS_BEHIND`: whether every copy the marked writes of a flight
+/// of `segments` (its heaps `heaps`) can reach is memory read in place with
+/// no widened views: the copies its lists declared marked writes of, and,
+/// where a program writes through a heap's own views, every unordered view
+/// its heaps hold at the launch (the title rewrites no slot a submitted
+/// list uses until it ran). Lists that mark nothing reach nothing.
+pub(super) fn marks_in_place(
+    segments: &[Arc<HostList>],
+    heaps: &[Arc<crate::bindless::Viewed>],
+) -> Result<(), NotBehind> {
+    let mut through_heap = false;
+    for list in segments.iter().filter(|s| s.marks_writes()) {
+        through_heap |= list.marks_in_place()?;
+    }
+    if through_heap {
+        let mut all = true;
+        for heap in heaps {
+            crate::bindless::written_ranges(heap, |copy, _, _| {
+                all &= copy.is_aliased() && !copy.has_widened();
+            });
+        }
+        if !all {
+            return Err(NotBehind::HostCopy);
+        }
+    }
+    Ok(())
+}
+
+/// A landing peeked at the view-write marks (`peeked`) or took them;
+/// `reads`: its flight marks reads of a heap's slots.
+fn note_marks_landing(peeked: bool, reads: bool) {
+    MARKS_BEHIND[if peeked { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
+    if !peeked {
+        READS_LEFT.store(false, Ordering::Release);
+    } else if reads {
+        READS_LEFT.store(true, Ordering::Release);
+    }
+}
+
+/// The frame report's `VICTORY_MARKS_BEHIND` line; none without it.
+fn marks_behind_line(frames: f64) -> Option<String> {
+    let per = |c: &AtomicU64| c.swap(0, Ordering::Relaxed) as f64 / frames.max(f64::MIN_POSITIVE);
+    let m = MARKS_BEHIND.each_ref().map(per);
+    if !marks_behind_enabled() {
+        return None;
+    }
+    Some(format!(
+        "marking flights behind flights in the air per frame (VICTORY_MARKS_BEHIND, VICTORY_OWING_EXACT {}): launched \
+         behind for their marks being in place {:.1}; landed the flights ahead first for: a host copy its marked \
+         writes reach {:.1}, title-memory programs {:.1}, a flight ahead not in place {:.1}, a slot left null since \
+         the read marks were taken {:.1}, a heap owing first reads {:.1}; landings that peeked {:.1} (in-place pages \
+         told {:.0}), that took the marks {:.1}; heap slots owing first reads now {}",
+        if owing_exact() { "on" } else { "off" },
+        m[0],
+        m[1],
+        m[2],
+        m[3],
+        m[4],
+        m[5],
+        m[6],
+        m[8],
+        m[7],
+        crate::bindless::owed_total(),
+    ))
+}
+
+thread_local! {
+    /// While this thread lands a flight with a marking flight launched after
+    /// it still in the air (`VICTORY_MARKS_BEHIND`): its landing peeks.
+    static PEEKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the landing in progress on this thread only peeks at the
+/// view-write marks and leaves them, the read marks and the counts to the
+/// last lander ([`marks_behind_enabled`]).
+pub(crate) fn peeks_marks() -> bool {
+    PEEKING.with(std::cell::Cell::get)
+}
+
+/// A landing that [`peeks_marks`] told `pages` in-place pages.
+pub(crate) fn peeked(pages: usize) {
+    MARKS_BEHIND[8].fetch_add(pages as u64, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -1196,8 +1446,8 @@ enum Blocked {
 /// [`Unknown`] ones each), then by [`Early`] (landed first while prepared
 /// behind, as [`AHEAD`] counts them but only for flights that did not end
 /// up behind one).
-static BLOCKED: [AtomicU64; Blocked::Unknown as usize + 5 + Early::Tables as usize + 1] =
-    [const { AtomicU64::new(0) }; Blocked::Unknown as usize + 5 + Early::Tables as usize + 1];
+static BLOCKED: [AtomicU64; Blocked::Unknown as usize + 5 + Early::Owing as usize + 1] =
+    [const { AtomicU64::new(0) }; Blocked::Unknown as usize + 5 + Early::Owing as usize + 1];
 
 fn note_blocked(slot: usize) {
     BLOCKED[slot].fetch_add(1, Ordering::Relaxed);
@@ -1214,9 +1464,14 @@ fn blocked_line(frames: f64) -> Option<String> {
     let u = Blocked::Unknown as usize;
     let e = u + 5;
     let early = |x: Early| per(e + x as usize);
+    let on = |b: bool| if b { "on" } else { "off" };
     let rules = Known::ALL
         .iter()
-        .map(|&k| format!("{} {}", k.name(), if k.on() { "on" } else { "off" }))
+        .map(|&k| format!("{} {}", k.name(), on(k.on())))
+        .chain([
+            format!("VICTORY_MARKS_BEHIND {}", on(marks_behind_enabled())),
+            format!("VICTORY_OWING_EXACT {}", on(owing_exact())),
+        ])
         .collect::<Vec<_>>()
         .join(", ");
     Some(format!(
@@ -1226,7 +1481,7 @@ fn blocked_line(frames: f64) -> Option<String> {
          {:.1}, other work after it {:.1}, texture read-backs {:.1}, a bottom-of-pipe write into a host copy {:.1}; \
          prepared behind it, then landed it for: eviction {:.1}, view remake {:.1}, barrier lists {:.1}, heap fill \
          {:.1}, title copies {:.1}, write marks of the new one {:.1}, no second mark {:.1}, what it writes {:.1}, CPU \
-         reads {:.1}, page tables it reads {:.1} (VICTORY_FLY_BEHIND: {rules})",
+         reads {:.1}, page tables it reads {:.1}, first reads it may make {:.1} (VICTORY_FLY_BEHIND: {rules})",
         n.iter().sum::<u64>() as f64 / frames.max(f64::MIN_POSITIVE),
         per(Blocked::Behind as usize),
         per(Blocked::NoneInAir as usize),
@@ -1246,6 +1501,7 @@ fn blocked_line(frames: f64) -> Option<String> {
         early(Early::Overlap),
         early(Early::CpuRead),
         early(Early::Tables),
+        early(Early::Owing),
     ))
 }
 
@@ -1268,6 +1524,9 @@ pub(crate) fn log_frame(frames: f64) {
     }
     crate::refresh_split::log(frames);
     if let Some(line) = blocked_line(frames) {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = marks_behind_line(frames) {
         tracing::info!("{line}");
     }
     crate::mem_census::log();
@@ -1318,7 +1577,7 @@ pub(crate) fn log_frame(frames: f64) {
              was {:.1}; landed it first for: not quiet at landing {:.1}, eviction {:.1}, view remake {:.1}, \
              barrier lists {:.1}, heap fill {:.1}, title copies {:.1}, marks of the new one {:.1}, no second \
              mark {:.1}; behind one not quiet by ranges {:.1} (VICTORY_PREP_AHEAD=ranges), landed it first for \
-             what it writes {:.1}, CPU reads {:.1}, page tables it reads {:.1}",
+             what it writes {:.1}, CPU reads {:.1}, page tables it reads {:.1}, first reads it may make {:.1}",
             per(ahead[0]),
             per(ahead[1]),
             per(ahead[2]),
@@ -1333,6 +1592,7 @@ pub(crate) fn log_frame(frames: f64) {
             per(ahead[10]),
             per(ahead[11]),
             per(ahead[12]),
+            per(ahead[13]),
         );
         #[cfg(feature = "diagnostics")]
         {
@@ -1549,6 +1809,16 @@ struct InFlight {
     /// Flight slot index (`0..MAX_FLIGHTS_CAP`) owning this submission's
     /// upload pool, barrier lists, and end-of-submission mark.
     slot: usize,
+    /// `VICTORY_MARKS_BEHIND`: a marking flight was launched behind it while
+    /// it was in the air: its landing peeks at the view-write marks and
+    /// leaves them, the read marks and the counts to the last lander.
+    peeks_marks: bool,
+    /// `VICTORY_MARKS_BEHIND`: its marked writes, if any, reach memory read
+    /// in place only ([`marks_in_place`]): a marking flight may fly behind it.
+    in_place_marks: bool,
+    /// Its programs mark reads of slots of heaps they index
+    /// ([`owing_exact`]).
+    reads_heaps: bool,
 }
 
 impl HostList {
@@ -1709,7 +1979,16 @@ impl Host {
         }
         // Still behind a flight in the air: it lands before this one runs if
         // this one marks its writes, or if there is no second mark.
-        if behind && segments.iter().any(|s| s.marks_writes()) {
+        // `VICTORY_MARKS_BEHIND`: unless its marked writes and theirs reach
+        // memory read in place only, and it reads no view a landing ahead
+        // of it could make ([`Host::stays_behind`]).
+        let marks = segments.iter().any(|s| s.marks_writes());
+        let in_place_marks = marks_behind_enabled().then(|| marks_in_place(&segments, &prep.heaps));
+        if let Some(in_place) = in_place_marks.filter(|_| behind && self.has_in_flight()) {
+            if let Err(why) = self.stays_behind(marks, in_place, &prep.heaps) {
+                land_ahead(why);
+            }
+        } else if behind && marks {
             land_ahead(Early::Marks);
         }
         if behind && self.has_in_flight() && self.mark_for_slot(slot).is_none() {
@@ -1878,6 +2157,7 @@ impl Host {
             (None, None)
         };
         let split_count = native_boundaries.len();
+        let reads_heaps = marks && !prep.heaps.is_empty();
         let flight = InFlight {
             fence_value,
             queue_fence_value,
@@ -1897,6 +2177,9 @@ impl Host {
             writes,
             unknown,
             slot,
+            peeks_marks: false,
+            in_place_marks: !marks || matches!(in_place_marks, Some(Ok(()))),
+            reads_heaps,
         };
         {
             let mut state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
@@ -1913,6 +2196,57 @@ impl Host {
             }
         }
         self.flight_wake.notify_one();
+    }
+
+    /// `VICTORY_MARKS_BEHIND`: whether a flight launched now (`marks`: its
+    /// shaders mark their writes; `in_place`: [`marks_in_place`] of it; its
+    /// heaps `heaps`) stays behind the flights in the air; why it lands them
+    /// first if not. A marking flight that stays makes each of them peek at
+    /// its landing ([`InFlight::peeks_marks`]).
+    fn stays_behind(
+        &self,
+        marks: bool,
+        in_place: Result<(), NotBehind>,
+        heaps: &[Arc<crate::bindless::Viewed>],
+    ) -> Result<(), Early> {
+        let indexes_owing = heaps.iter().any(|v| v.owes_any());
+        let mut state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+        let ahead_reads =
+            READS_LEFT.load(Ordering::Acquire) || state.flights.iter().any(|f| f.reads_heaps);
+        let why = if owing_blocks(indexes_owing, ahead_reads, owing_exact()) {
+            Some(NotBehind::Owing)
+        } else if !marks {
+            None
+        } else if let Err(why) = in_place {
+            Some(why)
+        } else if !state.flights.iter().all(|f| f.in_place_marks) {
+            Some(NotBehind::Ahead)
+        } else if crate::shadow::forgets_pending() {
+            Some(NotBehind::Forgets)
+        } else {
+            None
+        };
+        match why {
+            None => {
+                if marks {
+                    // Set before the GPU is given this flight: from here on
+                    // no landing of theirs zeroes a word it may mark.
+                    state.flights.iter_mut().for_each(|f| f.peeks_marks = true);
+                    MARKS_BEHIND[0].fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+            Some(why) => {
+                if marks {
+                    MARKS_BEHIND[1 + why as usize].fetch_add(1, Ordering::Relaxed);
+                }
+                Err(if why == NotBehind::Owing {
+                    Early::Owing
+                } else {
+                    Early::Marks
+                })
+            }
+        }
     }
 
     /// Runs `segments` synchronously and recycles them afterward. Used by the
@@ -2133,6 +2467,7 @@ impl Host {
                 .into_iter()
                 .chain(flight.segments.iter().map(|s| &**s))
                 .collect();
+            PEEKING.with(|c| c.set(flight.peeks_marks));
             self.finish_post_gpu(
                 &run_refs,
                 flight.batch,
@@ -2143,6 +2478,10 @@ impl Host {
                 None,
                 done,
             );
+            PEEKING.with(|c| c.set(false));
+            if marks_behind_enabled() {
+                note_marks_landing(flight.peeks_marks, flight.reads_heaps);
+            }
         }
 
         // Its copy-back is done: what it armed is as anything else again.
@@ -2267,6 +2606,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     mod known_tests;
+    mod marks_behind_tests;
 
     use super::*;
     use crate::backend::{

@@ -2953,6 +2953,8 @@ impl HostHeap {
                     later && at_once == PlacedAtOnce::Keep && self.kept(index);
                 if later {
                     forgot_reads.push(index);
+                } else {
+                    self.viewed.owed_made(index);
                 }
                 self.made.set(index, key);
 
@@ -3186,6 +3188,7 @@ impl HostHeap {
             }
             lap(S::ViewedUs, &mut clock);
             crate::shadow::forget_reads(&forgot_reads);
+            forgot_reads.iter().for_each(|&slot| self.viewed.owe(slot));
             // Coalesce `made_nonzero` bit updates per 64-slot word (stale indices
             // arrive in ascending order): set nonzero bits before publishing
             // `synced`/`ready`, and clear nonzero bits after clearing them.
@@ -3439,6 +3442,9 @@ impl HostHeap {
             if later {
                 // Made once a shader reads it (`crate::shadow::take_reads`).
                 crate::shadow::forget_read(index);
+                self.viewed.owe(index);
+            } else {
+                self.viewed.owed_made(index);
             }
             self.made.set(index, key);
             self.set_made_nonzero(index, true);
@@ -3714,6 +3720,7 @@ impl HostHeap {
             if index < self.count {
                 self.viewed.set_by_host(index, view.as_deref(), false);
                 crate::shadow::forget_read(index);
+                self.viewed.owe(index);
                 if view.as_deref().is_some_and(is_unordered_texture) {
                     self.nulled_unordered.lock().unwrap_or_else(|e| e.into_inner()).push(index);
                 }

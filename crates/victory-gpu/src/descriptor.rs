@@ -726,6 +726,17 @@ pub(crate) fn sync_heaps() {
 /// they view as used (`crate::resource::evict`).
 #[cfg(windows)]
 pub(crate) fn make_read(slots: &[u32]) {
+    // Their reads are seen: no heap owes them any more (`Viewed::owe`).
+    if crate::bindless::owed_total() != 0 {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        for &(_, _, at) in heaps.iter() {
+            // SAFETY: registered heaps are live (removed when dropped).
+            let heap = unsafe { &*(at as *const Heap) };
+            if let Some(host) = heap.made_host() {
+                slots.iter().for_each(|&slot| host.viewed.owed_made(slot));
+            }
+        }
+    }
     if crate::heap_worker::on() {
         let frame = crate::queue::presented();
         let mut kick_heaps: Vec<usize> = Vec::new();

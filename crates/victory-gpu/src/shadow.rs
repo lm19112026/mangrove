@@ -2427,6 +2427,18 @@ pub(crate) fn forget_read(slot: u32) {
     READS.lock().unwrap_or_else(|e| e.into_inner()).1.push(slot);
 }
 
+/// Whether a slot was left null since the read marks were last taken
+/// ([`forget_read`]; its mark is cleared at the next [`take_reads_for`]).
+/// `VICTORY_MARKS_BEHIND` launches no marking flight behind one in the air
+/// then: the take after both would clear the later one's read of it too,
+/// which the take at the earlier one's landing leaves to its own. Not
+/// while no bitmap was made: no shader marks a read then, and no take
+/// clears anything.
+pub(crate) fn forgets_pending() -> bool {
+    (existing_bitmap(false).is_some() || existing_bitmap(true).is_some())
+        && !READS.lock().unwrap_or_else(|e| e.into_inner()).1.is_empty()
+}
+
 /// Batched [`forget_read`] under one hold of the read-marks lock.
 pub(crate) fn forget_reads(slots: &[u32]) {
     if slots.is_empty() {
@@ -2514,6 +2526,75 @@ pub(crate) fn mark_written_for_test(copy: &Shadow, address: u64) -> bool {
 pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_withheld: bool) {
     copy_back_marks_for(withheld, memory_withheld, true);
 }
+
+/// `VICTORY_MARKS_BEHIND`: a landing with a marking flight launched after
+/// it still in the air reads the view-write bits without taking them (the
+/// GPU may be setting the later flight's bits in the same words) and tells
+/// the trackers of the pages set of memory read in place with no widened
+/// views, the only memory the flights then in the air mark (no bytes move
+/// for those). A host copy's page is left to the landing that takes the
+/// bits ([`copy_back_marks_for`]), which tells every page again and counts
+/// each mark once. What a peek tells is a superset of what its flight
+/// wrote: its own bits, all set once the GPU was done with it, and what
+/// the later flight marked so far. Returns the pages told.
+pub(crate) fn peek_marks() -> Vec<usize> {
+    let words64 = (victory_shader::emit::VIEW_WRITE_BITS / 64) as usize;
+    let used64 = (marks().end as usize).div_ceil(64).min(words64);
+    let mut set = Vec::new();
+    for b in [false, true].into_iter().filter_map(existing_bitmap) {
+        // SAFETY: the mapped bitmap (8-byte aligned), read only: the GPU may
+        // set bits meanwhile, which the take sees.
+        let bits = unsafe { std::slice::from_raw_parts(b.data as *const u64, used64) };
+        for (w, &word) in bits.iter().enumerate() {
+            if word != 0 {
+                // A bit set while this reads it is seen by the take.
+                push_set_bits64(word, w as u32 * 64, &mut set);
+            }
+        }
+    }
+    if set.is_empty() {
+        return Vec::new();
+    }
+    set.sort_unstable();
+    set.dedup();
+    let mut by_copy: Vec<(Arc<Shadow>, Vec<usize>)> = Vec::new();
+    {
+        let m = marks();
+        for n in set {
+            let Some((&base, copy)) = m.owners.range(..=n).next_back() else {
+                continue;
+            };
+            let Some(copy) = copy.upgrade() else {
+                continue;
+            };
+            let k = n - base;
+            if k >= pages(copy.start, copy.len) || !copy.aliased || copy.has_widened() {
+                continue;
+            }
+            let page = (((copy.start >> 16) + u64::from(k)) << 16) as usize;
+            match by_copy.last_mut() {
+                Some((last, list)) if Arc::ptr_eq(last, &copy) => list.push(page),
+                _ => by_copy.push((copy, vec![page])),
+            }
+        }
+    }
+    let mut runs = Vec::new();
+    let mut told = Vec::new();
+    for (copy, list) in &by_copy {
+        copy.collect_aliased_marked_runs(list, &mut runs);
+        told.extend_from_slice(list);
+    }
+    if !runs.is_empty() {
+        let _own = crate::watch::own_write(crate::watch::Own::CopyBack);
+        crate::watch::notify_written_runs(&runs);
+    }
+    told
+}
+
+/// Tests: the pages every take of the view-write marks found marked
+/// ([`copy_back_marks_for`]), in order.
+#[cfg(test)]
+pub(crate) static TAKEN_MARKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 pub(crate) fn copy_back_marks_for(
     withheld: &[(Arc<Shadow>, usize, usize)],
@@ -2620,6 +2701,11 @@ pub(crate) fn copy_back_marks_for(
                 continue;
             };
             crate::host::probe_marked(page, PAGE);
+            #[cfg(test)]
+            TAKEN_MARKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(page);
             if withheld
                 .iter()
                 .any(|(c, a, len)| Arc::ptr_eq(c, copy) && *a < page + PAGE && page < a + len)

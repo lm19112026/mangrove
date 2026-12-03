@@ -4279,18 +4279,31 @@ impl Host {
         for (_, address, len, _) in &back {
             flight::probe_wrote(*address, *len);
         }
-        crate::shadow::copy_back_marks_for(&withheld, withholding, scan_memory);
+        // `VICTORY_MARKS_BEHIND`: with a marking flight launched after it in
+        // the air it only peeks, and leaves the bits, the read marks and the
+        // counts below to the last lander.
+        let peek = flight::peeks_marks();
+        if peek {
+            flight::peeked(crate::shadow::peek_marks().len());
+        } else {
+            crate::shadow::copy_back_marks_for(&withheld, withholding, scan_memory);
+        }
         // Texture views left null that shaders read: made for what follows.
-        let read = crate::shadow::take_reads_for(
-            crate::descriptor::max_views_heap_count(),
-            scan_memory,
-        );
+        let read = if peek {
+            Vec::new()
+        } else {
+            crate::shadow::take_reads_for(crate::descriptor::max_views_heap_count(), scan_memory)
+        };
         if !read.is_empty() {
             crate::descriptor::make_read(&read);
         }
         // Lanes that gave up waiting for a 64-bit atomic's lock: their
         // updates may be lost (`victory_shader::emit`, "Atomic locks").
-        let gave_up = crate::shadow::take_gave_up();
+        let gave_up = if peek {
+            0
+        } else {
+            crate::shadow::take_gave_up()
+        };
         if gave_up > 0 {
             let before = GAVE_UP.fetch_add(gave_up, Ordering::Relaxed);
             let total = before + gave_up;

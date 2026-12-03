@@ -294,4 +294,26 @@ impl HostList {
                 )
             })
     }
+
+    /// `VICTORY_MARKS_BEHIND`: whether the copies the list's marked writes
+    /// can reach, as far as the list itself tells, are memory read in place
+    /// with no widened views: every copy it declared a marked shader write
+    /// of (`Err(HostCopy)` otherwise), and none with programs using title
+    /// memory (`Err(TitleMemory)`: their marks and withheld writes are by
+    /// landing). `Ok(true)` if a program writes through a heap's own views,
+    /// whose unordered views the caller checks ([`flight::marks_in_place`]).
+    pub(crate) fn marks_in_place(&self) -> Result<bool, flight::NotBehind> {
+        let d = self.deferred();
+        if !d.missed.is_empty() || !d.memory_keys.is_empty() || d.memory_marks {
+            return Err(flight::NotBehind::TitleMemory);
+        }
+        let host_copy = d.gpu_write_steps.iter().any(|&i| {
+            matches!(d.copies.get(i as usize), Some(Step::GpuWrite(copy, _, _, true, _))
+                if !(copy.is_aliased() && !copy.has_widened()))
+        });
+        if host_copy {
+            return Err(flight::NotBehind::HostCopy);
+        }
+        Ok(d.unknown_other)
+    }
 }
