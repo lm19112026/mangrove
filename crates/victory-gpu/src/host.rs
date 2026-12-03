@@ -20,7 +20,7 @@ pub(crate) mod same_copy;
 #[cfg(test)]
 mod title_copy_tests;
 pub(crate) use flight::{
-    async_submit_enabled, flight1_enabled, probe_marked, wait_until_head_drained,
+    async_submit_enabled, flight1_enabled, probe_marked, split, wait_until_head_drained,
 };
 #[cfg(test)]
 pub(crate) use flight::{Gate, ModeGuard};
@@ -139,7 +139,7 @@ impl Drop for Quiet<'_> {
 /// `finish_post_gpu`.
 struct PreparedSubmission {
     lists: Vec<Option<ID3D12CommandList>>,
-    #[cfg(feature = "diagnostics")]
+    /// Where each run's lists start in `lists` (`flight::split`).
     firsts: Vec<usize>,
     native_boundaries: Vec<usize>,
     batch: Batch,
@@ -4091,14 +4091,11 @@ impl Host {
             );
         }
         drop(run_refs);
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = firsts;
         // The hang note is part of the preparing, which it used to follow.
         clock.lap(Phase::Other);
         let prepared = clock.0;
         PreparedSubmission {
             lists,
-            #[cfg(feature = "diagnostics")]
             firsts,
             native_boundaries,
             batch,

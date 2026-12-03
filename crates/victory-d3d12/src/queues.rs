@@ -201,6 +201,19 @@ pub fn lane_totals() -> ([u64; 2], u64) {
     (l.total_busy, l.total_both)
 }
 
+/// [`lane_totals`] for victory-gpu's tests through the DLL: the first Metal
+/// queue's GPU nanoseconds since the start (`which` 0), the second's (1),
+/// and those both ran at once (2).
+#[unsafe(no_mangle)]
+pub extern "system" fn VictoryLaneTotals(which: u32) -> u64 {
+    let (busy, both) = lane_totals();
+    match which {
+        0 => busy[0],
+        1 => busy[1],
+        _ => both,
+    }
+}
+
 /// The lanes' part of the line, per `per`: each lane's GPU ms and the ms
 /// both were busy.
 pub(crate) fn lanes_report(per: f64) -> String {

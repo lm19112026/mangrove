@@ -34,6 +34,8 @@ use super::calls::{LeftOut, Path};
 use super::{Batch, Holding, Host, HostList, Mark};
 use crate::object::This;
 
+pub(crate) mod split;
+
 /// Whether asynchronous submission launching (`ExecuteCommandLists` + `Signal`
 /// on the dedicated `victory-launch` worker thread) is enabled (`VICTORY_ASYNC_LAUNCH=1`).
 pub(crate) fn async_launch_enabled() -> bool {
@@ -1103,6 +1105,7 @@ pub(crate) fn prep_ranges_enabled() -> bool {
 pub(crate) fn log_frame(frames: f64) {
     crate::slot_group::log(frames);
     super::held::log(frames);
+    split::log_frame(frames);
     let (flights, us) = take_flight_times();
     let worker = crate::queue::take_worker_us();
     let ahead = AHEAD.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
@@ -1543,10 +1546,15 @@ impl Host {
         // Still behind a flight in the air: it lands before this one runs if
         // this one marks its writes, or if there is no second mark.
         let marks = behind && segments.iter().any(|s| s.marks_writes());
+        // `VICTORY_ASYNC_QUEUE=1` under direct title memory: its title
+        // compute queues' segments go to the second host queue (`split`),
+        // launched here in calls of their own, never split at preludes.
+        let splitting = split::applies() && segments.iter().any(|s| split::is_compute(s));
         // `VICTORY_LAUNCH_HELD=1`: marking, it is launched held behind the
         // flights in the air instead, and runs once they landed
-        // ([`Self::release_held_front`]).
-        let hold = marks && self.may_hold();
+        // ([`Self::release_held_front`]); not one split over two host
+        // queues, which is launched here, not by the launch worker.
+        let hold = marks && !splitting && self.may_hold();
         if marks && !hold {
             land_ahead(Early::Marks);
         }
@@ -1562,6 +1570,9 @@ impl Host {
         let holding = hold && still_behind;
 
         let mut native_boundaries = prep.native_boundaries;
+        if splitting {
+            native_boundaries.clear();
+        }
         let fence_value = *submitted + 1;
         let mark = self.mark_for_slot(slot);
         // Split marks are shared: kept together behind a flight in the air.
@@ -1602,6 +1613,7 @@ impl Host {
         crate::resource::life::note(0, crate::resource::life::SUBMITTED, fence_value, 0);
 
         let mut group = prep.lists;
+        let titles_end = group.len();
         if let Some(mark) = mark {
             mark.arm(fence_value);
             group.push(mark.list());
@@ -1618,6 +1630,7 @@ impl Host {
         // Direct title memory's arena changes are in the host queue's
         // order: all its work stays on that queue (`crate::direct`).
         let is_async = use_async_queue
+            && !splitting
             && crate::host::async_compute_enabled()
             && !crate::direct::active()
             && self.async_queue().is_some()
@@ -1640,8 +1653,10 @@ impl Host {
         let launched = std::time::Instant::now();
         crate::backend::HostMemory::make_title_memory_resident(self);
         let writes_shared_direct = segments.iter().any(|s| s.writes_shared_direct());
-        debug_assert!(!holding || (async_launch_enabled() && native_boundaries.is_empty()));
-        let waited = if async_launch_enabled() && native_boundaries.is_empty() {
+        debug_assert!(
+            !holding || (async_launch_enabled() && native_boundaries.is_empty() && !splitting)
+        );
+        let waited = if async_launch_enabled() && native_boundaries.is_empty() && !splitting {
             ensure_launch_worker();
             #[cfg(test)]
             super::tests::native_call(group.len());
@@ -1668,8 +1683,30 @@ impl Host {
             // hand-off are mapped on the queue ahead of its lists.
             crate::direct::launching(&queue, fence_value);
             crate::direct::launched(fence_value, writes_shared_direct);
+            let plan = splitting
+                .then(|| {
+                    split::plan(
+                        self,
+                        &segments,
+                        &barrier_before,
+                        &group,
+                        &prep.firsts,
+                        usize::from(prep.uploads.is_some()),
+                        titles_end,
+                        mark.is_some().then(|| group[titles_end].clone()),
+                    )
+                })
+                .flatten();
             // SAFETY: closed lists; fence and events are ours.
             unsafe {
+                if let Some(plan) = &plan {
+                    #[cfg(test)]
+                    super::tests::native_call(plan.lists);
+                    super::calls::call(Path::Flight, plan.lists);
+                    super::calls::submission(Path::Flight);
+                    split::launch(self, &queue, plan);
+                    group.clear();
+                }
                 let mut first = 0;
                 for (&end, m) in native_boundaries.iter().zip(split_marks) {
                     m.arm(fence_value);
@@ -1681,11 +1718,13 @@ impl Host {
                     queue.ExecuteCommandLists(&marked);
                     first = end;
                 }
-                #[cfg(test)]
-                super::tests::native_call(group.len() - first);
-                super::calls::call(Path::Flight, group.len() - first);
-                super::calls::submission(Path::Flight);
-                queue.ExecuteCommandLists(&group[first..]);
+                if plan.is_none() {
+                    #[cfg(test)]
+                    super::tests::native_call(group.len() - first);
+                    super::calls::call(Path::Flight, group.len() - first);
+                    super::calls::submission(Path::Flight);
+                    queue.ExecuteCommandLists(&group[first..]);
+                }
                 match queue.Signal(fence, queue_fence_value).and_then(|()| {
                     fence.SetEventOnCompletion(queue_fence_value, self.event)?;
                     fence.SetEventOnCompletion(queue_fence_value, self.flight_event)
@@ -3733,6 +3772,7 @@ void main() {
     mod held_tests;
     mod mapping_tests;
     mod present_tests;
+    mod split_tests;
 
     fn recording_mapper(to: u64, from: u64, len: u64) -> bool {
         let fence = MAPPING_FENCE.load(Ordering::Acquire) as This;
