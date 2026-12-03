@@ -9758,6 +9758,7 @@ impl Meter {
                 crate::texture::ALIAS_COPIES.swap(0, Ordering::Relaxed) as f64 / report_frames,
                 crate::twin::COPIES.swap(0, Ordering::Relaxed) as f64 / report_frames,
             );
+            crate::texture::log_bytes(report_frames);
             crate::twin::log(report_frames);
             crate::census::log(report_frames);
             crate::draw::table_memo_line(report_frames);

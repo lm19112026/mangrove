@@ -43,9 +43,12 @@ use crate::host::{HostList, host};
 use crate::object::This;
 use windows::core::Interface;
 
+mod bytes;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod direct_read;
 mod span_hash;
+
+pub(crate) use bytes::log as log_bytes;
 
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -72,6 +75,10 @@ pub(crate) struct Staging {
     /// The memory's pages changed since detiled (none: not the runtime's
     /// memory, compared instead).
     tracked: Option<crate::watch::Tracked>,
+    /// Untracked, over title memory read in place (direct title memory):
+    /// counted apart by `VICTORY_TEXTURE_BYTES` ([`bytes`]); false unless
+    /// that switch is on.
+    in_place: bool,
     /// True once real readable title memory has been uploaded at least once.
     uploaded_once: std::sync::atomic::AtomicBool,
     /// Forces a refresh on the next pass even when a tracker reports clean
@@ -1315,6 +1322,7 @@ impl Staging {
                     crate::host::copy_tracked_texture(dst, src);
                 },
             );
+            bytes::tracked_read(bytes);
             #[cfg(feature = "diagnostics")]
             if reading.is_some() {
                 drop(reading);
@@ -1427,6 +1435,7 @@ impl Staging {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+        bytes::compared(size, self.in_place, !runs.is_empty());
         if runs.is_empty() {
             return (size, None);
         }
@@ -1565,6 +1574,10 @@ impl Staging {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
                 return None;
             }
+            let rows_done = band
+                .as_ref()
+                .map_or(rows, |r| r.end.saturating_sub(r.start));
+            bytes::staged(pitch as u64 * u64::from(rows_done) * u64::from(f.Depth));
         }
         Some((buffer, at))
     }
@@ -1973,6 +1986,12 @@ pub(crate) fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<St
     let layout_size = layout.size as usize;
     let spans = spans(&layout, count, u32::from(d.MipLevels));
     let tracked = crate::watch::track_texture(memory as usize, layout_size);
+    // For the byte counts (`VICTORY_TEXTURE_BYTES`): an untracked texture
+    // whose memory is read in place, which the guards could track.
+    let in_place = tracked.is_none()
+        && bytes::on()
+        && crate::shadow::in_place_covers(memory as u64, memory as u64 + layout_size as u64);
+    bytes::made(tracked.is_some(), in_place);
     // Use the staging lock from `host_writes` to cover a first stage made
     // after host ownership changed, including worker-only publication.
     let snapshot_retired = tracked.is_none()
@@ -1985,6 +2004,7 @@ pub(crate) fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<St
         mips: u32::from(d.MipLevels),
         memory,
         tracked,
+        in_place,
         uploaded_once: std::sync::atomic::AtomicBool::new(false),
         force_refresh: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         checked_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
