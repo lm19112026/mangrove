@@ -69,6 +69,10 @@ pub(crate) fn check_on() -> bool {
 /// Whether pages committed fast are checked against the locked pass.
 pub(crate) fn shadow_on() -> bool {
     #[cfg(test)]
+    if let Some(on) = TEST_SHADOW.with(std::cell::Cell::get) {
+        return on;
+    }
+    #[cfg(test)]
     if let Some(on) = TEST_ON.with(std::cell::Cell::get) {
         return on;
     }
@@ -78,6 +82,15 @@ pub(crate) fn shadow_on() -> bool {
 #[cfg(test)]
 thread_local! {
     static TEST_ON: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_SHADOW: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Turns the shadow check alone on or off for this test thread, over
+/// [`set_for_test`] (`None`: as G is). The shadow check takes the guard lock,
+/// so a test that commits fast while another thread holds it turns it off.
+#[cfg(test)]
+pub(crate) fn set_shadow_for_test(on: Option<bool>) {
+    TEST_SHADOW.with(|c| c.set(on));
 }
 
 /// Turns G (and its shadow) on or off for this test thread (`None`: from the

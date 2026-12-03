@@ -3065,11 +3065,15 @@ pub(crate) mod tests {
         let b_ref = &b;
         let (runs, in_window, passes_there, clean_there) = std::thread::scope(|s| {
             let second = s.spawn(move || {
+                // The shadow check would wait for the holder's guard lock
+                // after the fast commit: off on this thread.
                 crate::guard_fast::set_for_test(Some(true));
+                crate::guard_fast::set_shadow_for_test(Some(false));
                 let runs = b_ref.take_split(p + half, p + PAGE);
                 let copy = read(p + half, half);
                 let done = (runs, PASSES.with(std::cell::Cell::get), b_ref.clean());
                 let _ = tx.send(copy);
+                crate::guard_fast::set_shadow_for_test(None);
                 crate::guard_fast::set_for_test(None);
                 done
             });
