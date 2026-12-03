@@ -386,7 +386,8 @@ pub(crate) enum WorkerPart {
     /// (`CopyPageMappingsBatchX` queued behind its queue, [`direct_only`]
     /// refusing it).
     MappingLanding,
-    /// The page mapping itself.
+    /// The page mapping itself; with [`map_behind`] its landing of its
+    /// queue's flights too, and the mappings set aside when they run.
     Mapping,
     /// Landing the flights in the air before any other queued action
     /// (a queued present, our host work).
@@ -425,6 +426,218 @@ fn worker_part(part: WorkerPart, since: std::time::Instant) {
         WORKER_PARTS[part as usize]
             .fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
+}
+
+/// `VICTORY_LEAN_PUMP=1` (off by default; the coalesced pump of
+/// `VICTORY_ASYNC_SUBMIT=1`): a take asks each held segment's hazard flags
+/// once and keeps the piece's as it grows ([`crate::hold::JoinFlags`]).
+/// Without it every join test folds the flags of the whole piece, walking
+/// every deferred step of every segment in it, for each segment of a run.
+/// It takes the same work either way. In a GTA world frame the keep-stores
+/// line's pump spent 62 ms outside host submissions without it, 25 ms with
+/// it (runs 88b, 88c); here the worker's line names it ("taking ready
+/// work").
+#[cfg(windows)]
+pub(crate) fn lean_pump() -> bool {
+    #[cfg(test)]
+    match TEST_LEAN_PUMP.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_LEAN_PUMP");
+        if on {
+            tracing::info!(
+                "the held-work pump asks each segment's flags once a take (VICTORY_LEAN_PUMP=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Tests: [`lean_pump`] (0 as the environment says, 1 off, 2 on).
+#[cfg(all(windows, test))]
+pub(crate) static TEST_LEAN_PUMP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `VICTORY_MAP_BEHIND=1` (off by default): a page mapping queued behind
+/// its queue's work (`CopyPageMappingsBatchX`, an [`Item::Action`]) lands
+/// only the flights holding that queue's work, through the last of them
+/// ([`land_queue_work`], `Host::land_through`), before it maps: flights
+/// launched after them with other queues' work stay in the air, as the
+/// console runs a queue's mapping after that queue's work and orders it
+/// with no other queue's. And without queued presents (every queue action
+/// is then a page mapping), a mapping whose queue's work is still in the
+/// air is set aside until it lands, its queue held, while the pump takes
+/// and launches other queues' work ([`defer_mapping`]). Without the switch
+/// the pump lands every flight in the air before any action that needs a
+/// landing, and the submit worker waits for the GPU there (2.6 queued
+/// mappings a GTA world frame). A queued present lands everything, as
+/// before; a mapping over direct memory alone ([`mapping_refusal`]) lands
+/// nothing, as before.
+#[cfg(windows)]
+pub(crate) fn map_behind() -> bool {
+    #[cfg(test)]
+    match TEST_MAP_BEHIND.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_MAP_BEHIND");
+        if on {
+            tracing::info!(
+                "page mappings land only the flights with their queue's work (VICTORY_MAP_BEHIND=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Tests: [`map_behind`] (0 as the environment says, 1 off, 2 on).
+#[cfg(all(windows, test))]
+pub(crate) static TEST_MAP_BEHIND: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Tests: host submissions the pump took ([`Ready::Segments`]), counted
+/// as they are taken (before they are prepared).
+#[cfg(all(windows, test))]
+pub(crate) static PIECES_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// Per queue, the host submission (its number, `crate::host::submissions_begun`)
+/// last holding its work ([`map_behind`]). A leaf lock: nothing is taken
+/// under it, and it is taken under `SUBMIT_DRAIN` alone.
+#[cfg(windows)]
+static LAST_FLIGHT_OF: std::sync::Mutex<Vec<(usize, u64)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+fn note_last_flight(queues: &[usize], value: u64) {
+    let mut last = LAST_FLIGHT_OF.lock().unwrap_or_else(|e| e.into_inner());
+    for &q in queues {
+        match last.iter_mut().find(|(lq, _)| *lq == q) {
+            Some((_, v)) => *v = (*v).max(value),
+            None => last.push((q, value)),
+        }
+    }
+}
+
+/// The host submission last holding `queue`'s work, if any did.
+#[cfg(windows)]
+fn last_flight_of(queue: usize) -> Option<u64> {
+    LAST_FLIGHT_OF
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(q, _)| *q == queue)
+        .map(|&(_, v)| v)
+}
+
+/// Page mappings taken while their queue's work was still in the air
+/// ([`defer_mapping`]): the queue, the submission its work lands with, the
+/// mapping. Their queues stay running (held) until they ran. A leaf lock:
+/// let go before a mapping runs or its queue is let go (`HELD`).
+#[cfg(windows)]
+static DEFERRED_MAPPINGS: std::sync::Mutex<Vec<(usize, u64, Action)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// [`map_behind`]'s counts since the last frame report: mappings set aside,
+/// mappings that landed only their queue's flights, and those that landed
+/// every flight (a queue no submission held yet).
+#[cfg(windows)]
+static MAP_BEHIND_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// With [`map_behind`] and no queued presents: `run`, a page mapping of
+/// `queue` that must land its queue's work first, is set aside if the
+/// submission holding the queue's last work has not landed (`None`), to run
+/// once it has ([`run_due_mappings`]); the pump goes on with other queues'
+/// work meanwhile instead of waiting for the GPU. Otherwise `run` back.
+#[cfg(windows)]
+fn defer_mapping(queue: usize, run: Action) -> Option<Action> {
+    if present_queued() {
+        return Some(run);
+    }
+    match last_flight_of(queue) {
+        Some(v) if crate::host::submissions_done() < v => {
+            DEFERRED_MAPPINGS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((queue, v, run));
+            MAP_BEHIND_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        _ => Some(run),
+    }
+}
+
+/// Runs the page mappings set aside whose queue's work has landed (all of
+/// them with `all`: nothing is in the air), oldest first, and lets their
+/// queues go on; whether any ran. Each lands its queue's work itself
+/// ([`land_queue_work`]), so one whose landing is still under way (its
+/// copy-backs) waits for it.
+#[cfg(windows)]
+fn run_due_mappings(all: bool) -> bool {
+    let due: Vec<(usize, u64, Action)> = {
+        let mut deferred = DEFERRED_MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
+        if deferred.is_empty() {
+            return false;
+        }
+        let done = crate::host::submissions_done();
+        let (due, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut *deferred)
+            .into_iter()
+            .partition(|&(_, v, _)| all || v <= done);
+        *deferred = wait;
+        due
+    };
+    let ran = !due.is_empty();
+    for (queue, _, run) in due {
+        run();
+        held().finish_running(&[queue]);
+    }
+    ran
+}
+
+/// Before a page mapping of `queue` runs (`VICTORY_MAP_BEHIND=1`): the
+/// queue's work before it has run and landed. The flights through the last
+/// holding its work land, those after it stay in the air; for a queue no
+/// submission held yet, every flight lands.
+#[cfg(windows)]
+fn land_queue_work(host: &crate::host::Host, queue: usize) {
+    match last_flight_of(queue) {
+        Some(v) => {
+            host.land_through(v);
+            MAP_BEHIND_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        None => {
+            host.finish_flight_now();
+            MAP_BEHIND_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Tests: page mappings set aside so far ([`defer_mapping`]), not cleared.
+#[cfg(all(windows, test))]
+pub(crate) fn set_aside_for_test() -> u64 {
+    MAP_BEHIND_COUNTS[0].load(Ordering::Relaxed)
+}
+
+/// [`MAP_BEHIND_COUNTS`] per frame over `frames`, cleared: nothing with
+/// the switch off.
+#[cfg(windows)]
+pub(crate) fn take_map_behind(frames: f64) -> Option<String> {
+    let [aside, own, all] = MAP_BEHIND_COUNTS
+        .each_ref()
+        .map(|a| a.swap(0, Ordering::Relaxed));
+    map_behind().then(|| {
+        format!(
+            "set aside until their queue's work landed {:.1}, landed only their queue's flights {:.1}, \
+             every flight {:.1} (VICTORY_MAP_BEHIND=1)",
+            aside as f64 / frames,
+            own as f64 / frames,
+            all as f64 / frames
+        )
+    })
 }
 
 /// [`WORKER_PARTS`] since the last call, cleared (the frame report).
@@ -572,7 +785,15 @@ fn pump_ready_under_drain(why: Why) -> bool {
     let mut waited_all = Vec::new();
     let started = std::time::Instant::now();
     let mut ran = std::time::Duration::ZERO;
+    let lean = lean_pump();
     loop {
+        // `VICTORY_MAP_BEHIND=1`: page mappings set aside whose queue's
+        // work has landed since run now.
+        let at = std::time::Instant::now();
+        if run_due_mappings(false) {
+            moved_any = true;
+            worker_part(WorkerPart::Mapping, at);
+        }
         let picking = std::time::Instant::now();
         let next = {
             let mut held = held();
@@ -591,17 +812,27 @@ fn pump_ready_under_drain(why: Why) -> bool {
                                   wait: &crate::hold::ValueWait| {
                     seg.will_write(wait)
                 };
-                let can_join = |piece: &[(std::sync::Arc<crate::host::HostList>, bool)],
-                                next: &std::sync::Arc<crate::host::HostList>| {
+                // `VICTORY_LEAN_PUMP=1`: each segment's flags once a take,
+                // the piece's kept as it grows (`crate::hold::JoinFlags`).
+                type List = std::sync::Arc<crate::host::HostList>;
+                let memo = crate::hold::JoinFlags::new();
+                let flags = |s: &List| s.batch_flags();
+                let key = |s: &List| std::sync::Arc::as_ptr(s) as usize;
+                let can_join = |piece: &[(List, bool)], next: &List| {
                     if piece.len() >= max_lists {
                         return false;
                     }
-                    let existing = piece
-                        .iter()
-                        .fold(crate::hold::BatchFlags::default(), |acc, (s, _)| {
-                            acc.merge(s.batch_flags())
-                        });
-                    crate::hold::can_join_batch(existing, next.batch_flags(), piece.len(), max_lists)
+                    let (existing, next_flags) = if lean {
+                        (memo.piece(piece, &key, &flags), memo.of(next, &key, &flags))
+                    } else {
+                        let existing = piece
+                            .iter()
+                            .fold(crate::hold::BatchFlags::default(), |acc, (s, _)| {
+                                acc.merge(s.batch_flags())
+                            });
+                        (existing, next.batch_flags())
+                    };
+                    crate::hold::can_join_batch(existing, next_flags, piece.len(), max_lists)
                 };
                 let item = held.take_ready_with(
                     &read_value,
@@ -612,6 +843,10 @@ fn pump_ready_under_drain(why: Why) -> bool {
                 );
                 if item.is_none() && !held.is_empty() {
                     start_held_timer();
+                }
+                #[cfg(test)]
+                if matches!(item, Some(Ready::Segments { .. })) {
+                    PIECES_TAKEN.fetch_add(1, Ordering::Relaxed);
                 }
                 item
             }
@@ -635,13 +870,31 @@ fn pump_ready_under_drain(why: Why) -> bool {
                 // (as the next preparation would), so its copy-back reaches
                 // memory as it was mapped, then act. A page mapping over
                 // direct title memory alone lands nothing (`mapping_refusal`).
+                // `VICTORY_MAP_BEHIND=1`: each action lands what it needs
+                // itself (a page mapping the flights holding its queue's
+                // work, a queued present all), and a page mapping whose
+                // queue's work is still in the air is set aside until it
+                // lands, its queue held, while the pump takes other work.
                 let at = std::time::Instant::now();
-                if let Some(why) = mapping_refusal(&run) {
-                    if mapping {
-                        MAPPING_REFUSALS[why as usize].fetch_add(1, Ordering::Relaxed);
-                    }
-                    host.finish_flight_now();
+                let refusal = mapping_refusal(&run);
+                if let Some(why) = refusal
+                    && mapping
+                {
+                    MAPPING_REFUSALS[why as usize].fetch_add(1, Ordering::Relaxed);
                 }
+                let run = if !map_behind() {
+                    if refusal.is_some() {
+                        host.finish_flight_now();
+                    }
+                    run
+                } else if refusal.is_some() {
+                    match defer_mapping(queue, run) {
+                        Some(run) => run,
+                        None => continue,
+                    }
+                } else {
+                    run
+                };
                 worker_part(landing, at);
                 let at = std::time::Instant::now();
                 run();
@@ -687,6 +940,10 @@ fn pump_ready_under_drain(why: Why) -> bool {
                         host.execute_sync_segments(run_segments, barriers);
                     }
                 });
+                // The host submission now holding these queues' latest work:
+                // a page mapping behind it lands through it
+                // (`VICTORY_MAP_BEHIND=1`). Noted before the queues run on.
+                note_last_flight(&queues, crate::host::submissions_begun());
                 for (fence, value) in signals {
                     if !crate::host::flight1_enabled()
                         || !host.attach_signal(fence as This, value, true)
@@ -757,7 +1014,9 @@ pub(crate) fn drain_submit(why: Why) {
     loop {
         let moved = pump_ready_under_drain(why);
         let landed = host.finish_flight_now();
-        if !moved && !landed && !host.has_in_flight() {
+        // Nothing in the air: page mappings set aside for a flight run now
+        // (`VICTORY_MAP_BEHIND=1`), and what their queues held may follow.
+        if !moved && !landed && !host.has_in_flight() && !run_due_mappings(true) {
             break;
         }
     }
@@ -1963,6 +2222,13 @@ fn queue_present_with(queue: This, show: impl FnOnce() + Send + 'static) {
     held_for(Why::Present).push(
         queue as usize,
         Item::Action(Box::new(move || {
+            // Everything before it landed (`VICTORY_MAP_BEHIND=1` leaves the
+            // landing to each action; without it the pump landed it).
+            if map_behind()
+                && let Some(host) = crate::host::host()
+            {
+                host.finish_flight_now();
+            }
             present_begun(id);
             show();
             count_queued(Queued::Shown, 1);
@@ -2602,7 +2868,7 @@ extern "system" fn copy_page_mappings(
             }
             queues.push(
                 queue,
-                Item::Action(queued_mapping(map, batches, pool, pool_pages)),
+                Item::Action(queued_mapping(map, batches, pool, pool_pages, queue)),
             );
             drop(queues);
             drop(drain);
@@ -2636,9 +2902,18 @@ fn queued_mapping(
     batches: Vec<(u64, Vec<PageRange>)>,
     pool: u64,
     pool_pages: u32,
+    queue: usize,
 ) -> Action {
     if !crate::direct::active() {
-        return Box::new(move || map_pages(map, &batches, pool, pool_pages));
+        return Box::new(move || {
+            // `VICTORY_MAP_BEHIND=1`: the pump left the landing to it.
+            if map_behind()
+                && let Some(host) = crate::host::host()
+            {
+                land_queue_work(host, queue);
+            }
+            map_pages(map, &batches, pool, pool_pages)
+        });
     }
     let batches = std::sync::Arc::new(batches);
     let token = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2646,7 +2921,11 @@ fn queued_mapping(
     let action: Action = Box::new(move || {
         let direct = forget_direct_mapping(mine.load(Ordering::Acquire)) && direct_only(&mapped);
         if !direct && let Some(host) = crate::host::host() {
-            host.finish_flight_now();
+            if map_behind() {
+                land_queue_work(host, queue);
+            } else {
+                host.finish_flight_now();
+            }
         }
         map_pages(map, &mapped, pool, pool_pages)
     });

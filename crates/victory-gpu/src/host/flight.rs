@@ -1734,7 +1734,10 @@ pub(crate) fn log_frame(frames: f64) {
     let worker_steps = WORKER_FLIGHT_US
         .each_ref()
         .map(|a| a.swap(0, Ordering::Relaxed));
-    let refusals = crate::queue::take_mapping_refusals(frames);
+    let mut refusals = crate::queue::take_mapping_refusals(frames);
+    if let Some(behind) = crate::queue::take_map_behind(frames) {
+        refusals = format!("{refusals}; {behind}");
+    }
     let ahead = AHEAD.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
     #[cfg(feature = "diagnostics")]
     let ahead_wait = AHEAD_WAIT_US
@@ -2726,6 +2729,37 @@ impl Host {
                 .iter()
                 .flat_map(|f| &f.segments)
                 .any(|s| s.lands_into(from, to))
+    }
+
+    /// Waits for and lands the flights in the air whose fence values are
+    /// `through` or less, oldest first, and for a landing under way
+    /// (`VICTORY_MAP_BEHIND=1`: a page mapping lands the flights holding its
+    /// queue's work, not those launched after them). A flight leaves the
+    /// list as its landing begins and lands under `Host::submitted`, so
+    /// taking that lock waits for its copy-backs too. Locks as
+    /// [`Self::finish_flight_now`]: `Host::flight` alone, then
+    /// `Host::submitted` and under it `Host::flight`. Returns `true` if it
+    /// landed one.
+    pub(crate) fn land_through(&self, through: u64) -> bool {
+        let next = || {
+            let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+            let front = state
+                .flights
+                .front()
+                .map(|f| f.fence_value)
+                .filter(|&v| v <= through);
+            (front, state.landing)
+        };
+        if next() == (None, false) {
+            return false;
+        }
+        let mut submitted = crate::hang::lock(&self.submitted, &HANG_SUBMITTED);
+        let _holding = Holding::enter();
+        let mut landed = false;
+        while let (Some(v), _) = next() {
+            landed |= self.finish_flight_locked(&mut submitted, Some(v), None);
+        }
+        landed
     }
 
     /// Waits for and lands every flight in the air now. Returns `true` if a
@@ -4571,6 +4605,7 @@ void main() {
     mod late_fence_tests;
     mod mapping_tests;
     mod present_tests;
+    mod pump_tests;
     mod split_tests;
 
     fn recording_mapper(to: u64, from: u64, len: u64) -> bool {

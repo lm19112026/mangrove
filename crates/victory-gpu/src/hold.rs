@@ -128,6 +128,84 @@ pub(crate) fn can_join_batch(
     true
 }
 
+/// `VICTORY_LEAN_PUMP=1`: the flags one take of the coalesced pump asks of
+/// its segments ([`Held::take_ready_with`]'s `can_join`), each segment's
+/// computed once and the piece's kept as it grows. Asked naively, every
+/// join test folds the flags of the whole piece, each walking all of a
+/// segment's deferred steps: a run of `r` segments joining a piece of `p`
+/// walks `r * p` segments' steps (a world frame holds ~200 segments of
+/// ~300 steps each). Within one take the held segments are closed and the
+/// piece only grows (segments are pushed onto it, never taken off), so
+/// neither changes under the memo; each take starts a new one.
+#[cfg(any(windows, test))]
+pub(crate) struct JoinFlags {
+    /// Each segment's flags, by its key.
+    each: std::cell::RefCell<std::collections::HashMap<usize, BatchFlags>>,
+    /// The piece as last asked: its first segment's key, its length, and
+    /// the flags of those segments merged.
+    piece: std::cell::Cell<Option<(usize, usize, BatchFlags)>>,
+    /// Segments' flags computed.
+    computed: std::cell::Cell<u64>,
+}
+
+#[cfg(any(windows, test))]
+impl JoinFlags {
+    pub(crate) fn new() -> Self {
+        Self {
+            each: std::cell::RefCell::new(std::collections::HashMap::new()),
+            piece: std::cell::Cell::new(None),
+            computed: std::cell::Cell::new(0),
+        }
+    }
+
+    /// `s`'s flags, computed by `flags` the first time it is asked.
+    pub(crate) fn of<S>(
+        &self,
+        s: &S,
+        key: &dyn Fn(&S) -> usize,
+        flags: &dyn Fn(&S) -> BatchFlags,
+    ) -> BatchFlags {
+        let k = key(s);
+        if let Some(&f) = self.each.borrow().get(&k) {
+            return f;
+        }
+        let f = flags(s);
+        self.computed.set(self.computed.get() + 1);
+        self.each.borrow_mut().insert(k, f);
+        f
+    }
+
+    /// The flags of `piece`'s segments merged: those added since the last
+    /// ask of the same piece (the same first segment, no shorter) merged
+    /// into what it had then.
+    pub(crate) fn piece<S>(
+        &self,
+        piece: &[(S, bool)],
+        key: &dyn Fn(&S) -> usize,
+        flags: &dyn Fn(&S) -> BatchFlags,
+    ) -> BatchFlags {
+        let Some(first) = piece.first().map(|(s, _)| key(s)) else {
+            return BatchFlags::default();
+        };
+        let (mut n, mut merged) = match self.piece.get() {
+            Some((at, n, merged)) if at == first && n <= piece.len() => (n, merged),
+            _ => (0, BatchFlags::default()),
+        };
+        for (s, _) in &piece[n..] {
+            merged = merged.merge(self.of(s, key, flags));
+            n += 1;
+        }
+        self.piece.set(Some((first, n, merged)));
+        merged
+    }
+
+    /// Segments' flags computed so far.
+    #[cfg(test)]
+    pub(crate) fn computed(&self) -> u64 {
+        self.computed.get()
+    }
+}
+
 /// What a queue holds, in its order.
 pub(crate) enum Item<S> {
     /// A list segment and the waits at its start.
@@ -2113,5 +2191,171 @@ mod tests {
         only.push(1, Item::FenceWait(4, 1));
         only.push(2, Item::Action(Box::new(|| {})));
         assert_eq!(only.oldest_segment_pushed(), None);
+    }
+
+    /// A small deterministic generator for the memo tests.
+    fn lcg(seed: &mut u64) -> u64 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *seed >> 33
+    }
+
+    fn flags_from(bits: u64) -> BatchFlags {
+        BatchFlags {
+            has_title_copy: bits & 1 != 0,
+            has_cpu_read: bits & 2 != 0,
+            has_gpu_write: bits & 4 != 0,
+            has_after: bits & 8 != 0,
+            has_textures: bits & 16 != 0,
+        }
+    }
+
+    /// `VICTORY_LEAN_PUMP=1`'s memo merges a growing piece as the naive fold
+    /// does, starts again for another piece, and computes each segment's
+    /// flags once.
+    #[test]
+    fn join_flags_merge_a_growing_piece_as_the_fold_does_and_compute_each_once() {
+        let mut seed = 7;
+        for _ in 0..200 {
+            let segments: Vec<(usize, BatchFlags)> = (0..24)
+                .map(|i| {
+                    (
+                        100 + i,
+                        flags_from((lcg(&mut seed) % 32) & (lcg(&mut seed) % 32)),
+                    )
+                })
+                .collect();
+            let of = |s: &usize| segments.iter().find(|(k, _)| k == s).map(|(_, f)| *f);
+            let calls = std::cell::Cell::new(0u64);
+            let flags = |s: &usize| {
+                calls.set(calls.get() + 1);
+                of(s).unwrap_or_default()
+            };
+            let key = |s: &usize| *s;
+            let fold = |piece: &[(usize, bool)]| {
+                piece.iter().fold(BatchFlags::default(), |acc, (p, _)| {
+                    acc.merge(of(p).unwrap())
+                })
+            };
+            let memo = JoinFlags::new();
+            let mut piece: Vec<(usize, bool)> = Vec::new();
+            for &(s, _) in &segments {
+                // Asked several times at one length, as a run's segments
+                // are, and for the next candidate.
+                for _ in 0..1 + lcg(&mut seed) % 3 {
+                    assert_eq!(memo.piece(&piece, &key, &flags), fold(&piece));
+                    let _ = memo.of(&s, &key, &flags);
+                }
+                piece.push((s, false));
+            }
+            // Another piece (another first segment) starts again.
+            let other: Vec<(usize, bool)> =
+                segments[5..9].iter().map(|&(s, _)| (s, false)).collect();
+            assert_eq!(memo.piece(&other, &key, &flags), fold(&other));
+            assert_eq!(
+                calls.get(),
+                segments.len() as u64,
+                "each segment's flags once"
+            );
+            assert_eq!(memo.computed(), segments.len() as u64);
+        }
+    }
+
+    /// The coalesced take with the memo's `can_join` takes the same pieces,
+    /// in the same order, as with the naive fold (`VICTORY_LEAN_PUMP=1`):
+    /// three queues of mixed hazards, one waiting for a value another's
+    /// segment writes at its bottom of pipe, under several list limits.
+    #[test]
+    fn lean_join_flags_take_the_same_pieces_as_the_naive_fold() {
+        let names: [&'static str; 18] = [
+            "a0", "a1", "a2", "a3", "a4", "a5", "b0", "b1", "b2", "b3", "b4", "b5", "c0", "c1",
+            "c2", "c3", "c4", "c5",
+        ];
+        let mut seed = 11;
+        for round in 0..60 {
+            let mut fake = Fake::default();
+            for n in names {
+                // Mostly plain, some reading title memory, some writing it.
+                let bits = match lcg(&mut seed) % 8 {
+                    0 => 2,
+                    1 => 4,
+                    2 => 8,
+                    3 => 16,
+                    4 => 1 | 2,
+                    _ => 0,
+                };
+                fake.flags.insert(n, flags_from(bits));
+            }
+            // Queue c waits for a value b3 writes at its end.
+            fake.writes.insert("b3", vec![(0x40, 1)]);
+            let fake = RefCell::new(fake);
+            let max_lists = 3 + round % 5;
+            let take_all = |lean: bool| -> Vec<Vec<&'static str>> {
+                let mut held = Held::new();
+                for (q, chunk) in names.chunks(6).enumerate() {
+                    for (i, &n) in chunk.iter().enumerate() {
+                        let waits = if q == 2 && i == 0 {
+                            vec![ge(0x40, 1)]
+                        } else {
+                            Vec::new()
+                        };
+                        held.push(q + 1, Item::Segment(n, waits));
+                    }
+                }
+                fake.borrow_mut().memory.clear();
+                let mut pieces = Vec::new();
+                loop {
+                    let read = |a: u64, _| Some(*fake.borrow().memory.get(&a).unwrap_or(&0));
+                    let fence = |_: usize| 0;
+                    let will_write = |seg: &&'static str, wait: &ValueWait| {
+                        fake.borrow().writes.get(seg).is_some_and(|w| {
+                            w.iter()
+                                .any(|&(a, v)| a == wait.address && wait.holds_for(v) == Some(true))
+                        })
+                    };
+                    let flags =
+                        |s: &&'static str| fake.borrow().flags.get(s).copied().unwrap_or_default();
+                    let key = |s: &&'static str| s.as_ptr() as usize;
+                    let memo = JoinFlags::new();
+                    let can_join = |piece: &[(&'static str, bool)], next: &&'static str| {
+                        if piece.len() >= max_lists {
+                            return false;
+                        }
+                        let (existing, next_flags) = if lean {
+                            (memo.piece(piece, &key, &flags), memo.of(next, &key, &flags))
+                        } else {
+                            let existing = piece
+                                .iter()
+                                .fold(BatchFlags::default(), |acc, (s, _)| acc.merge(flags(s)));
+                            (existing, flags(next))
+                        };
+                        can_join_batch(existing, next_flags, piece.len(), max_lists)
+                    };
+                    let Some(Ready::Segments {
+                        queues, segments, ..
+                    }) = held.take_ready_with(&read, &fence, &will_write, &can_join, true)
+                    else {
+                        break;
+                    };
+                    for (s, _) in &segments {
+                        let writes = fake.borrow().writes.get(s).cloned().unwrap_or_default();
+                        for (a, v) in writes {
+                            fake.borrow_mut().memory.insert(a, v);
+                        }
+                    }
+                    pieces.push(segments.into_iter().map(|(s, _)| s).collect());
+                    held.finish_running(&queues);
+                }
+                pieces
+            };
+            let naive = take_all(false);
+            assert_eq!(
+                naive.iter().map(Vec::len).sum::<usize>(),
+                names.len(),
+                "everything ran"
+            );
+            assert_eq!(take_all(true), naive, "round {round}");
+        }
     }
 }
