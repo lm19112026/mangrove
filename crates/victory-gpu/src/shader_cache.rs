@@ -452,6 +452,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
     // 32-lane waves, wave64 programs run in halves (`build` keys on it).
     victory_shader::emit::Options {
         view_marks: true,
+        write_marks: victory_shader::emit::WriteMarks::All,
         atomic_locks: atomic_locks(),
         atomic_lock_rounds: atomic_lock_rounds(),
         atomic_umax: atomic_umax(),

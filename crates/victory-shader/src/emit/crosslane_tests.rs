@@ -1137,6 +1137,7 @@ fn lower_wave32_cs_raw(words: &[u32], threads: [u32; 3]) -> (usize, HostShader) 
         resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, &native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
+        write_marks: Default::default(),
         halves_rendezvous: false,
         halves_first_meet: false,
         halves_reduce_meet: false,
