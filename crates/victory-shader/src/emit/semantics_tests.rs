@@ -305,6 +305,7 @@ fn lower_program(words: &[u32]) -> Result<HostShader, String> {
         narrow_waves: false,
         uav_size_level0: false,
         view_marks: false,
+        write_marks: Default::default(),
     })
     .map_err(e)?;
     Ok(HostShader {

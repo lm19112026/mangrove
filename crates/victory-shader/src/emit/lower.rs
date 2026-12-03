@@ -226,8 +226,12 @@ pub(crate) struct Parts<'a> {
     pub prims: Vec<SigElement>,
     /// Mesh: what the group id arrives multiplied by.
     pub mesh_stride: u32,
-    /// Writes through buffer views mark their pages (`emit`, "Write marks").
+    /// Writes through buffer views mark their pages (`emit`, "Write marks")
+    /// and reads of texture views from the heap itself their slots ("Read
+    /// marks").
     pub view_marks: bool,
+    /// With `view_marks`: which writes mark ([`super::WriteMarks`]).
+    pub write_marks: super::WriteMarks,
     /// 64-bit image atomics run under per-texel locks (`emit`, "Atomic
     /// locks").
     pub atomic_locks: bool,
@@ -418,6 +422,10 @@ struct Lower<'a> {
     writes_uavs: bool,
     /// [`Lowered::heap`], [`Lowered::heap_writes`].
     heap: [bool; 2],
+    /// Handles of unordered views no table names (from the heap itself,
+    /// root views): their stores mark with [`super::WriteMarks::HeapOnly`]
+    /// too ([`Lower::writes_marked`]).
+    untabled_writes: Set<V>,
     /// Any UAV handle (root, table, or heap-direct) created by the program.
     uav_handle: bool,
     /// Pixel: `dx.op.discard` was emitted.
@@ -1059,6 +1067,7 @@ impl<'a> Lower<'a> {
             tail: vec![None; p.blocks.len()],
             writes_uavs,
             heap: [false; 2],
+            untabled_writes: Set::default(),
             uav_handle: false,
             has_discard: false,
             src0: None,
@@ -2255,6 +2264,11 @@ impl<'a> Lower<'a> {
         let props = if uav { (11 | 0x1000, 0) } else { (11, 0) };
         let h = self.s.heap_handle(self.s.entry, i, false, false, props);
         self.root_views.insert(index, h);
+        // Lists declare a root view's writes for 1 MiB from its address
+        // only, unless they are marked ([`Lower::writes_marked`]).
+        if uav {
+            self.untabled_writes.insert(h);
+        }
         h
     }
 
@@ -5743,6 +5757,11 @@ impl<'a> Lower<'a> {
             && self.is_heap_direct(src)
         {
             self.s.texture_reads.push(index);
+        }
+        // An unordered view from the heap itself: no list declares what is
+        // written through it ([`Lower::writes_marked`]).
+        if !sampler && props.0 & 0x1000 != 0 && self.is_heap_direct(src) {
+            self.untabled_writes.insert(h);
         }
         Ok(h)
     }
@@ -10636,7 +10655,7 @@ impl<'a> Lower<'a> {
                 }
                 // The element's size is the view's stride, not always 16. It
                 // is needed at run time only for the write marks.
-                (byte, bytes) = if self.x.view_marks {
+                (byte, bytes) = if self.writes_marked(h) {
                     let word = match d16_view_word {
                         Some((cached_h, word)) if cached_h == h => word,
                         _ => {

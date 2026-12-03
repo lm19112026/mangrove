@@ -336,7 +336,7 @@ impl<'a> Lower<'a> {
             .get(&h)
             .copied()
             .map(|at| self.view_word(at));
-        let (byte, bytes) = if self.x.view_marks {
+        let (byte, bytes) = if self.writes_marked(h) {
             let word = view_word.ok_or("a typed buffer store")?;
             let stride = self.stride_from_word(word);
             (self.s.m.bin(self.cur, Bin::Mul, element, stride), stride)

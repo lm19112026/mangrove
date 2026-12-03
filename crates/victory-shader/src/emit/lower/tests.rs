@@ -89,6 +89,7 @@ fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
         narrow_waves: false,
         uav_size_level0: false,
         view_marks: false,
+        write_marks: Default::default(),
     })
     .map(|_| ())
 }
@@ -152,6 +153,7 @@ fn lower_wave(
         narrow_waves: false,
         uav_size_level0: false,
         view_marks: false,
+        write_marks: Default::default(),
     })
 }
 
@@ -466,6 +468,7 @@ fn perm_features(selector: u32) -> u64 {
         narrow_waves: false,
         uav_size_level0: false,
         view_marks: false,
+        write_marks: Default::default(),
     })
     .unwrap();
 
@@ -1452,6 +1455,7 @@ fn lowered_result(
         uav_size_level0: false,
         host_wave32: false,
         view_marks: false,
+        write_marks: Default::default(),
     })
 }
 
@@ -1698,6 +1702,7 @@ fn lowered_halves_lds(
         uav_size_level0: false,
         host_wave32: true,
         view_marks: false,
+        write_marks: Default::default(),
     })
 }
 
@@ -1732,6 +1737,7 @@ fn lowered_literal(words: &[u32]) -> Result<Lowered, crate::ShaderError> {
             prims: vec![],
             mesh_stride: 0,
             view_marks: false,
+            write_marks: Default::default(),
             atomic_locks: false,
             atomic_lock_rounds: false,
             atomic_umax: false,
@@ -2515,6 +2521,7 @@ fn ds_bpermute_wave64_preserves_32_lane_half() {
             uav_size_level0: false,
             host_wave32: false,
             view_marks: false,
+            write_marks: Default::default(),
         })
         .unwrap();
         assert!(lowered.wave_ops);
@@ -2619,6 +2626,7 @@ fn lower_ps_for_early_z(
         uav_size_level0: false,
         host_wave32: false,
         view_marks,
+        write_marks: Default::default(),
     })
     .expect("lower")
 }
@@ -3434,6 +3442,7 @@ fn lower_halves_io(
             narrow_waves: false,
             uav_size_level0: false,
             view_marks: false,
+            write_marks: Default::default(),
         })
     });
     super::NO_PREDICATION.with(|c| c.set(false));
@@ -4859,6 +4868,7 @@ fn mask_meets(words: &[u32], threads: u32, rendezvous: bool) {
         narrow_waves: false,
         uav_size_level0: false,
         view_marks: false,
+        write_marks: Default::default(),
     });
     match (rendezvous, r) {
         (true, Ok(l)) => assert_eq!(l.wave_size, Some(32)),

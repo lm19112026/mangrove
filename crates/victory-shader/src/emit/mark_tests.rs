@@ -2,6 +2,7 @@
 //! set are checked on a GPU in `memory_tests`; a program run nowhere has
 //! only the shape of its module to check.
 
+use super::WriteMarks;
 use super::lower::{self, Shape};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -52,6 +53,19 @@ fn lower(
     used: Vec<UsedResource>,
     view_marks: bool,
 ) -> lower::Lowered {
+    lower_marked(words, layout, used, view_marks, WriteMarks::All)
+}
+
+/// [`lower`] with write marks `write_marks`.
+fn lower_marked(
+    words: &[u32],
+    layout: Vec<RootParam>,
+    used: Vec<UsedResource>,
+    view_marks: bool,
+    write_marks: WriteMarks,
+) -> lower::Lowered {
+    // User SGPRs: through the last parameter's, at least 5.
+    let user = layout.iter().map(|p| u32::from(p.user_data) + p.sgprs).max().unwrap_or(0).max(5);
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
@@ -59,7 +73,7 @@ fn lower(
         layout,
         used,
         io: StageIo::Cs(ComputeIo {
-            rsrc2: 5 << 1,
+            rsrc2: user << 1,
             threads: [1, 1, 1],
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -91,6 +105,7 @@ fn lower(
         uav_size_level0: false,
         host_wave32: false,
         view_marks,
+        write_marks,
     })
     .expect("lower")
 }
@@ -178,4 +193,132 @@ fn view_stores_read_their_marks_once() {
     assert!(two.atomics.iter().all(|&b| b != 0), "{two:?}");
     let per_lane = lower::per_lane_marks(|| view_stores(1));
     assert!(!per_lane.wave_ops);
+}
+
+/// Where [`store_through`]'s program stores.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Through {
+    /// The buffer view at the start of a table: the host declares its range.
+    Table,
+    /// The buffer view in slot 0 of the resource heap itself: no list
+    /// declares what is written through it.
+    Heap,
+    /// A root UAV: lists declare its writes for 1 MiB from the root address
+    /// only, unless they are marked.
+    Root,
+}
+
+/// A program that stores a dword through a buffer view `through`, and
+/// with `read` first loads texel (0, 0) of the texture view in slot 1 of
+/// the resource heap itself (a 32-byte descriptor at byte 32), the dword
+/// it stores.
+fn store_through(through: Through, read: bool, write_marks: WriteMarks) -> lower::Lowered {
+    // image_load v[0:3], v[4:5], s[12:19] dmask:0xf dim:2D unorm
+    const IMAGE_LOAD: [u32; 2] = [0xF000_1F08, 0x0003_0004];
+    let mut w = vec![s_mov_b32(3, ZERO as u8), s_mov_b32(5, ZERO as u8)];
+    match through {
+        // s[8:11]: the view at byte 0 of the table or heap at s[4:5].
+        Through::Table | Through::Heap => w.extend(s_load(2, 8, 4, 0)),
+        Through::Root => w.extend([
+            s_mov_b32(8, 6), // s[8:11]: the root UAV's buffer descriptor
+            0x8809_FF07,
+            0x0001_0000, // s_or_b32 s9, s7, stride 1
+            0xBE8A_03C1, // s_mov_b32 s10, -1
+            0xBE8B_03FF,
+            0x1101_4FAC, // s_mov_b32 s11, (the console's buffer word 3)
+        ]),
+    }
+    w.extend((0..6).map(|v| v_mov_b32(v, ZERO)));
+    if read {
+        w.extend(s_load(3, 12, 2, 32)); // s_load_dwordx8 s[12:19], s[2:3], 32
+        w.push(S_WAITCNT_ALL);
+        w.extend(IMAGE_LOAD);
+    }
+    w.push(S_WAITCNT_ALL);
+    w.extend(mubuf(0x1C, 0, 8, 0)); // buffer_store_dword v0, off, s[8:11]
+    w.push(S_ENDPGM);
+    let mut layout = vec![param(RootType::Constants, 0, 2, 0)];
+    let mut used = Vec::new();
+    match through {
+        Through::Table => {
+            layout.push(param(RootType::Table, 4, 1, 1));
+            used.push(UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            });
+        }
+        Through::Heap => layout.push(param(RootType::ResourceHeap, 4, 1, 1)),
+        Through::Root => {
+            layout.push(param(RootType::Descriptor, 6, 2, 2));
+            used.push(UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 1,
+                dwords: 4,
+                user_data: 6,
+                slot: 2,
+            });
+        }
+    }
+    // The heap the texture view comes from, at s[2:3].
+    if read {
+        layout.push(param(RootType::ResourceHeap, 2, 1, 3));
+    }
+    lower_marked(&w, layout, used, true, write_marks)
+}
+
+/// With [`WriteMarks::HeapOnly`] a store through a table's view marks
+/// nothing (the host takes the table view's declared range as written):
+/// no atomic, and a program that does nothing else binds no bitmap. Every
+/// store marks with [`WriteMarks::All`], as before.
+#[test]
+fn heap_only_write_marks_leave_tables_views_unmarked() {
+    let all = store_through(Through::Table, false, WriteMarks::All);
+    assert!(all.view_marks, "all writes mark");
+    assert_eq!(all.shape.atomics.len(), 2, "{:?}", all.shape);
+    let heap_only = store_through(Through::Table, false, WriteMarks::HeapOnly);
+    assert!(!heap_only.view_marks, "no bitmap for a table's view");
+    assert!(heap_only.shape.atomics.is_empty(), "{:?}", heap_only.shape);
+}
+
+/// With [`WriteMarks::HeapOnly`] stores through a view from the heap
+/// itself (which no list declares) and through a root UAV (declared for
+/// 1 MiB only without marks) mark as with [`WriteMarks::All`].
+#[test]
+fn heap_only_write_marks_keep_the_heaps_and_root_views_marks() {
+    for through in [Through::Heap, Through::Root] {
+        let all = store_through(through, false, WriteMarks::All);
+        let heap_only = store_through(through, false, WriteMarks::HeapOnly);
+        assert!(all.view_marks && heap_only.view_marks, "{through:?}");
+        assert_eq!(all.shape.atomics.len(), 2, "{through:?}: {:?}", all.shape);
+        assert_eq!(heap_only.shape.atomics, all.shape.atomics, "{through:?}");
+        assert_eq!(heap_only.shape.loads, all.shape.loads, "{through:?}");
+    }
+    let heap = store_through(Through::Heap, false, WriteMarks::HeapOnly);
+    assert!(heap.heap_writes, "the heap's own view is written");
+}
+
+/// Read marks do not depend on the write marks: a program reading a
+/// texture view from the heap itself marks the read (one atomic, behind a
+/// branch) with [`WriteMarks::HeapOnly`] as with [`WriteMarks::All`], and
+/// binds the bitmap for it though its store through a table's view marks
+/// nothing (`VICTORY_DIRECT_NO_WRITE_MARKS=1` dropped both, and textures
+/// read only through the heap were never made: run mt503).
+#[test]
+fn heap_only_write_marks_keep_read_marks() {
+    let all = store_through(Through::Table, true, WriteMarks::All);
+    let heap_only = store_through(Through::Table, true, WriteMarks::HeapOnly);
+    assert!(all.heap && heap_only.heap, "the texture view comes from the heap itself");
+    assert_eq!(all.shape.atomics.len(), 3, "the read's mark and the store's two: {:?}", all.shape);
+    assert!(heap_only.view_marks, "the bitmap for the read mark");
+    assert_eq!(heap_only.shape.atomics.len(), 1, "the read's mark only: {:?}", heap_only.shape);
+    assert!(heap_only.shape.atomics.iter().all(|&b| b != 0), "{:?}", heap_only.shape);
 }
