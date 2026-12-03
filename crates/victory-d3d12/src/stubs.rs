@@ -917,7 +917,33 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         patches::apply(&mut batch);
         let mut exec_state = exec::State::default();
         HEAD_DRAINED.fetch_add(1, std::sync::atomic::Ordering::Release);
-        for list in lists.iter().flatten() {
+        // Where passes' attachments are counted (`actions`), the lists'
+        // commands are taken first: what follows a pass's last draw in the
+        // submission decides its store actions.
+        if actions::counting() {
+            let all: Vec<std::sync::Arc<Recorded>> = lists
+                .iter()
+                .flatten()
+                .filter_map(|l| l.cast_object_ref::<List>().ok())
+                .map(|list| {
+                    let rec = list.cmds.lock().unwrap_or_else(|e| e.into_inner());
+                    if submit::lean() {
+                        std::sync::Arc::clone(&rec)
+                    } else {
+                        std::sync::Arc::new(rec.as_ref().clone())
+                    }
+                })
+                .collect();
+            batch.cursor.lists(&all);
+            for (i, recorded) in all.iter().enumerate() {
+                repeat::executed(&recorded.cmds);
+                let _t = prof::time(prof::P::Run);
+                batch.cursor.list = i;
+                exec::run(recorded, &mut exec_state, &mut batch);
+                submit::add(submit::S::Lists, 1);
+            }
+        }
+        for list in lists.iter().flatten().filter(|_| !actions::counting()) {
             if let Ok(list) = list.cast_object_ref::<List>() {
                 // A closed list may be executed again, so it keeps its
                 // commands: shared with this encoding where lean, else
@@ -1257,6 +1283,7 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
         srcsubresource: u32,
         format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
     ) {
+        actions::resolve();
         stub("ID3D12GraphicsCommandList::ResolveSubresource");
     }
     fn IASetPrimitiveTopology(
@@ -1686,6 +1713,16 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
         presource: windows_core::Ref<ID3D12Resource>,
         pregion: *const D3D12_DISCARD_REGION,
     ) {
+        // A whole texture's: its next render pass need not load it
+        // (`draw::discards`), nor its last pass store it
+        // (`actions`); regions and buffers are not taken.
+        if (draw::discards() || actions::counting())
+            && pregion.is_null()
+            && let Some(r) = resource::of(presource.as_ref()).filter(|r| r.texture != 0)
+        {
+            self.push(Cmd::Discard { texture: r.texture });
+            return;
+        }
         stub("ID3D12GraphicsCommandList::DiscardResource");
     }
     fn BeginQuery(
@@ -1814,6 +1851,7 @@ impl ID3D12GraphicsCommandList1_Impl for List_Impl {
         format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
         resolvemode: D3D12_RESOLVE_MODE,
     ) {
+        actions::resolve();
         stub("ID3D12GraphicsCommandList1::ResolveSubresourceRegion");
     }
     fn SetViewInstanceMask(&self, mask: u32) {

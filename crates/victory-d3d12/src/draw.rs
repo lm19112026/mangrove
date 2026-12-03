@@ -258,9 +258,25 @@ pub(crate) fn recycle(gpu: &Gpu, chunks: Vec<Chunk>) {
 
 /// An open render pass.
 pub(crate) struct Pass {
+    /// Its encoder; 0 while it is put off (`actions`), until the pass ends
+    /// or a draw needs it (`submit::Batch::pass_encoder`).
     pub encoder: Handle,
-    colors: Vec<views::Target>,
-    depth: Option<views::Target>,
+    /// Its description while its encoder is put off, or (counted) until
+    /// it ends.
+    pub info: Option<Box<RenderPassInfo>>,
+    /// Its encoder put off was made before its end (a draw needed it).
+    pub early: bool,
+    /// The command of the lists (`actions::Cursor`) that last wrote it: its
+    /// last draw, or where it opened.
+    pub last: (usize, usize),
+    /// A draw in it tests or writes stencil (`actions`, counted).
+    pub stencil_used: bool,
+    /// Its depth is our scratch depth (`scratch_depth`).
+    pub scratch: bool,
+    /// It only clears (`clear`, `clear_now`).
+    pub clear_only: bool,
+    pub(crate) colors: Vec<views::Target>,
+    pub(crate) depth: Option<views::Target>,
     width: u32,
     height: u32,
     /// Its label, where GPU work is labelled (`debug`).
@@ -458,6 +474,7 @@ fn open(
     depth: Option<views::Target>,
     clear: Option<&Clear>,
     area: Option<(u32, u32)>,
+    scratch: bool,
 ) -> bool {
     let (mut info, width, height) = pass_info(colors, depth, clear, area);
     // `VICTORY_D3D12_CLEARS_AHEAD`: the clears kept of this pass's
@@ -481,9 +498,28 @@ fn open(
             submit::add_kept(submit::S::ClearsFolded, 1);
         }
     }
-    let Some(encoder) = batch.render(&mut info) else {
-        eprintln!("victory-d3d12: Metal refused a render pass");
-        return false;
+    // Attachments the title discarded whole since anything else could
+    // write them (`discards`).
+    if !batch.discarded.is_empty() {
+        take_discards(batch, &mut info, colors, depth.as_ref(), (width, height));
+    }
+    actions::opened(&info, colors, depth.as_ref(), clear.is_some());
+    // A draw pass's encoder put off to its end, where its store actions
+    // are known (`actions`): only where its draws are kept for it until
+    // then.
+    let later =
+        clear.is_none() && actions::on() && batch.batching_encoders() && debug::msc(gpu).is_none();
+    let encoder = if later {
+        if !batch.render_later(&info) {
+            return false;
+        }
+        0
+    } else {
+        let Some(encoder) = batch.render(&mut info) else {
+            eprintln!("victory-d3d12: Metal refused a render pass");
+            return false;
+        };
+        encoder
     };
     batch.note_pass(colors, depth, clear.is_some());
     let label = debug::msc(gpu).map(|m| {
@@ -515,6 +551,12 @@ fn open(
     };
     batch.open = Open::Render(Pass {
         encoder,
+        info: (later || actions::counting()).then(|| Box::new(info)),
+        early: false,
+        last: batch.cursor.here(),
+        stencil_used: false,
+        scratch,
+        clear_only: clear.is_some(),
         colors: colors.to_vec(),
         depth,
         width,
@@ -526,6 +568,60 @@ fn open(
         bound,
     });
     true
+}
+
+/// `VICTORY_D3D12_DISCARDS=1` (off by default): an attachment the title
+/// discarded whole (`DiscardResource`) is not loaded by the next render
+/// pass that has it attached at its size (`MTLLoadActionDontCare`), where
+/// nothing else came between that could write it: no compute or blit
+/// encoder, no barrier (`Batch::discarded`), and no draw into it in a pass
+/// open across the discard. D3D12 leaves a discarded resource's contents
+/// undefined until they are written; a tile-based GPU otherwise loads every
+/// touched tile of it.
+pub(crate) fn discards() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_D3D12_DISCARDS").is_ok_and(|v| v == "1"))
+}
+
+/// The pass over `colors` and `depth` of `size` in `info`: its attachments
+/// discarded whole and not cleared are not loaded (where [`discards`]),
+/// and leave [`Batch::discarded`].
+fn take_discards(
+    batch: &mut Batch,
+    info: &mut RenderPassInfo,
+    colors: &[views::Target],
+    depth: Option<&views::Target>,
+    size: (u32, u32),
+) {
+    let whole = |t: &views::Target| (t.width, t.height) == size && t.count <= 1 && t.level == 0;
+    let mut take = |texture: Handle, t: &views::Target| -> bool {
+        let base = textures::base_of(texture);
+        let Some(i) = batch.discarded.iter().position(|&d| d == base) else {
+            return false;
+        };
+        if !whole(t) {
+            return false;
+        }
+        batch.discarded.swap_remove(i);
+        submit::add(submit::S::DiscardLoads, 1);
+        discards()
+    };
+    for (i, t) in colors.iter().enumerate().take(8) {
+        if info.colors[i].load_action == rm::LOAD && take(t.texture, t) {
+            info.colors[i].load_action = rm::LOAD_DONT_CARE;
+        }
+    }
+    if let Some(t) = depth {
+        let stencil = info.stencil.texture != 0;
+        let loads = info.depth.load_action == rm::LOAD
+            && (!stencil || info.stencil.load_action == rm::LOAD);
+        if loads && take(t.texture, t) {
+            info.depth.load_action = rm::LOAD_DONT_CARE;
+            if stencil {
+                info.stencil.load_action = rm::LOAD_DONT_CARE;
+            }
+        }
+    }
 }
 
 /// `VICTORY_D3D12_CLEARS_AHEAD=1` (off by default): a clear of a whole
@@ -653,7 +749,13 @@ pub(crate) fn flush_clears(batch: &mut Batch) {
                 .map(|(t, _)| *t);
             // The pass takes every one as its attachment's load action.
             batch.pending_clears = group;
-            if open(gpu, batch, &colors, depth, None, None) {
+            if open(gpu, batch, &colors, depth, None, None, false) {
+                // It only clears: it stores what it cleared
+                // (`VICTORY_D3D12_DISCARD_STORES`), whatever read the
+                // targets settled it.
+                if let Open::Render(p) = &mut batch.open {
+                    p.clear_only = true;
+                }
                 batch.end();
             }
             // Any it did not take (none: they are its attachments, at its
@@ -719,8 +821,16 @@ fn clears_merged() -> bool {
 /// A kept clear of one target as a pass of its own.
 fn clear_now(gpu: &Gpu, batch: &mut Batch, t: &views::Target, c: Clear) {
     let opened = match c {
-        Clear::Color(_) => open(gpu, batch, std::slice::from_ref(t), None, Some(&c), None),
-        Clear::Depth(..) => open(gpu, batch, &[], Some(*t), Some(&c), None),
+        Clear::Color(_) => open(
+            gpu,
+            batch,
+            std::slice::from_ref(t),
+            None,
+            Some(&c),
+            None,
+            false,
+        ),
+        Clear::Depth(..) => open(gpu, batch, &[], Some(*t), Some(&c), None, false),
     };
     if opened {
         batch.end();
@@ -778,6 +888,7 @@ pub(crate) fn clear(
             depth.as_ref().map(one),
             Some(&to),
             None,
+            false,
         ) {
             batch.end();
         }
@@ -975,7 +1086,33 @@ pub(crate) fn draw(
     let area = (gfx.colors.is_empty() && depth.is_none()).then(|| attachmentless_area(gfx));
     let same = matches!(&batch.open, Open::Render(o)
         if o.colors == gfx.colors && o.depth == depth && area.is_none_or(|a| (o.width, o.height) == a));
-    if !same && !open(gpu, batch, &gfx.colors, depth, None, area) {
+    let scratch = gfx.depth.is_none() && depth.is_some();
+    if !same && !open(gpu, batch, &gfx.colors, depth, None, area, scratch) {
+        return;
+    }
+    actions::drew(batch, g.stencil);
+    // A discard of what the pass draws into is spent (`discards`), also
+    // where the pass was open before the discard: a later pass on it loads
+    // what this draw wrote.
+    if !batch.discarded.is_empty()
+        && let Open::Render(p) = &batch.open
+    {
+        let drawn: Vec<Handle> = p
+            .colors
+            .iter()
+            .chain(p.depth.as_ref())
+            .map(|t| textures::base_of(t.texture))
+            .collect();
+        batch.discarded.retain(|d| !drawn.contains(d));
+    }
+    // A draw not kept for the pass's end needs its encoder now (`actions`).
+    if matches!(&batch.open, Open::Render(p) if p.encoder == 0)
+        && !(submit::batched()
+            && debug::msc(gpu).is_none()
+            && g.geometry.is_none()
+            && matches!(&batch.open, Open::Render(p) if p.bound.on))
+        && batch.pass_encoder(false) == 0
+    {
         return;
     }
     if indirect.is_some() && g.geometry.is_some() && groups.is_none() {
@@ -1577,7 +1714,8 @@ pub(crate) fn draw(
             }
         }
         Out::Cmds(_) if batching => {
-            if pending.len() >= submit::BATCHED {
+            // Kept whole while the encoder is put off (`actions`).
+            if pending.len() >= submit::BATCHED && pass.encoder != 0 {
                 flush(gpu, pass.encoder, pending);
             }
         }
@@ -1726,7 +1864,8 @@ pub(crate) fn draw_indirect_rest(
             }
             indirect::Op::Dispatch => unreachable!(),
         }
-        if pending.len() >= submit::BATCHED {
+        // Kept whole while the encoder is put off (`actions`).
+        if pending.len() >= submit::BATCHED && pass.encoder != 0 {
             flush(gpu, pass.encoder, pending);
         }
     }

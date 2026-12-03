@@ -829,6 +829,107 @@ fn a_dispatch_among_draws_on_one_target_writes_what_its_state_says() {
     }
 }
 
+/// A texture discarded whole, then written by a copy, then half drawn
+/// over: the pass loads what the copy wrote (a discard is taken only up to
+/// the next work that could write the texture, `VICTORY_D3D12_DISCARDS=1`);
+/// a texture discarded and then drawn over whole holds the draw.
+#[test]
+fn a_discarded_texture_written_before_its_pass_is_loaded() {
+    let Some(k) = kit() else { return };
+    let green = 0xff00_ff00u32;
+    for round in 0..3 {
+        let t = k.texture(D3D12_RESOURCE_STATE_RENDER_TARGET);
+        // SAFETY: an open list; the texture's view.
+        k.run(&[k.list(|l| unsafe { l.ClearRenderTargetView(t.rtv, &BLUE, None) })]);
+        let from = k.buffer(
+            64 * SIZE,
+            green,
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        let back = k.buffer(
+            64 * SIZE,
+            0,
+            D3D12_HEAP_TYPE_READBACK,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let list = k.list(|l| {
+            // SAFETY: an open list; a live texture.
+            unsafe { l.DiscardResource(&t.texture, None) };
+            barrier(
+                l,
+                &[transition(
+                    &t.texture,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )],
+            );
+            k.copy_in(l, &t, &from);
+            barrier(
+                l,
+                &[transition(
+                    &t.texture,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                )],
+            );
+            k.draw_columns(l, &t, SIZE / 2);
+            barrier(
+                l,
+                &[transition(
+                    &t.texture,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )],
+            );
+            k.copy_out(l, &t, &back);
+        });
+        k.run(&[list]);
+        let px = texels(&k, &back);
+        let drawn = px[0];
+        assert_ne!(drawn, green, "round {round}: the draw left nothing");
+        for y in 0..SIZE as usize {
+            for x in 0..SIZE as usize {
+                let want = if x < SIZE as usize / 2 { drawn } else { green };
+                assert_eq!(
+                    px[y * SIZE as usize + x],
+                    want,
+                    "round {round}: texel ({x}, {y})"
+                );
+            }
+        }
+        // Discarded, then drawn over whole: the draw everywhere.
+        let t = k.texture(D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let back = k.buffer(
+            64 * SIZE,
+            0,
+            D3D12_HEAP_TYPE_READBACK,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let list = k.list(|l| {
+            // SAFETY: an open list; a live texture.
+            unsafe { l.DiscardResource(&t.texture, None) };
+            k.draw(l, &t);
+            barrier(
+                l,
+                &[transition(
+                    &t.texture,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )],
+            );
+            k.copy_out(l, &t, &back);
+        });
+        k.run(&[list]);
+        let px = texels(&k, &back);
+        assert!(
+            px.iter().all(|&p| p == drawn),
+            "round {round}: a whole draw over a discard left {:#x}",
+            px[0]
+        );
+    }
+}
+
 /// A pass on one texture, then draws on a second with a transition of the
 /// first out of render target among them, a dispatch reading the first and
 /// more draws on the second: the dispatch reads what the first pass drew

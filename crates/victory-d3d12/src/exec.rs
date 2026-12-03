@@ -390,7 +390,7 @@ fn part(cmd: &Cmd) -> prof::P {
         Cmd::ClearColor { .. } | Cmd::ClearDepth { .. } => P::Clear,
         Cmd::ClearUav { .. } => P::ClearUav,
         Cmd::Barrier { .. } => P::Barrier,
-        Cmd::Translate(_) | Cmd::Metal(_) | Cmd::Queue(_) => P::Other,
+        Cmd::Translate(_) | Cmd::Metal(_) | Cmd::Queue(_) | Cmd::Discard { .. } => P::Other,
     }
 }
 
@@ -421,7 +421,11 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
     // The title's dispatches encoded ahead of the pass they stood in
     // (`dispatches_ahead`), by command.
     let mut hoisted: Vec<usize> = Vec::new();
+    let counting = actions::counting();
     for (at, cmd) in cmds.iter().enumerate() {
+        if counting {
+            batch.cursor.at = at;
+        }
         let draw_like = matches!(
             cmd,
             Cmd::Draw { .. }
@@ -884,10 +888,14 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
             }
             Cmd::Metal(work) => external::run(batch, work),
             Cmd::Queue(kind) => batch.title_queue(*kind),
+            Cmd::Discard { texture } => batch.discard(*texture),
         }
         if timed && batch.tag == queues::COMPUTE {
             queues::counted(cmd);
         }
+    }
+    if counting {
+        batch.cursor.at = cmds.len();
     }
     // The next list's queue is its own.
     if timed {

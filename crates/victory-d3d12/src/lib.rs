@@ -494,6 +494,13 @@ pub(crate) enum Cmd {
         /// barrier of everything), and without either switch.
         transitions: Vec<order::Transition>,
     },
+    /// `DiscardResource` of a whole texture (its own Metal texture): what it
+    /// holds is undefined until written again (`VICTORY_D3D12_DISCARDS`,
+    /// `VICTORY_D3D12_DISCARD_STORES`; recorded only with either, or where
+    /// passes are counted).
+    Discard {
+        texture: Handle,
+    },
     /// A title's heap translated into a heap of ours on the GPU
     /// (`heaps::VictoryTranslateHeap`).
     Translate(Box<heaps::Translate>),
@@ -620,6 +627,7 @@ impl ID3DBlob_Impl for Blob_Impl {
 
 mod alias;
 pub mod archive;
+mod actions;
 mod cache;
 pub mod queues;
 mod cmds;
@@ -853,6 +861,22 @@ pub fn test_pass_counts() -> [u64; 6] {
         ever(S::PassesReopened),
         ever(S::ReopenedAfterCompute),
     ]
+}
+
+/// Tests: attachments of passes so far that nothing read before a discard
+/// or clear replaced them, and of them those left unstored
+/// (`VICTORY_D3D12_DISCARD_STORES`; counted where it or
+/// `VICTORY_FRAME_BUDGET` is on).
+#[doc(hidden)]
+pub fn test_stores_unneeded() -> (u64, u64) {
+    actions::totals()
+}
+
+/// Tests: nanoseconds the GPU ran our command buffers so far (those whose
+/// completion was seen).
+#[doc(hidden)]
+pub fn test_gpu_busy_ns() -> u64 {
+    submit::ever(submit::S::GpuBusyNs)
 }
 
 /// Committed buffers taken again from the pool so far

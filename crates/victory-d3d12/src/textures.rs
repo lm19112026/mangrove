@@ -128,13 +128,20 @@ pub(crate) fn usage(desc: &D3D12_RESOURCE_DESC, metal: u32) -> u32 {
 type ViewKey = (Handle, u32, u32, u32, u32, u32, u32, [u8; 4]);
 static VIEWS: Mutex<Option<HashMap<ViewKey, (Handle, u64)>>> = Mutex::new(None);
 
-/// Each view made ([`view_of`]), where encoders are ordered exactly: the
-/// texture it views (`order::exact` tells a texture's passes and copies
-/// apart by its own Metal object).
+/// Each view made ([`view_of`]), where [`bases_kept`]: the texture it views
+/// (`order::exact`, discards and store actions tell a texture's passes and
+/// copies apart by its own Metal object).
 static VIEW_BASE: Mutex<Option<HashMap<Handle, Handle>>> = Mutex::new(None);
 
-/// The texture `h` views where it is a view of ours, else `h`
-/// (`order::exact` only).
+/// Whether the textures views are of are kept ([`base_of`]): where
+/// encoders are ordered exactly, discards are taken or passes' attachments
+/// counted.
+pub(crate) fn bases_kept() -> bool {
+    order::exact() || draw::discards() || actions::counting()
+}
+
+/// The texture `h` views where it is a view of ours, else `h` (where
+/// [`bases_kept`]).
 pub(crate) fn base_of(h: Handle) -> Handle {
     VIEW_BASE
         .lock()
@@ -298,7 +305,7 @@ fn view_of(
     // texture's memory.
     residency::add(v);
     views.insert(key, (v, id));
-    if order::exact() {
+    if bases_kept() {
         VIEW_BASE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1144,7 +1151,7 @@ pub(crate) fn forget_views(texture: Handle, buffer: Handle) {
             keep
         });
     }
-    if order::exact()
+    if bases_kept()
         && let Some(base) = VIEW_BASE.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
     {
         for v in &gone {

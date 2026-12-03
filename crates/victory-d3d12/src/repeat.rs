@@ -429,6 +429,11 @@ fn hashes(cmd: &Cmd) -> (usize, u64, u64) {
             both(&mut whole, &mut shape, 26 | u64::from(*aliasing) << 8);
             10
         }
+        Cmd::Discard { texture } => {
+            both(&mut whole, &mut shape, 31);
+            mix(&mut whole, *texture);
+            0
+        }
         // A heap translation (a few a frame): by all it says of itself.
         Cmd::Translate(t) => {
             both(&mut whole, &mut shape, 27);

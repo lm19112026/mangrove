@@ -298,6 +298,12 @@ pub(crate) struct Batch {
     run_ok: u8,
     pass_beside: bool,
     run_beside: u8,
+    /// Textures the title discarded whole since the last compute or blit
+    /// encoder or barrier: the next render pass that has one attached at
+    /// its size need not load it (`draw::discards`).
+    pub discarded: Vec<Handle>,
+    /// Where its lists are being encoded (`actions`).
+    pub cursor: actions::Cursor,
     /// `VICTORY_D3D12_NAMED_BARRIERS=1`: what the open compute encoder's
     /// dispatches bound since its last memory barrier ([`Named`]).
     pub named: Named,
@@ -392,6 +398,8 @@ impl Batch {
             run_ok: 0,
             pass_beside: false,
             run_beside: 0,
+            discarded: Vec::new(),
+            cursor: actions::Cursor::default(),
             named: Named::default(),
             arena: draw::Arena::default(),
             keep: Vec::new(),
@@ -561,24 +569,85 @@ impl Batch {
         // Behind everything before it: draws and clears of the same targets
         // are ordered without a barrier in D3D12. `order::exact`: the
         // textures it touches in a known state.
-        let touches: Vec<Handle> = if order::exact() {
-            let mut t: Vec<Handle> = info
-                .colors
-                .iter()
-                .map(|c| c.texture)
-                .chain([info.depth.texture, info.stencil.texture])
-                .filter(|&h| h != 0)
-                .map(textures::base_of)
-                .collect();
-            t.sort_unstable();
-            t.dedup();
-            t
-        } else {
-            Vec::new()
-        };
+        let touches = touches(info);
         self.begin(encoder, Kind::Render, true, &touches);
         add(S::RenderEncoders, 1);
         Some(encoder)
+    }
+
+    /// Opens a render pass of `info` whose encoder is put off until the
+    /// pass ends or a draw needs it ([`Batch::pass_encoder`], `actions`):
+    /// only where an encoder's commands are kept for it
+    /// ([`Batch::batching_encoders`]), its fence waits first among them.
+    pub(crate) fn render_later(&mut self, info: &RenderPassInfo) -> bool {
+        self.end();
+        if !self.batching_encoders() {
+            return false;
+        }
+        let touches = touches(info);
+        self.begin(0, Kind::Render, true, &touches);
+        add(S::RenderEncoders, 1);
+        true
+    }
+
+    /// The open pass's encoder, made now where it was put off
+    /// ([`Batch::render_later`]): where the pass ends (`end`), with what
+    /// nothing reads after it left unstored (`actions::ended`); else (a
+    /// draw needs it at once) storing every attachment. 0 where Metal
+    /// refused it or no pass is open.
+    pub(crate) fn pass_encoder(&mut self, end: bool) -> Handle {
+        let mut info = match &mut self.open {
+            Open::Render(pass) if pass.encoder != 0 => return pass.encoder,
+            Open::Render(pass) if end => match pass.info.take() {
+                Some(info) => info,
+                None => return 0,
+            },
+            // Kept for the count at its end.
+            Open::Render(pass) => match pass.info.as_ref() {
+                Some(info) => {
+                    pass.early = true;
+                    info.clone()
+                }
+                None => return 0,
+            },
+            _ => return 0,
+        };
+        if end && let Open::Render(pass) = &self.open {
+            actions::ended(&self.cursor, pass, &mut info, actions::End::Now);
+        }
+        let cmdbuf = self.cmdbuf();
+        let _t = prof::time(prof::P::OpenRender);
+        // SAFETY: winemetal calls on our command buffer, on which no other
+        // encoder is open (every other one ends the pass first); `info`
+        // outlives the call; the encoder is held by the batch's pool until
+        // it ends.
+        let encoder =
+            unsafe { (self.gpu.wm.MTLCommandBuffer_renderCommandEncoder)(cmdbuf, &mut *info) };
+        if encoder == 0 {
+            eprintln!("victory-d3d12: Metal refused a render pass");
+        }
+        if let Open::Render(pass) = &mut self.open {
+            pass.encoder = encoder;
+        }
+        encoder
+    }
+
+    /// `DiscardResource` of a whole `texture` (its own Metal texture).
+    pub(crate) fn discard(&mut self, texture: Handle) {
+        add(S::Discards, 1);
+        if let Open::Render(pass) = &self.open
+            && pass
+                .colors
+                .iter()
+                .chain(pass.depth.as_ref())
+                .any(|t| textures::base_of(t.texture) == texture)
+        {
+            // What its open pass stores of it is not needed.
+            add(S::DiscardsInPass, 1);
+        }
+        if !self.discarded.contains(&texture) {
+            self.discarded.push(texture);
+        }
     }
 
     /// Clears kept for the next render pass (`VICTORY_D3D12_CLEARS_AHEAD`)
@@ -862,6 +931,7 @@ impl Batch {
     pub(crate) fn barrier(&mut self, aliasing: bool) {
         add(S::Barriers, 1);
         self.pass_clean = false;
+        self.discarded.clear();
         let blit_stays = !aliasing && copy_encoders_merge();
         self.order_barrier(blit_stays);
     }
@@ -893,6 +963,7 @@ impl Batch {
         add(S::Barriers, 1);
         add(S::ExactBarriers, 1);
         self.pass_clean = false;
+        self.discarded.clear();
         self.pass_beside &= self.beside_last_pass(transitions);
         if order::order().transitions(transitions) {
             add(S::ExactEnded, 1);
@@ -1030,8 +1101,14 @@ impl Batch {
     /// than paying a dedicated Wine-to-Metal call per encoder.
     fn begin(&mut self, encoder: Handle, kind: Kind, all: bool, touches: &[Handle]) {
         let chain = fence(self.gpu);
-        if encoder == 0 {
+        // A pass whose encoder is put off keeps its fence commands with its
+        // draws (`render_later`).
+        if encoder == 0 && !(self.batching_encoders() && matches!(kind, Kind::Render)) {
             return;
+        }
+        // Work that may write a discarded texture before its pass.
+        if !matches!(kind, Kind::Render) {
+            self.discarded.clear();
         }
         self.since_pass |= match kind {
             Kind::Compute => 1,
@@ -1124,6 +1201,20 @@ impl Batch {
         }
         let _t = prof::time(prof::P::EndEncoder);
         let wm = self.gpu.wm;
+        // A pass's encoder put off is made now, knowing what comes after
+        // its last draw (`actions`); else what it stored is counted.
+        if let Open::Render(pass) = &mut self.open {
+            if pass.encoder == 0 {
+                self.pass_encoder(true);
+            } else if let Some(mut info) = pass.info.take() {
+                let end = if pass.early {
+                    actions::End::Early
+                } else {
+                    actions::End::Counted
+                };
+                actions::ended(&self.cursor, pass, &mut info, end);
+            }
+        }
         // The fence orders what comes after the encoder (`order`).
         let f = std::mem::take(&mut self.update);
         self.helper_wrote = false;
@@ -1159,9 +1250,14 @@ impl Batch {
                         stages: rm::stage::ALL,
                     });
                 }
-                draw::flush(self.gpu, pass.encoder, &mut self.render_pending);
-                // SAFETY: winemetal call on our open encoder.
-                unsafe { (wm.MTLCommandEncoder_endEncoding)(pass.encoder) };
+                if pass.encoder == 0 {
+                    // Metal refused it: its draws go nowhere.
+                    self.render_pending.clear();
+                } else {
+                    draw::flush(self.gpu, pass.encoder, &mut self.render_pending);
+                    // SAFETY: winemetal call on our open encoder.
+                    unsafe { (wm.MTLCommandEncoder_endEncoding)(pass.encoder) };
+                }
                 if profile() && self.what.is_none() {
                     self.what = Some(format!(
                         "pass {}, first {}",
@@ -1292,6 +1388,25 @@ impl Batch {
         add(n, 1);
         add(us, started.elapsed().as_micros() as u64);
     }
+}
+
+/// The textures (not views) a render pass of `info` attaches, sorted, for
+/// the order of encoders (`order::exact`; none otherwise).
+fn touches(info: &RenderPassInfo) -> Vec<Handle> {
+    if !order::exact() {
+        return Vec::new();
+    }
+    let mut t: Vec<Handle> = info
+        .colors
+        .iter()
+        .map(|c| c.texture)
+        .chain([info.depth.texture, info.stencil.texture])
+        .filter(|&h| h != 0)
+        .map(textures::base_of)
+        .collect();
+    t.sort_unstable();
+    t.dedup();
+    t
 }
 
 /// `order::exact`: the textures copies of `reads` and `writes` touch (their
@@ -1788,7 +1903,7 @@ fn gpu_time(start: u64, end: u64) -> u64 {
     let until = GPU_UNTIL.fetch_max(end, Ordering::Relaxed);
     let from = start.max(until);
     let own = end.saturating_sub(from);
-    add(S::GpuBusyNs, own);
+    add_kept(S::GpuBusyNs, own);
     own
 }
 
@@ -2005,6 +2120,12 @@ pub(crate) enum S {
     ReopenedHoistable,
     ReopenedHoistableBeside,
     DispatchesHoisted,
+    /// `DiscardResource`s of whole textures; of them, of an attachment of
+    /// the open pass; attachments a pass did not load for one
+    /// (`VICTORY_D3D12_DISCARDS`, else would not need to).
+    Discards,
+    DiscardsInPass,
+    DiscardLoads,
     Errors,
 }
 
@@ -2179,6 +2300,7 @@ pub(crate) fn report() {
     let v: Vec<u64> = STATS.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
     let g = |s: S| v[s as usize];
     let presents = g(S::Presents);
+    actions::log_second(presents, secs);
     let (per, unit) = if presents > 0 {
         (presents as f64, "frame")
     } else {
@@ -2328,7 +2450,8 @@ pub(crate) fn report() {
          just before cleared, {:.1} on the targets of the draw pass before them again (compute between {:.1}, of it \
          only the title's dispatches with no barrier since the pass before opened {:.1}, with only transitions of \
          other textures {:.1}; copies {:.1}); the title's dispatches encoded ahead of their pass {:.1} \
-         (VICTORY_D3D12_DISPATCHES_AHEAD {}); geometry pipelines' groups worked out in {:.1} kernel runs (VICTORY_D3D12_GROUPS_AHEAD {}), the look \
+         (VICTORY_D3D12_DISPATCHES_AHEAD {}); whole textures discarded {:.1} ({:.1} of them attachments of the open \
+         pass), attachments a pass need not load for a discard {:.1} (VICTORY_D3D12_DISCARDS {}); geometry pipelines' groups worked out in {:.1} kernel runs (VICTORY_D3D12_GROUPS_AHEAD {}), the look \
          aheads for them ended at a barrier of named resources {:.1}, at an aliasing barrier or one of every unordered \
          access {:.1}; clears taken by the next pass as its load action {:.1}, made passes that share them {:.1} \
          (VICTORY_D3D12_CLEARS_AHEAD {})",
@@ -2341,6 +2464,10 @@ pub(crate) fn report() {
         n(S::ReopenedAfterBlit),
         n(S::DispatchesHoisted),
         crate::exec::dispatches_ahead_level(),
+        n(S::Discards),
+        n(S::DiscardsInPass),
+        n(S::DiscardLoads),
+        if crate::draw::discards() { "on" } else { "off" },
         n(S::GeometryGroupRuns),
         if crate::exec::groups_ahead() {
             "on"
