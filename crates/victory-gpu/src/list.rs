@@ -1674,6 +1674,10 @@ extern "system" fn clear_rtv(
             );
         }
         crate::backend::HostRenderTargets::clear_render_target_view(list, &rtv, *color, &rects);
+        // A clear writes the target too: the phone camera's photo may only be
+        // cleared before a copy or a draw, and its pixels must reach title
+        // memory all the same (VIctory-xmem #202).
+        list.render_target_written(record.resource);
     }
     #[cfg(not(windows))]
     let _ = (this, handle, color, count, rects);

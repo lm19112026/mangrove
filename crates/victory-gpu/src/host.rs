@@ -5282,9 +5282,23 @@ impl HostList {
     /// eligible 2D textures (`VICTORY_TEXTURE_BACK`) are copied into a readback
     /// buffer when the list closes.
     pub(crate) fn texture_written(&self, resource: crate::object::This) {
-        if !crate::texback::wanted(resource) {
-            return;
+        if crate::texback::wanted(resource) {
+            self.register_texture_back(resource);
         }
+    }
+
+    /// A draw or clear writes title render target `resource`: copied back as
+    /// [`Self::texture_written`] copies, and also if it is the phone camera's
+    /// photo target with `VICTORY_TEXTURE_BACK=...,photo`
+    /// ([`crate::texback::render_target_wanted`]): the title's CPU encodes
+    /// the photo from that texture's title memory.
+    pub(crate) fn render_target_written(&self, resource: crate::object::This) {
+        if crate::texback::wanted(resource) || crate::texback::render_target_wanted(resource) {
+            self.register_texture_back(resource);
+        }
+    }
+
+    fn register_texture_back(&self, resource: crate::object::This) {
         let mut deferred = self.deferred();
         if !deferred
             .back_wanted

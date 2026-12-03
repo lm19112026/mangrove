@@ -1,18 +1,29 @@
-//! GPU-to-CPU tiled texture readback (`VICTORY_TEXTURE_BACK=1`).
+//! GPU-to-CPU tiled texture readback (`VICTORY_TEXTURE_BACK`, on by default
+//! for the ocean's four maps).
 //!
 //! On unified-memory consoles, textures written by GPU shaders (compute UAVs
 //! or render targets) reside directly in CPU-visible tiled memory. On a
 //! discrete or translated host, GPU writes remain in the texture's host copy.
-//! When enabled via `VICTORY_TEXTURE_BACK`, command lists that write eligible
-//! 2D textures copy them into a host readback buffer at `HostList::close()`,
-//! and after the host GPU fence completes, tile the texels back into the
-//! texture's title CPU memory in the console's native tiled layout.
+//! The title's ocean is one such texture set: its wave passes write a
+//! 256x256 height map (R32_FLOAT) and displacement maps (R32G32_FLOAT), and
+//! its CPU code samples them, which is what boats float on. Without the copy
+//! back the CPU reads memory nothing wrote, and boats sink (#1149, #1207;
+//! VIctory-xmem runs this module always on for that reason).
+//!
+//! Command lists that write 2D textures of the kinds in [`active`] copy them
+//! into a host readback buffer at `HostList::close()`, and after the host GPU
+//! fence completes, tile the texels back into the texture's title CPU memory
+//! in the console's native tiled layout. `VICTORY_TEXTURE_BACK=0` turns it
+//! off.
 //!
 //! Each pending readback carries an allocation [`Ticket`] invalidated if the
 //! title releases the texture, replaces the allocation with a new texture, or
-//! remaps the underlying title memory range before the readback lands. Only
-//! matching allocations are invalidated; unrelated pending readbacks still
-//! land cleanly.
+//! maps, remaps or unmaps the underlying title memory range before the
+//! readback lands: the ticket is the version of the mapping the list was
+//! recorded against, per range (BareMetalVI's `mapped_at`). Only matching
+//! allocations are invalidated; unrelated pending readbacks still land
+//! cleanly. A snapshot of the title bytes that cannot read every page is
+//! refused rather than written back with holes.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -27,68 +38,205 @@ use crate::backend::{HostTextures, TextureCopyLocation, TextureFootprint};
 #[cfg(windows)]
 use crate::object::This;
 
-/// Default texture kinds enabled by `VICTORY_TEXTURE_BACK=1`:
-/// `(width, height, dxgi_format)` for 2D height/displacement float surfaces.
-const DEFAULT_SPEC: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
+/// The ocean's four compute-written maps, `(width, height, dxgi_format)`:
+/// the 256x256 R32_FLOAT height map, the 256x256 and 64x64 R32G32_FLOAT
+/// displacement maps and the 128x128 R16G16_UINT map. Found by the Windows
+/// line's CPU read watch; BareMetalVI and VIctory-xmem copy the same four.
+const WATER: [(u64, u32, u32); 4] = [(256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36)];
 
-/// Parses a `VICTORY_TEXTURE_BACK` value (`"1"` for defaults, `"0"` or empty
-/// for disabled, or comma-separated `<width>x<height>f<format>` specs).
-pub(crate) fn parse_kinds(spec: &str) -> Vec<(u64, u32, u32)> {
-    let trimmed = spec.trim();
-    if trimmed.is_empty() || trimmed == "0" {
-        return Vec::new();
-    }
-    let list = if trimmed == "1" {
-        DEFAULT_SPEC
-    } else {
-        trimmed
+/// The phone camera's photo target: a 960x536 linear RGBA8 render target
+/// whose title memory the title's CPU encodes into the gallery JPEG
+/// (VIctory-xmem #202). Only with `VICTORY_TEXTURE_BACK=1,photo`.
+const PHOTO: (u64, u32, u32) = (960, 536, 28);
+
+/// What `VICTORY_TEXTURE_BACK` copies back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Spec {
+    /// Textures of these kinds, written by shaders or drawn into.
+    kinds: Vec<(u64, u32, u32)>,
+    /// The phone camera's photo target ([`PHOTO`]), when it is a linear
+    /// render target ([`render_target_wanted`]).
+    photo: bool,
+}
+
+/// Parses `VICTORY_TEXTURE_BACK` (`None`: unset). Unset, `1` or `water`: the
+/// ocean's four maps ([`WATER`]). `0` or empty: nothing. Otherwise a comma
+/// list of `water`, `photo` ([`PHOTO`]) and `<width>x<height>f<format>`.
+pub(crate) fn parse_spec(value: Option<&str>) -> Spec {
+    let Some(value) = value.map(str::trim) else {
+        return Spec {
+            kinds: WATER.to_vec(),
+            photo: false,
+        };
     };
-    list.split(',')
-        .filter_map(|entry| {
-            let (size, format) = entry.trim().split_once('f')?;
-            let (w, h) = size.split_once('x')?;
-            Some((w.parse().ok()?, h.parse().ok()?, format.parse().ok()?))
-        })
-        .collect()
+    let mut spec = Spec::default();
+    if value == "0" {
+        return spec;
+    }
+    for entry in value.split(',').map(str::trim) {
+        match entry {
+            "1" | "water" => spec.kinds.extend(WATER),
+            "photo" => spec.photo = true,
+            _ => {
+                let kind = entry.split_once('f').and_then(|(size, format)| {
+                    let (w, h) = size.split_once('x')?;
+                    Some((w.parse().ok()?, h.parse().ok()?, format.parse().ok()?))
+                });
+                spec.kinds.extend(kind);
+            }
+        }
+    }
+    let mut unique = Vec::with_capacity(spec.kinds.len());
+    for kind in spec.kinds {
+        if !unique.contains(&kind) {
+            unique.push(kind);
+        }
+    }
+    spec.kinds = unique;
+    spec
 }
 
 #[cfg(test)]
-static TEST_KINDS: Mutex<Option<Vec<(u64, u32, u32)>>> = Mutex::new(None);
+static TEST_SPEC: Mutex<Option<&'static Spec>> = Mutex::new(None);
 #[cfg(test)]
-static TEST_KINDS_LOCK: Mutex<()> = Mutex::new(());
+static TEST_SPEC_LOCK: Mutex<()> = Mutex::new(());
 
-/// Active texture kinds copied back (`(width, height, format)`).
-fn active_kinds() -> Vec<(u64, u32, u32)> {
+/// What is copied back: `VICTORY_TEXTURE_BACK`, read once. Asked for every
+/// draw target and unordered view a list binds, so it hands out a reference.
+fn active() -> &'static Spec {
     #[cfg(test)]
-    if let Some(overridden) = TEST_KINDS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-    {
-        return overridden.clone();
+    if let Some(overridden) = *TEST_SPEC.lock().unwrap_or_else(|e| e.into_inner()) {
+        return overridden;
     }
-    static KINDS: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
-    KINDS
-        .get_or_init(|| {
-            let kinds = std::env::var("VICTORY_TEXTURE_BACK")
-                .map(|s| parse_kinds(&s))
-                .unwrap_or_default();
-            if !kinds.is_empty() {
-                tracing::info!(
-                    ?kinds,
-                    "GPU-written 2D textures matching these kinds will be read back to title CPU memory (VICTORY_TEXTURE_BACK)"
-                );
-            }
-            kinds
-        })
-        .clone()
+    static SPEC: OnceLock<Spec> = OnceLock::new();
+    SPEC.get_or_init(|| {
+        let spec = parse_spec(std::env::var("VICTORY_TEXTURE_BACK").ok().as_deref());
+        if spec == Spec::default() {
+            tracing::info!(
+                "no GPU-written texture is copied back into title memory (VICTORY_TEXTURE_BACK=0)"
+            );
+        } else {
+            tracing::info!(
+                kinds = ?spec.kinds,
+                photo = spec.photo,
+                "GPU-written 2D textures of these kinds are copied back into title memory (VICTORY_TEXTURE_BACK; =0 turns it off)"
+            );
+        }
+        spec
+    })
 }
 
 /// Whether title texture `resource` matches an enabled readback kind.
 #[cfg(windows)]
 pub(crate) fn wanted(resource: This) -> bool {
-    let kinds = active_kinds();
-    !kinds.is_empty() && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
+    let spec = active();
+    !spec.kinds.is_empty()
+        && crate::resource::texture_kind(resource).is_some_and(|k| spec.kinds.contains(&k))
+}
+
+/// Whether render target `resource`, drawn into or cleared, is the phone
+/// camera's photo target with `photo` in `VICTORY_TEXTURE_BACK`: a
+/// single-sample, one-level, one-slice linear RGBA8 960x536 texture. In
+/// VIctory-xmem's phone-gallery reproduction the saved JPEG of that size was
+/// black: nothing had copied the drawn texels back.
+#[cfg(windows)]
+pub(crate) fn render_target_wanted(resource: This) -> bool {
+    active().photo && crate::resource::linear_render_target_kind(resource) == Some(PHOTO)
+}
+
+/// The end of the title addresses the GPU's by-address directory reaches
+/// (2^21 pages of 64 KiB: 128 GiB; the runtime's `TITLE_TOP_BITS`). The
+/// runtime places a pool above it only when none fits below, and logs that
+/// once (#218): shaders that reach memory there by address read zeros.
+#[cfg(windows)]
+const BY_ADDRESS_REACH: usize = 1 << 37;
+
+/// addrlib's name of a swizzle mode (`ADDR_SW_*` without the prefix), for
+/// the log.
+#[cfg(windows)]
+fn swizzle_name(swizzle: victory_formats::texture::Swizzle) -> &'static str {
+    const NAMES: [&str; 28] = [
+        "LINEAR",
+        "SW_256B_S",
+        "SW_256B_D",
+        "SW_256B_R",
+        "SW_4KB_Z",
+        "SW_4KB_S",
+        "SW_4KB_D",
+        "SW_4KB_R",
+        "SW_64KB_Z",
+        "SW_64KB_S",
+        "SW_64KB_D",
+        "SW_64KB_R",
+        "reserved",
+        "reserved",
+        "reserved",
+        "reserved",
+        "SW_64KB_Z_T",
+        "SW_64KB_S_T",
+        "SW_64KB_D_T",
+        "SW_64KB_R_T",
+        "SW_4KB_Z_X",
+        "SW_4KB_S_X",
+        "SW_4KB_D_X",
+        "SW_4KB_R_X",
+        "SW_64KB_Z_X",
+        "SW_64KB_S_X",
+        "SW_64KB_D_X",
+        "SW_64KB_R_X",
+    ];
+    NAMES.get(swizzle.0 as usize).copied().unwrap_or("other")
+}
+
+/// The base of the host allocation holding `at` (0 if none).
+#[cfg(windows)]
+fn allocation_base(at: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    if n == 0 {
+        0
+    } else {
+        info.AllocationBase as usize
+    }
+}
+
+/// Once per texture kind copied back: its swizzle mode, where its title
+/// memory is, and whether that lies above the by-address reach (#218), for
+/// the boat test of #1149. A mode `Layout::tile` cannot address (the XOR
+/// modes) is said here too: such a texture is never copied back.
+#[cfg(windows)]
+fn note_kind(
+    kind: (u64, u32, u32),
+    layout: &victory_formats::texture::Layout,
+    at: usize,
+    end: usize,
+) {
+    static SEEN: Mutex<Vec<(u64, u32, u32)>> = Mutex::new(Vec::new());
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.contains(&kind) {
+            return;
+        }
+        seen.push(kind);
+    }
+    let swizzle = layout.desc.swizzle;
+    tracing::info!(
+        width = kind.0,
+        height = kind.1,
+        format = kind.2,
+        swizzle = swizzle_name(swizzle),
+        swizzle_mode = swizzle.0,
+        retiles = layout.addressable(),
+        at = format_args!("{at:#x}"),
+        bytes = end - at,
+        allocation = format_args!("{:#x}", allocation_base(at)),
+        above_reach = end > BY_ADDRESS_REACH,
+        "a texture kind copied back into title memory: its layout and title memory \
+         (above_reach: in the allocation above the by-address reach, #218)"
+    );
 }
 
 /// An outstanding readback targeting a specific title allocation `[at, end)`.
@@ -98,6 +246,10 @@ struct Ticket {
     owner: usize,
     at: usize,
     end: usize,
+    /// The base of the host allocation holding `at` when the ticket was
+    /// made: freeing that allocation whole ([`unmapping`] with no length)
+    /// drops the readback without asking the host on each free.
+    base: usize,
     valid: AtomicBool,
     landed: AtomicBool,
 }
@@ -106,10 +258,15 @@ static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
+    #[cfg(windows)]
+    let base = allocation_base(at);
+    #[cfg(not(windows))]
+    let base = 0;
     let ticket = Arc::new(Ticket {
         owner,
         at,
         end,
+        base,
         valid: AtomicBool::new(true),
         landed: AtomicBool::new(false),
     });
@@ -162,6 +319,26 @@ pub(crate) fn remapped(at: usize, len: usize) {
     invalidate(|ticket| at < ticket.end && ticket.at < end);
 }
 
+/// Before title memory `[at, at + len)` is unmapped or freed (`len` 0: the
+/// whole allocation at `at`, as `VirtualFree` with `MEM_RELEASE` frees):
+/// pending readbacks into it are invalidated while it is still mapped.
+/// A readback landing meanwhile holds [`TICKETS`], so this waits for it, and
+/// none writes into the range once it returns: not into whatever is mapped
+/// or allocated there next (BareMetalVI #339). Mappings report only once
+/// they are made ([`remapped`]), and the address may be another
+/// allocation's at once after a free, so this has to be told before.
+#[cfg(any(windows, test))]
+pub(crate) fn unmapping(at: usize, len: usize) {
+    if at == 0 || !TRACKING.load(Ordering::Acquire) {
+        return;
+    }
+    if len == 0 {
+        invalidate(|ticket| ticket.base == at);
+    } else {
+        remapped(at, len);
+    }
+}
+
 /// Returns the sorted, coalesced title-memory destination ranges `[start, end)`
 /// for all currently valid, unlanded texture readbacks. Async or late
 /// submissions can query this to keep CPU reads/writes coherent with in-flight
@@ -208,9 +385,12 @@ pub(crate) struct Target {
 #[cfg(windows)]
 impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
-        let copy = crate::resource::host_copy(resource)?;
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
+        if let Some(kind) = crate::resource::texture_kind(resource) {
+            note_kind(kind, &layout, at, end);
+        }
+        let copy = crate::resource::host_copy(resource)?;
         let ticket = track(resource as usize, at, end);
         Some(Self {
             copy,
@@ -520,11 +700,10 @@ pub(crate) fn record<L: HostTextures<Resource = ID3D12Resource>>(
 /// texture's title CPU allocation unless that allocation was invalidated.
 #[cfg(windows)]
 pub(crate) fn land(back: &Back) {
-    static COPIED: AtomicU64 = AtomicU64::new(0);
-    static STALE: AtomicU64 = AtomicU64::new(0);
     // Lock order: `TICKETS` strictly before `watch::guards()` (acquired inside
     // `host::copy_mapped` via `watch::writing`). `watch::title_memory_remapped`
-    // calls `texback::remapped` before locking `guards()`, preserving this DAG.
+    // and `watch::title_memory_unmapping` call `texback::remapped` and
+    // `texback::unmapping` before locking `guards()`, preserving this DAG.
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
@@ -539,8 +718,19 @@ pub(crate) fn land(back: &Back) {
     let (at, end) = back.range();
     let size = end - at;
     let mut tiled = vec![0u8; size];
-    // Preserve title bytes outside the tiled subresource footprint (tail padding).
+    // Preserve title bytes outside the tiled subresource footprint (tail
+    // padding). A snapshot missing a page is refused, not written back with
+    // zeros in the hole (BareMetalVI `ba2fa6d9`).
     if !crate::host::read_into(at as *const u8, &mut tiled) {
+        let refused = PARTIAL.fetch_add(1, Ordering::Relaxed) + 1;
+        if refused.is_power_of_two() {
+            tracing::info!(
+                refused,
+                at = format_args!("{at:#x}"),
+                bytes = size,
+                "texture readback refused: not every page of its title memory could be read"
+            );
+        }
         return;
     }
     let mut data = std::ptr::null_mut();
@@ -563,10 +753,26 @@ pub(crate) fn land(back: &Back) {
             .layout
             .tile(&mut tiled, mip, slice, linear, pitch, pitch * row_count as usize)
         {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                tracing::warn!(?e, mip, slice, "texture readback could not be retiled")
-            });
+            // Counted, not said once (VIctory-xmem): a texture that never
+            // lands is one the title's CPU keeps reading stale, every list
+            // that writes it. The XOR modes (`_X`, `_T`) have no addressing
+            // in `Layout::tile` yet (#1207).
+            let failed = UNTILED.fetch_add(1, Ordering::Relaxed) + 1;
+            if failed.is_power_of_two() {
+                let d = &back.layout.desc;
+                tracing::warn!(
+                    ?e,
+                    failed,
+                    mip,
+                    slice,
+                    swizzle = swizzle_name(d.swizzle),
+                    swizzle_mode = d.swizzle.0,
+                    width = d.width,
+                    height = d.height,
+                    element_bytes = d.element_bytes,
+                    "texture readback could not be retiled; title memory keeps what it had"
+                );
+            }
             // SAFETY: mapped above.
             unsafe { back.buffer.resource().Unmap(0, None) };
             return;
@@ -580,8 +786,36 @@ pub(crate) fn land(back: &Back) {
     back.ticket.landed.store(true, Ordering::Release);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
-        tracing::info!(copied, bytes = size, "texture readback landed");
+        tracing::info!(
+            copied,
+            bytes = size,
+            swizzle = swizzle_name(back.layout.desc.swizzle),
+            stale = STALE.load(Ordering::Relaxed),
+            refused = PARTIAL.load(Ordering::Relaxed),
+            not_tiled = UNTILED.load(Ordering::Relaxed),
+            "texture readback landed"
+        );
     }
+}
+
+/// Readbacks landed in title memory.
+#[cfg(windows)]
+static COPIED: AtomicU64 = AtomicU64::new(0);
+/// Readbacks skipped: their title allocation changed since the list was
+/// recorded.
+#[cfg(windows)]
+static STALE: AtomicU64 = AtomicU64::new(0);
+/// Readbacks refused: a page of their title memory could not be read.
+#[cfg(windows)]
+static PARTIAL: AtomicU64 = AtomicU64::new(0);
+/// Readbacks whose texels could not be tiled into the console layout.
+#[cfg(windows)]
+static UNTILED: AtomicU64 = AtomicU64::new(0);
+
+/// `(landed, stale, refused partial, not tiled)` so far, for tests.
+#[cfg(all(windows, test))]
+fn counts() -> [u64; 4] {
+    [&COPIED, &STALE, &PARTIAL, &UNTILED].map(|n| n.load(Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -596,15 +830,24 @@ mod tests {
 
     impl KindGuard {
         fn set(kinds: Vec<(u64, u32, u32)>) -> Self {
-            let lock = TEST_KINDS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            *TEST_KINDS.lock().unwrap_or_else(|e| e.into_inner()) = Some(kinds);
+            Self::spec(Spec {
+                kinds,
+                photo: false,
+            })
+        }
+
+        fn spec(spec: Spec) -> Self {
+            let lock = TEST_SPEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // A few small specs a test run: kept for good.
+            let spec: &'static Spec = Box::leak(Box::new(spec));
+            *TEST_SPEC.lock().unwrap_or_else(|e| e.into_inner()) = Some(spec);
             Self { _lock: lock }
         }
     }
 
     impl Drop for KindGuard {
         fn drop(&mut self) {
-            *TEST_KINDS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *TEST_SPEC.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
 
@@ -760,26 +1003,72 @@ mod tests {
 
     #[test]
     fn env_spec_parsing_and_defaults() {
-        assert!(parse_kinds("").is_empty());
-        assert!(parse_kinds("0").is_empty());
+        // Unset: the ocean's four maps, on by default (#1207).
         assert_eq!(
-            parse_kinds("1"),
-            vec![
-                (256, 256, 41),
-                (256, 256, 16),
-                (64, 64, 16),
-                (128, 128, 36),
-            ]
+            parse_spec(None),
+            Spec {
+                kinds: vec![(256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36)],
+                photo: false,
+            }
         );
+        assert_eq!(parse_spec(Some("1")), parse_spec(None));
+        assert_eq!(parse_spec(Some(" water ")), parse_spec(None));
+        assert_eq!(parse_spec(Some("water,1")), parse_spec(None));
+        assert_eq!(parse_spec(Some("0")), Spec::default());
+        assert_eq!(parse_spec(Some("")), Spec::default());
         assert_eq!(
-            parse_kinds(" 64x64f41 , bad , 128x32f16 "),
+            parse_spec(Some(" 64x64f41 , bad , 128x32f16 ")).kinds,
             vec![(64, 64, 41), (128, 32, 16)]
         );
         let _off = KindGuard::set(Vec::new());
-        assert!(active_kinds().is_empty());
+        assert_eq!(active(), &Spec::default());
         drop(_off);
-        let _on = KindGuard::set(parse_kinds("1"));
-        assert_eq!(active_kinds().len(), 4);
+        let _on = KindGuard::spec(parse_spec(None));
+        assert_eq!(active().kinds.len(), 4);
+    }
+
+    /// Ported from BareMetalVI `ba2fa6d9` (`theappartment`, GPL-3.0),
+    /// `water_readback_selects_the_four_windows_texture_kinds`: the default
+    /// selects the four kinds of the Windows line's read watch, and no other
+    /// shape or format.
+    #[test]
+    fn water_readback_selects_the_four_windows_texture_kinds() {
+        let water = parse_spec(None);
+        for kind in [(256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36)] {
+            assert!(water.kinds.contains(&kind), "{kind:?}");
+            assert!(!parse_spec(Some("0")).kinds.contains(&kind), "{kind:?}");
+        }
+        for kind in [(256, 256, 28), (256, 128, 41), (64, 64, 41), PHOTO] {
+            assert!(!water.kinds.contains(&kind), "{kind:?}");
+        }
+        assert!(!water.photo);
+    }
+
+    /// Ported from VIctory-xmem `cca86c9` (`Spel0`, GPL-3.0), where the
+    /// photo is copied back always; here only with `photo` in the switch.
+    #[test]
+    fn the_phone_photo_target_is_copied_back_when_asked() {
+        let both = parse_spec(Some("1,photo"));
+        assert!(both.photo);
+        assert_eq!(both.kinds, parse_spec(None).kinds);
+        let photo = parse_spec(Some("photo"));
+        assert!(photo.photo && photo.kinds.is_empty());
+        assert!(!parse_spec(None).photo);
+        assert!(!parse_spec(Some("1")).photo);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn swizzle_modes_are_named_as_addrlib_names_them() {
+        use victory_formats::texture::Swizzle;
+        assert_eq!(swizzle_name(Swizzle::LINEAR), "LINEAR");
+        assert_eq!(swizzle_name(Swizzle::SW_4KB_S), "SW_4KB_S");
+        assert_eq!(swizzle_name(Swizzle::SW_64KB_D), "SW_64KB_D");
+        assert_eq!(swizzle_name(Swizzle::SW_64KB_S_T), "SW_64KB_S_T");
+        assert_eq!(swizzle_name(Swizzle::SW_4KB_R_X), "SW_4KB_R_X");
+        assert_eq!(swizzle_name(Swizzle::SW_64KB_D_X), "SW_64KB_D_X");
+        assert_eq!(swizzle_name(Swizzle::SW_64KB_R_X), "SW_64KB_R_X");
+        assert_eq!(swizzle_name(Swizzle(99)), "other");
     }
 
     #[test]
@@ -823,16 +1112,29 @@ mod tests {
 
     #[cfg(windows)]
     fn make_placed_2d_r32f(width: u64, height: u32, backing: *mut u8) -> This {
+        make_placed_2d(width, height, 41, 0x4, 0, backing)
+    }
+
+    /// A 2D texture of DXGI `format` with `flags` (4: unordered access, 1:
+    /// render target) in console layout `layout`, placed at `backing`.
+    #[cfg(windows)]
+    fn make_placed_2d(
+        width: u64,
+        height: u32,
+        format: u32,
+        flags: u32,
+        layout: u32,
+        backing: *mut u8,
+    ) -> This {
         let mut out: This = std::ptr::null();
         let hr = crate::resource::create_placed_2d_for_test(
-            backing,
-            width,
-            height,
-            41,  // DXGI_FORMAT_R32_FLOAT
-            0x4, // ALLOW_UNORDERED_ACCESS
-            &mut out,
+            backing, width, height, format, flags, layout, &mut out,
         );
-        assert_eq!(hr, crate::object::S_OK, "create placed 2D R32_FLOAT texture");
+        assert_eq!(
+            hr,
+            crate::object::S_OK,
+            "create placed 2D texture of format {format}"
+        );
         out
     }
 
@@ -848,6 +1150,19 @@ mod tests {
         list: &crate::host::HostList,
         res: This,
         pixels: &[f32],
+    ) {
+        let bytes: Vec<u8> = pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
+        record_gpu_fill(host, list, res, &bytes);
+    }
+
+    /// Records a GPU copy of `texels` (rows of the texture's width, no
+    /// padding) into `res`'s host texture: what a shader or draw would leave.
+    #[cfg(windows)]
+    fn record_gpu_fill(
+        host: &crate::host::Host,
+        list: &crate::host::HostList,
+        res: This,
+        texels: &[u8],
     ) {
         let copy = crate::resource::host_copy(res).expect("host copy");
         // SAFETY: live host texture.
@@ -869,14 +1184,19 @@ mod tests {
             );
         }
         let pitch = fp.Footprint.RowPitch as usize;
-        let w = desc.Width as usize;
         let h = desc.Height as usize;
+        let row = texels.len() / h;
+        assert!(row <= pitch);
         let (upload, ptr) = host.upload_buffer(total).expect("upload buffer");
         // SAFETY: `ptr` points to `total` mapped bytes of `upload`.
         unsafe {
             for y in 0..h {
-                let row_dst = ptr.add(fp.Offset as usize + y * pitch).cast::<f32>();
-                std::ptr::copy_nonoverlapping(pixels[y * w..(y + 1) * w].as_ptr(), row_dst, w);
+                let row_dst = ptr.add(fp.Offset as usize + y * pitch);
+                std::ptr::copy_nonoverlapping(
+                    texels[y * row..(y + 1) * row].as_ptr(),
+                    row_dst,
+                    row,
+                );
             }
         }
         if let Some(barrier) = list.move_texture(&copy, 0x400 /* COPY_DEST */) {
@@ -1006,7 +1326,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn disabled_by_default_does_not_record_readbacks() {
+    fn switched_off_does_not_record_readbacks() {
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -1207,5 +1527,392 @@ mod tests {
         // Idempotent when already empty.
         trim_idle();
         assert_eq!(idle_stats(), (0, 0));
+    }
+
+    /// Title memory of our own (`VirtualAlloc` with `protect`), released
+    /// when dropped.
+    #[cfg(windows)]
+    struct Memory {
+        at: *mut u8,
+        len: usize,
+    }
+
+    #[cfg(windows)]
+    impl Memory {
+        fn new(len: usize, protect: u32, fill: u8) -> Self {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, VirtualAlloc};
+            // SAFETY: a fresh allocation of our own.
+            let at =
+                unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, protect) };
+            assert!(!at.is_null(), "VirtualAlloc with protection {protect:#x}");
+            let at = at.cast::<u8>();
+            // SAFETY: `len` committed, writable bytes.
+            unsafe { at.write_bytes(fill, len) };
+            Self { at, len }
+        }
+
+        fn bytes(&self) -> &[u8] {
+            // SAFETY: committed, readable while `self` lives.
+            unsafe { std::slice::from_raw_parts(self.at, self.len) }
+        }
+
+        /// Changes the protection of `[offset, offset + len)`.
+        fn protect(&self, offset: usize, len: usize, protect: u32) {
+            use windows_sys::Win32::System::Memory::VirtualProtect;
+            let mut old = 0;
+            // SAFETY: pages of our own allocation.
+            let done =
+                unsafe { VirtualProtect(self.at.add(offset).cast(), len, protect, &mut old) };
+            assert_ne!(done, 0, "VirtualProtect to {protect:#x}");
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Memory {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: our own allocation, released once.
+            unsafe { VirtualFree(self.at.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    /// Mip 0 of `tiled` in `layout`, as rows of `row` bytes.
+    #[cfg(windows)]
+    fn detiled(
+        layout: &victory_formats::texture::Layout,
+        tiled: &[u8],
+        row: usize,
+        rows: usize,
+    ) -> Vec<u8> {
+        let mut out = vec![0u8; row * rows];
+        layout
+            .detile(tiled, 0, 0, &mut out, row, row * rows)
+            .expect("detile title memory");
+        out
+    }
+
+    /// A height map's texels: distinct, as R32_FLOAT.
+    #[cfg(windows)]
+    fn heights(width: usize, height: usize, seed: f32) -> Vec<f32> {
+        (0..width * height)
+            .map(|i| (i % width) as f32 / 255.0 - (i / width) as f32 * 0.5 + seed)
+            .collect()
+    }
+
+    #[cfg(windows)]
+    fn as_floats(bytes: &[u8]) -> Vec<f32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect()
+    }
+
+    /// The ocean's 256x256 R32_FLOAT height map, written on the GPU, lands in
+    /// title memory with the switch unset (#1207): in the layout a UAV gets
+    /// by default (SW_4KB_S), linear, and the 64 KiB modes `Layout::tile`
+    /// addresses. After BareMetalVI `ba2fa6d9` (`theappartment`, GPL-3.0),
+    /// whose water case is this shape.
+    #[cfg(windows)]
+    #[test]
+    fn a_gpu_written_256x256_r32_float_ocean_map_lands_in_title_memory() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let _guard = KindGuard::spec(parse_spec(None));
+        for (n, layout) in [0, 0x100, 0x109, 0x10a].into_iter().enumerate() {
+            let mut backing = vec![0xCCu8; 512 << 10];
+            let res = make_placed_2d(256, 256, 41, 0x4, layout, backing.as_mut_ptr());
+            let (tiles, at, size) = crate::resource::title_texture(res).expect("title layout");
+            assert!(size <= backing.len(), "{layout:#x}");
+            let want = heights(256, 256, n as f32);
+            let landed = counts()[0];
+            let list = host.new_list().expect("new list");
+            record_gpu_fill_r32f(host, &list, res, &want);
+            list.texture_written(res);
+            list.close();
+            assert_eq!(
+                list.texture_back_ranges(),
+                vec![(at, at + size)],
+                "{layout:#x}"
+            );
+            host.execute(&[&list]);
+            let got = as_floats(&detiled(&tiles, &backing[..size], 256 * 4, 256));
+            assert!(
+                got == want,
+                "layout {layout:#x}: title memory is not the GPU's texels"
+            );
+            assert!(counts()[0] > landed, "{layout:#x}");
+            // The title's bytes past the texture stay.
+            assert!(backing[size..].iter().all(|&b| b == 0xCC), "{layout:#x}");
+            list.reset();
+            release_resource(res);
+        }
+    }
+
+    /// BareMetalVI's water case is `SW_64KB_D_X`, an XOR mode `Layout::tile`
+    /// has no addressing for (#1207 item 2): the readback is counted as not
+    /// tiled, and the title memory keeps what it had rather than bytes in
+    /// another layout.
+    #[cfg(windows)]
+    #[test]
+    fn an_xor_mode_ocean_map_is_not_tiled_and_title_memory_keeps_what_it_had() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let _guard = KindGuard::spec(parse_spec(None));
+        let mut backing = vec![0xCCu8; 512 << 10];
+        let res = make_placed_2d(256, 256, 41, 0x4, 0x11a, backing.as_mut_ptr());
+        let (tiles, at, size) = crate::resource::title_texture(res).expect("title layout");
+        assert_eq!(
+            tiles.desc.swizzle,
+            victory_formats::texture::Swizzle::SW_64KB_D_X
+        );
+        assert!(!tiles.addressable());
+        let before = counts();
+        let list = host.new_list().expect("new list");
+        record_gpu_fill_r32f(host, &list, res, &heights(256, 256, 0.0));
+        list.texture_written(res);
+        list.close();
+        assert_eq!(list.texture_back_ranges(), vec![(at, at + size)]);
+        host.execute(&[&list]);
+        let after = counts();
+        assert!(after[3] > before[3], "not counted as untiled");
+        assert!(backing.iter().all(|&b| b == 0xCC), "title memory changed");
+        list.reset();
+        release_resource(res);
+    }
+
+    /// A snapshot of the title bytes that cannot read every page is refused:
+    /// nothing is written, rather than the readable pages with zeros in the
+    /// hole (BareMetalVI `ba2fa6d9`: "refuse a partial snapshot (which would
+    /// fill holes with zero)").
+    #[cfg(windows)]
+    #[test]
+    fn a_partial_snapshot_is_refused_and_title_memory_keeps_what_it_had() {
+        use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READWRITE};
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let _guard = KindGuard::spec(parse_spec(None));
+        let memory = Memory::new(512 << 10, PAGE_READWRITE, 0xCC);
+        let res = make_placed_2d(256, 256, 41, 0x4, 0, memory.at);
+        let (_, at, size) = crate::resource::title_texture(res).expect("title layout");
+        assert_eq!(at, memory.at as usize);
+        let before = counts();
+        let list = host.new_list().expect("new list");
+        record_gpu_fill_r32f(host, &list, res, &heights(256, 256, 1.0));
+        list.texture_written(res);
+        list.close();
+        assert_eq!(list.texture_back_ranges(), vec![(at, at + size)]);
+        // One page in the middle of the map cannot be read when it lands.
+        memory.protect(64 << 10, 4 << 10, PAGE_NOACCESS);
+        host.execute(&[&list]);
+        memory.protect(64 << 10, 4 << 10, PAGE_READWRITE);
+        let after = counts();
+        assert!(after[2] > before[2], "the partial snapshot was not refused");
+        assert!(
+            memory.bytes().iter().all(|&b| b == 0xCC),
+            "title memory changed"
+        );
+        list.reset();
+        release_resource(res);
+    }
+
+    /// After BareMetalVI `ba2fa6d9`: a readback goes only into the mapping
+    /// its list was recorded against.
+    /// - One map's range is unmapped and mapped again while the list is in
+    ///   flight, to the same memory with every byte the same: skipped.
+    /// - Another map's allocation is freed whole (`VirtualFree` with
+    ///   `MEM_RELEASE` tells its base and no length): skipped.
+    /// - The 64 KiB next to a third map is remapped: that map still lands.
+    #[cfg(windows)]
+    #[test]
+    fn a_readback_into_a_range_remapped_since_recording_is_skipped() {
+        use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let _guard = KindGuard::spec(parse_spec(None));
+        let mut remapped = vec![0xAAu8; 512 << 10];
+        let freed = Memory::new(512 << 10, PAGE_READWRITE, 0xDD);
+        let mut neighbour = vec![0xBBu8; 512 << 10];
+        let gap = 64 << 10;
+        // SAFETY: inside each buffer, with room for the 256 KiB map.
+        let (freed_at, neighbour_at) =
+            unsafe { (freed.at.add(gap), neighbour.as_mut_ptr().add(gap)) };
+        let tex_remapped = make_placed_2d_r32f(256, 256, remapped.as_mut_ptr());
+        let tex_freed = make_placed_2d_r32f(256, 256, freed_at);
+        let tex_neighbour = make_placed_2d_r32f(256, 256, neighbour_at);
+        let (tiles, _, size) = crate::resource::title_texture(tex_neighbour).expect("title layout");
+        let want = heights(256, 256, 2.0);
+        let list = host.new_list().expect("new list");
+        for (res, seed) in [
+            (tex_remapped, 0.25),
+            (tex_freed, 1.25),
+            (tex_neighbour, 2.0),
+        ] {
+            record_gpu_fill_r32f(host, &list, res, &heights(256, 256, seed));
+            list.texture_written(res);
+        }
+        list.close();
+        assert_eq!(list.texture_back_ranges().len(), 3);
+
+        let at = remapped.as_ptr() as usize;
+        drop(crate::watch::title_memory_unmapping(at, remapped.len()));
+        crate::watch::title_memory_remapped(at, remapped.len());
+        drop(crate::watch::title_memory_unmapping(freed.at as usize, 0));
+        let before_neighbour = neighbour.as_ptr() as usize;
+        drop(crate::watch::title_memory_unmapping(before_neighbour, gap));
+        crate::watch::title_memory_remapped(before_neighbour, gap);
+        let before = counts();
+        host.execute(&[&list]);
+
+        assert!(
+            counts()[1] >= before[1] + 2,
+            "two readbacks skipped as stale"
+        );
+        assert!(
+            remapped.iter().all(|&b| b == 0xAA),
+            "wrote into a range remapped since"
+        );
+        assert!(
+            freed.bytes().iter().all(|&b| b == 0xDD),
+            "wrote into a freed allocation"
+        );
+        assert!(neighbour[..gap].iter().all(|&b| b == 0xBB));
+        let got = as_floats(&detiled(&tiles, &neighbour[gap..gap + size], 256 * 4, 256));
+        assert!(
+            got == want,
+            "the map next to the remapped range did not land"
+        );
+        list.reset();
+        for res in [tex_remapped, tex_freed, tex_neighbour] {
+            release_resource(res);
+        }
+    }
+
+    /// Ported from BareMetalVI's `linear_mapping_version_changes_only_for_remapped_bytes`
+    /// (`ba2fa6d9`, `theappartment`, GPL-3.0), for our tickets: a mapping
+    /// change next to a range keeps its readback, one overlapping it or
+    /// freeing its allocation drops it, and nothing else.
+    #[cfg(windows)]
+    #[test]
+    fn unmapping_invalidates_only_readbacks_into_the_memory_going() {
+        use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+        let memory = Memory::new(256 << 10, PAGE_READWRITE, 0);
+        let other = Memory::new(256 << 10, PAGE_READWRITE, 0);
+        let (base, elsewhere_at) = (memory.at as usize, other.at as usize);
+        let inside = track(921, base + 0x1_0000, base + 0x2_0000);
+        let elsewhere = track(922, elsewhere_at + 0x1_0000, elsewhere_at + 0x2_0000);
+        let ranged = track(923, base + 0x3_0000, base + 0x3_1000);
+
+        unmapping(base + 0x3_1000, 0x1000);
+        assert!(
+            ranged.valid.load(Ordering::Acquire),
+            "unmapping the bytes after it"
+        );
+        unmapping(base + 0x2_f000, 0x1000);
+        assert!(
+            ranged.valid.load(Ordering::Acquire),
+            "unmapping the bytes before it"
+        );
+        unmapping(base + 0x3_0800, 0x1000);
+        assert!(
+            !ranged.valid.load(Ordering::Acquire),
+            "unmapping part of it"
+        );
+        assert!(inside.valid.load(Ordering::Acquire));
+
+        // A whole allocation, as `VirtualFree` with `MEM_RELEASE` frees.
+        unmapping(base, 0);
+        assert!(!inside.valid.load(Ordering::Acquire));
+        assert!(
+            elsewhere.valid.load(Ordering::Acquire),
+            "another allocation's readback"
+        );
+    }
+
+    /// The ocean maps sit in write-combined memory, as did all 302
+    /// GPU-written textures of a BareMetalVI interior run: a copy-back that
+    /// picks memory by kind drops them (BareMetalVI `ed8e083b`, reverted in
+    /// `ce3d18dc`). Ours picks by shape alone.
+    #[cfg(windows)]
+    #[test]
+    fn an_ocean_map_in_write_combined_memory_is_copied_back() {
+        use windows_sys::Win32::System::Memory::{PAGE_READWRITE, PAGE_WRITECOMBINE};
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let _guard = KindGuard::spec(parse_spec(None));
+        let memory = Memory::new(512 << 10, PAGE_READWRITE | PAGE_WRITECOMBINE, 0xCC);
+        let res = make_placed_2d_r32f(256, 256, memory.at);
+        let (tiles, _, size) = crate::resource::title_texture(res).expect("title layout");
+        let want = heights(256, 256, 3.0);
+        let list = host.new_list().expect("new list");
+        record_gpu_fill_r32f(host, &list, res, &want);
+        list.texture_written(res);
+        list.close();
+        host.execute(&[&list]);
+        let got = as_floats(&detiled(&tiles, &memory.bytes()[..size], 256 * 4, 256));
+        assert!(got == want, "a map in write-combined memory did not land");
+        list.reset();
+        release_resource(res);
+    }
+
+    /// The render-target path of VIctory-xmem `cca86c9` (`Spel0`, GPL-3.0):
+    /// with `photo`, a draw into the phone camera's 960x536 linear RGBA8
+    /// target is copied back; a tiled target of that kind, or a UAV write,
+    /// does not take the photo path, and without `photo` nothing does.
+    #[cfg(windows)]
+    #[test]
+    fn the_phone_photo_target_drawn_into_lands_with_photo() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let guard = KindGuard::spec(parse_spec(Some("1,photo")));
+        let (width, height) = (960usize, 536usize);
+        let mut backing = vec![0x11u8; 4 << 20];
+        let mut other = vec![0x22u8; 4 << 20];
+        let photo = make_placed_2d(960, 536, 28, 0x1, 0x100, backing.as_mut_ptr());
+        let tiled = make_placed_2d(960, 536, 28, 0x1, 0, other.as_mut_ptr());
+        let (layout, at, size) = crate::resource::title_texture(photo).expect("title layout");
+        assert!(size <= backing.len());
+
+        let list = host.new_list().expect("new list");
+        list.texture_written(photo);
+        list.render_target_written(tiled);
+        list.close();
+        assert!(
+            !list.has_texture_backs(),
+            "only a linear target drawn into takes the photo path"
+        );
+        list.reset();
+
+        let texels: Vec<u8> = (0..width * height)
+            .flat_map(|i| [(i % width) as u8, (i / width) as u8, 64, 255])
+            .collect();
+        record_gpu_fill(host, &list, photo, &texels);
+        list.render_target_written(photo);
+        list.close();
+        assert_eq!(list.texture_back_ranges(), vec![(at, at + size)]);
+        host.execute(&[&list]);
+        let got = detiled(&layout, &backing[..size], width * 4, height);
+        assert!(got == texels, "the photo did not land in title memory");
+        assert!(other.iter().all(|&b| b == 0x22));
+        list.reset();
+        drop(guard);
+
+        let _water = KindGuard::spec(parse_spec(None));
+        list.render_target_written(photo);
+        list.close();
+        assert!(
+            !list.has_texture_backs(),
+            "the photo is copied back only with `photo`"
+        );
+        list.reset();
+        release_resource(photo);
+        release_resource(tiled);
     }
 }
