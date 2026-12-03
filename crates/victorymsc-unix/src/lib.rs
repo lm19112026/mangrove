@@ -22,6 +22,8 @@ use victory_shader::msc::{Converter, InputElement, Purpose};
 #[macro_use]
 mod objc;
 mod archive;
+#[cfg(test)]
+mod clock_probe_tests;
 mod debug;
 mod dxbc;
 mod pipeline;

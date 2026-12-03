@@ -40,6 +40,7 @@ struct PresentedFrame {
     bytes_per_row: u32,
     present: u32,
     black: u32,
+    min_duration_us: u32,
 }
 
 type Readback =
@@ -897,5 +898,63 @@ fn a_present_waiting_for_its_drawable_holds_no_submission() {
             beside.len(),
             alone.len()
         );
+    }
+}
+
+#[test]
+fn gpu_pacing_shows_drawables_the_period_of_gpu_completions_apart() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(gpu) = gpu() else { return };
+    let colors: [([f32; 4], [u8; 4]); 2] = [
+        ([1.0, 0.0, 0.0, 1.0], [0, 0, 255, 255]),
+        ([0.0, 0.0, 1.0, 1.0], [255, 0, 0, 255]),
+    ];
+    // Frames about 40 ms apart, as a title's frames are.
+    let spacing = std::time::Duration::from_millis(40);
+    let run = |chain: &IDXGISwapChain3, frames: usize| -> Vec<u32> {
+        gpu.arm(chain);
+        (0..frames)
+            .map(|n| {
+                let (color, bgra) = colors[n % 2];
+                gpu.clear_and_present(chain, color);
+                let (frame, pixels) = gpu.presented(chain);
+                assert_eq!(frame.present, n as u32 + 1);
+                assert!(
+                    all(&pixels, &bgra),
+                    "frame {n}: {:?} where {bgra:?} was cleared",
+                    &pixels[..4]
+                );
+                std::thread::sleep(spacing);
+                frame.min_duration_us
+            })
+            .collect()
+    };
+    // Without the switch every present is a plain one.
+    let chain = swap_chain(&gpu, 32, 32, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+    let plain = run(&chain, 4);
+    assert_eq!(plain, [0; 4], "unpaced without VICTORY_PRESENT_PACING");
+    drop(chain);
+
+    // SAFETY: the tests run one at a time (`SERIAL`), and the swap chain
+    // reads the switch as it is made.
+    unsafe { std::env::set_var("VICTORY_PRESENT_PACING", "gpu") };
+    let chain = swap_chain(&gpu, 32, 32, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("VICTORY_PRESENT_PACING") };
+    let paced = run(&chain, 8);
+    eprintln!("least durations asked, us: {paced:?}");
+    // Two presents ended give the first period, so the first two are
+    // plain. A present whose drawable came late is left out of the
+    // cadence, and the pacing then starts again from two more.
+    assert_eq!(paced[..2], [0, 0], "no period before two completions");
+    let asked: Vec<u32> = paced.iter().copied().filter(|&us| us != 0).collect();
+    assert!(
+        asked.len() >= 3,
+        "most presents after the second were paced: {paced:?}"
+    );
+    // The period follows the frames' spacing (40 ms and the frame's own
+    // work), within the bounds BareMetalVI gave it (1/240 s to 250 ms).
+    for us in asked {
+        assert!((35_000..=250_000).contains(&us), "{us} us in {paced:?}");
     }
 }

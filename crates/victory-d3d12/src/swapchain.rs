@@ -20,6 +20,9 @@
 //!   `VICTORY_D3D12_PRESENT_UNLOCKED=1` ([`unlocked`]) it asks for the
 //!   drawable before it takes the lock and gives the lock back once its
 //!   command buffer is committed, before it waits for it.
+//! - **Paced from GPU completion** (`VICTORY_PRESENT_PACING=gpu`, off by
+//!   default, `pacing`): presents the interval shows at once are shown no
+//!   sooner than the period at which the GPU finished the presents before.
 //! - **Frame latency**: a swap chain made with the waitable flag hands out a
 //!   semaphore that each finished present releases.
 //! - **Colour space**: `SetColorSpace1` sets the layer's (sRGB, BT.2020,
@@ -48,6 +51,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::{CreateSemaphoreW, GetCurrentProcess, ReleaseSemaphore};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+mod pacing;
+use pacing::Pacing;
 
 #[implement(IDXGISwapChain4)]
 pub struct SwapChain {
@@ -80,6 +86,8 @@ struct State {
     /// Seconds a drawable stays at least before the next one is shown
     /// ([`VictoryPresentPace`]); 0 for none.
     pace: f64,
+    /// `VICTORY_PRESENT_PACING`, as it was when the swap chain was made.
+    pacing: Pacing,
 }
 
 /// The last presented drawable's pixels, once armed.
@@ -103,6 +111,10 @@ pub struct PresentedFrame {
     pub present: u32,
     /// 1 when every pixel's colour is zero.
     pub black: u32,
+    /// How long the drawable was asked to wait after the one before was
+    /// shown (`presentDrawable:afterMinimumDuration:`), in microseconds; 0
+    /// for a plain present.
+    pub min_duration_us: u32,
 }
 
 /// How a back buffer of `format` reaches the layer: the layer's pixel
@@ -237,6 +249,7 @@ pub(crate) fn create(
             dump,
             offscreen: None,
             pace: 0.0,
+            pacing: Pacing::from_env(),
         }),
     };
     {
@@ -442,6 +455,22 @@ impl SwapChain {
         } else {
             0
         };
+        // How long the drawable waits after the one before was shown, in
+        // seconds: frame generation's pace, a sync interval over 1, or the
+        // period of the GPU's completions (`VICTORY_PRESENT_PACING=gpu`) for
+        // a present the interval shows at once; 0 for a plain present.
+        let gpu_timed = s.pace <= 0.0 && interval <= 1;
+        let min_duration = if s.pace > 0.0 {
+            s.pace
+        } else if interval > 1 {
+            f64::from(interval) / 60.0
+        } else {
+            s.pacing.period().unwrap_or(0.0)
+        };
+        // The GPU's end of the present's command buffer (host nanoseconds),
+        // and how long its drawable took to come.
+        let mut end = 0;
+        let drawable_wait;
         let started = std::time::Instant::now();
         let unlocked = unlocked();
         // SAFETY: a winemetal call; the pool is released below, after the
@@ -453,7 +482,7 @@ impl SwapChain {
             // SAFETY: our layer; the drawable is autoreleased into `pool`.
             let drawable = unsafe { (present.MetalLayer_nextDrawable)(self.layer) };
             submit::add_since(submit::S::PresentDrawableUs, started);
-            drawable
+            (drawable, started.elapsed())
         });
         // Behind the work submitted before: its encoders wait for the fence
         // that work updates, committed in order (`submit`).
@@ -484,15 +513,22 @@ impl SwapChain {
         // live on this stack until `encodeCommands` returns.
         let shown = unsafe {
             let drawable = match early {
-                Some(drawable) => drawable,
+                Some((drawable, waited)) => {
+                    drawable_wait = waited;
+                    drawable
+                }
                 None if self.layer != 0 => {
                     submit::phase(submit::Phase::NextDrawable);
                     let asking = std::time::Instant::now();
                     let drawable = (present.MetalLayer_nextDrawable)(self.layer);
+                    drawable_wait = asking.elapsed();
                     submit::add_since(submit::S::PresentDrawableUs, asking);
                     drawable
                 }
-                None => 0,
+                None => {
+                    drawable_wait = std::time::Duration::ZERO;
+                    0
+                }
             };
             submit::phase(submit::Phase::Encoding);
             let target = if drawable != 0 {
@@ -591,15 +627,11 @@ impl SwapChain {
                 }
                 if drawable == 0 {
                     // Headless: nothing to show.
-                } else if s.pace > 0.0 {
-                    (present.MTLCommandBuffer_presentDrawableAfterMinimumDuration)(
-                        cmdbuf, drawable, s.pace,
-                    );
-                } else if interval > 1 {
+                } else if min_duration > 0.0 {
                     (present.MTLCommandBuffer_presentDrawableAfterMinimumDuration)(
                         cmdbuf,
                         drawable,
-                        f64::from(interval) / 60.0,
+                        min_duration,
                     );
                 } else {
                     (present.MTLCommandBuffer_presentDrawable)(cmdbuf, drawable);
@@ -615,7 +647,12 @@ impl SwapChain {
                 }
                 (wm.MTLCommandBuffer_waitUntilCompleted)(cmdbuf);
                 let status = (wm.MTLCommandBuffer_status)(cmdbuf);
-                if status != victory_metal::CommandBufferStatus::Completed {
+                if status == victory_metal::CommandBufferStatus::Completed {
+                    end = (wm.MTLCommandBuffer_property)(
+                        cmdbuf,
+                        victory_metal::property::GPU_END_TIME,
+                    );
+                } else {
                     eprintln!("victory-d3d12: a present ended {status:?}");
                 }
             }
@@ -626,6 +663,21 @@ impl SwapChain {
         drop(order);
         residency::drain(gpu);
         submit::add(submit::S::PresentUs, started.elapsed().as_micros() as u64);
+        let shown_drawable = shown && self.layer != 0;
+        if shown_drawable && gpu_timed && min_duration > 0.0 {
+            submit::add(submit::S::PacedPresents, 1);
+            submit::add(submit::S::PacedUs, (min_duration * 1e6) as u64);
+        }
+        // A present the interval shows at once is a sample of the GPU's
+        // cadence, unless its drawable was late (`pacing`).
+        if let Pacing::Gpu(cadence) = &mut s.pacing
+            && shown_drawable
+            && gpu_timed
+            && end != 0
+            && drawable_wait < pacing::DRAWABLE_WAIT
+        {
+            cadence.record(u64::from(n), end as f64 / 1e9);
+        }
         if shown && copy_out {
             let presents = n;
             let dump = s.dump.clone();
@@ -639,6 +691,11 @@ impl SwapChain {
                     bytes_per_row: w * bpp,
                     present: presents,
                     black: u32::from(black(pixels, layer_format)),
+                    min_duration_us: if self.layer != 0 {
+                        (min_duration * 1e6).round() as u32
+                    } else {
+                        0
+                    },
                 };
                 if let Some(dir) = dump {
                     write_bmp(&dir, &r.frame, pixels);
