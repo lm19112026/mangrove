@@ -80,7 +80,7 @@ pub fn of(format: DXGI_FORMAT) -> Option<Format> {
         DXGI_FORMAT_B8G8R8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB => f(81, 4),
         DXGI_FORMAT_R9G9B9E5_SHAREDEXP => f(93, 4),
         DXGI_FORMAT_B5G6R5_UNORM => f(40, 2),
-        DXGI_FORMAT_B5G5R5A1_UNORM => f(41, 2),
+        DXGI_FORMAT_B5G5R5A1_UNORM => f(43, 2), // BGR5A1Unorm, alpha in bit 15
         DXGI_FORMAT_B4G4R4A4_UNORM => f(42, 2),
         DXGI_FORMAT_D32_FLOAT => f(252, 4),
         DXGI_FORMAT_D16_UNORM => f(250, 2),
