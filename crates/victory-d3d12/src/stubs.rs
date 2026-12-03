@@ -1300,6 +1300,10 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
             .any(|b| b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING);
         let mut buffers = Vec::new();
         let mut every = false;
+        // `Cmd::Barrier::named`: every barrier beside unordered writes
+        // names a buffer whole.
+        let mut ranges: Vec<(u64, u64, Handle)> = Vec::new();
+        let mut nameable = !aliasing;
         for b in barriers {
             // SAFETY: the union's member its type names; a borrowed pointer.
             let named = unsafe {
@@ -1311,24 +1315,66 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
                     None
                 }
             };
+            // Whether this one stands beside what a shader may write through
+            // an unordered view: anything but a whole transition between two
+            // states other than `UNORDERED_ACCESS` and `COMMON` (buffers are
+            // written from there without a transition).
+            let beside_writes = b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+                || b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE
+                || {
+                    // SAFETY: the union's member its type names.
+                    let (before, after) = unsafe {
+                        (
+                            b.Anonymous.Transition.StateBefore,
+                            b.Anonymous.Transition.StateAfter,
+                        )
+                    };
+                    [before, after].iter().any(|s| {
+                        *s == D3D12_RESOURCE_STATE_COMMON
+                            || s.0 & D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 != 0
+                    })
+                };
             match named {
                 Some(Some(r)) => {
-                    if let Some(r) = resource::of(Some(r))
-                        && r.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-                    {
+                    let buffer = resource::of(Some(r))
+                        .filter(|r| r.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+                    if let Some(r) = buffer {
                         buffers.push(std::ptr::from_ref(r) as usize);
+                    }
+                    if beside_writes {
+                        // A whole buffer with an address, or the call is
+                        // not one of named buffers only.
+                        match buffer
+                            .filter(|r| r.gpu != 0 && b.Flags == D3D12_RESOURCE_BARRIER_FLAG_NONE)
+                        {
+                            Some(r) => ranges.push((
+                                r.gpu,
+                                r.gpu.saturating_add(r.desc.Width.max(1)),
+                                // The buffer views and addresses both name
+                                // (else it is not taken per buffer).
+                                buffer_at(r.gpu).filter(|h| *h == r.buffer).unwrap_or(0),
+                            )),
+                            None => nameable = false,
+                        }
                     }
                 }
                 // No resource: every unordered access (a transition
                 // without one is not valid; taken the same way).
-                Some(None) => every = true,
-                None => {}
+                Some(None) => {
+                    every = true;
+                    nameable = false;
+                }
+                None => nameable = false,
             }
+        }
+        if !nameable || ranges.iter().any(|n| n.2 == 0) {
+            ranges.clear();
         }
         self.push(Cmd::Barrier {
             aliasing,
             buffers,
             every,
+            named: ranges,
         });
     }
     fn ExecuteBundle(&self, pcommandlist: windows_core::Ref<ID3D12GraphicsCommandList>) {

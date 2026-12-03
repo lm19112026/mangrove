@@ -287,6 +287,9 @@ pub(crate) struct Batch {
     /// ([`Batch::note_pass`]).
     last_pass: Option<(Vec<views::Target>, Option<views::Target>, bool)>,
     since_pass: u8,
+    /// `VICTORY_D3D12_NAMED_BARRIERS=1`: what the open compute encoder's
+    /// dispatches bound since its last memory barrier ([`Named`]).
+    pub named: Named,
     /// Memory of the command buffer's argument buffers and draw parameters.
     pub arena: draw::Arena,
     /// Objects released once the command buffer is done.
@@ -374,6 +377,7 @@ impl Batch {
             kernel_of_ours: false,
             last_pass: None,
             since_pass: 0,
+            named: Named::default(),
             arena: draw::Arena::default(),
             keep: Vec::new(),
             work: 0,
@@ -1852,6 +1856,14 @@ pub(crate) enum S {
     /// share them (`=2`).
     ClearsFolded,
     ClearsMerged,
+    /// Barriers of named buffers taken per buffer
+    /// (`VICTORY_D3D12_NAMED_BARRIERS`), those of them whose buffers no
+    /// dispatch since the last memory barrier had bound, and dispatches put
+    /// behind a memory barrier for such a barrier (alone or with another
+    /// cause).
+    NamedBarriers,
+    NamedBarriersApart,
+    NamedWaits,
     Errors,
 }
 
@@ -1876,6 +1888,9 @@ pub(crate) enum Cause {
     Indirect,
     /// The list's start.
     List,
+    /// A barrier naming a buffer the dispatch binds, which a dispatch since
+    /// the last memory barrier bound (`VICTORY_D3D12_NAMED_BARRIERS=1`).
+    Named,
     /// Every dispatch goes behind one (`VICTORY_D3D12_DISPATCH_BARRIERS`
     /// other than `d3d12`).
     Every,
@@ -1886,6 +1901,72 @@ const CAUSES: usize = Cause::Every as usize + 1;
 static DISPATCH_BARRIERS: [AtomicU64; CAUSES] = [const { AtomicU64::new(0) }; CAUSES];
 /// The same, never zeroed (`dispatch_barriers_by_cause`, for tests).
 static DISPATCH_BARRIERS_EVER: [AtomicU64; CAUSES] = [const { AtomicU64::new(0) }; CAUSES];
+
+/// `VICTORY_D3D12_NAMED_BARRIERS=1`: for a compute encoder, the addresses
+/// its dispatches bound since its last memory barrier (root arguments,
+/// indirect records and counts), and the ranges of named buffers a barrier
+/// since then is about that one of those dispatches bound. The next
+/// dispatch that binds an address in one of those ranges goes behind a
+/// memory barrier; a barrier of buffers none of them bound stands between
+/// nothing.
+#[derive(Default)]
+pub(crate) struct Named {
+    bound: Vec<u64>,
+    pending: Vec<(u64, u64)>,
+    /// More addresses were bound than are kept: a barrier of named buffers
+    /// is then taken as any other (nothing is forgotten silently).
+    over: bool,
+}
+
+impl Named {
+    /// Addresses kept of the dispatches since a memory barrier.
+    const MAX: usize = 4096;
+
+    /// Whether every address bound since the last memory barrier is kept.
+    pub(crate) fn complete(&self) -> bool {
+        !self.over
+    }
+
+    /// A dispatch binds `va`.
+    pub(crate) fn bind(&mut self, va: u64) {
+        if self.bound.contains(&va) {
+            return;
+        }
+        if self.bound.len() < Self::MAX {
+            self.bound.push(va);
+        } else {
+            self.over = true;
+        }
+    }
+
+    /// A barrier of the buffers at `ranges` (`[from, to)`): those a
+    /// dispatch bound wait for the next dispatch that binds them. Whether
+    /// any did.
+    pub(crate) fn barrier(&mut self, ranges: &[(u64, u64, Handle)]) -> bool {
+        let mut touched = false;
+        for &(from, to, _) in ranges {
+            if self.bound.iter().any(|&va| va >= from && va < to) {
+                touched = true;
+                if !self.pending.contains(&(from, to)) {
+                    self.pending.push((from, to));
+                }
+            }
+        }
+        touched
+    }
+
+    /// Whether a dispatch that binds `va` goes behind a memory barrier.
+    pub(crate) fn waits_for(&self, va: u64) -> bool {
+        self.pending.iter().any(|&(from, to)| va >= from && va < to)
+    }
+
+    /// A memory barrier, or a new encoder: everything before is behind it.
+    pub(crate) fn clear(&mut self) {
+        self.bound.clear();
+        self.pending.clear();
+        self.over = false;
+    }
+}
 
 /// Counts a memory barrier put between two dispatches of one encoder.
 pub(crate) fn dispatch_barrier(cause: Cause) {
@@ -2068,7 +2149,8 @@ pub(crate) fn report() {
          open {:.1}; compute encoders after a blit encoder {:.1}, after a render pass {:.1}, after none open {:.1}; \
          memory barriers between dispatches of one encoder {:.1} (VICTORY_D3D12_INDIRECT_SCOPE {}): behind a kernel \
          of ours {:.1}, a resource barrier {:.1}, a UAV clear {:.1}, an indirect dispatch's own {:.1}, a list's start \
-         {:.1}, every dispatch {:.1}",
+         {:.1}, a barrier naming a buffer it binds {:.1}, every dispatch {:.1}; barriers of named buffers taken so \
+         {:.1}, {:.1} of them with no dispatch before that bound one (VICTORY_D3D12_NAMED_BARRIERS {})",
         order::mode(),
         n(S::Barriers),
         n(S::BlitsKept),
@@ -2088,7 +2170,11 @@ pub(crate) fn report() {
         causes[Cause::Clear as usize],
         causes[Cause::Indirect as usize],
         causes[Cause::List as usize],
+        causes[Cause::Named as usize],
         causes[Cause::Every as usize],
+        n(S::NamedBarriers),
+        n(S::NamedBarriersApart),
+        if crate::named_barriers() { "on" } else { "off" },
     );
     tracing::info!("{line}");
     eprintln!("{line}");
@@ -2637,4 +2723,44 @@ fn report_stall(why: &str, secs: u64) {
     }
     tracing::warn!("{text}");
     eprintln!("{text}");
+}
+
+#[cfg(test)]
+mod named_tests {
+    use super::Named;
+
+    /// A barrier of named buffers waits for the next dispatch that binds
+    /// one of them only where a dispatch since the last memory barrier
+    /// bound it; a memory barrier forgets both; past the addresses kept,
+    /// nothing is taken per buffer.
+    #[test]
+    fn a_named_barrier_stands_between_the_dispatches_that_bind_its_buffers() {
+        let (x, y) = ((0x1000, 0x2000, 1), (0x8000, 0x9000, 2));
+        let mut n = Named::default();
+        // Nothing bound X: the barrier stands between nothing.
+        n.bind(0x8010);
+        assert!(!n.barrier(&[x]));
+        assert!(!n.waits_for(0x1000) && !n.waits_for(0x8010));
+        // A dispatch bound an address in X: the next one that binds X waits.
+        n.bind(0x1ff8);
+        assert!(n.barrier(&[x]));
+        assert!(n.waits_for(0x1000) && n.waits_for(0x1fff));
+        assert!(
+            !n.waits_for(0x2000) && !n.waits_for(0x8010),
+            "the range's end, and another buffer"
+        );
+        // Of two named buffers, each by itself.
+        assert!(n.barrier(&[x, y]));
+        assert!(n.waits_for(0x8fff));
+        // A memory barrier: everything before is behind it.
+        n.clear();
+        assert!(!n.waits_for(0x1000) && !n.barrier(&[x, y]));
+        // More addresses than are kept: no longer complete.
+        for va in 0..=Named::MAX as u64 {
+            n.bind(0x10_0000 + va * 8);
+        }
+        assert!(!n.complete());
+        n.clear();
+        assert!(n.complete());
+    }
 }

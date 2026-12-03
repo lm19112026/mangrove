@@ -185,6 +185,9 @@ mod why {
     pub(super) const INDIRECT: u8 = 4;
     /// The list's start.
     pub(super) const LIST: u8 = 8;
+    /// A barrier naming a buffer this dispatch and one before it bind
+    /// (`VICTORY_D3D12_NAMED_BARRIERS`).
+    pub(super) const NAMED: u8 = 16;
 }
 
 /// The first 16 bytes at `offset` in the Metal buffer `buffer`, where the
@@ -827,9 +830,26 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                     }
                 }
             }
-            Cmd::Barrier { aliasing, .. } => {
-                s.barrier = true;
-                s.barrier_why |= why::BARRIER;
+            Cmd::Barrier {
+                aliasing, named, ..
+            } => {
+                // `VICTORY_D3D12_NAMED_BARRIERS=1`: of buffers only root
+                // views and indirect arguments reach: it stands before the
+                // next dispatch that binds one a dispatch since the last
+                // memory barrier bound, and before no other.
+                let scoped = !named.is_empty()
+                    && crate::named_barriers()
+                    && batch.named.complete()
+                    && named.iter().all(|n| !crate::maybe_viewed(n.2));
+                if scoped {
+                    submit::add_kept(submit::S::NamedBarriers, 1);
+                    if !batch.named.barrier(named) {
+                        submit::add_kept(submit::S::NamedBarriersApart, 1);
+                    }
+                } else {
+                    s.barrier = true;
+                    s.barrier_why |= why::BARRIER;
+                }
                 batch.barrier(*aliasing);
             }
             Cmd::Translate(t) => {
@@ -897,6 +917,19 @@ fn indirect_on_gpu(
     };
     if n == 0 {
         return true;
+    }
+    // `VICTORY_D3D12_NAMED_BARRIERS=1`: whatever runs from these records
+    // (the dispatches, or a kernel of ours that reads them first) binds
+    // them and their count.
+    if crate::named_barriers() {
+        let count_va = count.and_then(|(c, o)| resource::of(Some(c)).map(|c| c.gpu + o));
+        for va in [Some(r.gpu + offset), count_va].into_iter().flatten() {
+            if sig.op == indirect::Op::Dispatch && batch.named.waits_for(va) {
+                s.barrier = true;
+                s.barrier_why |= why::NAMED;
+            }
+            batch.named.bind(va);
+        }
     }
     if let Some((c, c_offset)) = count.filter(|_| geometry.is_none()) {
         if n > counted_max() || !stride.is_multiple_of(4) {
@@ -1194,6 +1227,7 @@ fn geometry_groups(
                 aliasing,
                 buffers,
                 every,
+                ..
             } => {
                 if !past_barrier(&mut named, *aliasing, *every, buffers) {
                     // What ends the look aheads, for the frame line: a
@@ -1262,6 +1296,7 @@ fn geometry_groups(
                 let Some(records) = buffer_span(r.gpu + offset) else {
                     continue;
                 };
+                let count_va = resource::of(count.as_ref()).map(|c| c.gpu + count_offset);
                 let count = match count {
                     Some(c) => {
                         let Some(span) = resource::of(Some(c))
@@ -1275,6 +1310,14 @@ fn geometry_groups(
                     None => None,
                 };
                 if n > 0 && stride.is_multiple_of(4) {
+                    // `VICTORY_D3D12_NAMED_BARRIERS=1`: the kernel binds
+                    // the records and their count.
+                    if crate::named_barriers() {
+                        batch.named.bind(r.gpu + offset);
+                        if let Some(va) = count_va {
+                            batch.named.bind(va);
+                        }
+                    }
                     jobs.push(Job {
                         at: i,
                         records,
@@ -1478,6 +1521,25 @@ fn dispatch(
     };
     let encoder = batch.compute_for_dispatch();
     let before = batch.dispatch_in_encoder();
+    // `VICTORY_D3D12_NAMED_BARRIERS=1`: behind a memory barrier where it
+    // binds a buffer a barrier since the last one is about. A new encoder
+    // starts behind everything before it.
+    let named = crate::named_barriers();
+    if named {
+        if before == 0 {
+            batch.named.clear();
+        }
+        let mut waits = false;
+        s.roots.for_each(|_, r| {
+            if let RootRef::Va(va) = r {
+                waits |= batch.named.waits_for(va);
+            }
+        });
+        if waits {
+            s.barrier = true;
+            s.barrier_why |= why::NAMED;
+        }
+    }
     let barrier = std::mem::take(&mut s.barrier);
     let barrier_why = std::mem::take(&mut s.barrier_why);
     let resident = residency::active();
@@ -1534,9 +1596,18 @@ fn dispatch(
             submit::Cause::Indirect
         } else if barrier_why & why::LIST != 0 {
             submit::Cause::List
+        } else if barrier_why & why::NAMED != 0 {
+            submit::Cause::Named
         } else {
             submit::Cause::Every
         });
+        if barrier_why & why::NAMED != 0 {
+            submit::add_kept(submit::S::NamedWaits, 1);
+        }
+        // Everything before is behind it: nothing bound before matters.
+        if named {
+            batch.named.clear();
+        }
         chain.push(CmdMemoryBarrier {
             base: CmdBase::new(compute::MEMORY_BARRIER),
             scope: scope::BUFFERS | scope::TEXTURES,
@@ -1589,6 +1660,14 @@ fn dispatch(
     }
     if resident {
         used.clear();
+    }
+    if named {
+        let bound = &mut batch.named;
+        s.roots.for_each(|_, r| {
+            if let RootRef::Va(va) = r {
+                bound.bind(va);
+            }
+        });
     }
     for (resource, usage) in used {
         chain.push(CmdUseResource {
