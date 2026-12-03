@@ -835,7 +835,11 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 pub(crate) fn host() -> Option<&'static Host> {
     static HOST: OnceLock<Option<Host>> = OnceLock::new();
     HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
+        Ok(host) => {
+            // The loading status in the window's caption, from now on.
+            crate::caption::start(title_window);
+            Some(host)
+        }
         Err(e) => {
             tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
             None
@@ -1323,6 +1327,7 @@ pub(crate) mod tests {
             since: start + Duration::from_secs(seconds),
             frames,
             drawn,
+            generated: 0,
         };
         let mut caption = sample(0, 0, 10);
         let mut report = caption;
@@ -1340,6 +1345,29 @@ pub(crate) mod tests {
         assert!(report.sample(end, period).is_none());
         let following = report.sample(sample(10, 135, 530), period).unwrap();
         assert_eq!((following.frames, following.fps, following.draws), (10.0, 2.0, 2.0));
+        assert_eq!(following.shown_fps, None);
+    }
+
+    #[test]
+    fn the_caption_counts_frame_generation_pictures_while_it_makes_them() {
+        use super::FrameWindow;
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let sample = |seconds, frames, generated| FrameWindow {
+            since: start + Duration::from_secs(seconds),
+            frames,
+            drawn: 0,
+            generated,
+        };
+        let second = Duration::from_secs(1);
+        let mut caption = sample(0, 0, 0);
+        // 13 frames presented and 13 in-between pictures before them.
+        let rates = caption.sample(sample(1, 13, 13), second).unwrap();
+        assert_eq!((rates.fps, rates.shown_fps), (13.0, Some(26.0)));
+        // Frame generation stopped: no figure of its own.
+        let rates = caption.sample(sample(2, 26, 13), second).unwrap();
+        assert_eq!((rates.fps, rates.shown_fps), (13.0, None));
     }
 
     #[test]
@@ -9548,6 +9576,8 @@ struct FrameWindow {
     since: Instant,
     frames: u64,
     drawn: u64,
+    /// Frame generation's in-between pictures presented.
+    generated: u64,
 }
 
 struct FrameRates {
@@ -9555,6 +9585,9 @@ struct FrameRates {
     fps: f64,
     ms: f64,
     draws: f64,
+    /// The pictures shown a second, frame generation's included; `None`
+    /// when it presented none.
+    shown_fps: Option<f64>,
 }
 
 impl FrameWindow {
@@ -9567,12 +9600,14 @@ impl FrameWindow {
         let seconds = elapsed.as_secs_f64();
         let frames = (next.frames - self.frames) as f64;
         let draws = (next.drawn - self.drawn) as f64 / frames;
+        let generated = next.generated - self.generated;
         *self = next;
         Some(FrameRates {
             frames,
             fps: frames / seconds,
             ms: seconds * 1000.0 / frames,
             draws,
+            shown_fps: (generated > 0).then(|| (frames + generated as f64) / seconds),
         })
     }
 }
@@ -9593,6 +9628,7 @@ impl Meter {
             since: Instant::now(),
             frames: 0,
             drawn: crate::draw::drawn(),
+            generated: crate::external::framegen_generated(),
         };
         Meter {
             frames: 0,
@@ -9607,6 +9643,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         self.frames += 1;
+        crate::caption::presented(hwnd);
         crate::memory::log_frame();
         crate::rewritten::frame();
         crate::watch::frame_end();
@@ -9616,12 +9653,13 @@ impl Meter {
             since: Instant::now(),
             frames: self.frames,
             drawn: crate::draw::drawn(),
+            generated: crate::external::framegen_generated(),
         };
         let Some(caption_rates) = self.caption_window.sample(next, Duration::from_secs(1)) else {
             return;
         };
         if let Some(report) = self.report_window.sample(next, Duration::from_secs(5)) {
-            let FrameRates { frames: report_frames, fps, ms, draws } = report;
+            let FrameRates { frames: report_frames, fps, ms, draws, .. } = report;
             let [cpu, gpu] = SUBMISSION_US.each_ref().map(|counter| {
                 counter.swap(0, Ordering::Relaxed) as f64 / 1000.0 / report_frames
             });
@@ -9938,6 +9976,13 @@ impl Meter {
                 );
             }
         }
+        let FrameRates { fps, ms, draws, shown_fps, .. } = caption_rates;
+        let rates = crate::caption::Rates { fps, ms, draws, shown_fps };
+        // With the loading status on, its timer shows the frame rate
+        // (`crate::caption::start`).
+        if crate::caption::publish(rates) {
+            return;
+        }
         if self.caption.is_none() {
             // The window's own text, read without a message.
             let mut buffer = vec![0u16; 512];
@@ -9947,8 +9992,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let FrameRates { fps, ms, draws, .. } = caption_rates;
-        let text = format!("{fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let text = crate::caption::world_text(&rates, crate::caption::Switches::get().fg_fps);
         let mut text: Vec<u16> = crate::caption::with_stats(caption, &text);
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
