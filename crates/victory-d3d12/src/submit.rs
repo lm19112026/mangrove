@@ -1726,6 +1726,10 @@ pub(crate) enum S {
     GpuSumNs,
     Presents,
     PresentUs,
+    /// Presents paced from GPU completion (`VICTORY_PRESENT_PACING=gpu`),
+    /// and the least times their drawables were asked to wait.
+    PacedPresents,
+    PacedUs,
     Barriers,
     BlitsKept,
     FenceWaits,
@@ -1854,6 +1858,15 @@ pub(crate) fn report() {
     // Heaps written in GPU order (`patches`, `VICTORY_HEAP_PATCHES=1`).
     // Committed buffers made and taken again (`recycle`).
     let buffers = crate::recycle::report(per) + &crate::queues::report(per);
+    let paced = if g(S::PacedPresents) > 0 {
+        format!(
+            "; presents paced from GPU completion {:.1}, at least {:.1} ms apart",
+            n(S::PacedPresents),
+            g(S::PacedUs) as f64 / 1e3 / g(S::PacedPresents) as f64
+        )
+    } else {
+        String::new()
+    };
     let patched = if g(S::HeapPatches) > 0 {
         format!(
             "; heap slots written at submissions' heads {:.0} ({:.2} ms gathering them)",
@@ -1870,7 +1883,7 @@ pub(crate) fn report() {
          ms: in ExecuteCommandLists {:.1}, GPU busy {:.1} (command buffers end to end {:.1}); CPU waits \
          for the GPU: {}; pipelines made at a draw {:.1} ({:.1} ms), made {:.1} ({:.1} ms: conversions {:.1}, \
          Metal functions {:.1}, Metal pipeline states {:.1}), shaders converted \
-         {:.1} and read from the cache {:.1}; {} failed{patched}{buffers}",
+         {:.1} and read from the cache {:.1}; {} failed{paced}{patched}{buffers}",
         n(S::Submissions),
         n(S::Lists),
         n(S::CommandBuffers),
