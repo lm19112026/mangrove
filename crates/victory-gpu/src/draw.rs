@@ -743,6 +743,16 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// A compute pass of ours was recorded into the host list outside a
+    /// draw or dispatch (a clamp group pass seated at a span's start,
+    /// `HostList::seat_span_gate`): it set a pipeline and a compute root
+    /// signature of its own, so the next draw or dispatch sets its own
+    /// again.
+    pub(crate) fn forget_host_pipeline(&mut self) {
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+    }
+
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {

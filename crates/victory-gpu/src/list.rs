@@ -1129,6 +1129,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         if buffer_needs_uav || global_uav {
             list.sync_widened();
+            seat_span_gate(this);
         }
     }
     0
@@ -2425,6 +2426,76 @@ fn indirect_buffer_address(base: u64, width: u64, offset: u64, bytes: u64) -> Op
     Some(address)
 }
 
+/// The title bytes of an `ExecuteIndirect`'s records as [`execute_indirect`]
+/// finds them, if a clamp group pass can take it
+/// (`crate::indirect::groupable`): one record, no count. For a group pass
+/// seated at the start of a span (`HostList::seat_span_gate`).
+#[cfg(windows)]
+fn groupable_records(
+    signature: This,
+    max: u32,
+    arguments: This,
+    offset: u64,
+    count: This,
+) -> Option<(u64, u64)> {
+    const DISPATCH: u32 = 2;
+    const DISPATCH_SINGLE: u32 = 105;
+    if !count.is_null() {
+        return None;
+    }
+    let (stride, args) = crate::signature::layout(signature)?;
+    let bytes = indirect_record_bytes(args, stride, max)?;
+    let [[kind, ..]] = args else {
+        return None;
+    };
+    let kind = if *kind == DISPATCH_SINGLE {
+        DISPATCH
+    } else {
+        *kind
+    };
+    if !crate::indirect::groupable(kind, stride, max, false) {
+        return None;
+    }
+    let address = crate::resource::buffer_bytes(arguments)
+        .and_then(|(p, width)| indirect_buffer_address(p as u64, width, offset, bytes))?;
+    Some((address, bytes))
+}
+
+#[cfg(windows)]
+std::thread_local! {
+    /// For the title barrier being translated (`defer`): the records of the
+    /// span it opens that a clamp group pass could take
+    /// ([`groupable_records`]), if the translation looked ahead.
+    static SPAN_AHEAD: std::cell::RefCell<Option<Vec<(u64, u64)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` (a title barrier's translation) with `ahead` as the records of
+/// the span the barrier opens ([`SPAN_AHEAD`]).
+#[cfg(windows)]
+fn with_span_ahead<R>(ahead: Option<Vec<(u64, u64)>>, f: impl FnOnce() -> R) -> R {
+    SPAN_AHEAD.with(|a| *a.borrow_mut() = ahead);
+    let r = f();
+    SPAN_AHEAD.with(|a| a.borrow_mut().take());
+    r
+}
+
+/// Right after a title barrier that waits for every shader write before
+/// it: a clamp group pass for the span it opens, if one is wanted
+/// (`HostList::seat_span_gate`, `VICTORY_INDIRECT_SPAN_GATE`), from the
+/// span's records the list's translation found ahead (`defer`).
+#[cfg(windows)]
+fn seat_span_gate(this: This) {
+    let Some(ahead) = SPAN_AHEAD.with(|a| a.borrow_mut().take()) else {
+        return;
+    };
+    with_state(this, |list, s| {
+        if list.seat_span_gate(&ahead) {
+            s.forget_host_pipeline();
+        }
+    });
+}
+
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
 /// offset)`. Grand Theft Auto VI's signatures (title+0x2479466, 2026-11-24)
 /// hold one argument each: draw (stride 16), indexed draw (20), dispatch
@@ -2643,6 +2714,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             crate::copystat::add(crate::copystat::C::GroupCalls, 1);
             crate::backend::HostCommands::uav_barrier(list);
             list.sync_widened();
+            seat_span_gate(this);
             return;
         }
         // SAFETY: the title passes `count` groups of 16 bytes: kind, count, pointer.
@@ -2672,6 +2744,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::GroupCalls, 1);
+        let mut full = false;
         if scoped
             && let Some(action) = action.as_ref()
             && action.needed
@@ -2692,8 +2765,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             }
         } else {
             crate::backend::HostCommands::uav_barrier(list);
+            full = true;
         }
         list.sync_widened();
+        // A scoped barrier may not wait for every shader write.
+        if full {
+            seat_span_gate(this);
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, count, groups);
