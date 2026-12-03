@@ -81,6 +81,19 @@ fn build() -> &'static [u8; 32] {
             host_wave32(),
             victory_shader::emit::thread_ticket(),
         );
+        // Reciprocals by the host's own (`VICTORY_SHADER_FAST_RCP`):
+        // entries of their own, the others' keys unchanged.
+        let k = if victory_shader::emit::fast_rcp() {
+            tracing::info!(
+                "v_rcp_f32 takes the host's reciprocal, not a correctly rounded division (VICTORY_SHADER_FAST_RCP)"
+            );
+            let mut h = blake3::Hasher::new();
+            h.update(&k);
+            h.update(b"fast rcp");
+            *h.finalize().as_bytes()
+        } else {
+            k
+        };
         // Typed buffer views read and written as raw views
         // (`VICTORY_TYPED_AS_RAW`): entries of their own, the others' keys
         // unchanged.
@@ -439,6 +452,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
     // 32-lane waves, wave64 programs run in halves (`build` keys on it).
     victory_shader::emit::Options {
         view_marks: true,
+        write_marks: victory_shader::emit::WriteMarks::All,
         atomic_locks: atomic_locks(),
         atomic_lock_rounds: atomic_lock_rounds(),
         atomic_umax: atomic_umax(),

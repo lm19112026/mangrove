@@ -377,6 +377,35 @@ fn retime_after_clamp_cut(this: This, previous: Option<&crate::host::HostList>, 
 #[cfg(all(windows, not(feature = "diagnostics")))]
 fn retime_after_clamp_cut(_: This, _: Option<&crate::host::HostList>, _: bool) {}
 
+/// `VICTORY_QUEUE_TIMES=1` (a diagnostic): each host list a title list
+/// records into starts with a marker naming the title list's type, the
+/// queue its work is for (metadata [`QUEUE_MARKER`], the type as four
+/// bytes): VIctory's D3D12 on Metal times the compute queue's work apart
+/// by it (`victory_d3d12::queues`). D3DMetal takes it as any marker.
+fn queue_times() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_QUEUE_TIMES").is_ok_and(|v| v == "1"))
+}
+
+/// The marker's metadata ("VQUE", `victory_d3d12::queues::MARKER`).
+const QUEUE_MARKER: u32 = 0x5651_5545;
+
+/// Starts `host`, which title list `this` records into from here, with
+/// the marker of its type ([`queue_times`]).
+#[cfg(windows)]
+fn mark_queue(this: This, host: &crate::host::HostList) {
+    if !queue_times() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists.
+    let kind = unsafe { (*this.cast::<List>()).kind };
+    // SAFETY: an open host list; the four bytes are copied when recorded.
+    unsafe {
+        host.list
+            .SetMarker(QUEUE_MARKER, Some(std::ptr::from_ref(&kind).cast()), 4)
+    };
+}
+
 /// Moves a title list's recording on to its next host list (made, or one
 /// it held since an earlier recording, reset then): that host list.
 #[cfg(windows)]
@@ -393,7 +422,9 @@ fn next_segment<'a>(this: This) -> Option<&'a crate::host::HostList> {
     let next: *const crate::host::HostList = std::sync::Arc::as_ptr(&hosts[k]);
     drop(hosts);
     // SAFETY: as in `host_list`.
-    Some(unsafe { &*next })
+    let next = unsafe { &*next };
+    mark_queue(this, next);
+    Some(next)
 }
 
 /// Restarts a title list's host slots: every slot a queue still holds
@@ -885,6 +916,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             Ok(left) => left,
             Err(hr) => return hr,
         };
+        if queue_times()
+            && let Some(first) = host_list(this)
+        {
+            mark_queue(this, first);
+        }
         // A queue may still hold what the list recorded (`restart`, `leave`).
         // SAFETY: the title passes one of our lists.
         let uploads = unsafe { &(*this.cast::<List>()).uploads };

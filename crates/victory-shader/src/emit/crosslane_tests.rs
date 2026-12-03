@@ -423,6 +423,7 @@ fn build_wave32_cs(pattern: MaskPattern, div: Divergence, op_words: &[u32]) -> H
         uav_size_level0: false,
         host_wave32: false,
         view_marks: false,
+        write_marks: Default::default(),
     })
     .expect("lower");
 
@@ -1136,6 +1137,7 @@ fn lower_wave32_cs_raw(words: &[u32], threads: [u32; 3]) -> (usize, HostShader) 
         resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, &native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
+        write_marks: Default::default(),
         halves_rendezvous: false,
         halves_first_meet: false,
         halves_reduce_meet: false,

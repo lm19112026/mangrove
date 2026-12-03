@@ -962,6 +962,7 @@ fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
         halves_reduce_meet: false,
         halves_wide_meet: false,
         view_marks: false,
+        write_marks: Default::default(),
     })?;
     Ok(HostShader {
         stage: HwStage::Cs,

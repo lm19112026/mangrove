@@ -437,6 +437,10 @@ fn hashes(cmd: &Cmd) -> (usize, u64, u64) {
             }
             0
         }
+        Cmd::Queue(kind) => {
+            both(&mut whole, &mut shape, 32 | u64::from(*kind) << 8);
+            0
+        }
         Cmd::Metal(work) => {
             both(&mut whole, &mut shape, 28);
             mix(&mut whole, std::sync::Arc::as_ptr(work) as usize as u64);

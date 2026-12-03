@@ -181,7 +181,11 @@
 //!   title memory a run of bits, one per 64 KiB title page it touches, and
 //!   a view the bit of its first byte's page as base with that byte's
 //!   offset in its page as phase. Writes at computed addresses mark the
-//!   page-table bitmap instead ("Title memory").
+//!   page-table bitmap instead ("Title memory"). With
+//!   [`WriteMarks::HeapOnly`] (added 2026-12-02) only stores through views
+//!   no table names mark: views from the heap itself and root views; a
+//!   program whose stores all go through tables' views marks no write
+//!   (it still marks its reads, below).
 //! * **Atomic locks** ([`Options::atomic_locks`]; added 2026-11-25): a
 //!   64-bit image atomic (an R32G32_UINT view) takes a lock word, reads
 //!   the texel, writes the result and frees the lock, in a loop each lane
@@ -333,6 +337,46 @@ pub fn thread_ticket() -> bool {
 
 fn thread_ticket_value(value: Option<&std::ffi::OsStr>) -> bool {
     value != Some(std::ffi::OsStr::new("0"))
+}
+
+/// Whether `v_rcp_f32`, `v_rcp_iflag_f32` and `v_rcp_f16` take the host's
+/// reciprocal, a division `1/x` allowed to be one (LLVM's `arcp`), where the
+/// default divides correctly rounded (`VICTORY_SHADER_FAST_RCP=1`, off by
+/// default; for the Metal route). The console's reciprocal is itself an
+/// approximation (RDNA2 ISA: 1 ULP), so neither form gives its bits; the
+/// host's stays within its bound (`semantics_tests`: the transcendental
+/// probes, and a sweep of 1.17 million inputs: at most 0.712 ULP from the
+/// exact quotient on an M5 Max, the last bit unlike the correctly rounded
+/// one for 9.6% of them), with the same infinities, zeros, NaNs and flushed
+/// denormals. There a correctly rounded division costs about 24 multiplies
+/// in a dependent chain and 9 in throughput, the host's reciprocal about
+/// one (`semantics_tests::reciprocals_timed`). The translation differs, so
+/// the shader cache keys on it.
+pub fn fast_rcp() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_FAST_RCP.with(|c| c.get()) {
+        return enabled;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_FAST_RCP").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_FAST_RCP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`fast_rcp`] as `enabled` on this thread.
+#[cfg(test)]
+pub(crate) fn with_fast_rcp<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_FAST_RCP.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(TEST_FAST_RCP.with(|c| c.replace(Some(enabled))));
+    f()
 }
 
 #[cfg(test)]
@@ -611,13 +655,37 @@ fn cap_barriers_from(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
+/// Which stores through buffer views mark the pages they write, with
+/// [`Options::view_marks`] (module notes, "Write marks").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum WriteMarks {
+    /// Every store through a heap view: a table's, one the program takes
+    /// from the heap itself, a root view's.
+    #[default]
+    All,
+    /// Only stores through views no table names: views the program takes
+    /// from the heap itself, whose writes no list declares, and root views
+    /// (heap views at slots the host gives them), whose writes a list
+    /// declares only for 1 MiB from the root address without marks. A
+    /// store through a table's view marks nothing: the host declares what
+    /// such a view reaches and takes the declaration's range as written
+    /// (the host's `VICTORY_DIRECT_WRITE_MARKS=heap-only`).
+    HeapOnly,
+}
+
 /// How a translation is made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
     /// Writes through buffer views mark the pages they write (module notes,
-    /// "Write marks"); the host must then bind the view-mark table and the
-    /// bitmap ([`HostShader::view_marks`]).
+    /// "Write marks"; which writes: [`Options::write_marks`]) and reads of
+    /// texture views from the heap itself their slots ("Read marks"); the
+    /// host must then bind the view-mark table and the bitmap
+    /// ([`HostShader::view_marks`]).
     pub view_marks: bool,
+    /// With [`Options::view_marks`]: which writes through buffer views
+    /// mark their pages ([`WriteMarks`]; read marks are not affected). The
+    /// translation differs, so the shader cache keys on it.
+    pub write_marks: WriteMarks,
     /// 64-bit image atomics run as 32-bit locks around plain loads and
     /// stores (module notes, "Atomic locks"), for hosts that claim the
     /// 64-bit atomics and leave the texels untouched (D3DMetal).
@@ -1210,6 +1278,7 @@ fn emit_pruned(
         prims: prims.clone(),
         mesh_stride,
         view_marks: options.view_marks,
+        write_marks: options.write_marks,
         atomic_locks: options.atomic_locks,
         atomic_lock_rounds: options.atomic_lock_rounds,
         atomic_umax: options.atomic_umax,

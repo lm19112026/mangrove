@@ -162,6 +162,7 @@ fn lowered(native: &NativeProgram) -> Result<lower::Lowered, crate::ShaderError>
         narrow_waves: false,
         uav_size_level0: false,
         view_marks: false,
+        write_marks: Default::default(),
     })
 }
 
@@ -1056,6 +1057,7 @@ fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
             uav_size_level0: false,
             host_wave32: false,
             view_marks: false,
+            write_marks: Default::default(),
         })
         .expect("lower");
         if let Ok(mut v) =

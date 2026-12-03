@@ -7,7 +7,7 @@
 //! write.
 
 use super::*;
-use crate::emit::{VIEW_MARK_NONE, VIEW_READS, VIEW_WRITE_BITS};
+use crate::emit::{VIEW_MARK_NONE, VIEW_READS, VIEW_WRITE_BITS, WriteMarks};
 
 #[cfg(test)]
 thread_local! {
@@ -98,15 +98,29 @@ impl<'a> Lower<'a> {
         Some(self.s.m.bin(c, Bin::Or, diff, first))
     }
 
+    /// Whether stores through the unordered view `h` mark their pages
+    /// ([`Self::mark_view_write`]): with [`Parts::view_marks`], all of them
+    /// ([`WriteMarks::All`]), or with [`WriteMarks::HeapOnly`] those through
+    /// views no table names ([`Lower::untabled_writes`]): the heap itself's
+    /// and root views. A table's view marks nothing then: the host takes
+    /// the range it declares for it as written.
+    pub(super) fn writes_marked(&self, h: V) -> bool {
+        self.x.view_marks
+            && match self.x.write_marks {
+                WriteMarks::All => true,
+                WriteMarks::HeapOnly => self.untabled_writes.contains(&h),
+            }
+    }
+
     /// Marks the pages a write of `bytes` bytes at byte `x` of the unordered
     /// buffer view `h` touches, in the lanes `guard` lets through (module
     /// notes, "Write marks"): the bits of its first and last byte, set only
     /// where still clear (both read in one word when they share it, as they
     /// nearly always do), coalesced across the wave by [`Self::mark_lead`].
-    /// Nothing for handles that are no heap view, or without
-    /// [`Parts::view_marks`].
+    /// Nothing for handles that are no heap view, or whose writes are not
+    /// marked ([`Self::writes_marked`]).
     pub(super) fn mark_view_write(&mut self, h: V, x: V, bytes: V, guard: Option<V>) {
-        if !self.x.view_marks {
+        if !self.writes_marked(h) {
             return;
         }
         let Some(&index) = self.s.view_index.get(&h) else {

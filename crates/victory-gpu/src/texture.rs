@@ -45,6 +45,7 @@ use windows::core::Interface;
 
 #[cfg(target_arch = "x86_64")]
 mod direct_read;
+mod span_hash;
 
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -217,7 +218,7 @@ impl SpanClassifier {
         } else {
             #[cfg(test)]
             SPAN_HASHES.with(|c| c.set(c.get() + 1));
-            TrackedSubresource::Hashed(blake3::hash(&read[a..b]))
+            TrackedSubresource::Hashed(span_hash::hash(&read[a..b]))
         };
         if let Some((prev_span, prev_state)) = self.last.replace((span, state)) {
             self.cache.insert(prev_span, prev_state);

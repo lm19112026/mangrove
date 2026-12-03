@@ -11381,7 +11381,11 @@ mod batch {
     fn a_title_copy_of_bytes_in_place_is_left_out() {
         // Memory another test gave back may still show elsewhere or have a
         // second copy registered: then nothing is compared (as it should
-        // not be). Such memory is kept, and other memory taken.
+        // not be). Such memory is kept, and other memory taken. A loose
+        // window another test left (up to 4 MiB, `shadow::loose`) holds 32
+        // of these allocations, which come one after another from the same
+        // free space, so the tries reach past two whole windows (#1136).
+        const TRIES: usize = 2 * (4 << 20) / (2 * PAGE);
         let mut kept = Vec::new();
         let (p, a) = loop {
             let Some((p, a)) = plain(2) else {
@@ -11390,8 +11394,8 @@ mod batch {
             if !crate::watch::aliased(p, 2 * PAGE) && crate::shadow::over(p, p + 2 * PAGE).len() == 1 {
                 break (p, a);
             }
-            assert!(kept.len() < 8, "no plain memory without other copies");
-            kept.push(a);
+            assert!(kept.len() < TRIES, "no plain memory without other copies");
+            kept.push((p, a));
         };
         fill(p, 2 * PAGE, 0x5a);
         let mut batch = Batch::default();
@@ -11406,6 +11410,9 @@ mod batch {
         batch.add(&a, p, 2 * PAGE);
         assert!(batch.flush() > 0, "probe: the copy ran and its destination is due again");
         done(p, Some(a));
+        for (p, a) in kept {
+            done(p, Some(a));
+        }
     }
 
     /// What comparing a title copy costs against running it, under Wine:

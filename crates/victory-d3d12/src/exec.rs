@@ -150,6 +150,9 @@ pub(crate) struct State {
     gfx: draw::Gfx,
     /// A resource barrier came since the last dispatch.
     barrier: bool,
+    /// What set [`State::barrier`] ([`why`]), for the frame line's count of
+    /// the memory barriers between dispatches by cause.
+    barrier_why: u8,
     /// A geometry pipeline's indirect draws' groups, by command, worked out
     /// on the GPU before the pass they are in ([`geometry_groups`]).
     groups: HashMap<usize, (Handle, u64)>,
@@ -165,10 +168,23 @@ impl State {
         // With encoders ordered as D3D12 orders them, a list starts behind
         // everything before it, its first dispatch behind a barrier too.
         self.barrier = order::mode() == order::Mode::D3d12;
+        self.barrier_why = if self.barrier { why::LIST } else { 0 };
         if !self.groups.is_empty() {
             self.groups.clear();
         }
     }
+}
+
+/// What set [`State::barrier`], for [`submit::dispatch_barrier`].
+mod why {
+    /// A resource barrier of the list.
+    pub(super) const BARRIER: u8 = 1;
+    /// A UAV clear kept apart from the work around it.
+    pub(super) const CLEAR: u8 = 2;
+    /// An indirect dispatch, for its records.
+    pub(super) const INDIRECT: u8 = 4;
+    /// The list's start.
+    pub(super) const LIST: u8 = 8;
 }
 
 /// The first 16 bytes at `offset` in the Metal buffer `buffer`, where the
@@ -369,7 +385,7 @@ fn part(cmd: &Cmd) -> prof::P {
         Cmd::ClearColor { .. } | Cmd::ClearDepth { .. } => P::Clear,
         Cmd::ClearUav { .. } => P::ClearUav,
         Cmd::Barrier { .. } => P::Barrier,
-        Cmd::Translate(_) | Cmd::Metal(_) => P::Other,
+        Cmd::Translate(_) | Cmd::Metal(_) | Cmd::Queue(_) => P::Other,
     }
 }
 
@@ -396,6 +412,7 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
     let mut scanned = 0;
     // A row of heap translations since its last barrier (`heaps::encode`).
     let mut translations = Vec::new();
+    let timed = queues::on();
     for (at, cmd) in cmds.iter().enumerate() {
         if has_geometry
             && at >= scanned
@@ -723,6 +740,7 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                 if apart {
                     batch.full_barrier();
                     s.barrier = true;
+                    s.barrier_why |= why::CLEAR;
                 }
             }
             Cmd::Indirect {
@@ -809,6 +827,7 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
             }
             Cmd::Barrier { aliasing } => {
                 s.barrier = true;
+                s.barrier_why |= why::BARRIER;
                 batch.barrier(*aliasing);
             }
             Cmd::Translate(t) => {
@@ -816,7 +835,15 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                 heaps::encode(batch, t, &mut translations, last);
             }
             Cmd::Metal(work) => external::run(batch, work),
+            Cmd::Queue(kind) => batch.title_queue(*kind),
         }
+        if timed && batch.tag == queues::COMPUTE {
+            queues::counted(cmd);
+        }
+    }
+    // The next list's queue is its own.
+    if timed {
+        batch.title_queue(0);
     }
 }
 
@@ -894,6 +921,7 @@ fn indirect_on_gpu(
         // nothing runs beside it; else in an encoder of their own).
         batch.behind_all(submit::indirect_own_encoder());
         s.barrier = true;
+        s.barrier_why |= why::INDIRECT;
     } else if sig.op == indirect::Op::Dispatch && submit::indirect_own_encoder() {
         // The records were likely written by the dispatch before: an
         // encoder of their own puts the fence between.
@@ -904,7 +932,14 @@ fn indirect_on_gpu(
         // In the open encoder: behind a memory barrier, barrier or not, where
         // dispatches overlap (`VICTORY_D3D12_DISPATCH_BARRIERS=d3d12`), so
         // that records the dispatch before wrote are there.
-        s.barrier = true;
+        // `VICTORY_D3D12_INDIRECT_SCOPE=1`: only where a resource barrier
+        // came since the last dispatch (or a kernel of ours wrote the
+        // records), as D3D12 orders it: records a dispatch wrote are read as
+        // arguments only behind a barrier of their buffer.
+        if !crate::indirect_scope() {
+            s.barrier = true;
+            s.barrier_why |= why::INDIRECT;
+        }
     }
     let fast_rest = n > 1 && sig.op != indirect::Op::Dispatch && geometry.is_none();
     let count_loop = if fast_rest { 1 } else { n };
@@ -1357,6 +1392,7 @@ fn dispatch(
     let encoder = batch.compute_for_dispatch();
     let before = batch.dispatch_in_encoder();
     let barrier = std::mem::take(&mut s.barrier);
+    let barrier_why = std::mem::take(&mut s.barrier_why);
     let resident = residency::active();
     // Where lean, what the encoder has is not given again, and the same
     // pipeline with the same roots takes the same argument buffer.
@@ -1400,6 +1436,20 @@ fn dispatch(
     };
     let helper = std::mem::take(&mut batch.helper_wrote);
     if before > 0 && (barrier || helper || submit::barrier_every_dispatch()) {
+        // By cause, the first that holds.
+        submit::dispatch_barrier(if helper {
+            submit::Cause::Ours
+        } else if barrier_why & why::BARRIER != 0 {
+            submit::Cause::Barrier
+        } else if barrier_why & why::CLEAR != 0 {
+            submit::Cause::Clear
+        } else if barrier_why & why::INDIRECT != 0 {
+            submit::Cause::Indirect
+        } else if barrier_why & why::LIST != 0 {
+            submit::Cause::List
+        } else {
+            submit::Cause::Every
+        });
         chain.push(CmdMemoryBarrier {
             base: CmdBase::new(compute::MEMORY_BARRIER),
             scope: scope::BUFFERS | scope::TEXTURES,

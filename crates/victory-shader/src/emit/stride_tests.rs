@@ -256,6 +256,7 @@ fn build(
         narrow_waves: false,
         uav_size_level0: false,
         view_marks: false,
+        write_marks: Default::default(),
     })
     .expect("lower");
     let shader = HostShader {
@@ -1002,6 +1003,7 @@ fn d16_marked_typed_store_reuses_view_stride_load_and_user_data_row() {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
         let io = io::raise(&p, &native).expect("io::raise");
         lower::lower(&lower::Parts {
+            write_marks: Default::default(),
             halves_rendezvous: false,
             halves_first_meet: false,
             halves_reduce_meet: false,

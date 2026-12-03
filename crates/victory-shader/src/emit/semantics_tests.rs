@@ -305,6 +305,7 @@ fn lower_program(words: &[u32]) -> Result<HostShader, String> {
         narrow_waves: false,
         uav_size_level0: false,
         view_marks: false,
+        write_marks: Default::default(),
     })
     .map_err(e)?;
     Ok(HostShader {
@@ -3206,4 +3207,220 @@ fn lds_out_of_bounds_reads_zero_and_drops_writes() {
         probe(more, inputs.clone(), INT, |i| vec![i[0], 0, 0, i[0]]),
         probe(masked, inputs, INT, |i| vec![if i[0] > i[1] { 0 } else { OLD }]),
     ]));
+}
+
+// ---- the host's reciprocal (`VICTORY_SHADER_FAST_RCP`) ----
+
+/// [`super::fast_rcp`]: `v_rcp_f32` and `v_rcp_iflag_f32` with the title's
+/// output modifiers keep the probes' model (results within 4 ULP; zeros,
+/// infinities, NaNs and flushed denormals exactly) with the host's
+/// reciprocal.
+#[test]
+fn fast_rcp_matches_the_model() {
+    let probes: Vec<Probe> = transcendental_probes()
+        .into_iter()
+        .filter(|p| disassembly(&p.body, p.scalar).starts_with("v_rcp"))
+        .collect();
+    assert!(probes.len() >= 4, "{} reciprocal probes", probes.len());
+    assert_clean(super::with_fast_rcp(true, || check(&passing(probes))));
+}
+
+/// f32 bits for the reciprocal sweep: every exponent of both signs with
+/// mantissas around each rounding position, and a stride of 7919 through
+/// the rest (about 1.2 million inputs).
+fn rcp_sweep() -> impl Iterator<Item = u32> {
+    let near_ties = (0..=0xFFu32).flat_map(|e| {
+        (0..24u32).flat_map(move |bit| {
+            let tie = 1u32 << bit;
+            [0, 1, tie - 1, tie, tie + 1, 3 * tie, 0x7F_FFFF]
+                .into_iter()
+                .map(move |m| e << 23 | (m & 0x7F_FFFF))
+        })
+    });
+    let stride = (0..u32::MAX / 7919).map(|i| i * 7919);
+    near_ties.chain(stride).flat_map(|x| [x, x | 0x8000_0000])
+}
+
+/// [`super::fast_rcp`] over [`rcp_sweep`] (every exponent of both signs
+/// with mantissas around each rounding position, a stride through all
+/// f32s; about 1.2 million inputs): the host's reciprocal stays
+/// within the console's 1 ULP of the exact quotient (RDNA2 ISA,
+/// `V_RCP_F32`) wherever the result is a normal number, and gives the
+/// correctly rounded division's bits wherever it is not (zeros,
+/// infinities, NaNs, the flushed denormals in and out).
+#[test]
+fn fast_rcp_stays_within_one_ulp_over_a_sweep() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // The console's 1 ULP bound is for the hardware adapter's reciprocal.
+    let Ok(host) = Host::new(false) else {
+        return;
+    };
+    let inputs: Vec<[u32; 4]> = rcp_sweep().map(|x| [x, 0, 0, 0]).collect();
+    let words = program(&[vop1(0x2A, 5, v(1))], false);
+    let ran = |fast: bool| {
+        let shader = super::with_fast_rcp(fast, || lower_program(&words)).expect("lowered");
+        run(&host, &shader, &inputs, false).expect("ran")
+    };
+    let (exact, fast) = (ran(false), ran(true));
+    let normal = |x: u32| (0x0080_0000..0x7F80_0000).contains(&(x & 0x7FFF_FFFF));
+    let (mut worst, mut worst_at, mut differ, mut special_differ) =
+        (0.0f64, 0u32, 0usize, Vec::new());
+    for ((i, e), f) in inputs.iter().zip(&exact).zip(&fast) {
+        let (e, f) = (e[0], f[0]);
+        if e != f {
+            differ += 1;
+        }
+        if normal(e) && normal(f) && (e ^ f) >> 31 == 0 {
+            // The error against the exact quotient of the flushed input, in
+            // ULPs of the result's binade.
+            let x = f64::from(fl(ftz(i[0])));
+            let q = 1.0 / x;
+            let ulp = 2f64.powi(q.abs().log2().floor() as i32 - 23);
+            let err = (f64::from(fl(f)) - q).abs() / ulp;
+            if err > worst {
+                (worst, worst_at) = (err, i[0]);
+            }
+        } else if !(nan(e) && nan(f)) && e != f {
+            special_differ.push(format!("in {:08x}: divided {e:08x}, host {f:08x}", i[0]));
+        }
+    }
+    eprintln!(
+        "fast rcp: {} inputs, {differ} differ from the correctly rounded quotient; worst {worst:.3} ULP of the exact (at {worst_at:08x}); {} non-normal results differ",
+        inputs.len(),
+        special_differ.len()
+    );
+    assert!(
+        special_differ.is_empty(),
+        "{}",
+        special_differ[..special_differ.len().min(8)].join("\n")
+    );
+    assert!(worst <= 1.0, "worst {worst} ULP at {worst_at:08x}");
+}
+
+/// Not a check: GPU time of `v_rcp_f32` by default (a correctly rounded
+/// division) and with [`super::fast_rcp`], and for scale of a plain and a
+/// legacy multiply. Each body is 4,096 instructions a thread: one dependent
+/// chain (`chain`) or four interleaved (`ilp`), as one group of 64 threads
+/// (GTA's small dispatches: one thread's path is the time) and as 4,096
+/// groups (a full GPU). The forms take turns for 21 rounds (the first 3
+/// left out); each median is given less the time of a program without the
+/// body. Both forms of a body without reciprocals must give the same bits.
+#[test]
+#[ignore = "a GPU benchmark: run with --ignored --nocapture, one at a time"]
+fn reciprocals_timed() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).expect("an SM 6.6 device");
+    // The inputs: v1 a value, v2 a factor near 1, v3 a second operand, v4
+    // an addend (v9 and v10 are the program's addresses); four chains in
+    // v5, v12, v13, v14.
+    let chains = [5u8, 12, 13, 14];
+    let body = |pair: &dyn Fn(u8) -> [u32; 2], ilp: bool| -> Vec<u32> {
+        let mut w = vec![
+            vop1(0x01, 5, v(1)),
+            vop1(0x01, 12, v(3)),
+            vop1(0x01, 13, v(4)),
+            vop1(0x01, 14, v(1)),
+        ];
+        for k in 0..2048 {
+            let r = if ilp { chains[k % 4] } else { 5 };
+            w.extend(pair(r));
+        }
+        // Fold the chains into v5 so none is dead.
+        for &r in &chains[1..] {
+            w.push(vop2(0x03, 5, v(5), r)); // v_add_f32 v5, v5, vr
+        }
+        w
+    };
+    type Pair = Box<dyn Fn(u8) -> [u32; 2]>;
+    let bodies: [(&str, Pair); 3] = [
+        (
+            "rcp+mul",
+            Box::new(|r| [vop1(0x2A, r, v(r)), vop2(0x08, r, v(r), 2)]),
+        ),
+        (
+            "mul",
+            Box::new(|r| [vop2(0x08, r, v(r), 2), vop2(0x08, r, v(r), 2)]),
+        ),
+        (
+            "mul_legacy",
+            Box::new(|r| [vop2(0x07, r, v(r), 2), vop2(0x07, r, v(r), 2)]),
+        ),
+    ];
+    for groups in [1usize, 4096] {
+        let inputs: Vec<[u32; 4]> = (0..64 * groups as u32)
+            .map(|t| {
+                let h = |s: u32| (t.wrapping_mul(2_654_435_761).rotate_left(s) & 0xFF) as f32;
+                [
+                    (1.0f32 + h(0) / 256.0).to_bits(),
+                    (1.0f32 + (h(5) - 128.0) / 131_072.0).to_bits(),
+                    (h(11) / 64.0 - 2.0).to_bits(),
+                    (0.25f32 + h(17) / 1024.0).to_bits(),
+                ]
+            })
+            .collect();
+        let data: Vec<u32> = inputs.iter().flatten().copied().collect();
+        let views = [
+            View::Buffer {
+                data: &data,
+                stride: Stride::Raw,
+            },
+            View::RawUav(groups as u32 * 64 * 4),
+        ];
+        for ilp in [false, true] {
+            for (name, pair) in &bodies {
+                let b = body(pair.as_ref(), ilp);
+                let forms = [
+                    ("none", false, Vec::new()),
+                    ("divided", false, b.clone()),
+                    ("host", true, b),
+                ];
+                let made: Vec<_> = forms
+                    .iter()
+                    .map(|(form, fast, body)| {
+                        let words = program(body, false);
+                        let shader =
+                            super::with_fast_rcp(*fast, || lower_program(&words)).expect("lowered");
+                        let (root, pso) = host.compute_pipeline(&shader).expect("a pipeline");
+                        (*form, shader, root, pso)
+                    })
+                    .collect();
+                let mut times = vec![Vec::new(); made.len()];
+                let mut outs = vec![Vec::new(); made.len()];
+                for round in 0..21 {
+                    for (k, (_, shader, root, pso)) in made.iter().enumerate() {
+                        let d = Dispatch {
+                            roots: vec![(
+                                0,
+                                Root::Constants(vec![0; shader.user_data_dwords().max(1) as usize]),
+                            )],
+                            views: &views,
+                            samplers: &[],
+                            groups: [groups as u32, 1, 1],
+                        };
+                        let (o, t) = host.dispatch_timed(root, pso, &d).expect("ran");
+                        if round >= 3 {
+                            times[k].push(t.as_secs_f64() * 1e6);
+                        }
+                        outs[k] = o.into_iter().next().expect("the UAV");
+                    }
+                }
+                let medians: Vec<f64> = times
+                    .iter_mut()
+                    .map(|t| {
+                        t.sort_by(f64::total_cmp);
+                        t[t.len() / 2]
+                    })
+                    .collect();
+                eprintln!(
+                    "timed: {groups} groups, {} {name}: us past the empty program: divided {:.1}, host {:.1}",
+                    if ilp { "ilp" } else { "chain" },
+                    medians[1] - medians[0],
+                    medians[2] - medians[0],
+                );
+                if !name.starts_with("rcp") {
+                    assert!(outs[1] == outs[2], "{name}: the forms differ");
+                }
+            }
+        }
+    }
 }
