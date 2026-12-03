@@ -381,6 +381,46 @@ pub(crate) fn with_fast_rcp<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Whether `v_fma_f16` and `v_fmac_f16` run as one native `half` multiply-add
+/// (`dx.op.tertiary.f16` FMad on the sources' 16 bits), where the default
+/// computes them in f32, about fifty operations that round the exact sum once
+/// on the bits (`VICTORY_SHADER_F16_FMA=1`, off by default; for the Metal
+/// route). The console's are fused: the exact `a * b + c` rounded once. The
+/// host's half FMad gives those bits through our D3D12 and through D3DMetal
+/// (`semantics_tests::native_half_multiply_adds_round_once`: 20,480 results
+/// with NaNs, infinities, signed zeros, denormals and a tie, on an M5 Max),
+/// and one timed chain of 2,048 goes from about 0.8 ms to 0.04 ms there
+/// (`semantics_tests::half_multiply_adds_timed`). The module then declares
+/// native 16-bit types (data layout, shader flags, SFI0). Ported from
+/// BareMetalVI's `BAREMETAL_NATIVE_F16` (#708, #759). The translation
+/// differs, so the shader cache keys on it.
+pub fn f16_fma() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_F16_FMA.with(|c| c.get()) {
+        return enabled;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_F16_FMA").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_F16_FMA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`f16_fma`] as `enabled` on this thread.
+#[cfg(test)]
+pub(crate) fn with_f16_fma<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_F16_FMA.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(TEST_F16_FMA.with(|c| c.replace(Some(enabled))));
+    f()
+}
+
 #[cfg(test)]
 std::thread_local! {
     static TEST_THREAD_TICKET: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };

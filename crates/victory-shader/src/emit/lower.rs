@@ -28,6 +28,7 @@ mod barriers;
 mod bvh;
 mod descriptor_records;
 mod f64;
+mod fma16;
 mod overflow;
 mod first_lane;
 mod format_load;
@@ -7608,26 +7609,21 @@ impl<'a> Lower<'a> {
             return float_result(self, r);
         }
         if float3.contains(&name) {
+            // The console's multiply-adds are fused: rounded once, to
+            // nearest even unless MODE says toward zero.
+            let fused = matches!(name, "v_fma_f16" | "v_fmac_f16") && self.mode16 != Some(3);
+            if fused && super::f16_fma() {
+                return self.fma16_native(inst, name, guard);
+            }
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let acc = if name == "v_fmac_f16" {
                 // The accumulator is the destination's half that is written.
-                let Some(Operand::Vector { reg, .. }) = v.dst else {
-                    return Err("an accumulator");
-                };
-                let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
-                let x = if v.opsel >> 3 & 1 != 0 {
-                    let k16 = self.s.m.i32(16);
-                    self.s.m.bin(c, Bin::LShr, x, k16)
-                } else {
-                    x
-                };
-                let m = self.s.m.i32(0xFFFF);
-                let x = self.s.m.bin(c, Bin::And, x, m);
+                let x = self.fmac16_accumulator(inst)?;
                 self.f16_to_f32(c, x)
             } else {
                 self.half_fsrc(inst, 2)?
             };
-            if name == "v_fma_f16" && self.mode16 != Some(3) {
+            if fused {
                 if v.omod != 0 {
                     return Err("an output modifier on a 16-bit operation");
                 }
@@ -7635,8 +7631,8 @@ impl<'a> Lower<'a> {
                 return self.write_half(inst, half, guard);
             }
             let r = match name {
-                // shortcut: fused f16 multiply-adds as FMad in f32 (the
-                // product is exact; the sum rounds twice).
+                // shortcut: toward zero, fused f16 multiply-adds as FMad in
+                // f32 (the product is exact; the sum rounds twice).
                 "v_fma_f16" | "v_fmac_f16" => self.fmad(a, b, acc),
                 "v_max3_f16" => {
                     let t = self.max_min(true, a, b);
