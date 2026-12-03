@@ -276,6 +276,8 @@ mod mark_tests;
 mod mesh_index_tests;
 mod mesh_size;
 mod deltas;
+#[cfg(test)]
+mod descriptor_size_tests;
 mod rect;
 pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};

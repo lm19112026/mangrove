@@ -4806,7 +4806,17 @@ impl<'a> Lower<'a> {
                     _ => (field(self, 1), field(self, 2)),
                 };
                 let levels = if uav { one } else { field(self, 3) };
-                let less = |l: &mut Self, x: V| l.s.m.bin(c, Bin::Sub, x, one);
+                // A null view reports 0 for each; the console's empty
+                // descriptor holds 0 in these fields (one texel, one
+                // level). Less one of the host's 0 wrapped to all ones: a
+                // 65536 x 65536 texture, and word 3's type bits overwritten
+                // by the level count. At least one first (an unsigned max,
+                // as a compare and a select).
+                let less = |l: &mut Self, x: V| {
+                    let above = l.s.m.cmp(c, pred::IUGT, x, one);
+                    let x = l.s.m.select(c, above, x, one);
+                    l.s.m.bin(c, Bin::Sub, x, one)
+                };
                 let (w, height, depth, levels) = (
                     less(self, w),
                     less(self, height),
