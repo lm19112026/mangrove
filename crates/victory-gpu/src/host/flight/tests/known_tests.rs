@@ -25,6 +25,10 @@ fn let_go(p: usize, copy: Arc<crate::shadow::Shadow>) {
     crate::watch::tests::free(p);
 }
 
+fn blocked_counts() -> Vec<u64> {
+    BLOCKED.iter().map(|a| a.load(Ordering::Relaxed)).collect()
+}
+
 /// What a flight's landing writes on the CPU into `at` in the test below.
 #[derive(Clone, Copy, Debug)]
 enum LandingWrite {
@@ -54,7 +58,7 @@ fn landing_write_once(host: &Host, kind: LandingWrite, on: bool) -> bool {
     let value = 0x7C7C_0001_u64 + on as u64;
     let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
     let (beside, beside_ptr) = host.mapped_buffer(64, true).expect("beside");
-    let before = ahead_counts();
+    let (before, blocked_before) = (ahead_counts(), blocked_counts());
 
     TEST_PAUSE_LANDING.store(true, Ordering::Release);
     let a = Arc::new(host.new_list().expect("a list"));
@@ -74,9 +78,19 @@ fn landing_write_once(host: &Host, kind: LandingWrite, on: bool) -> bool {
     let held = !on || !tracked || !b_copy.clean();
 
     host.execute_flight1(vec![quiet_copy(host, 0x0c0c_0c0c, &beside)], vec![]);
-    let mid = ahead_counts();
+    let (mid, blocked_mid) = (ahead_counts(), blocked_counts());
     let delta = |c: &[u64], b: &[u64], i: usize| c[i] - b[i];
     let launched_behind = flights_in_air(host) == 2 && delta(&mid, &before, 1) == 1;
+    let unknown = Blocked::Unknown as usize
+        + match kind {
+            LandingWrite::BottomOfPipe => Unknown::BottomOfPipe,
+            LandingWrite::ReadBack => Unknown::ReadBack,
+        } as usize;
+    let told = if on {
+        delta(&blocked_mid, &blocked_before, Blocked::Behind as usize) == 1
+    } else {
+        delta(&blocked_mid, &blocked_before, unknown) == 1
+    };
     let second = if on {
         launched_behind
     } else {
@@ -111,7 +125,7 @@ fn landing_write_once(host: &Host, kind: LandingWrite, on: bool) -> bool {
         "{kind:?}: clean once the list let go of it"
     );
     let_go(b, b_copy);
-    first && held && second && landed_for_it
+    first && held && second && told && landed_for_it
 }
 
 fn landing_write(kind: LandingWrite, rule: Known) {
@@ -155,6 +169,7 @@ fn each_rule_knows_its_own_write_only() {
         crate::resource::evict_unused();
         let (b, b_copy) = tracked_page();
         let (beside, _) = host.mapped_buffer(64, true).expect("beside");
+        let blocked = blocked_counts();
         TEST_PAUSE_LANDING.store(true, Ordering::Release);
         let a = Arc::new(host.new_list().expect("a list"));
         a.defer_write((b + 8) as *mut u8, Written::Value(5), 8);
@@ -163,11 +178,14 @@ fn each_rule_knows_its_own_write_only() {
         let first = flights_in_air(host) == 1;
         host.execute_flight1(vec![quiet_copy(host, 1, &beside)], vec![]);
         let kept = flights_in_air(host) == 1;
+        let told = blocked_counts()[Blocked::Unknown as usize + Unknown::BottomOfPipe as usize]
+            - blocked[Blocked::Unknown as usize + Unknown::BottomOfPipe as usize]
+            == 1;
         TEST_PAUSE_LANDING.store(false, Ordering::Release);
         host.finish_flight_now();
         a.reset();
         let_go(b, b_copy);
-        first && kept
+        first && kept && told
     });
 }
 
@@ -183,7 +201,7 @@ fn memory_reads_once(host: &Host, on: bool, stores: bool) -> bool {
     crate::resource::evict_unused();
     let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
     let (beside, beside_ptr) = host.mapped_buffer(64, true).expect("beside");
-    let before = ahead_counts();
+    let (before, blocked_before) = (ahead_counts(), blocked_counts());
 
     TEST_PAUSE_LANDING.store(true, Ordering::Release);
     let a = Arc::new(host.new_list().expect("a list"));
@@ -206,8 +224,14 @@ fn memory_reads_once(host: &Host, on: bool, stores: bool) -> bool {
     let first = flights_in_air(host) == 1;
 
     host.execute_flight1(vec![quiet_copy(host, 0x3131_0002, &beside)], vec![]);
-    let mid = ahead_counts();
+    let (mid, blocked_mid) = (ahead_counts(), blocked_counts());
     let behind = flights_in_air(host) == 2 && mid[1] - before[1] == 1;
+    let told = if reads_only {
+        blocked_mid[Blocked::Behind as usize] - blocked_before[Blocked::Behind as usize] == 1
+    } else {
+        let u = Blocked::Unknown as usize + Unknown::MemoryStores as usize;
+        blocked_mid[u] - blocked_before[u] == 1
+    };
 
     // A copy made since: the table is to be rewritten.
     let (p, copy) = tracked_page();
@@ -232,7 +256,7 @@ fn memory_reads_once(host: &Host, on: bool, stores: bool) -> bool {
     } else {
         !behind && tables == 0
     };
-    first && decided
+    first && told && decided
 }
 
 /// `VICTORY_MEMORY_READS_KNOWN`: programs using title memory through a page
@@ -247,4 +271,30 @@ fn a_flight_only_reading_title_memory_writes_nothing_unknown() {
         let _known = KnownGuard::set(if on { &[Known::MemoryReads] } else { &[] });
         with_max_flights(4, || until_taken(|| memory_reads_once(host, on, stores)));
     }
+}
+
+/// `VICTORY_FLY_BEHIND`'s line counts every launched flight once, by the
+/// first thing that kept it from launching behind the one in the air.
+#[test]
+fn the_blocker_line_counts_each_flight_once() {
+    let Some(host) = host() else {
+        return;
+    };
+    let _mode = ModeGuard::with_prep_ranges();
+    let _known = KnownGuard::set(&[]);
+    let (out, _) = host.mapped_buffer(64, true).expect("out");
+    let _ = blocked_line(1.0);
+    for n in 0..3 {
+        host.execute_flight1(vec![quiet_copy(host, n, &out)], vec![]);
+    }
+    host.finish_flight_now();
+    let line = blocked_line(1.0).expect("a line with the rules' test switch set");
+    assert!(
+        line.starts_with("flights launched per frame 3.0:"),
+        "{line}"
+    );
+    assert!(
+        blocked_counts().iter().all(|&n| n == 0),
+        "taken by the line"
+    );
 }

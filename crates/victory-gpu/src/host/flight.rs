@@ -655,6 +655,9 @@ thread_local! {
     /// (`VICTORY_PREP_AHEAD=ranges`): what that one writes, which the
     /// preparation must not read or rewrite before it lands.
     static AHEAD_OF: std::cell::RefCell<Option<Writes>> = const { std::cell::RefCell::new(None) };
+    /// Why [`land_ahead`] last landed the flights in the air for this
+    /// thread's preparation behind them (`VICTORY_FLY_BEHIND`'s line).
+    static LANDED_FOR: std::cell::Cell<Option<Early>> = const { std::cell::Cell::new(None) };
 }
 
 /// What a flight writes that a preparation behind it must not read early
@@ -936,6 +939,7 @@ pub(crate) fn land_ahead(why: Early) {
     let (host, submitted) = unsafe { (&*host, &mut *submitted) };
     if host.has_in_flight() {
         AHEAD[2 + why as usize].fetch_add(1, Ordering::Relaxed);
+        LANDED_FOR.with(|c| c.set(Some(why)));
         PREPARING_AHEAD.with(|c| c.set(None));
         AHEAD_OF.with(|w| w.borrow_mut().take());
         host.finish_flight_locked_for(submitted, None, None, Some(why));
@@ -1047,7 +1051,8 @@ pub(crate) fn prep_ranges_enabled() -> bool {
 /// A rule that makes more of what a flight's landing writes known before
 /// it runs ([`HostList::ahead_writes`]), so that a preparation goes behind
 /// it instead of after its landing. Each is off by default and needs
-/// `VICTORY_PREP_AHEAD=ranges`.
+/// `VICTORY_PREP_AHEAD=ranges`; `VICTORY_FLY_BEHIND=1` turns all on unless
+/// one is set to `0`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Known {
     /// `VICTORY_MEMORY_READS_KNOWN`: programs using title memory through a
@@ -1083,7 +1088,11 @@ impl Known {
         }
         static ON: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
         let asked = ON.get_or_init(|| {
-            let on = Self::ALL.map(|k| crate::switch::on(k.name()));
+            let fly = fly_behind_asked();
+            let on = Self::ALL.map(|k| match std::env::var_os(k.name()) {
+                Some(v) => crate::switch::value_is_on(Some(&v)),
+                None => fly,
+            });
             for (k, &on) in Self::ALL.iter().zip(&on) {
                 let name = k.name();
                 if on && !prep_ranges_enabled() {
@@ -1096,6 +1105,30 @@ impl Known {
         });
         asked[self as usize] && prep_ranges_enabled()
     }
+}
+
+/// Whether `VICTORY_FLY_BEHIND=1` was asked for.
+fn fly_behind_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_FLY_BEHIND");
+        if on && !prep_ranges_enabled() {
+            tracing::warn!("VICTORY_FLY_BEHIND needs VICTORY_PREP_AHEAD=ranges and Flight-1: off");
+        }
+        on
+    })
+}
+
+/// `VICTORY_FLY_BEHIND=1` (off by default; with `VICTORY_PREP_AHEAD=ranges`):
+/// every [`Known`] rule on unless set to `0`, and the frame report's line
+/// of what kept each flight from launching behind the one in the air
+/// ([`Blocked`]).
+pub(crate) fn fly_behind_enabled() -> bool {
+    #[cfg(test)]
+    if TEST_KNOWN.load(Ordering::Acquire) & TEST_KNOWN_SET != 0 {
+        return prep_ranges_enabled();
+    }
+    fly_behind_asked() && prep_ranges_enabled()
 }
 
 /// Tests: [`Known::on`] for the rules whose bits are set, when
@@ -1143,6 +1176,78 @@ pub(crate) enum Unknown {
     BottomOfPipe,
 }
 
+/// What kept a flight from launching behind the one in the air, the first
+/// thing (`VICTORY_FLY_BEHIND`'s frame line, [`BLOCKED`]).
+#[derive(Clone, Copy)]
+enum Blocked {
+    /// Nothing: launched behind one in the air.
+    Behind,
+    /// None was in the air when it was asked for.
+    NoneInAir,
+    /// Prepared behind one that then landed by itself, its run done, before
+    /// this one launched.
+    Ran,
+    /// The one in the air: not quiet with its landing's writes unknown,
+    /// for [`Unknown`] (the next four after this one).
+    Unknown,
+}
+
+/// Since the last frame report: flights launched by [`Blocked`] (the
+/// [`Unknown`] ones each), then by [`Early`] (landed first while prepared
+/// behind, as [`AHEAD`] counts them but only for flights that did not end
+/// up behind one).
+static BLOCKED: [AtomicU64; Blocked::Unknown as usize + 5 + Early::Tables as usize + 1] =
+    [const { AtomicU64::new(0) }; Blocked::Unknown as usize + 5 + Early::Tables as usize + 1];
+
+fn note_blocked(slot: usize) {
+    BLOCKED[slot].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The `VICTORY_FLY_BEHIND` frame line: what kept each flight launched
+/// from launching behind the one in the air, per frame; none without it.
+fn blocked_line(frames: f64) -> Option<String> {
+    let n = BLOCKED.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+    if !fly_behind_enabled() {
+        return None;
+    }
+    let per = |i: usize| n[i] as f64 / frames.max(f64::MIN_POSITIVE);
+    let u = Blocked::Unknown as usize;
+    let e = u + 5;
+    let early = |x: Early| per(e + x as usize);
+    let rules = Known::ALL
+        .iter()
+        .map(|&k| format!("{} {}", k.name(), if k.on() { "on" } else { "off" }))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "flights launched per frame {:.1}: behind one in the air {:.1}; none in the air {:.1}; prepared behind one \
+         that landed by itself first {:.1}; kept off by the one in \
+         the air's landing writes not known before it ran: title-memory stores {:.1}, a texture read into a buffer \
+         {:.1}, other work after it {:.1}, texture read-backs {:.1}, a bottom-of-pipe write into a host copy {:.1}; \
+         prepared behind it, then landed it for: eviction {:.1}, view remake {:.1}, barrier lists {:.1}, heap fill \
+         {:.1}, title copies {:.1}, write marks of the new one {:.1}, no second mark {:.1}, what it writes {:.1}, CPU \
+         reads {:.1}, page tables it reads {:.1} (VICTORY_FLY_BEHIND: {rules})",
+        n.iter().sum::<u64>() as f64 / frames.max(f64::MIN_POSITIVE),
+        per(Blocked::Behind as usize),
+        per(Blocked::NoneInAir as usize),
+        per(Blocked::Ran as usize),
+        per(u),
+        per(u + 1),
+        per(u + 2),
+        per(u + 3),
+        per(u + 4),
+        early(Early::Eviction),
+        early(Early::Remake),
+        early(Early::Barriers),
+        early(Early::Quiet),
+        early(Early::TitleCopy),
+        early(Early::Marks),
+        early(Early::NoMark),
+        early(Early::Overlap),
+        early(Early::CpuRead),
+        early(Early::Tables),
+    ))
+}
 
 /// The frame report's line for asynchronous submission, per frame over
 /// `frames` frames: nothing unless a flight was launched.
@@ -1162,6 +1267,9 @@ pub(crate) fn log_frame(frames: f64) {
         tracing::info!("{line}");
     }
     crate::refresh_split::log(frames);
+    if let Some(line) = blocked_line(frames) {
+        tracing::info!("{line}");
+    }
     crate::mem_census::log();
     crate::guard_fast::log(frames);
     if flights == 0 {
@@ -1436,6 +1544,8 @@ struct InFlight {
     /// Not quiet, but what its landing writes is known
     /// (`VICTORY_PREP_AHEAD=ranges`).
     writes: Option<Writes>,
+    /// Not quiet, and why what its landing writes is not known.
+    unknown: Option<Unknown>,
     /// Flight slot index (`0..MAX_FLIGHTS_CAP`) owning this submission's
     /// upload pool, barrier lists, and end-of-submission mark.
     slot: usize,
@@ -1541,6 +1651,19 @@ impl Host {
             if ahead && self.has_in_flight() {
                 AHEAD[2 + Early::NotQuiet as usize].fetch_add(1, Ordering::Relaxed);
             }
+            let first_unknown = {
+                let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+                if state.flights.is_empty() {
+                    None
+                } else {
+                    let first = state.flights.iter().find_map(|f| f.unknown);
+                    Some(first.unwrap_or(Unknown::After))
+                }
+            };
+            note_blocked(match first_unknown {
+                None => Blocked::NoneInAir as usize,
+                Some(u) => Blocked::Unknown as usize + u as usize,
+            });
             // `VICTORY_SYNC_EARLY=1`: what the title wrote into its heaps is
             // mirrored while Flight N-1 still runs, not after it landed.
             if sync_early_enabled() && self.has_in_flight() {
@@ -1559,6 +1682,7 @@ impl Host {
         let next = *submitted;
         if behind {
             AHEAD[0].fetch_add(1, Ordering::Relaxed);
+            LANDED_FOR.with(|c| c.set(None));
             let counter: *mut u64 = &mut *submitted;
             PREPARING_AHEAD.with(|c| c.set(Some((self as *const Host, counter))));
             if ahead_of.is_some() {
@@ -1596,6 +1720,14 @@ impl Host {
         let still_behind = behind && self.has_in_flight();
         if still_behind {
             AHEAD[1].fetch_add(1, Ordering::Relaxed);
+        }
+        if behind {
+            let landed_for = LANDED_FOR.with(std::cell::Cell::take);
+            note_blocked(match (still_behind, landed_for) {
+                (true, _) => Blocked::Behind as usize,
+                (false, Some(why)) => Blocked::Unknown as usize + 5 + why as usize,
+                (false, None) => Blocked::Ran as usize,
+            });
         }
 
         let mut native_boundaries = prep.native_boundaries;
@@ -1736,12 +1868,15 @@ impl Host {
         crate::watch::causes::flight();
 
         let quiet = prep.uploads.is_none() && segments.iter().all(|s| s.quiet_at_landing());
-        let writes = (!quiet && prep_ranges_enabled())
-            .then(|| {
-                let mut w = Writes::default();
-                segments.iter().try_for_each(|s| s.ahead_writes(&mut w)).ok().map(|()| w)
-            })
-            .flatten();
+        let (writes, unknown) = if !quiet && prep_ranges_enabled() {
+            let mut w = Writes::default();
+            match segments.iter().try_for_each(|s| s.ahead_writes(&mut w)) {
+                Ok(()) => (Some(w), None),
+                Err(why) => (None, Some(why)),
+            }
+        } else {
+            (None, None)
+        };
         let split_count = native_boundaries.len();
         let flight = InFlight {
             fence_value,
@@ -1760,6 +1895,7 @@ impl Host {
             quiet,
             signals: Vec::new(),
             writes,
+            unknown,
             slot,
         };
         {
