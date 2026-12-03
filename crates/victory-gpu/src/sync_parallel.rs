@@ -29,7 +29,9 @@
 //!
 //! Batches are `n` times larger with the switch (`VICTORY_SYNC_BATCH` slots
 //! a part). Without striped slot keys the parts would take the one
-//! publication lock in turn: the switch is then left off.
+//! publication lock in turn: the switch is then left off. The part threads
+//! are raised with the submit worker they help (`VICTORY_CORES=auto`,
+//! `VICTORY_HOST_QOS`; `crate::cores::Role::SyncPart`).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -117,6 +119,8 @@ fn pool_of(parts: u32) -> Option<&'static rayon::ThreadPool> {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(parts as usize - 1)
         .thread_name(|i| format!("victory-sync-par {i}"))
+        // As the submit worker they help: raised with it.
+        .start_handler(|_| crate::cores::started(crate::cores::Role::SyncPart))
         .build()
         .ok()
         .map(|pool| &*Box::leak(Box::new(pool)));
