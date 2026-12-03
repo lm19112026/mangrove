@@ -1645,6 +1645,18 @@ impl Viewed {
     }
 }
 
+/// Pre-resolves `view` for caching across batches (`VICTORY_GPU_VIEWS`).
+#[cfg(windows)]
+pub(crate) fn resolve_view_entry(view: &View, made: bool) -> (Option<Seen>, u64) {
+    let epoch = crate::shadow::lookup_epoch();
+    let entry = if made {
+        seen(view)
+    } else {
+        Some(Seen::Left(left_kind(view)))
+    };
+    (entry, epoch)
+}
+
 /// Prepare only the unresolved views, in update order. Clears and quick
 /// entries need no storage between preparation and application.
 fn resolve_views(
