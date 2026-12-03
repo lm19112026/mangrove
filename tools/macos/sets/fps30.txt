@@ -9,7 +9,10 @@
 # heaps are wired whole once resident (the log says so). On a 16 or 24 GB Mac,
 # run it once as it is and once with VICTORY_DIRECT_MEMORY=force in the
 # environment, and watch memory pressure in Activity Monitor during the force
-# run.
+# run. On a 16 GB Mac force runs out of GPU memory within a minute (#1121), so
+# skip it there. With force, also set VICTORY_D3D12_GPU_KEEP=1: one of three
+# force runs on a 32 GB M1 Max stalled in tile mappings while loading without
+# it, and none did with it.
 #
 # Use it with VICTORY_SET=fps30 tools/macos/victory.sh run ... A variable
 # already set in the environment wins over its line here. One NAME=value a
