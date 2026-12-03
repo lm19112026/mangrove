@@ -420,4 +420,17 @@ mod tests {
         drop(w);
         TEST_ON.store(false, Ordering::Relaxed);
     }
+
+    /// A dump with marks held reads every state without waiting and
+    /// returns (our D3D12's report too, where it is loaded).
+    #[test]
+    fn a_dump_with_marks_held_returns() {
+        TEST_ON.store(true, Ordering::Relaxed);
+        let m = std::sync::Mutex::new(());
+        let held = lock(&m, &L);
+        let waiting = within(&L);
+        dump(Duration::from_secs(12));
+        drop((held, waiting));
+        TEST_ON.store(false, Ordering::Relaxed);
+    }
 }
