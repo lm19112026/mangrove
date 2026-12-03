@@ -4,6 +4,11 @@
 # 4,850 draws a frame, rising to 345-410 ms as the Mac warms. Lowering the
 # graphics did not make it faster there; see the notes before trying.
 #
+# Faster since (docs/m5-air.md, 2 and 3 December): with VICTORY_HOST=metal
+# (after VICTORY_WINEMETAL=1 ./setup.sh) this set took 240 ms on Series X, and
+# on Series S with VICTORY_UPSCALER=6 the m1max set took 227 ms through
+# D3DMetal.
+#
 # Use it with VICTORY_SET=m5air-16gb tools/macos/victory.sh run ... A variable
 # already set in the environment wins over its line here. One NAME=value a
 # line; lines starting with # are skipped.

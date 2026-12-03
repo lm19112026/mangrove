@@ -2,9 +2,9 @@
 
 What one tester measured in a day of runs on the base M5 chip with 16 GB, in a MacBook Air with no fan: how fast the prologue cell runs, which switches help, why lowering the graphics does not, and where a frame's time goes. Every run is in [`tools/perf/results/m5air-world-20261129.json`](../tools/perf/results/m5air-world-20261129.json), with its switches, its settled medians and its bench report.
 
-The Mac: a MacBook Air (Mac17,3) with an Apple M5 (10 CPU cores) and 16 GB, on macOS 27.0 (26A428), with the CrossOver Wine and D3DMetal that `setup.sh` builds, on main `e5867d3` (round E below on `7da0ce0`, rounds F and G on `44d4fff`). The game ran with the Series X profile at `VICTORY_OUTPUT=1280x720` unless a run says otherwise.
+The Mac: a MacBook Air (Mac17,3) with an Apple M5 (10 CPU cores) and 16 GB, on macOS 27.0 (26A428), with the CrossOver Wine and D3DMetal that `setup.sh` builds, on main `e5867d3` (round E below on `7da0ce0`, rounds F and G on `44d4fff`, rounds H to L on 2 and 3 December). The game ran with the Series X profile at `VICTORY_OUTPUT=1280x720` unless a run says otherwise.
 
-Where it ended up: standing still in the prologue cell, a median of **332 ms a frame (3.0 fps)** from a cool Mac, 95th percentile 365 ms, at about 4,850 draws a frame. A warm Mac took 345 to 410 ms with the same switches. On main `44d4fff` (30 November) `VICTORY_SET=m5air-16gb` took **295 ms (3.4 fps)**, the best on this Mac so far (below). The switches, with that output size, are collected in `tools/macos/sets/m5air-16gb.txt` (`VICTORY_SET=m5air-16gb`). An M5 Pro takes 265 to 282 ms in the same cell ([m5-pro.md](m5-pro.md)).
+Where it ended up: standing still in the prologue cell, a median of **332 ms a frame (3.0 fps)** from a cool Mac, 95th percentile 365 ms, at about 4,850 draws a frame. A warm Mac took 345 to 410 ms with the same switches. On main `44d4fff` (30 November) `VICTORY_SET=m5air-16gb` took **295 ms (3.4 fps)**, the best on this Mac so far (below). On 2 and 3 December VIctory's own D3D12 on Metal took **240 ms (4.2 fps)** on Series X, and D3DMetal with `VICTORY_SET=m1max` took **227 ms (4.4 fps)** on Series S: start with one of those (below). The switches, with that output size, are collected in `tools/macos/sets/m5air-16gb.txt` (`VICTORY_SET=m5air-16gb`). An M5 Pro takes 265 to 282 ms in the same cell ([m5-pro.md](m5-pro.md)).
 
 ## How the runs were measured
 
@@ -85,6 +85,31 @@ Main from `8a3901d` on stops this Mac about 20 s after start: `XMemVirtualAlloc 
 - **Main is 5 % faster than on `7da0ce0`** (295 against 311 ms), from preparing (84 against 92 ms): heap sync 33 to 25 ms and list steps 24 to 22 ms.
 - **Preparing ahead rarely gets to go here.** With prep-ahead on, its probe counts 31 submissions a frame: 1.4 were prepared while the one before was on the GPU and 0.3 launched behind it. 25.9 waited for the one in flight to land because it was not quiet at landing, for write marks (26.8), bottom-of-pipe writes (21.8) or table textures (15.7). The probe estimates that 4 more could go ahead by declared ranges, and 12 if write marks were known ahead. The GPU and preparing still run one after the other (PR #789).
 - **A GPU budget does not let `VICTORY_PHYSICAL_TILES=1` run on 16 GB.** The budget bounds host textures, not the title memory that physical tiles wires for the GPU. On Series S the game reached the cell, but Metal refused about a thousand command buffers (#771).
+
+## 2 and 3 December: the Metal route and Series S
+
+Rounds H to L, every run in [`tools/perf/results/m5air-world-20261203.json`](../tools/perf/results/m5air-world-20261203.json). Medians of the bench report; rounds are apart in time and in main, so compare only within one.
+
+| Round | Run | Console | Switches beyond `VICTORY_SET=m5air-16gb` | Frame (ms) | GPU, preparing, copy-back (ms, settled) |
+| --- | --- | --- | --- | --- | --- |
+| H | A1, A2 | X | none (`e36709c`) | 320.0, 330.4 | 185, 89, 34 and 177, 105, 38 |
+| H | B1, B2 | X | #1083 (upload sets hashed with `PtrHasher`) | **299.5, 313.7** | 163, 86, 32 and 168, 93, 35 |
+| I | A | X | none | **304.7** | 169, 96, 33 |
+| I | B | X | `VICTORY_SYNC_EARLY=1 VICTORY_PREP_AHEAD=ranges` | 334.8 | 217, 98, 31 |
+| J | metal | X | `VICTORY_HOST=metal` (`3130dc0`) | **240.5** | 151, 53, 29; launching 22 |
+| K | A | X | `VICTORY_HOST=metal` | **252.6** | 154, 58, 33 |
+| K | B | X | the same with `VICTORY_D3D12_ENCODER_ORDER=d3d12 VICTORY_D3D12_COPY_ENCODERS=merge` | 263.6 | 159, 61, 36 |
+| L | m1max | S | `VICTORY_SET=m1max` instead, `VICTORY_UPSCALER=6` (`3f4f3b02`) | **227.2** | 161, 41, 24 |
+| L | fps30 | S | `VICTORY_SET=fps30` instead, `VICTORY_UPSCALER=6` | 271.5 | 189, 49, 26 |
+| L | fps30-force | S | the same with `VICTORY_DIRECT_MEMORY=force` | out of GPU memory in the menus | |
+
+No run had a black or zero-draw frame or lost its device.
+
+- **VIctory's own D3D12 on Metal is the fastest route here on Series X:** 240 to 253 ms against 305 to 330 ms through D3DMetal. It copies 110 MB of title memory a frame instead of about 250 MB, its GPU time is 150 ms against 165 to 185, and preparing is 52 to 58 ms against 86 to 105. Its new cost is launching, 22 to 24 ms a frame, which D3DMetal hides. Its timeline (`VICTORY_D3D12_TIMELINE=1`) had the GPU busy 118 of 252 ms: 123 ms of the rest it waited for the next submission. Its encode profile (`VICTORY_D3D12_ENCODE_PROFILE=1`) spent 40 ms a frame in `ExecuteCommandLists`, over about 700 encoders (219 render, 204 compute, 274 blit), 30,000 root arguments and about 8,400 draws and dispatches (direct and indirect). It needs `VICTORY_WINEMETAL=1 ./setup.sh`, and built without Xcode's Metal compiler it showed no picture until #1029 (#1016).
+- **Series S with the title's upscaler is faster than Series X on D3DMetal:** `VICTORY_SET=m1max` took 227 ms there, about 4,400 draws a frame, against 305 to 330 ms for `m5air-16gb` on Series X. Series S was not run with `m5air-16gb` or on the Metal route.
+- **#1083** made the uploads phase about 13 ms against 14 to 19 ms, and the frame lower in both orders of round H.
+- **Overlap switches do not pay here.** `VICTORY_SYNC_EARLY=1` with `VICTORY_PREP_AHEAD=ranges` prepared 8.7 of 31 submissions a frame ahead but launched only 0.7 ahead (18.8 landed first for not quiet at landing, 7.0 for title copies), and GPU time rose by 48 ms. On Metal, `VICTORY_D3D12_ENCODER_ORDER=d3d12` with `VICTORY_D3D12_COPY_ENCODERS=merge` was 4 % slower.
+- **The 30 fps set (#1121) is slower on 16 GB.** Its direct title memory turns itself off below 32 GiB; without it `fps30` took 271 ms against 227 for `m1max`, with free system memory at 14 to 17 % and about 7 GB of swap. Forced on, free memory fell from 85 to 7 % in about 50 s and Metal refused command buffers for want of GPU memory.
 
 ## Where a frame goes
 
