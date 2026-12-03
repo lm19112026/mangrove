@@ -143,6 +143,8 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use std::ffi::c_void;
+        use std::io::Read;
+        use std::process::Stdio;
         use std::ptr::{null, null_mut};
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
@@ -185,15 +187,30 @@ mod imp {
         fn loading_a_host_dll_does_not_block_thread_attach() {
             if std::env::var_os(CHILD).is_none() {
                 let name = "host::imp::tests::loading_a_host_dll_does_not_block_thread_attach";
+                // The child's own libtest report stays out of this run's
+                // output: its `test result` line would read as this test
+                // binary's, and its time as the whole binary's.
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", name])
                     .env(CHILD, "1")
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
                     .spawn()
                     .unwrap();
+                let read = |mut pipe: Box<dyn Read + Send>| {
+                    std::thread::spawn(move || {
+                        let mut text = String::new();
+                        let _ = pipe.read_to_string(&mut text);
+                        text
+                    })
+                };
+                let stdout = read(Box::new(child.stdout.take().unwrap()));
+                let stderr = read(Box::new(child.stderr.take().unwrap()));
                 let start = Instant::now();
                 loop {
                     if let Some(status) = child.try_wait().unwrap() {
-                        assert!(status.success());
+                        let (stdout, stderr) = (stdout.join().unwrap(), stderr.join().unwrap());
+                        assert!(status.success(), "{stdout}{stderr}");
                         return;
                     }
                     if start.elapsed() > Duration::from_secs(30) {

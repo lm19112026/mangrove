@@ -291,6 +291,9 @@ counts_json() { # LOG [EXIT STATUS] -> {passed, failed, ignored} or null
 # failure gives the same text on every Mac:
 #   F<TAB>binary::test<TAB>normalised text
 # Binary names drop cargo's hash and .exe; doc tests become doc_<crate>.
+# A binary's time is its last `test result` line: a test that runs the
+# binary again in a child, with the child's output passed through, prints
+# the child's line first.
 parse_cargo() { # LOG
     tr -d '\r' < "$1" | awk '
         function norm(t,   d, n, i) {
@@ -309,23 +312,25 @@ parse_cargo() { # LOG
         function flush() {
             if (fname != "") { printf "F\t%s::%s\t%s\n", bin, fname, norm(msg); fname = "" }
         }
+        function took() {
+            if (secs != "") { printf "B\t%s\t%.2f\n", bin, secs + 0; secs = "" }
+        }
         /^ *Running .*\(/ {
-            flush()
+            flush(); took()
             b = $0; sub(/.*\(/, "", b); sub(/\)[ \t]*$/, "", b); n = split(b, parts, "/"); b = parts[n]
             sub(/\.exe$/, "", b); sub(/-[0-9a-f]+$/, "", b); gsub(/-/, "_", b); bin = tolower(b); next
         }
-        /^ *Doc-tests / { flush(); bin = "doc_" tolower($2); gsub(/-/, "_", bin); next }
+        /^ *Doc-tests / { flush(); took(); bin = "doc_" tolower($2); gsub(/-/, "_", bin); next }
         /^---- .* stdout ----$/ { flush(); fname = $0; sub(/^---- /, "", fname); sub(/ stdout ----$/, "", fname); msg = ""; next }
         /^failures:$/ || /^test result: / {
             flush()
             if ($0 ~ /^test result: / && bin != "") {
-                s = $0; sub(/.*finished in /, "", s); sub(/s$/, "", s)
-                printf "B\t%s\t%.2f\n", bin, s + 0
+                secs = $0; sub(/.*finished in /, "", secs); sub(/s$/, "", secs)
             }
             next
         }
         fname != "" && !/^note: run with/ && !/^stack backtrace:/ && NF { msg = msg " " $0 }
-        END { flush() }'
+        END { flush(); took() }'
 }
 
 failure_topic() { # BINARY::TEST NORMALISED_TEXT
