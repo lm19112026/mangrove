@@ -183,9 +183,13 @@ fn a_mapping_over_other_memory_lands_the_flight_first() {
         crate::watch::PAGE
     ));
     let (early, mapped) = mapping_in_the_air(host, destination);
+    // The gate holds a's work on the GPU only where the queue's Wait waits
+    // on the GPU (D3DMetal); on our D3D12 a's work runs at once and the
+    // mapping lands its flight itself before it maps. Either way, no mapping
+    // may see a's fence before a's work ran.
     assert!(
-        early.is_empty(),
-        "mapped with a flight in the air: {early:?}"
+        early.iter().all(|&(_, fence)| fence == 1),
+        "mapped before a's flight landed: {early:?}"
     );
     assert_eq!(mapped, [(destination, 1)], "after a's flight landed");
 }
@@ -209,9 +213,13 @@ fn a_mapping_over_direct_memory_with_a_copy_of_its_own_lands_the_flight_first() 
         "a widened view over it"
     );
     let (early, mapped) = mapping_in_the_air(host, destination);
+    // The gate holds a's work on the GPU only where the queue's Wait waits
+    // on the GPU (D3DMetal); on our D3D12 a's work runs at once and the
+    // mapping lands its flight itself before it maps. Either way, no mapping
+    // may see a's fence before a's work ran.
     assert!(
-        early.is_empty(),
-        "mapped with a flight in the air: {early:?}"
+        early.iter().all(|&(_, fence)| fence == 1),
+        "mapped before a's flight landed: {early:?}"
     );
     assert_eq!(mapped, [(destination, 1)], "after a's flight landed");
     drop(widened);
@@ -231,9 +239,13 @@ fn a_mapping_over_direct_memory_a_flight_writes_at_landing_lands_it_first() {
     // SAFETY: an aligned word inside the span's committed memory.
     let word = unsafe { &*((destination + 0x100) as *const std::sync::atomic::AtomicU64) };
     let (early, mapped) = mapping_in_the_air_writing(host, destination, word);
+    // The gate holds a's work on the GPU only where the queue's Wait waits
+    // on the GPU (D3DMetal); on our D3D12 a's work runs at once and the
+    // mapping lands its flight itself before it maps. Either way, no mapping
+    // may see a's fence before a's work ran.
     assert!(
-        early.is_empty(),
-        "mapped with a flight in the air: {early:?}"
+        early.iter().all(|&(_, fence)| fence == 1),
+        "mapped before a's flight landed: {early:?}"
     );
     assert_eq!(mapped, [(destination, 1)], "after a's flight landed");
 }
