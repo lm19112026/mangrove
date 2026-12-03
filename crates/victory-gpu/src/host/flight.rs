@@ -1301,6 +1301,20 @@ struct InFlight {
     slot: usize,
 }
 
+impl HostList {
+    /// Whether the list's landing writes title memory `[from, to)` on the
+    /// CPU: a bottom-of-pipe write there, or any read-back into title
+    /// memory ([`Host::flights_land_into`]).
+    fn lands_into(&self, from: usize, to: usize) -> bool {
+        let d = self.deferred();
+        d.has_footprint_readback
+            || d.writes
+                .iter()
+                .any(|&(at, _, bytes)| at < to && from < at.saturating_add(bytes))
+    }
+}
+}
+
 // SAFETY: Every field is `Send` (D3D12 objects are free-threaded; `HostList`
 // and `Uploads` — including its owned upload list and `ReadyDrain` — are
 // `Send`; `Batch` holds `Arc<Shadow>` and ranges).
@@ -1672,6 +1686,21 @@ impl Host {
     pub(crate) fn has_in_flight(&self) -> bool {
         let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
         !state.flights.is_empty() || state.landing
+    }
+
+    /// Whether a flight in the air may write title memory `[from, to)` on
+    /// the CPU when it lands: a bottom-of-pipe write there, or a read-back
+    /// into title memory (whose rows are not tracked by address); or one is
+    /// landing now. A page mapping there with such a flight in the air
+    /// waits for its landing (`crate::queue::direct_only`).
+    pub(crate) fn flights_land_into(&self, from: usize, to: usize) -> bool {
+        let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+        state.landing
+            || state
+                .flights
+                .iter()
+                .flat_map(|f| &f.segments)
+                .any(|s| s.lands_into(from, to))
     }
 
     /// Waits for and lands every flight in the air now. Returns `true` if a
@@ -3484,6 +3513,7 @@ void main() {
     static MAPPING_FENCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static MAPPED: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
+    mod direct_mapping_tests;
     mod mapping_tests;
     mod present_tests;
 
