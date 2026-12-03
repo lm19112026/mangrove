@@ -18,12 +18,211 @@
 //! land the completed flight so fence waiters and BoP pollers wake promptly
 //! even when the title submits no further work.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::calls::{LeftOut, Path};
 use super::{Batch, Holding, Host, HostList, Mark};
 use crate::object::This;
+
+/// Whether asynchronous submission launching (`ExecuteCommandLists` + `Signal`
+/// on the dedicated `victory-launch` worker thread) is enabled (`VICTORY_ASYNC_LAUNCH=1`).
+pub(crate) fn async_launch_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_ASYNC_LAUNCH");
+        if on {
+            tracing::info!(
+                "async command-list launch enabled (VICTORY_ASYNC_LAUNCH=1): overlapping ExecuteCommandLists with next prepare"
+            );
+        }
+        on
+    })
+}
+
+struct SendLists(Vec<Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandList>>);
+
+// SAFETY: Closed D3D12 command lists kept alive by `InFlight.segments` until
+// after the GPU fence completes in `land()`, processed sequentially by `victory-launch`.
+unsafe impl Send for SendLists {}
+
+struct LaunchJob {
+    fence_value: u64,
+    queue_fence_value: u64,
+    is_async: bool,
+    writes_shared_direct: bool,
+    lists: SendLists,
+    launch_seq: u64,
+}
+
+static LAUNCH_QUEUE: Mutex<VecDeque<LaunchJob>> = Mutex::new(VecDeque::new());
+static LAUNCH_WORK: Condvar = Condvar::new();
+static LAUNCH_DONE_LOCK: Mutex<()> = Mutex::new(());
+static LAUNCH_DONE: Condvar = Condvar::new();
+static ENQUEUED_LAUNCHES: AtomicU64 = AtomicU64::new(0);
+static LAUNCHED_FENCE: AtomicU64 = AtomicU64::new(0);
+static LAUNCHED_COUNT: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_LAUNCH_SEQ: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_HEAD_TARGET: AtomicU64 = AtomicU64::new(0);
+
+type HeadDrainedFn = unsafe extern "system" fn() -> u64;
+
+fn head_drained_fn() -> Option<HeadDrainedFn> {
+    static FN: OnceLock<Option<HeadDrainedFn>> = OnceLock::new();
+    *FN.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: `d3d12.dll` is already loaded once the host device exists.
+        let module = unsafe { GetModuleHandleA(c"d3d12.dll".as_ptr().cast()) };
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: valid module and NUL-terminated export name.
+        let sym = unsafe { GetProcAddress(module, c"VictoryHeadDrained".as_ptr().cast()) }?;
+        // SAFETY: exact `VictoryHeadDrained` ABI (`extern "system" fn() -> u64`).
+        Some(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, HeadDrainedFn>(sym) })
+    })
+}
+
+fn ensure_launch_worker() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("victory-launch".into())
+            .spawn(|| {
+                let Some(host) = super::host() else {
+                    return;
+                };
+                loop {
+                    let job = {
+                        let mut q = LAUNCH_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.is_empty() {
+                            q = LAUNCH_WORK.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        q.pop_front().expect("non-empty queue")
+                    };
+                    let head_target = head_drained_fn()
+                        .map_or(0, |f| {
+                            // SAFETY: zero-arg atomic read exported by `victory-d3d12`.
+                            unsafe { f() }.saturating_add(1)
+                        });
+                    ACTIVE_HEAD_TARGET.store(head_target, Ordering::Release);
+                    ACTIVE_LAUNCH_SEQ.store(job.launch_seq, Ordering::Release);
+                    {
+                        let _g = LAUNCH_DONE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                        LAUNCH_DONE.notify_all();
+                    }
+
+                    let queue = if job.is_async {
+                        host.async_queue().unwrap_or_else(|| host.queue())
+                    } else {
+                        host.queue()
+                    };
+                    let fence = if job.is_async {
+                        host.async_fence().unwrap_or(&host.fence)
+                    } else {
+                        &host.fence
+                    };
+                    crate::direct::launching(&queue, job.fence_value);
+                    crate::direct::launched(job.fence_value, job.writes_shared_direct);
+                    // SAFETY: closed lists, owned fences and events stay alive for process lifetime.
+                    unsafe {
+                        queue.ExecuteCommandLists(&job.lists.0);
+                        if let Err(e) = queue.Signal(fence, job.queue_fence_value).and_then(|()| {
+                            fence.SetEventOnCompletion(job.queue_fence_value, host.event)?;
+                            fence.SetEventOnCompletion(job.queue_fence_value, host.flight_event)
+                        }) {
+                            tracing::warn!(error = %e, "async host flight submission not signalled");
+                        }
+                    }
+
+                    LAUNCHED_FENCE.fetch_max(job.fence_value, Ordering::AcqRel);
+                    LAUNCHED_COUNT.store(job.launch_seq, Ordering::Release);
+                    {
+                        let _g = LAUNCH_DONE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                        LAUNCH_DONE.notify_all();
+                    }
+                }
+            });
+    });
+}
+
+/// Blocks until `fence_value` has completed `ExecuteCommandLists` and `Signal`.
+pub(crate) fn wait_until_launched(fence_value: u64) {
+    if !async_launch_enabled() || LAUNCHED_FENCE.load(Ordering::Acquire) >= fence_value {
+        return;
+    }
+    if LAUNCHED_COUNT.load(Ordering::Acquire) >= ENQUEUED_LAUNCHES.load(Ordering::Acquire) {
+        return;
+    }
+    let mut g = LAUNCH_DONE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    while LAUNCHED_FENCE.load(Ordering::Acquire) < fence_value
+        && LAUNCHED_COUNT.load(Ordering::Acquire) < ENQUEUED_LAUNCHES.load(Ordering::Acquire)
+    {
+        g = LAUNCH_DONE.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Blocks until all queued asynchronous launches have finished `ExecuteCommandLists`
+/// and `Signal`.
+pub(crate) fn wait_all_launched() {
+    if !async_launch_enabled() {
+        return;
+    }
+    let target = ENQUEUED_LAUNCHES.load(Ordering::Acquire);
+    if LAUNCHED_COUNT.load(Ordering::Acquire) >= target {
+        return;
+    }
+    let mut g = LAUNCH_DONE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    while LAUNCHED_COUNT.load(Ordering::Acquire) < target {
+        g = LAUNCH_DONE.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Waits until the latest in-flight async launch has finished its submission-head
+/// drain (`VictoryWriteAhead` / `VictoryTranslateViewsAhead`) in `victory-d3d12`,
+/// allowing next batch's `sync_heaps()` to overlap with `exec::run`.
+pub(crate) fn wait_until_head_drained() {
+    if !async_launch_enabled() {
+        return;
+    }
+    let target_seq = ENQUEUED_LAUNCHES.load(Ordering::Acquire);
+    if target_seq == 0 || LAUNCHED_COUNT.load(Ordering::Acquire) >= target_seq {
+        return;
+    }
+    let Some(head_fn) = head_drained_fn() else {
+        wait_all_launched();
+        return;
+    };
+    // Sleep on condvar while earlier queued launches are still waiting to start `target_seq`.
+    if ACTIVE_LAUNCH_SEQ.load(Ordering::Acquire) < target_seq
+        && LAUNCHED_COUNT.load(Ordering::Acquire) < target_seq
+    {
+        let mut g = LAUNCH_DONE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        while ACTIVE_LAUNCH_SEQ.load(Ordering::Acquire) < target_seq
+            && LAUNCHED_COUNT.load(Ordering::Acquire) < target_seq
+        {
+            g = LAUNCH_DONE.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    if LAUNCHED_COUNT.load(Ordering::Acquire) >= target_seq {
+        return;
+    }
+    let target_head = ACTIVE_HEAD_TARGET.load(Ordering::Acquire);
+    if target_head == 0 {
+        wait_all_launched();
+        return;
+    }
+    // `patches::apply` finishes in ~50 us at the top of `ExecuteCommandLists`.
+    loop {
+        // SAFETY: zero-arg atomic read exported by `victory-d3d12`.
+        let drained = unsafe { head_fn() };
+        if drained >= target_head || LAUNCHED_COUNT.load(Ordering::Acquire) >= target_seq {
+            return;
+        }
+        std::thread::yield_now();
+    }
+}
 
 /// Whether Wait-Before-Prep Flight-1 overlap is enabled (`VICTORY_FLIGHT1=1`,
 /// or implicitly enabled when `VICTORY_ASYNC_SUBMIT=1` unless
@@ -1318,39 +1517,60 @@ impl Host {
         };
         let launched = std::time::Instant::now();
         crate::backend::HostMemory::make_title_memory_resident(self);
-        // Direct title memory: the arena's changes made before this
-        // hand-off are mapped on the queue ahead of its lists.
-        crate::direct::launching(&queue, fence_value);
-        crate::direct::launched(
-            fence_value,
-            segments.iter().any(|s| s.writes_shared_direct()),
-        );
-        // SAFETY: closed lists; fence and events are ours.
-        let waited = unsafe {
-            let mut first = 0;
-            for (&end, m) in native_boundaries.iter().zip(split_marks) {
-                m.arm(fence_value);
-                let mut marked = group[first..end].to_vec();
-                marked.push(m.list());
-                #[cfg(test)]
-                super::tests::native_call(marked.len());
-                super::calls::call(Path::Flight, marked.len());
-                queue.ExecuteCommandLists(&marked);
-                first = end;
-            }
+        let writes_shared_direct = segments.iter().any(|s| s.writes_shared_direct());
+        let waited = if async_launch_enabled() && native_boundaries.is_empty() {
+            ensure_launch_worker();
             #[cfg(test)]
-            super::tests::native_call(group.len() - first);
-            super::calls::call(Path::Flight, group.len() - first);
+            super::tests::native_call(group.len());
+            super::calls::call(Path::Flight, group.len());
             super::calls::submission(Path::Flight);
-            queue.ExecuteCommandLists(&group[first..]);
-            match queue.Signal(fence, queue_fence_value).and_then(|()| {
-                fence.SetEventOnCompletion(queue_fence_value, self.event)?;
-                fence.SetEventOnCompletion(queue_fence_value, self.flight_event)
-            }) {
-                Ok(()) => true,
-                Err(e) => {
-                    tracing::warn!(error = %e, "host flight submission not signalled");
-                    false
+            let launch_seq = ENQUEUED_LAUNCHES.fetch_add(1, Ordering::AcqRel) + 1;
+            {
+                let mut q = LAUNCH_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                q.push_back(LaunchJob {
+                    fence_value,
+                    queue_fence_value,
+                    is_async,
+                    writes_shared_direct,
+                    lists: SendLists(group),
+                    launch_seq,
+                });
+            }
+            LAUNCH_WORK.notify_one();
+            true
+        } else {
+            wait_all_launched();
+            // Direct title memory: the arena's changes made before this
+            // hand-off are mapped on the queue ahead of its lists.
+            crate::direct::launching(&queue, fence_value);
+            crate::direct::launched(fence_value, writes_shared_direct);
+            // SAFETY: closed lists; fence and events are ours.
+            unsafe {
+                let mut first = 0;
+                for (&end, m) in native_boundaries.iter().zip(split_marks) {
+                    m.arm(fence_value);
+                    let mut marked = group[first..end].to_vec();
+                    marked.push(m.list());
+                    #[cfg(test)]
+                    super::tests::native_call(marked.len());
+                    super::calls::call(Path::Flight, marked.len());
+                    queue.ExecuteCommandLists(&marked);
+                    first = end;
+                }
+                #[cfg(test)]
+                super::tests::native_call(group.len() - first);
+                super::calls::call(Path::Flight, group.len() - first);
+                super::calls::submission(Path::Flight);
+                queue.ExecuteCommandLists(&group[first..]);
+                match queue.Signal(fence, queue_fence_value).and_then(|()| {
+                    fence.SetEventOnCompletion(queue_fence_value, self.event)?;
+                    fence.SetEventOnCompletion(queue_fence_value, self.flight_event)
+                }) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "host flight submission not signalled");
+                        false
+                    }
                 }
             }
         };
@@ -1414,6 +1634,7 @@ impl Host {
         segments: Vec<Arc<HostList>>,
         barrier_before: Vec<bool>,
     ) {
+        wait_all_launched();
         let lists: Vec<&HostList> = segments.iter().map(|s| &**s).collect();
         self.execute_sync(&lists, &barrier_before);
         drop(lists);
@@ -1522,6 +1743,7 @@ impl Host {
         waited_at: Option<std::time::Instant>,
         _reason: Option<Early>,
     ) {
+        wait_until_launched(flight.fence_value);
         let gpu_done = if flight.waited {
             let fence = if flight.is_async {
                 self.async_fence().unwrap_or(&self.fence)
@@ -1582,6 +1804,7 @@ impl Host {
                 state.flights.back().map(|f| (f.is_async, f.queue_fence_value))
             };
             if let Some((is_async, v)) = newest {
+                wait_all_launched();
                 self.wait_for_queue(is_async, v);
             }
             self.lost(submitted, mark);
@@ -1696,7 +1919,8 @@ fn spawn_flight_worker() {
                     (f.fence_value, f.queue_fence_value, f.is_async, f.waited)
                 };
                 // Wait on the GPU fence WITHOUT holding `HELD` or
-                // `Host::submitted`.
+                // `Host::submitted`, ensuring `victory-launch` already signaled it.
+                wait_until_launched(fence_value);
                 if waited {
                     host.wait_for_queue_on_event(is_async, host.flight_event, queue_fence_value, 250);
                 }
@@ -3748,5 +3972,36 @@ void main() {
             d2.as_secs_f64() * 1e3,
             d16.as_secs_f64() * 1e3,
         );
+    }
+
+    #[test]
+    fn async_launch_waiters_wake_after_fence_and_seq_advance() {
+        let base_enqueued = ENQUEUED_LAUNCHES.load(Ordering::Acquire);
+        let base_launched_seq = LAUNCHED_COUNT.load(Ordering::Acquire);
+        let orig_fence = LAUNCHED_FENCE.load(Ordering::Acquire);
+        let target_fence = orig_fence + 10;
+
+        ENQUEUED_LAUNCHES.store(base_enqueued + 1, Ordering::Release);
+        let waiter = std::thread::spawn(move || {
+            let mut g = LAUNCH_DONE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            while LAUNCHED_FENCE.load(Ordering::Acquire) < target_fence
+                || LAUNCHED_COUNT.load(Ordering::Acquire) <= base_enqueued
+            {
+                g = LAUNCH_DONE.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        });
+
+        std::thread::sleep(Duration::from_millis(5));
+        LAUNCHED_FENCE.fetch_max(target_fence, Ordering::AcqRel);
+        LAUNCHED_COUNT.store(base_enqueued + 1, Ordering::Release);
+        {
+            let _g = LAUNCH_DONE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            LAUNCH_DONE.notify_all();
+        }
+        waiter.join().expect("launch waiter finished");
+
+        ENQUEUED_LAUNCHES.store(base_enqueued, Ordering::Release);
+        LAUNCHED_COUNT.store(base_launched_seq, Ordering::Release);
+        LAUNCHED_FENCE.store(orig_fence, Ordering::Release);
     }
 }
