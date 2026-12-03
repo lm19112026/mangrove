@@ -1553,6 +1553,27 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
     (d.dimension == TEXTURE_2D && d.sample_count <= 1).then_some((d.width, d.height, d.format))
 }
 
+/// Whether `desc` is a linear 2D texture with one mip, one slice and no
+/// MSAA: the form of the phone camera's photo target (`crate::texback`).
+#[cfg(any(windows, test))]
+fn is_linear_render_target(desc: &ResourceDesc) -> bool {
+    const TEXTURE_2D: u32 = 3;
+    const LINEAR: u32 = 0x100;
+    desc.dimension == TEXTURE_2D
+        && desc.layout == LINEAR
+        && desc.sample_count == 1
+        && desc.depth_or_array_size == 1
+        && desc.mip_levels == 1
+}
+
+/// The kind of a linear 2D texture with one mip, one slice and no MSAA: the
+/// form of the phone camera's photo target (`crate::texback`).
+#[cfg(windows)]
+pub(crate) fn linear_render_target_kind(this: This) -> Option<(u64, u32, u32)> {
+    let (_, desc) = texture_memory(this)?;
+    is_linear_render_target(&desc).then_some((desc.width, desc.height, desc.format))
+}
+
 /// Whether this title resource was allocated for display.
 #[cfg(windows)]
 pub(crate) fn allows_display(this: This) -> bool {
@@ -1578,8 +1599,8 @@ pub(crate) fn title_texture(this: This) -> Option<(texture::Layout, usize, usize
 }
 
 /// Creates a 2D title texture placed at `backing` for GPU unit tests, in
-/// the console layout `layout` (0: the layout library's pick, `0x100 |
-/// swizzle mode`, 1 linear).
+/// the console layout `layout` (0: the layout library's pick, the default
+/// for its uses; `0x100 | mode`: that swizzle mode; 1: linear).
 #[cfg(all(windows, test))]
 pub(crate) fn create_placed_2d_for_test(
     backing: *mut u8,
@@ -3987,6 +4008,36 @@ mod tests {
             layout: 0,
             ..buffer(0)
         }
+    }
+
+    /// Ported from VIctory-xmem `cca86c9` (`Spel0`, GPL-3.0).
+    #[test]
+    fn only_the_phone_photo_shape_is_a_linear_render_target() {
+        let photo = ResourceDesc {
+            layout: 0x100,
+            ..texture(960, 536, 28, 1)
+        };
+        assert!(is_linear_render_target(&photo));
+        assert!(!is_linear_render_target(&ResourceDesc {
+            layout: 0,
+            ..photo
+        }));
+        assert!(!is_linear_render_target(&ResourceDesc {
+            mip_levels: 2,
+            ..photo
+        }));
+        assert!(!is_linear_render_target(&ResourceDesc {
+            sample_count: 2,
+            ..photo
+        }));
+        assert!(!is_linear_render_target(&ResourceDesc {
+            depth_or_array_size: 2,
+            ..photo
+        }));
+        assert!(!is_linear_render_target(&ResourceDesc {
+            dimension: BUFFER,
+            ..photo
+        }));
     }
 
     fn heap(size: u64) -> This {

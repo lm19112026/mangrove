@@ -2109,6 +2109,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// around its unmappings and the title's frees, and a tracker taking the
 /// pages meanwhile leaves them changed, as during a kernel write.
 pub fn title_memory_unmapping(at: usize, len: usize) -> Writing {
+    // Texture readbacks into the memory are dropped while it is still
+    // mapped, with or without the guards (`crate::texback::unmapping`).
+    crate::texback::unmapping(at, len);
     if !fault_tracking() || at == 0 {
         return Writing { first: 0, last: 0 };
     }
