@@ -178,19 +178,29 @@ pub(crate) struct Order {
     copy_writes: Vec<Span>,
 }
 
-static ORDER: Mutex<Order> = Mutex::new(Order {
-    pool: Vec::new(),
-    made: false,
-    next: 0,
-    before: Vec::new(),
-    since: Vec::new(),
-    open: None,
-    copy_reads: Vec::new(),
-    copy_writes: Vec::new(),
-});
+const fn empty() -> Mutex<Order> {
+    Mutex::new(Order {
+        pool: Vec::new(),
+        made: false,
+        next: 0,
+        before: Vec::new(),
+        since: Vec::new(),
+        open: None,
+        copy_reads: Vec::new(),
+        copy_writes: Vec::new(),
+    })
+}
 
-pub(crate) fn order() -> std::sync::MutexGuard<'static, Order> {
-    ORDER.lock().unwrap_or_else(|e| e.into_inner())
+/// Each lane's order (`lanes`): an `MTLFence` orders the encoders of one
+/// Metal queue only, so each lane has fences of its own.
+static ORDER: [Mutex<Order>; crate::lanes::LANES] = [const { empty() }; crate::lanes::LANES];
+
+/// The order of the encoders of lane `lane` (`lanes`; 0 without
+/// `VICTORY_ASYNC_QUEUE=1`).
+pub(crate) fn order_of(lane: usize) -> std::sync::MutexGuard<'static, Order> {
+    ORDER[lane.min(crate::lanes::LANES - 1)]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 impl Order {

@@ -47,9 +47,15 @@ impl ID3D12Device_Impl for Device_Impl {
     ) -> windows_core::Result<()> {
         // SAFETY: by the caller.
         let desc = unsafe { pdesc.as_ref() }.copied().unwrap_or_default();
+        // `VICTORY_ASYNC_QUEUE=1`: a compute queue encodes into the second
+        // Metal queue (`lanes`).
+        let lane = usize::from(
+            desc.Type == D3D12_COMMAND_LIST_TYPE_COMPUTE && lanes::on() && lanes::make(self.gpu),
+        );
         let q: ID3D12CommandQueue = Queue {
             device: self.device2(),
             desc,
+            lane,
         }
         .into();
         hand_out(q, riid, ppcommandqueue)
@@ -618,6 +624,7 @@ impl ID3D12Device_Impl for Device_Impl {
             device: self.device2(),
             value: Mutex::new((initialvalue, Vec::new())),
             asked: std::sync::atomic::AtomicU64::new(initialvalue),
+            gpu: Mutex::new(lanes::FenceGpu::default()),
         }
         .into();
         hand_out(f, riid, ppfence)
@@ -907,9 +914,15 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
             let _t = prof::time(prof::P::Residency);
             residency::flush(gpu);
         }
+        if self.lane != 0 {
+            let _t = prof::time(prof::P::Residency);
+            // What its lane's residency sets still lack (`residency`).
+            residency::flush_lane(gpu, self.lane);
+            submit::add(submit::S::LaneSubmissions, 1);
+        }
         let queue = std::ptr::from_ref(self) as usize;
         let locking = prof::time(prof::P::Lock);
-        let mut batch = submit::Batch::new(gpu, queue, lists.len());
+        let mut batch = submit::Batch::on_lane(gpu, queue, lists.len(), self.lane);
         drop(locking);
         // View rows written ahead (`gpu_views`), then views written since
         // the last submission, in GPU order.
@@ -959,19 +972,37 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         pfence: windows_core::Ref<ID3D12Fence>,
         value: u64,
     ) -> windows_core::Result<()> {
+        let queue = std::ptr::from_ref(self) as usize;
+        // With a second lane, the fence's event too (`lanes`).
+        if lanes::active()
+            && let Some(gpu) = gpu()
+        {
+            return lanes::signal(gpu, self.lane, queue, pfence.ok()?, value);
+        }
         // Reached once the work committed before it is done.
-        submit::signal(std::ptr::from_ref(self) as usize, pfence.ok()?, value)
+        submit::signal(queue, pfence.ok()?, value)
     }
     fn Wait(&self, pfence: windows_core::Ref<ID3D12Fence>, value: u64) -> windows_core::Result<()> {
+        let queue = std::ptr::from_ref(self) as usize;
+        // With a second lane, a wait for another lane's (or the CPU's)
+        // signal holds this lane on the GPU (`lanes`).
+        if lanes::active()
+            && let Some(gpu) = gpu()
+            && let Ok(fence) = pfence.ok()
+            && lanes::wait(gpu, self.lane, queue, fence, value)?
+        {
+            submit::queue_wait(queue, fence, value);
+            return Ok(());
+        }
         // Not waited for on the GPU: the queues' work runs in the order it
         // was submitted (`submit`). Kept for the stall report.
         if let Ok(fence) = pfence.ok() {
-            submit::queue_wait(std::ptr::from_ref(self) as usize, fence, value);
+            submit::queue_wait(queue, fence, value);
         }
         // `VICTORY_D3D12_WAIT_BOUNDARY=1`: an event boundary there, for
         // work that reaches one heap tile through two addresses.
         if tiles::reserved::wait_boundary() {
-            tiles::reserved::boundary(std::ptr::from_ref(self) as usize);
+            tiles::reserved::boundary(queue, self.lane);
         }
         Ok(())
     }
@@ -1924,6 +1955,9 @@ impl ID3D12Fence_Impl for Fence_Impl {
         self.asked
             .fetch_max(value, std::sync::atomic::Ordering::Relaxed);
         self.reach(value);
+        // Its event on the GPU follows (`lanes`).
+        self.signalled_by_cpu();
+        self.event_follows(value);
         Ok(())
     }
 }

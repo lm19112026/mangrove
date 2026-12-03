@@ -4510,10 +4510,16 @@ impl Host {
     pub(super) fn async_queue(&self) -> Option<ID3D12CommandQueue> {
         self.async_queue
             .get_or_init(|| {
+                // A Metal queue of its own (`gpu_copies::async_queue`).
+                let kind = if gpu_copies::async_queue() {
+                    D3D12_COMMAND_LIST_TYPE_COMPUTE
+                } else {
+                    D3D12_COMMAND_LIST_TYPE_DIRECT
+                };
                 // SAFETY: plain D3D12 command queue creation on our live device.
                 let q: windows::core::Result<ID3D12CommandQueue> = unsafe {
                     self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        Type: kind,
                         ..Default::default()
                     })
                 };
