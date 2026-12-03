@@ -17,6 +17,14 @@
 //! holding `HELD` or `Host::submitted`, then acquires `Host::submitted` to
 //! land the completed flight so fence waiters and BoP pollers wake promptly
 //! even when the title submits no further work.
+//!
+//! `VICTORY_LAUNCH_HELD=1` (`super::held`): a flight whose shaders mark their
+//! writes, prepared behind flights in the air, is launched held instead of
+//! landing them first: `victory-launch` begins a hold of our D3D12 and gives
+//! it the lists, encoded now and committed on the release. Whichever thread
+//! lands the last flight ahead arms it and releases it right after that
+//! landing ([`Host::release_held_front`]); nothing waits for a held flight's
+//! fence before that.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -29,6 +37,12 @@ use crate::object::This;
 /// Whether asynchronous submission launching (`ExecuteCommandLists` + `Signal`
 /// on the dedicated `victory-launch` worker thread) is enabled (`VICTORY_ASYNC_LAUNCH=1`).
 pub(crate) fn async_launch_enabled() -> bool {
+    #[cfg(test)]
+    match TEST_ASYNC_LAUNCH.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = crate::switch::on("VICTORY_ASYNC_LAUNCH");
@@ -40,6 +54,11 @@ pub(crate) fn async_launch_enabled() -> bool {
         on
     })
 }
+
+/// Tests: 0 as the environment says, 1 off, 2 on.
+#[cfg(test)]
+pub(crate) static TEST_ASYNC_LAUNCH: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
 
 struct SendLists(Vec<Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandList>>);
 
@@ -54,6 +73,10 @@ struct LaunchJob {
     writes_shared_direct: bool,
     lists: SendLists,
     launch_seq: u64,
+    /// `VICTORY_LAUNCH_HELD=1`: launched held behind the flights ahead
+    /// (`super::held`): the hold begins first, and the lists and their
+    /// signal are held behind it until the release.
+    held: Option<Arc<super::held::HeldLaunch>>,
 }
 
 static LAUNCH_QUEUE: Mutex<VecDeque<LaunchJob>> = Mutex::new(VecDeque::new());
@@ -101,10 +124,29 @@ fn ensure_launch_worker() {
                         }
                         q.pop_front().expect("non-empty queue")
                     };
+                    let queue = if job.is_async {
+                        host.async_queue().unwrap_or_else(|| host.queue())
+                    } else {
+                        host.queue()
+                    };
+                    // `VICTORY_LAUNCH_HELD=1`: the hold begins first (no lists, at
+                    // once), so the lists and their signal below are held.
+                    let refused = job.held.as_ref().is_some_and(|held| {
+                        let holding = begin_hold(&queue);
+                        if !holding {
+                            super::held::add(super::held::Count::Refused, 1);
+                        }
+                        held.begun(holding);
+                        !holding
+                    });
                     let head_target = head_drained_fn()
                         .map_or(0, |f| {
                             // SAFETY: zero-arg atomic read exported by `victory-d3d12`.
-                            unsafe { f() }.saturating_add(1)
+                            let drained = unsafe { f() };
+                            // Refused, it waits for the release below: its
+                            // head is not waited for (held launches have heaps
+                            // written in place, so its head drains nothing).
+                            if refused { drained } else { drained.saturating_add(1) }
                         });
                     ACTIVE_HEAD_TARGET.store(head_target, Ordering::Release);
                     ACTIVE_LAUNCH_SEQ.store(job.launch_seq, Ordering::Release);
@@ -112,12 +154,12 @@ fn ensure_launch_worker() {
                         let _g = LAUNCH_DONE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                         LAUNCH_DONE.notify_all();
                     }
+                    // Refused: given to the queue once the flights ahead
+                    // landed and it was armed (slower, as exact).
+                    if refused && let Some(held) = &job.held {
+                        held.wait_released();
+                    }
 
-                    let queue = if job.is_async {
-                        host.async_queue().unwrap_or_else(|| host.queue())
-                    } else {
-                        host.queue()
-                    };
                     let fence = if job.is_async {
                         host.async_fence().unwrap_or(&host.fence)
                     } else {
@@ -145,6 +187,44 @@ fn ensure_launch_worker() {
                 }
             });
     });
+}
+
+/// Begins the hold of a held launch on our D3D12 (`super::held::begin`);
+/// false where it refused. A refusal turns held launches off from then on:
+/// our D3D12 refuses for its settings (work waited for piece by piece, the
+/// profile, the trace, one list at a time), which do not change.
+fn begin_hold(queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue) -> bool {
+    #[cfg(test)]
+    if TEST_REFUSE_HOLD.load(Ordering::Acquire) {
+        return false;
+    }
+    let holding = super::held::begin(queue);
+    if !holding && !HOLDS_REFUSED.swap(true, Ordering::AcqRel) {
+        tracing::warn!(
+            "our D3D12 refused to hold a host flight: it is given to the queue once the flights ahead have landed, \
+             and no flight is launched held from now on (VICTORY_LAUNCH_HELD=1)"
+        );
+    }
+    holding
+}
+
+/// Our D3D12 refused a hold: no flight is launched held from then on.
+static HOLDS_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tests: our D3D12's hold is taken as refused (`victory-launch` then waits
+/// for the release).
+#[cfg(test)]
+pub(super) static TEST_REFUSE_HOLD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Flights in the air launched held and not yet released (one at a time):
+/// a landing looks for one only then.
+static HELD_IN_AIR: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// This thread is `victory-flight` (who released a held flight, for the
+    /// frame report).
+    static FINISHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Blocks until `fence_value` has completed `ExecuteCommandLists` and `Signal`.
@@ -1009,6 +1089,7 @@ pub(crate) fn prep_ranges_enabled() -> bool {
 /// `frames` frames: nothing unless a flight was launched.
 pub(crate) fn log_frame(frames: f64) {
     crate::slot_group::log(frames);
+    super::held::log(frames);
     let (flights, us) = take_flight_times();
     let worker = crate::queue::take_worker_us();
     let ahead = AHEAD.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
@@ -1299,6 +1380,9 @@ struct InFlight {
     /// Flight slot index (`0..MAX_FLIGHTS_CAP`) owning this submission's
     /// upload pool, barrier lists, and end-of-submission mark.
     slot: usize,
+    /// `VICTORY_LAUNCH_HELD=1`: launched held and not yet released
+    /// ([`Host::release_held_front`]).
+    held: Option<Arc<super::held::HeldLaunch>>,
 }
 
 impl HostList {
@@ -1445,7 +1529,12 @@ impl Host {
         }
         // Still behind a flight in the air: it lands before this one runs if
         // this one marks its writes, or if there is no second mark.
-        if behind && segments.iter().any(|s| s.marks_writes()) {
+        let marks = behind && segments.iter().any(|s| s.marks_writes());
+        // `VICTORY_LAUNCH_HELD=1`: marking, it is launched held behind the
+        // flights in the air instead, and runs once they landed
+        // ([`Self::release_held_front`]).
+        let hold = marks && self.may_hold();
+        if marks && !hold {
             land_ahead(Early::Marks);
         }
         if behind && self.has_in_flight() && self.mark_for_slot(slot).is_none() {
@@ -1457,6 +1546,7 @@ impl Host {
         if still_behind {
             AHEAD[1].fetch_add(1, Ordering::Relaxed);
         }
+        let holding = hold && still_behind;
 
         let mut native_boundaries = prep.native_boundaries;
         let fence_value = *submitted + 1;
@@ -1504,8 +1594,14 @@ impl Host {
             group.push(mark.list());
         }
         // Armed before the GPU may write: a title write from here on saves
-        // its page.
-        let armed = arm_undeclared(&segments, &prep.heaps);
+        // its page. Held, once the flights ahead landed and disarmed what
+        // they armed (the same copies, often), before the release.
+        let armed = if holding {
+            Vec::new()
+        } else {
+            arm_undeclared(&segments, &prep.heaps)
+        };
+        let held = holding.then(|| Arc::new(super::held::HeldLaunch::default()));
         // Direct title memory's arena changes are in the host queue's
         // order: all its work stays on that queue (`crate::direct`).
         let is_async = use_async_queue
@@ -1531,6 +1627,7 @@ impl Host {
         let launched = std::time::Instant::now();
         crate::backend::HostMemory::make_title_memory_resident(self);
         let writes_shared_direct = segments.iter().any(|s| s.writes_shared_direct());
+        debug_assert!(!holding || (async_launch_enabled() && native_boundaries.is_empty()));
         let waited = if async_launch_enabled() && native_boundaries.is_empty() {
             ensure_launch_worker();
             #[cfg(test)]
@@ -1547,6 +1644,7 @@ impl Host {
                     writes_shared_direct,
                     lists: SendLists(group),
                     launch_seq,
+                    held: held.clone(),
                 });
             }
             LAUNCH_WORK.notify_one();
@@ -1621,7 +1719,12 @@ impl Host {
             signals: Vec::new(),
             writes,
             slot,
+            held,
         };
+        if holding {
+            HELD_IN_AIR.fetch_add(1, Ordering::AcqRel);
+            super::held::add(super::held::Count::Held, 1);
+        }
         {
             let mut state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
             debug_assert!(state.flights.len() < limit && (state.flights.is_empty() || still_behind));
@@ -1679,6 +1782,90 @@ impl Host {
     /// for the next flight's idle time.
     pub(super) fn note_gpu_free(&self, at: std::time::Instant) {
         self.flight.lock().unwrap_or_else(|e| e.into_inner()).free_since = Some(at);
+    }
+
+    /// `VICTORY_LAUNCH_HELD=1`: whether a flight prepared behind the flights
+    /// in the air may be launched held behind them: launched on
+    /// `victory-launch`, none held already (one at a time), our D3D12 holding
+    /// nothing, and direct title memory off (`VICTORY_DIRECT_MEMORY`: its
+    /// arena's changes are mapped on the queue at each launch, where a hold
+    /// would keep them back).
+    fn may_hold(&self) -> bool {
+        super::held::launch_held_enabled()
+            && async_launch_enabled()
+            && !HOLDS_REFUSED.load(Ordering::Acquire)
+            && HELD_IN_AIR.load(Ordering::Acquire) == 0
+            && !crate::direct::enabled()
+            && super::held::available()
+            && self.has_in_flight()
+    }
+
+    /// `VICTORY_LAUNCH_HELD=1`, under `Host::submitted` right after a
+    /// landing, by whichever thread landed it: if the flight now oldest in
+    /// the air was launched held, the flights ahead of it have landed (their
+    /// marks taken, their copies disarmed). It is armed
+    /// ([`arm_undeclared`]) and released: our D3D12 commits it and what was
+    /// submitted after it. `ahead_done`: when the GPU was done with the
+    /// flight that landed.
+    fn release_held_front(&self, ahead_done: std::time::Instant) {
+        self.release_held(ahead_done, true);
+    }
+
+    /// [`Self::release_held_front`]; with `front_only` false, the held flight
+    /// wherever it is in the air (a lost mark's probe waits for the newest
+    /// flight: a held one behind flights not yet landed is released first,
+    /// ahead of their landing, as nothing else would release it).
+    fn release_held(&self, ahead_done: std::time::Instant, front_only: bool) {
+        if HELD_IN_AIR.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let taken = {
+            let mut state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+            let n = if front_only { 1 } else { state.flights.len() };
+            state.flights.iter_mut().take(n).find_map(|f| {
+                let held = f.held.take()?;
+                Some((held, f.segments.clone(), f.heaps.clone(), f.fence_value))
+            })
+        };
+        let Some((held, segments, heaps, value)) = taken else {
+            return;
+        };
+        HELD_IN_AIR.fetch_sub(1, Ordering::AcqRel);
+        let armed = arm_undeclared(&segments, &heaps);
+        {
+            // Nothing lands it meanwhile: landings hold `Host::submitted`.
+            let mut state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+            match state.flights.iter_mut().find(|f| f.fence_value == value) {
+                Some(f) => f.armed = armed,
+                None => {
+                    debug_assert!(false, "a held flight landed before its release");
+                    for copy in &armed {
+                        copy.disarm_undeclared();
+                    }
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            let delay = TEST_RELEASE_DELAY_US.load(Ordering::Acquire);
+            if delay > 0 {
+                std::thread::sleep(std::time::Duration::from_micros(delay));
+            }
+        }
+        // Refused: `victory-launch` gives it to the queue now.
+        if held.release() == super::held::Hold::Holding && !super::held::release(&self.queue()) {
+            super::held::add(super::held::Count::TimedOut, 1);
+        }
+        let by = if FINISHER.with(std::cell::Cell::get) {
+            super::held::Count::ByFinisher
+        } else {
+            super::held::Count::ByWorker
+        };
+        super::held::add(by, 1);
+        super::held::add(
+            super::held::Count::GapUs,
+            ahead_done.elapsed().as_micros() as u64,
+        );
     }
 
     /// Whether a flight is currently in the air or landing.
@@ -1755,7 +1942,10 @@ impl Host {
             let Some(flight) = flight else {
                 return landed_any;
             };
-            self.land(submitted, flight, waited_at.filter(|_| !landed_any), reason);
+            let gpu_done = self.land(submitted, flight, waited_at.filter(|_| !landed_any), reason);
+            // A flight launched held behind it is released now, before
+            // anything waits for it (the loop's next landing among them).
+            self.release_held_front(gpu_done);
             landed_any = true;
             if only_if_fence.is_some() {
                 return true;
@@ -1763,14 +1953,19 @@ impl Host {
         }
     }
 
-    /// Lands `flight`, taken from the front of `Host::flight`'s flights.
+    /// Lands `flight`, taken from the front of `Host::flight`'s flights;
+    /// when the GPU was done with it.
     fn land(
         &self,
         submitted: &mut u64,
         flight: InFlight,
         waited_at: Option<std::time::Instant>,
         _reason: Option<Early>,
-    ) {
+    ) -> std::time::Instant {
+        debug_assert!(
+            flight.held.is_none(),
+            "a held flight lands before its release"
+        );
         wait_until_launched(flight.fence_value);
         let gpu_done = if flight.waited {
             let fence = if flight.is_async {
@@ -1826,7 +2021,9 @@ impl Host {
             && unsafe { self.device.GetDeviceRemovedReason() }.is_ok()
         {
             // A newer flight in the air ran on the same queue: done with it
-            // first, as the probe that follows submits behind it.
+            // first, as the probe that follows submits behind it (a held
+            // one released first: nothing else would).
+            self.release_held(gpu_done, false);
             let newest = {
                 let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
                 state.flights.back().map(|f| (f.is_async, f.queue_fence_value))
@@ -1918,8 +2115,14 @@ impl Host {
         state.landing = false;
         drop(state);
         crate::back_split::landing_done(gpu_done);
+        gpu_done
     }
 }
+
+/// Tests: the release of a held flight waits this long first (nothing of
+/// it may run meanwhile).
+#[cfg(test)]
+pub(super) static TEST_RELEASE_DELAY_US: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 pub(super) static TEST_PAUSE_LANDING: std::sync::atomic::AtomicBool =
@@ -1931,6 +2134,7 @@ fn spawn_flight_worker() {
         .spawn(|| {
             // `VICTORY_HOST_QOS`: raised with the submit worker.
             crate::cores::started(crate::cores::Role::Flight);
+            FINISHER.with(|f| f.set(true));
             let Some(host) = super::host() else {
                 return;
             };

@@ -8,6 +8,7 @@ mod calls;
 mod descriptors;
 mod flight;
 mod gpu_copies;
+mod held;
 mod pipelines;
 #[cfg(test)]
 mod direct_copy_tests;
