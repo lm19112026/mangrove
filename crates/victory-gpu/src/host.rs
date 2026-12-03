@@ -3888,6 +3888,9 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         drop(syncing);
         clock.lap(Phase::HeapSync);
+        // `VICTORY_PREP_OVERLAP=1`: the next preparation's heap sync begins
+        // beside the rest of this one.
+        crate::prep_overlap::kick();
         // Textures heap-indexing shaders may read, and textures read through
         // tables, uploaded first by a list of ours where their title memory
         // changed.
@@ -9857,6 +9860,8 @@ impl Meter {
             crate::descriptor::host::log_typed_raw(report_frames);
             crate::direct::log_frame(report_frames);
             crate::alias::log_unaliased();
+            #[cfg(windows)]
+            crate::prep_overlap::log(report_frames);
             {
                 let k = COPY_KINDS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
                 let per = |n: u64| n as f64 / report_frames;

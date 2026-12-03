@@ -1,0 +1,388 @@
+//! The next host submission's heap sync beside the rest of this one's
+//! preparation (`VICTORY_PREP_OVERLAP=1`, off by default).
+//!
+//! The submit worker prepares one host submission after another, and the
+//! first part of each preparation is the heap sync
+//! ([`crate::descriptor::sync_heaps`]): every slot the title wrote since the
+//! last sync is made again. The sync needs nothing of the submission before
+//! it. A sync makes the slots the title wrote up to that moment, and a
+//! submission only needs one that ends after its lists were released.
+//! Everything after the sync (uploads, the lists' steps and title copies,
+//! the flush of refreshes, landings, preludes, the launch) keeps its order
+//! on the worker.
+//!
+//! With the switch, once a preparation's heap sync is done
+//! (`Host::prepare_submission`, [`kick`]), `victory-prep-next` syncs for the
+//! next preparation while the worker goes on with the rest of this one. It
+//! syncs again, at most every `VICTORY_PREP_OVERLAP_MS` (1 by default; `0`:
+//! once), until a sync of the worker's begins ([`arrived`]), and for at most
+//! [`AGAIN_FOR`] after a kick. The title writes its heaps all through a
+//! frame, so one sync right after this one's would leave the next
+//! preparation everything written later.
+//!
+//! Syncs go one at a time ([`one_at_a_time`]): the next preparation's own
+//! sync waits for one in progress here, because that one took the written
+//! ranges (and the descriptor stores' marks) and the submission needs their
+//! slots made. Then it makes only what the title wrote since.
+//!
+//! Why a sync beside the worker's preparation is exact: it makes what the
+//! title wrote by then, as a sync at the head of the next preparation would.
+//! The title does not rewrite the slots of work it has submitted until that
+//! work's fence moves, and our fences move when the work lands. So the
+//! submission being prepared, and the flights in the air, read no slot a
+//! sync here changes. The same holds for the syncs `main` already makes
+//! while flights are in the air (`VICTORY_PREP_AHEAD`, `VICTORY_SYNC_EARLY`),
+//! and for the title's own view calls, which make slots while the worker
+//! prepares.
+//!
+//! **Not with `VICTORY_GPU_VIEWS` or `VICTORY_GPU_HEAPS`** ([`allowed`]):
+//! there a sync writes view rows ahead (`VictoryWriteAhead`) and queues the
+//! translations that read them, and our D3D12 takes the rows, then the
+//! translations, at the head of each submission. A sync on this thread can
+//! run while the launch thread takes a head, so its rows could land a head
+//! after the translations that read them. On the worker that cannot happen:
+//! it syncs before it launches, and waits for the head of the launch before
+//! (`host::wait_until_head_drained`). With either switch the overlap stays
+//! off, and the log says so.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Whether the overlap may run with these switches: not with views or
+/// constants translated on the GPU at a submission's head.
+fn allowed(asked: bool, gpu_views: bool, gpu_heaps: bool) -> bool {
+    asked && !gpu_views && !gpu_heaps
+}
+
+/// `VICTORY_PREP_OVERLAP=1` (and [`allowed`]).
+pub(crate) fn on() -> bool {
+    #[cfg(test)]
+    if TEST_OVERLAP.load(Ordering::Acquire) {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = crate::switch::on("VICTORY_PREP_OVERLAP");
+        let (views, heaps) = (
+            crate::switch::on("VICTORY_GPU_VIEWS"),
+            crate::switch::on("VICTORY_GPU_HEAPS"),
+        );
+        let on = allowed(asked, views, heaps);
+        if on {
+            tracing::info!(
+                again_ms = again_every().map_or(0, |d| d.as_millis() as u64),
+                "the next preparation's heap sync runs on victory-prep-next beside the rest of this one \
+                 (VICTORY_PREP_OVERLAP=1)"
+            );
+        } else if asked {
+            tracing::warn!(
+                "VICTORY_PREP_OVERLAP is left off: with VICTORY_GPU_VIEWS or VICTORY_GPU_HEAPS a heap sync's \
+                 rows and translations must reach the same submission's head, which a sync beside a launch \
+                 cannot promise"
+            );
+        }
+        on
+    })
+}
+
+/// Tests: the overlap on, whatever the switch says.
+#[cfg(test)]
+pub(crate) static TEST_OVERLAP: AtomicBool = AtomicBool::new(false);
+
+/// `VICTORY_PREP_OVERLAP_MS`: the least time between two syncs
+/// `victory-prep-next` makes for one preparation (1 ms by default; `0`: one
+/// sync, no more).
+fn again_every() -> Option<Duration> {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("VICTORY_PREP_OVERLAP_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1)
+    });
+    (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+/// The longest `victory-prep-next` keeps syncing for one preparation
+/// without the next one's sync beginning (the title paused, a loading
+/// screen): then it waits for the next kick.
+const AGAIN_FOR: Duration = Duration::from_millis(250);
+
+// ---------------------------------------------------------------------------
+// The gate: one heap sync at a time.
+
+/// Whether syncs go one at a time: with the switch, or in a test that asks
+/// for it ([`test_gate`]).
+fn gated() -> bool {
+    #[cfg(test)]
+    if TEST_GATE.load(Ordering::Acquire) > 0 {
+        return true;
+    }
+    on()
+}
+
+/// Tests: how many tests have syncs go one at a time ([`test_gate`]).
+#[cfg(test)]
+static TEST_GATE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Tests: syncs go one at a time while the guard lives.
+#[cfg(test)]
+pub(crate) fn test_gate() -> impl Drop {
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            TEST_GATE.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    TEST_GATE.fetch_add(1, Ordering::AcqRel);
+    Off
+}
+
+/// One sync at a time: [`crate::descriptor::sync_heaps`] holds it while it
+/// takes the written ranges and makes their slots.
+static GATE: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// Whether this thread syncs ahead (`victory-prep-next`, tests).
+    static AHEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Held by every heap sync while the switch is on. A sync waits for the one
+/// in progress on another thread to finish making the slots it took. A sync
+/// not made ahead ends the syncs made for it ([`arrived`]); its wait is
+/// counted as the worker's.
+pub(crate) fn one_at_a_time() -> Option<MutexGuard<'static, ()>> {
+    if !gated() {
+        return None;
+    }
+    let ahead = AHEAD.with(std::cell::Cell::get);
+    if !ahead {
+        arrived();
+    }
+    let guard = match GATE.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let waiting = Instant::now();
+            let guard = GATE.lock().unwrap_or_else(|e| e.into_inner());
+            if !ahead {
+                STATS[Stat::Waits as usize].fetch_add(1, Ordering::Relaxed);
+                STATS[Stat::WaitNs as usize]
+                    .fetch_add(waiting.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            guard
+        }
+    };
+    if !ahead {
+        STATS[Stat::Own as usize].fetch_add(1, Ordering::Relaxed);
+    }
+    Some(guard)
+}
+
+/// Runs `f` as `victory-prep-next` does: its syncs count as ahead and do
+/// not end the syncs made ahead.
+pub(crate) fn as_ahead<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            AHEAD.with(|a| a.set(self.0));
+        }
+    }
+    let _reset = Reset(AHEAD.with(|a| a.replace(true)));
+    f()
+}
+
+/// One sync ahead, through the gate, counted; none if a sync not made ahead
+/// began since the last kick (it covers what this one would take).
+pub(crate) fn sync_once() -> bool {
+    let started = Instant::now();
+    let one = as_ahead(one_at_a_time);
+    if one.is_some() && ARRIVED.load(Ordering::Acquire) && !keep_going() {
+        return false;
+    }
+    let made = made_again();
+    crate::descriptor::sync_heaps_held();
+    drop(one);
+    STATS[Stat::Syncs as usize].fetch_add(1, Ordering::Relaxed);
+    STATS[Stat::SyncNs as usize].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    STATS[Stat::Made as usize].fetch_add(made_again().saturating_sub(made), Ordering::Relaxed);
+    true
+}
+
+/// Tests: [`sync_once`] syncs even after a sync not made ahead began.
+#[cfg(test)]
+static TEST_KEEP_GOING: AtomicBool = AtomicBool::new(false);
+
+fn keep_going() -> bool {
+    #[cfg(test)]
+    if TEST_KEEP_GOING.load(Ordering::Acquire) {
+        return true;
+    }
+    false
+}
+
+/// Tests: syncs ahead go on whatever arrives while the guard lives.
+#[cfg(test)]
+pub(crate) fn test_keep_going() -> impl Drop {
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            TEST_KEEP_GOING.store(false, Ordering::Release);
+        }
+    }
+    TEST_KEEP_GOING.store(true, Ordering::Release);
+    Off
+}
+
+fn made_again() -> u64 {
+    crate::descriptor::SYNC_STATS[crate::descriptor::SyncStat::Made as usize]
+        .load(Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------------------
+// `victory-prep-next`.
+
+/// Whether a sync not made ahead has begun since the last [`kick`]: the
+/// next preparation's own, which ends the ones made for it.
+static ARRIVED: AtomicBool = AtomicBool::new(true);
+
+/// A heap sync not made ahead begins ([`one_at_a_time`]).
+fn arrived() {
+    ARRIVED.store(true, Ordering::Release);
+}
+
+/// Whether the next sync is asked for, and the condition the thread waits on.
+static WORK: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// A preparation's heap sync is done: the next preparation's begins now,
+/// on `victory-prep-next` (started at the first call).
+pub(crate) fn kick() {
+    if !on() {
+        return;
+    }
+    start();
+    STATS[Stat::Kicks as usize].fetch_add(1, Ordering::Relaxed);
+    ARRIVED.store(false, Ordering::Release);
+    let mut work = WORK.0.lock().unwrap_or_else(|e| e.into_inner());
+    if *work {
+        // One asked for and not begun: it takes what this one would.
+        STATS[Stat::Merged as usize].fetch_add(1, Ordering::Relaxed);
+    }
+    *work = true;
+    WORK.1.notify_one();
+}
+
+fn start() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("victory-prep-next".into())
+            .spawn(run);
+    });
+}
+
+fn run() {
+    loop {
+        {
+            let mut work = WORK.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*work {
+                work = WORK.1.wait(work).unwrap_or_else(|e| e.into_inner());
+            }
+            *work = false;
+        }
+        let kicked = Instant::now();
+        loop {
+            let started = Instant::now();
+            if !sync_once() {
+                break;
+            }
+            // Again while the worker is still busy with the rest of its
+            // preparation; done once its next sync has begun.
+            let Some(every) = again_every() else {
+                break;
+            };
+            if ARRIVED.load(Ordering::Acquire) || kicked.elapsed() > AGAIN_FOR {
+                break;
+            }
+            if let Some(left) = every.checked_sub(started.elapsed()) {
+                std::thread::sleep(left);
+            }
+            if ARRIVED.load(Ordering::Acquire) {
+                break;
+            }
+        }
+    }
+}
+
+/// What the frame report's line counts, since the last one.
+#[derive(Clone, Copy)]
+enum Stat {
+    /// Kicks: preparations whose sync was done.
+    Kicks,
+    /// Of them, taken by one asked for before and not begun.
+    Merged,
+    /// Syncs run on `victory-prep-next`.
+    Syncs,
+    /// Their nanoseconds, the wait for the gate included.
+    SyncNs,
+    /// Slots they made again.
+    Made,
+    /// Syncs not made ahead (the worker's).
+    Own,
+    /// Of them, those that waited for one ahead in progress.
+    Waits,
+    /// Their nanoseconds waiting.
+    WaitNs,
+}
+
+static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// The counters since the last call, by [`Stat`].
+fn take() -> [u64; 8] {
+    STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
+}
+
+/// The frame report's line, per frame over `frames`.
+pub(crate) fn log(frames: f64) {
+    if !on() {
+        return;
+    }
+    let s = take();
+    let per = |n: u64| n as f64 / frames;
+    let ms = |ns: u64| ns as f64 / 1e6 / frames;
+    tracing::info!(
+        "next preparations' heap syncs beside this one's rest (VICTORY_PREP_OVERLAP=1) per frame: {:.1} asked \
+         ({:.1} taken by one asked before), {:.1} run on victory-prep-next in {:.1} ms, {:.0} slots made there; \
+         the submit worker's own syncs {:.1}, {:.1} of them waited for one in progress, {:.1} ms",
+        per(s[Stat::Kicks as usize]),
+        per(s[Stat::Merged as usize]),
+        per(s[Stat::Syncs as usize]),
+        ms(s[Stat::SyncNs as usize]),
+        per(s[Stat::Made as usize]),
+        per(s[Stat::Own as usize]),
+        per(s[Stat::Waits as usize]),
+        ms(s[Stat::WaitNs as usize]),
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn take_for_test() -> [u64; 8] {
+    take()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Views or constants translated on the GPU at a submission's head turn
+    /// the overlap off.
+    #[test]
+    fn the_overlap_stays_off_with_gpu_views_or_heaps() {
+        assert!(allowed(true, false, false));
+        assert!(!allowed(false, false, false));
+        assert!(!allowed(true, true, false), "VICTORY_GPU_VIEWS");
+        assert!(!allowed(true, false, true), "VICTORY_GPU_HEAPS");
+        assert!(!allowed(true, true, true));
+    }
+}
