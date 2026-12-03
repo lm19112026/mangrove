@@ -97,11 +97,24 @@ fn build() -> &'static [u8; 32] {
         // Typed buffer views read and written as raw views
         // (`VICTORY_TYPED_AS_RAW`): entries of their own, the others' keys
         // unchanged.
-        if victory_shader::emit::typed_as_raw() {
+        let k = if victory_shader::emit::typed_as_raw() {
             tracing::info!("typed buffer views are made raw views, converted in the shaders (VICTORY_TYPED_AS_RAW)");
             let mut h = blake3::Hasher::new();
             h.update(&k);
             h.update(b"typed as raw");
+            *h.finalize().as_bytes()
+        } else {
+            k
+        };
+        // 16-bit multiply-adds as native halves (`VICTORY_SHADER_F16_FMA`):
+        // entries of their own, the others' keys unchanged.
+        if victory_shader::emit::f16_fma() {
+            tracing::info!(
+                "v_fma_f16 and v_fmac_f16 run as one native half multiply-add (VICTORY_SHADER_F16_FMA)"
+            );
+            let mut h = blake3::Hasher::new();
+            h.update(&k);
+            h.update(b"f16 fma");
             *h.finalize().as_bytes()
         } else {
             k

@@ -282,6 +282,65 @@ fn sums_of_absolute_differences_lower() {
     }
 }
 
+/// `SFI0`'s feature bits of a lowered program.
+fn sfi0(l: &Lowered) -> u64 {
+    let c = crate::Container::parse(&l.dxil).expect("a container");
+    let part = c.part(crate::FourCC::SFI0).expect("SFI0");
+    u64::from_le_bytes(part.data.try_into().expect("8 bytes"))
+}
+
+/// D3D_SHADER_FEATURE_NATIVE_16BIT_SHADER_OPS.
+const NATIVE_16BIT_OPS: u64 = 0x4_0000;
+
+/// `v_fma_f16 v0, v1, v2, v3` and `v_fmac_f16_e32 v0, v1, v2`.
+const F16_FMAS: [&[u32]; 2] = [
+    &[0xD74B_0000, 0x101 | 0x102 << 9 | 0x103 << 18],
+    &[0x6C00_0501],
+];
+
+/// With `VICTORY_SHADER_F16_FMA=1` (`super::super::f16_fma`) the 16-bit
+/// multiply-adds become one native `half` FMad, and the module declares
+/// native 16-bit types; without, it declares none.
+#[test]
+fn native_half_multiply_adds_declare_native_16_bit_types() {
+    for body in F16_FMAS {
+        let native = crate::emit::with_f16_fma(true, || lower_valu(body)).unwrap();
+        let f32_path = crate::emit::with_f16_fma(false, || lower_valu(body)).unwrap();
+        assert_ne!(sfi0(&native) & NATIVE_16BIT_OPS, 0, "{body:08x?} native");
+        assert_eq!(sfi0(&f32_path) & NATIVE_16BIT_OPS, 0, "{body:08x?} in f32");
+        assert_ne!(native.dxil, f32_path.dxil, "{body:08x?}");
+    }
+}
+
+/// The switch changes only modules with a 16-bit multiply-add to nearest
+/// even: a module without one is written byte for byte as before, and one
+/// whose multiply-adds round toward zero (MODE, as the title sets around its
+/// 16-bit interpolation) keeps the f32 path. An output modifier is refused
+/// either way.
+#[test]
+fn native_halves_change_only_half_multiply_adds_to_nearest_even() {
+    let both = |body: &[u32]| {
+        let on = crate::emit::with_f16_fma(true, || lower_valu(body));
+        let off = crate::emit::with_f16_fma(false, || lower_valu(body));
+        (on, off)
+    };
+    // v_add_f16 v0, v1, v2.
+    let (on, off) = both(&[0x6400_0501]);
+    assert_eq!(on.unwrap().dxil, off.unwrap().dxil, "v_add_f16");
+    for fma in F16_FMAS {
+        // s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), 3: toward zero.
+        let body = [&[0xBA80_0881, 3][..], fma].concat();
+        let (on, off) = both(&body);
+        let on = on.unwrap();
+        assert_eq!(sfi0(&on) & NATIVE_16BIT_OPS, 0, "{fma:08x?} toward zero");
+        assert_eq!(on.dxil, off.unwrap().dxil, "{fma:08x?} toward zero");
+    }
+    // v_fma_f16 v0, v1, v2, v3 mul:2.
+    let omod = [F16_FMAS[0][0], F16_FMAS[0][1] | 1 << 27];
+    let (on, off) = both(&omod);
+    assert!(on.is_err() && off.is_err(), "an output modifier");
+}
+
 #[test]
 fn buffer_cache_invalidations_lower_as_no_ops() {
     // MUBUF opcode 0x071/0x072 with no data operand: the title asks the

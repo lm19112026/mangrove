@@ -3470,7 +3470,7 @@ fn reciprocals_timed() {
     }
 }
 
-// ---- 16-bit multiply-adds ----
+// ---- 16-bit multiply-adds as native halves (`VICTORY_SHADER_F16_FMA`) ----
 //
 // Ported from BareMetalVI's `f16_fma_tests` (#708, #759, by `5ame-24`,
 // GPL-3.0): the exact reference, the inputs, the tie and the probe's
@@ -3691,6 +3691,176 @@ fn the_half_multiply_add_reference_rounds_once() {
 /// FMad, then narrowed): the tie gave 0x3C00.
 #[test]
 fn half_multiply_adds_round_once() {
-    assert_clean(check(&[f16_fma_probe()]));
+    assert_clean(super::with_f16_fma(false, || check(&[f16_fma_probe()])));
 }
 
+/// [`super::f16_fma`]: with one native `half` FMad per multiply-add,
+/// [`f16_fma_probe`] gives the console's bits on every adapter whose FMad
+/// rounds once (Metal's, through the converter: BareMetalVI measured it on an
+/// M1 Max and an M5 Max). An adapter that rounds the tie twice, or makes no
+/// pipeline of native halves, is named and left out; with
+/// `VICTORY_TEST_NO_SKIP=1` it fails the test.
+#[test]
+fn native_half_multiply_adds_round_once() {
+    let p = f16_fma_probe();
+    let shader =
+        super::with_f16_fma(true, || lower_program(&program(&p.body, false))).expect("lowered");
+    if let Ok(mut val) = validator::Validator::load(validator::Validator::default_path().as_deref())
+    {
+        val.validate(&mut shader.dxil.clone()).expect("valid DXIL");
+        eprintln!("native halves: DXIL validated");
+    }
+    let no_skip = std::env::var("VICTORY_TEST_NO_SKIP").is_ok_and(|v| v == "1");
+    let model = p.model.as_ref().expect("a model");
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut checked = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            continue;
+        };
+        let got = match run(&host, &shader, &p.inputs, false) {
+            Ok(got) => got,
+            Err(e) => {
+                eprintln!("native halves, {label}: no run: {e}");
+                assert!(!no_skip, "{label}: {e}");
+                continue;
+            }
+        };
+        let bad: Vec<String> = p
+            .inputs
+            .iter()
+            .zip(&got)
+            .filter_map(|(&i, g)| {
+                let want = model(i);
+                (!want.iter().zip(g).all(|(&w, &g)| same(p.kind, w, g)))
+                    .then(|| format!("  in {i:08x?} want {want:08x?} got {g:08x?}"))
+            })
+            .collect();
+        let tie = got[0][0] & 0xFFFF;
+        eprintln!(
+            "native halves, {label}: {} lanes, {} multiply-adds, {} lanes differ from the console; the tie {tie:#06x}",
+            p.inputs.len(),
+            5 * p.inputs.len(),
+            bad.len()
+        );
+        if tie != 0x3C01 {
+            eprintln!("native halves, {label}: the FMad rounds twice here; left out");
+            assert!(!no_skip, "{label} rounds the tie twice");
+            continue;
+        }
+        assert!(
+            bad.is_empty(),
+            "{label}:\n{}",
+            bad[..bad.len().min(8)].join("\n")
+        );
+        checked += 1;
+    }
+    assert!(checked > 0 || !no_skip, "no adapter checked");
+}
+
+/// Not a check: GPU time of 2,048 `v_fma_f16` (`a = a*f + c`) or
+/// `v_fmac_f16` (`a += a*f`) a thread, by default (in f32, rounded once
+/// on the bits) and with [`super::f16_fma`] (one native half FMad each): one
+/// dependent chain (`chain`) or four interleaved (`ilp`), as one group of 64
+/// threads and as 4,096 groups. The forms take turns for 21 rounds (the
+/// first 3 left out); each median is given less the time of a program
+/// without the body. Both forms must give the same bits.
+#[test]
+#[ignore = "a GPU benchmark: run with --ignored --nocapture, one at a time"]
+fn half_multiply_adds_timed() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).expect("an SM 6.6 device");
+    // The inputs: v1 a value near 1, v2 a factor near 1, v3 a small addend,
+    // v4 a small negative factor; four chains in v5, v12, v13, v14.
+    let chains = [5u8, 12, 13, 14];
+    let body = |op: &dyn Fn(u8) -> Vec<u32>, ilp: bool| -> Vec<u32> {
+        let mut w: Vec<u32> = chains.iter().map(|&r| vop1(0x01, r, v(1))).collect();
+        for k in 0..2048 {
+            let r = if ilp { chains[k % 4] } else { 5 };
+            w.extend(op(r));
+        }
+        // Fold the chains into v5 so none is dead.
+        for &r in &chains[1..] {
+            w.push(vop2(0x32, 5, v(5), r)); // v_add_f16 v5, v5, vr
+        }
+        w
+    };
+    type Op = Box<dyn Fn(u8) -> Vec<u32>>;
+    let ops: [(&str, Op); 2] = [
+        (
+            "v_fma_f16",
+            Box::new(|r| vop3(0x34B, r, [v(r), v(2), v(3)], NONE).to_vec()),
+        ),
+        ("v_fmac_f16", Box::new(|r| vec![vop2(0x36, r, v(r), 4)])),
+    ];
+    for groups in [1usize, 4096] {
+        let inputs: Vec<[u32; 4]> = (0..64 * groups as u32)
+            .map(|t| {
+                let h = |s: u32| t.wrapping_mul(2_654_435_761).rotate_left(s) & 0x3F;
+                [0x3C00 | h(0), 0x3BC0 | h(5), 0x1000 | h(11), 0x9400 | h(17)]
+            })
+            .collect();
+        let data: Vec<u32> = inputs.iter().flatten().copied().collect();
+        let views = [
+            View::Buffer {
+                data: &data,
+                stride: Stride::Raw,
+            },
+            View::RawUav(groups as u32 * 64 * 4),
+        ];
+        for ilp in [false, true] {
+            for (name, op) in &ops {
+                let b = body(op.as_ref(), ilp);
+                let forms = [
+                    ("none", false, Vec::new()),
+                    ("f32", false, b.clone()),
+                    ("native", true, b),
+                ];
+                let made: Vec<_> = forms
+                    .iter()
+                    .map(|(form, native, body)| {
+                        let words = program(body, false);
+                        let shader = super::with_f16_fma(*native, || lower_program(&words))
+                            .expect("lowered");
+                        let (root, pso) = host.compute_pipeline(&shader).expect("a pipeline");
+                        (*form, shader, root, pso)
+                    })
+                    .collect();
+                let mut times = vec![Vec::new(); made.len()];
+                let mut outs = vec![Vec::new(); made.len()];
+                for round in 0..21 {
+                    for (k, (_, shader, root, pso)) in made.iter().enumerate() {
+                        let d = Dispatch {
+                            roots: vec![(
+                                0,
+                                Root::Constants(vec![0; shader.user_data_dwords().max(1) as usize]),
+                            )],
+                            views: &views,
+                            samplers: &[],
+                            groups: [groups as u32, 1, 1],
+                        };
+                        let (o, t) = host.dispatch_timed(root, pso, &d).expect("ran");
+                        if round >= 3 {
+                            times[k].push(t.as_secs_f64() * 1e6);
+                        }
+                        outs[k] = o.into_iter().next().expect("the UAV");
+                    }
+                }
+                let medians: Vec<f64> = times
+                    .iter_mut()
+                    .map(|t| {
+                        t.sort_by(f64::total_cmp);
+                        t[t.len() / 2]
+                    })
+                    .collect();
+                eprintln!(
+                    "timed: {groups} groups, {} {name}: us past the empty program: f32 {:.1}, native {:.1}",
+                    if ilp { "ilp" } else { "chain" },
+                    medians[1] - medians[0],
+                    medians[2] - medians[0],
+                );
+                assert!(outs[1] == outs[2], "{name}: the forms differ");
+            }
+        }
+    }
+}
