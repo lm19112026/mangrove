@@ -37,6 +37,12 @@ pub(super) enum SlotGuard<'a> {
         _stripe: MutexGuard<'a, ()>,
         _bulk: ReadGuard<'a, ()>,
     },
+    /// A part of a batch (`VICTORY_SYNC_PARALLEL`, `crate::sync_parallel`):
+    /// the stripes of its slots.
+    Lane {
+        _stripes: Vec<MutexGuard<'a, ()>>,
+        _bulk: ReadGuard<'a, ()>,
+    },
 }
 
 impl SlotKeys {
@@ -76,7 +82,7 @@ impl SlotKeys {
                     .bulk
                     .read()
                     .unwrap_or_else(|error| error.into_inner());
-                let stripe = &stripes.slots[index as usize % STRIPES];
+                let stripe = &stripes.slots[crate::sync_parallel::stripe(index) as usize];
                 SlotGuard::Striped {
                     _stripe: lock_one(stripe),
                     _bulk: bulk,
@@ -96,6 +102,30 @@ impl SlotKeys {
                     .write()
                     .unwrap_or_else(|error| error.into_inner()),
             },
+        }
+    }
+
+    /// What a batch holds while it makes its slots: [`SlotKeys::all`], or
+    /// for a part of one made beside the others (`crate::sync_parallel`)
+    /// only the stripes its slots are in, taken in order.
+    pub(super) fn for_batch(&self) -> SlotGuard<'_> {
+        match (&self.locks, crate::sync_parallel::lane()) {
+            (PublicationLocks::Striped(stripes), Some((lane, parts))) => {
+                debug_assert_eq!(crate::sync_parallel::STRIPES as usize, STRIPES);
+                let bulk = stripes
+                    .bulk
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner());
+                let held = (0..STRIPES)
+                    .filter(|s| *s as u32 % parts == lane)
+                    .map(|s| lock_one(&stripes.slots[s]))
+                    .collect();
+                SlotGuard::Lane {
+                    _stripes: held,
+                    _bulk: bulk,
+                }
+            }
+            _ => self.all(),
         }
     }
 

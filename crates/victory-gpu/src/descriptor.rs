@@ -566,7 +566,8 @@ pub(crate) fn sync_heaps() {
     thread_local! {
         static SYNC_PAGE_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let batch_slots = sync_batch_slots();
+    // `VICTORY_SYNC_PARALLEL`: a batch's worth for each of its parts.
+    let batch_slots = crate::sync_parallel::batch_slots(sync_batch_slots());
     let batched = batch_slots > 0;
     let sync_range = |host: &host::HostHeap,
                       count: u32,
