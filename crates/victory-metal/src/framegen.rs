@@ -161,6 +161,7 @@ pub struct Kernels {
     resolve: Handle,
     split: Handle,
     ui_over: Handle,
+    unjitter: Handle,
 }
 
 impl Kernels {
@@ -205,6 +206,7 @@ impl Kernels {
                 resolve: pso(c"fg_resolve")?,
                 split: pso(c"fg_split")?,
                 ui_over: pso(c"fg_ui_over")?,
+                unjitter: pso(c"fx_unjitter")?,
             })
         })();
         // SAFETY: `library` was retained by `Winemetal::library` or
@@ -612,5 +614,59 @@ pub unsafe fn encode_ui_over(
     e.texture(2, made);
     e.texture(3, out);
     e.dispatch(args.out_size);
+    e.end();
+}
+
+/// `fx_unjitter`'s arguments.
+#[repr(C)]
+struct UnjitterArgs {
+    size: [u32; 2],
+    src_size: [u32; 2],
+    jitter: [f32; 2],
+}
+
+/// Encodes the title's colour `src` (`src_size`, the render region `size`
+/// from its origin) resampled at an unjittered grid into `dst` (at least
+/// `size`): FidelityFX's jitter, in render pixels, undone ahead of MetalFX's
+/// spatial scaler, which does not know it. FidelityFX's convention is that
+/// the sample at pixel centre c is of the scene at c - jitter, so each pixel
+/// takes the colour at c + jitter (Catmull-Rom within the four nearest
+/// texels, which keeps the edges the scaler then finds).
+///
+/// # Safety
+/// As [`encode_pack`]; `src` readable, `dst` writable, of compatible
+/// formats.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn encode_unjitter(
+    wm: &Winemetal,
+    k: &Kernels,
+    cmdbuf: Handle,
+    fence: Handle,
+    src: Handle,
+    dst: Handle,
+    size: [u32; 2],
+    src_size: [u32; 2],
+    jitter: [f32; 2],
+) {
+    let a = UnjitterArgs {
+        size,
+        src_size,
+        jitter,
+    };
+    // SAFETY: by the caller.
+    let e = unsafe { Encoder::new(wm, cmdbuf, fence) };
+    e.pipeline(k.unjitter, GROUP);
+    let c = CmdSetBytes {
+        base: CmdBase::new(SET_BYTES),
+        bytes: ConstMemoryPointer {
+            ptr: std::ptr::from_ref(&a).cast(),
+        },
+        length: size_of::<UnjitterArgs>() as u64,
+        index: 0,
+    };
+    e.command(&c.base);
+    e.texture(0, src);
+    e.texture(1, dst);
+    e.dispatch(size);
     e.end();
 }

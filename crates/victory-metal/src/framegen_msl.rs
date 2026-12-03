@@ -342,4 +342,53 @@ kernel void fg_ui_over(texture2d<float, access::read> current [[texture(0)]],
     }
     out.write(ui > 0.5 ? current.read(p) : made.read(p), p);
 }
+// The title's colour at an unjittered grid: the title jitters its
+// projection each frame for a temporal upscaler (FidelityFX's convention:
+// the sample at pixel centre c is of the scene at c - jitter), which MetalFX's
+// spatial scaler does not undo; each pixel takes the colour at c + jitter.
+struct UnjitterArgs {
+    uint2 size;      // the render region, written from the origin
+    uint2 src_size;  // the colour texture's size
+    float2 jitter;   // render pixels
+};
+
+static float4 catmull_weights(float f) {
+    return float4(f * (-0.5 + f * (1.0 - 0.5 * f)),
+                  1.0 + f * f * (-2.5 + 1.5 * f),
+                  f * (0.5 + f * (2.0 - 1.5 * f)),
+                  f * f * (-0.5 + 0.5 * f));
+}
+
+// Catmull-Rom (sharp where bilinear would soften the edges the spatial
+// scaler then finds), kept within the four nearest texels (no ringing).
+kernel void fx_unjitter(texture2d<float, access::read> src [[texture(0)]],
+                        texture2d<float, access::write> dst [[texture(1)]],
+                        constant UnjitterArgs &a [[buffer(0)]],
+                        uint2 p [[thread_position_in_grid]]) {
+    if (any(p >= a.size)) {
+        return;
+    }
+    // Texel space, a texel's centre at its index.
+    float2 t = float2(p) + a.jitter;
+    float2 base = floor(t);
+    float2 f = t - base;
+    float4 wx = catmull_weights(f.x);
+    float4 wy = catmull_weights(f.y);
+    int2 last = int2(a.size) - 1;
+    float4 sum = float4(0.0);
+    float4 lo = float4(1e30);
+    float4 hi = float4(-1e30);
+    for (int j = 0; j < 4; j++) {
+        for (int i = 0; i < 4; i++) {
+            int2 q = clamp(int2(base) + int2(i - 1, j - 1), int2(0), last);
+            float4 c = src.read(uint2(q));
+            sum += c * (wx[i] * wy[j]);
+            if ((i == 1 || i == 2) && (j == 1 || j == 2)) {
+                lo = min(lo, c);
+                hi = max(hi, c);
+            }
+        }
+    }
+    dst.write(clamp(sum, lo, hi), p);
+}
 "#;

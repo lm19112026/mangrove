@@ -470,8 +470,24 @@ enum CachedScaler {
         scaler: Arc<Owned>,
         scratch_in: Option<Arc<Owned>>,
         scratch_out: Option<Arc<Owned>>,
+        /// The kernels that resample the input at an unjittered grid into
+        /// `scratch_in` (`VICTORY_METALFX_UNJITTER=1`).
+        unjitter: Option<&'static Kernels>,
     },
     BlitFallback,
+}
+
+/// `VICTORY_METALFX_UNJITTER=1`: MetalFX's spatial scaler gets the title's
+/// colour resampled at an unjittered grid first
+/// (`victory_metal::framegen::encode_unjitter`). The title jitters its
+/// projection each frame for its temporal upscaler, and the spatial scaler
+/// (which runs where the temporal one cannot, as under Rosetta) does not
+/// know the jitter: each picture moves by up to half a render pixel (1.5
+/// output pixels from 1280x720 to 3840x2160), and frame generation blends
+/// such pictures.
+fn unjitter() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_METALFX_UNJITTER").is_ok_and(|v| v == "1"))
 }
 
 struct MetalCtxInner {
@@ -593,14 +609,33 @@ impl MetalCtx {
             // SAFETY: live device and valid `SpatialScalerInfo`.
             let handle = unsafe { (fx.MTLDevice_newSpatialScaler)(device, &info) };
             if handle != 0 {
-                let needs_in = key.color_size != key.render_size;
+                let unjitter = if unjitter() {
+                    match Kernels::get(wm, device) {
+                        Ok(k) => Some(k),
+                        Err(why) => {
+                            once!(
+                                warn,
+                                %why,
+                                "MetalFX: the jitter is not undone ahead of the spatial scaler"
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let needs_in = key.color_size != key.render_size || unjitter.is_some();
                 let scratch_in = if needs_in {
                     framegen::new_texture(
                         wm,
                         device,
                         key.color_fmt,
                         key.render_size,
-                        texture_usage::SHADER_READ,
+                        if unjitter.is_some() {
+                            texture_usage::SHADER_READ | texture_usage::SHADER_WRITE
+                        } else {
+                            texture_usage::SHADER_READ
+                        },
                     )
                     .map(Arc::new)
                 } else {
@@ -624,12 +659,14 @@ impl MetalCtx {
                         out_fmt = key.out_fmt,
                         scratch_in = scratch_in.is_some(),
                         scratch_out = scratch_out.is_some(),
+                        unjittered = unjitter.is_some(),
                         "MetalFX: MTLFXSpatialScaler active"
                     );
                     chosen = Some(CachedScaler::Spatial {
                         scaler: Arc::new(Owned(handle)),
                         scratch_in,
                         scratch_out,
+                        unjitter,
                     });
                 } else {
                     // SAFETY: releasing unused scaler.
@@ -669,6 +706,8 @@ struct MetalDispatchWork {
     motion: Handle,
     exposure: Handle,
     output: Handle,
+    /// The colour texture's size (`render` is the part of it rendered).
+    color_size: [u32; 2],
     render: [u32; 2],
     out_size: [u32; 2],
     props: TemporalScalerProps,
@@ -731,13 +770,31 @@ unsafe extern "system" fn run_metal_dispatch(
             scaler,
             scratch_in,
             scratch_out,
+            unjitter,
         } => {
             let src = if let Some(scratch) = scratch_in {
-                // SAFETY: extract active `render` sub-rectangle for spatial scaler.
-                unsafe {
-                    victory_gpu::external::encode_blit_copy(
-                        w.wm, cmdbuf, fence, w.color, scratch.0, w.render,
-                    );
+                match unjitter {
+                    // SAFETY: the `render` part of the colour, resampled at an
+                    // unjittered grid into our texture of that size.
+                    Some(kernels) => unsafe {
+                        framegen::encode_unjitter(
+                            w.wm,
+                            kernels,
+                            cmdbuf,
+                            fence,
+                            w.color,
+                            scratch.0,
+                            w.render,
+                            w.color_size,
+                            [w.props.jitter_offset_x, w.props.jitter_offset_y],
+                        );
+                    },
+                    // SAFETY: extract active `render` sub-rectangle for spatial scaler.
+                    None => unsafe {
+                        victory_gpu::external::encode_blit_copy(
+                            w.wm, cmdbuf, fence, w.color, scratch.0, w.render,
+                        );
+                    },
                 }
                 scratch.0
             } else {
@@ -967,6 +1024,7 @@ fn dispatch_metalfx(ctx_ptr: *mut *mut c_void, desc: *mut Header) -> u32 {
         motion: motion_mt.map_or(0, |m| m.texture),
         exposure: exposure_mt.map_or(0, |e| e.texture),
         output: out_mt.texture,
+        color_size: [color_mt.width, color_mt.height],
         render,
         out_size,
         props,
