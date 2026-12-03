@@ -1628,6 +1628,58 @@ fn present_queued() -> bool {
     present_ahead().is_some()
 }
 
+/// Tests: [`prepared_lists`] as the environment says (0), off (1) or on (2).
+#[cfg(all(windows, test))]
+pub(crate) static TEST_PREPARED_LISTS: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// `VICTORY_PREPARED_LISTS=1` (with `VICTORY_ASYNC_PRESENT`): a frame queued
+/// with a present counts as prepared once its present's action has begun
+/// and every list the title submitted before the present, on any queue,
+/// was handed to the host GPU. Fence waits, Signals and our actions (page
+/// mappings) that the queues still hold from before the present do not
+/// hold it: they are no work of the frame's, and what waits behind them
+/// waits for something later (when the present's action begins, everything
+/// before it on its own queue was handed over).
+///
+/// Without it, any item pushed before the present holds the frame. In
+/// Grand Theft Auto VI's cutscenes (2.2 to 4.7 page mappings a frame queued
+/// behind their queue's fence waits, against 0.2 in the world) one is still
+/// held when the frame before's present begins in a third of the frames,
+/// and is taken only after the title's next frame has run: that PresentX
+/// then waits for two frames' work (~195 ms) and the next returns at once
+/// (~5 ms), while the presents shown are ~97 ms apart.
+///
+/// Lists still bound the title, so `VICTORY_ASYNC_PRESENT`'s ring contract
+/// is unchanged.
+#[cfg(windows)]
+fn prepared_lists() -> bool {
+    #[cfg(test)]
+    match TEST_PREPARED_LISTS.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_PREPARED_LISTS");
+        if on {
+            tracing::info!(
+                "frames queued with a present count as prepared once the title's lists before the present are \
+                 handed to the host GPU (VICTORY_PREPARED_LISTS=1): fence waits, Signals and page mappings the \
+                 queues hold from before it do not hold the title at the bound"
+            );
+        }
+        on
+    })
+}
+
+/// Frames counted prepared by [`prepared_lists`] while a fence wait, Signal
+/// or action from before their present was still held, since the last
+/// frame report: those the title went on from earlier than without it.
+#[cfg(windows)]
+static PREPARED_BY_LISTS: AtomicU64 = AtomicU64::new(0);
+
 /// A present queued and its frame not yet prepared: its number, when it was
 /// queued (when PresentX let the title go on), and whether its action has
 /// begun (its queue's work before it handed to the host GPU).
@@ -1763,24 +1815,42 @@ fn present_begun(id: u64) {
 /// Notes the frames queued with presents that are prepared now: the
 /// present's action has begun, and no queue holds work pushed before the
 /// present was (other queues' work of the frame was handed to the host GPU
-/// too). Called by whatever pumps the queues, after each thing it took and
-/// ran (nothing is being prepared then), and by a present's action.
+/// too); with [`prepared_lists`], no queue holds a list pushed before it.
+/// Called by whatever pumps the queues, after each thing it took and ran
+/// (nothing is being prepared then), and by a present's action.
 #[cfg(windows)]
 fn note_prepared() {
     if UNPREPARED.load(Ordering::Relaxed) == 0 {
         return;
     }
-    let oldest = held().oldest_pushed();
+    let lists = prepared_lists();
+    let (oldest, oldest_list) = {
+        let held = held();
+        let oldest = held.oldest_pushed();
+        (
+            oldest,
+            if lists {
+                held.oldest_segment_pushed()
+            } else {
+                oldest
+            },
+        )
+    };
     let mut p = presents();
     let before = p.pending.len();
     let mut latency = 0;
+    let mut by_lists = 0;
     p.pending.retain(|f| {
-        let prepared = f.begun && oldest.is_none_or(|o| o > f.at);
+        let prepared = f.begun && oldest_list.is_none_or(|o| o > f.at);
         if prepared {
             latency += f.at.elapsed().as_micros() as u64;
+            by_lists += u64::from(oldest.is_some_and(|o| o <= f.at));
         }
         !prepared
     });
+    if by_lists > 0 {
+        PREPARED_BY_LISTS.fetch_add(by_lists, Ordering::Relaxed);
+    }
     UNPREPARED.store(p.pending.len() as u64, Ordering::Relaxed);
     let prepared = (before - p.pending.len()) as u64;
     if prepared > 0 {
@@ -1903,6 +1973,14 @@ fn log_queued_presents(frames: f64) {
         per(q[Queued::WaitedUs as usize]) / 1e3,
         q[Queued::WentOn as usize],
     );
+    let by_lists = PREPARED_BY_LISTS.swap(0, Ordering::Relaxed);
+    if prepared_lists() {
+        tracing::info!(
+            "frames counted prepared by their lists while a fence wait, Signal or page mapping from before their \
+             present was still held (VICTORY_PREPARED_LISTS=1), per frame: {:.2}",
+            per(by_lists)
+        );
+    }
 }
 
 /// [`queue_present_with`] for tests: queues `show` on `queue`.

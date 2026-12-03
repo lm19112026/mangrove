@@ -305,6 +305,121 @@ fn a_buffer_rewritten_behind_the_frames_fence_keeps_its_contents_running_ahead()
     );
 }
 
+/// Sets [`crate::queue::prepared_lists`] for a test, as it was when dropped.
+struct PreparedLists(u8);
+
+impl PreparedLists {
+    fn set(on: bool) -> Self {
+        Self(crate::queue::TEST_PREPARED_LISTS.swap(if on { 2 } else { 1 }, Ordering::AcqRel))
+    }
+}
+
+impl Drop for PreparedLists {
+    fn drop(&mut self) {
+        crate::queue::TEST_PREPARED_LISTS.store(self.0, Ordering::Release);
+    }
+}
+
+/// Two frames on one queue, and before frame 0's present, on a second
+/// queue, a fence Wait for the value frame 1's work signals and a Signal
+/// behind it (as page mappings queue behind such waits). Returns how long
+/// PresentX of frame 1 held the title, what each frame's work saw, and the
+/// presents in the order shown. Each frame's preparation takes [`PREP`].
+fn frames_behind_a_later_wait(lists: bool) -> (Duration, Vec<u32>, Vec<(usize, u32)>) {
+    let _async = AsyncPresent::set(1);
+    let _lists = PreparedLists::set(lists);
+    settled();
+    let (q, f) = make_queue_and_fence();
+    let (q2, g) = make_queue_and_fence();
+    let slots = [title_page(), title_page()];
+    let outs = [title_page(), title_page()];
+    let shown: Shown = Arc::default();
+    write(&slots[0], value(0));
+    queue_execute(q, &[frame_list(&slots[0], &outs[0])]);
+    assert_eq!(crate::queue::wait_for_test(q2, f, 1), S_OK);
+    queue_signal(q2, g, 1);
+    let (_, ahead) = present(q, 0, &outs[0], &shown);
+    assert_eq!(ahead, 1);
+    write(&slots[1], value(1));
+    queue_execute(q, &[frame_list(&slots[1], &outs[1])]);
+    queue_signal(q, f, 1);
+    let (held, _) = present(q, 1, &outs[1], &shown);
+    assert!(all_shown(), "a present was held behind work that never ran");
+    assert!(
+        wait_fence(g, 1, Duration::from_secs(10)),
+        "the second queue's wait never ended"
+    );
+    crate::queue::take_queued_presents_for_test();
+    let seen = outs.iter().map(read).collect();
+    let order = shown.lock().unwrap().clone();
+    (held, seen, order)
+}
+
+/// `VICTORY_PREPARED_LISTS=1`: a fence wait (and what waits behind it) on
+/// another queue from before frame 0's present, waiting for frame 1's
+/// work, no longer holds the title at frame 1's PresentX until frame 1's
+/// work has run too, only until frame 0's has; without it, PresentX waits
+/// for both frames. Both ways each frame sees its own contents and the
+/// presents come in order behind their work.
+#[test]
+fn async_present_counts_a_frame_prepared_once_its_lists_are_handed_with_prepared_lists() {
+    let Some(_) = host() else {
+        return;
+    };
+    let _mode = ModeGuard::new(true, true);
+    let (held_both, seen, order) = frames_behind_a_later_wait(false);
+    let frames: Vec<usize> = order.iter().map(|&(n, _)| n).collect();
+    assert_eq!(frames, [0, 1], "presents shown out of order");
+    for (n, &w) in seen.iter().enumerate() {
+        assert_eq!(w, value(n), "frame {n} without the switch");
+    }
+    let (held_one, seen, order) = frames_behind_a_later_wait(true);
+    let frames: Vec<usize> = order.iter().map(|&(n, _)| n).collect();
+    assert_eq!(
+        frames,
+        [0, 1],
+        "presents shown out of order with the switch"
+    );
+    for (n, &w) in seen.iter().enumerate() {
+        assert_eq!(w, value(n), "frame {n} with the switch");
+    }
+    for &(n, w) in &order {
+        assert_eq!(w, value(n), "frame {n} was shown before its work landed");
+    }
+    eprintln!(
+        "PresentX of frame 1 held the title {held_both:?} without VICTORY_PREPARED_LISTS, {held_one:?} with it"
+    );
+    assert!(
+        held_both >= PREP + PREP / 2,
+        "without the switch PresentX did not wait for frame 1's work: {held_both:?}"
+    );
+    assert!(
+        held_one < PREP + PREP / 2,
+        "with the switch PresentX still waited for frame 1's work: {held_one:?}"
+    );
+}
+
+/// The ring of two with `VICTORY_PREPARED_LISTS=1`: the title's lists
+/// still bound it to one frame ahead, so each frame keeps its contents.
+#[test]
+fn async_present_with_prepared_lists_bounds_the_title_by_its_lists() {
+    let Some(_) = host() else {
+        return;
+    };
+    let _mode = ModeGuard::new(true, true);
+    let _lists = PreparedLists::set(true);
+    let (seen, order, at_return, stats) = ring(1, 2);
+    check_frames(&seen, &order);
+    assert!(
+        at_return.iter().all(|&a| a <= 1),
+        "more than a frame ahead: {at_return:?}"
+    );
+    assert!(
+        stats[1] >= 1,
+        "the title never waited at the bound: {stats:?}"
+    );
+}
+
 /// A frame held behind a value the title writes only after its next
 /// PresentX (Grand Theft Auto VI releases work by values its CPU writes):
 /// at the bound, the title's thread goes on once the worker is idle rather
