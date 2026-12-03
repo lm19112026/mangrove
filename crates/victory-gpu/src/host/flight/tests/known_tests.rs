@@ -9,7 +9,9 @@ use super::*;
 
 /// 64 KiB of write-tracked title memory (a write-watched pool, registered
 /// as a title buffer) and its copy, taken: clean until the title (or a
-/// landing) writes it.
+/// landing) writes it. Never released, as the other flight tests' title
+/// memory: freed, its address would come back to a later test with this
+/// copy's tracker still over it while lists aging for reuse hold the copy.
 fn tracked_page() -> (usize, Arc<crate::shadow::Shadow>) {
     let page = crate::watch::PAGE;
     let p = crate::watch::tests::pool(1);
@@ -17,12 +19,6 @@ fn tracked_page() -> (usize, Arc<crate::shadow::Shadow>) {
     let copy = crate::shadow::find(p as u64, page as u64).expect("a copy");
     copy.update(p, page);
     (p, copy)
-}
-
-fn let_go(p: usize, copy: Arc<crate::shadow::Shadow>) {
-    crate::shadow::unregister(p, p as u64);
-    drop(copy);
-    crate::watch::tests::free(p);
 }
 
 fn blocked_counts() -> Vec<u64> {
@@ -124,7 +120,6 @@ fn landing_write_once(host: &Host, kind: LandingWrite, on: bool) -> bool {
         !tracked || b_copy.clean(),
         "{kind:?}: clean once the list let go of it"
     );
-    let_go(b, b_copy);
     first && held && second && told && landed_for_it
 }
 
@@ -184,93 +179,93 @@ fn each_rule_knows_its_own_write_only() {
         TEST_PAUSE_LANDING.store(false, Ordering::Release);
         host.finish_flight_now();
         a.reset();
-        let_go(b, b_copy);
+        drop(b_copy);
         first && kept && told
     });
 }
 
-/// N binds the page table of our view heap for a program that, as its
-/// pipeline tells, stores there (`stores`) or only reads; N+1 writes
-/// another buffer; N+2 binds the same table after a copy was made (the
-/// table is to be rewritten). Off, or with a storing program: N's
-/// copy-back after it writes at addresses known only at its landing, and
-/// N+1 is prepared after it landed. On with a reading program: N+1 flies
-/// behind it, and N+2's preparation lands it before rewriting the table N
-/// reads.
-fn memory_reads_once(host: &Host, on: bool, stores: bool) -> bool {
-    crate::resource::evict_unused();
-    let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
-    let (beside, beside_ptr) = host.mapped_buffer(64, true).expect("beside");
-    let (before, blocked_before) = (ahead_counts(), blocked_counts());
-
-    TEST_PAUSE_LANDING.store(true, Ordering::Release);
-    let a = Arc::new(host.new_list().expect("a list"));
-    let _map = crate::memory::bind(&a, crate::memory::OURS).expect("a page table");
-    a.note_memory_program(stores);
-    let (src, src_ptr) = host.upload_buffer(64).expect("upload buffer");
-    // SAFETY: mapped 64-byte upload buffer.
-    unsafe { src_ptr.cast::<u32>().write_volatile(0x3131_0001) };
-    a.copy_buffer(&out, 0, &src, 0, 4);
-    a.keep(&src);
-    a.keep(&out);
-    a.close();
-    let reads_only = on && !stores;
-    assert_eq!(
-        a.marks_writes(),
-        !reads_only,
-        "a program only reading writes nothing unknown"
-    );
-    host.execute_flight1(vec![a], vec![]);
-    let first = flights_in_air(host) == 1;
-
-    host.execute_flight1(vec![quiet_copy(host, 0x3131_0002, &beside)], vec![]);
-    let (mid, blocked_mid) = (ahead_counts(), blocked_counts());
-    let behind = flights_in_air(host) == 2 && mid[1] - before[1] == 1;
-    let told = if reads_only {
-        blocked_mid[Blocked::Behind as usize] - blocked_before[Blocked::Behind as usize] == 1
-    } else {
-        let u = Blocked::Unknown as usize + Unknown::MemoryStores as usize;
-        blocked_mid[u] - blocked_before[u] == 1
-    };
-
-    // A copy made since: the table is to be rewritten.
-    let (p, copy) = tracked_page();
-    let c = Arc::new(host.new_list().expect("a list"));
-    let _map = crate::memory::bind(&c, crate::memory::OURS).expect("a page table");
-    c.note_memory_program(false);
-    c.close();
-    host.execute_flight1(vec![c], vec![]);
-    let after = ahead_counts();
-    let tables = after[2 + Early::Tables as usize] - mid[2 + Early::Tables as usize];
-
-    TEST_PAUSE_LANDING.store(false, Ordering::Release);
-    host.finish_flight_now();
-    // SAFETY: the flights have landed.
-    unsafe {
-        assert_eq!(out_ptr.cast::<u32>().read_volatile(), 0x3131_0001);
-        assert_eq!(beside_ptr.cast::<u32>().read_volatile(), 0x3131_0002);
-    }
-    let_go(p, copy);
-    let decided = if reads_only {
-        behind && tables == 1
-    } else {
-        !behind && tables == 0
-    };
-    first && told && decided
-}
-
-/// `VICTORY_MEMORY_READS_KNOWN`: programs using title memory through a page
-/// table none of which stores there write nothing at the landing.
+/// `VICTORY_MEMORY_READS_KNOWN`: a list whose programs using title memory
+/// through a page table only read there, as their pipelines tell, marks
+/// nothing and writes nothing at its landing but reads the table; one with
+/// a storing program, or with the rule off, writes at addresses known only
+/// at its landing. The lists are bound to our view heap's table as `draw`
+/// binds them and not launched: a flight of one refreshes, and arms, every
+/// copy the table names, the other tests' among them, which broke the
+/// flight tests after it (their refreshes read zeros).
 #[test]
-fn a_flight_only_reading_title_memory_writes_nothing_unknown() {
+fn a_list_only_reading_title_memory_writes_nothing_unknown() {
     let Some(host) = host() else {
         return;
     };
+    // Our view heap's page table is the memory tests' too.
+    let _one = crate::memory::tests::gpu_test_lock();
+    let _mode = ModeGuard::with_prep_ranges();
     for (on, stores) in [(false, false), (true, false), (true, true)] {
-        let _mode = ModeGuard::with_prep_ranges();
-        let _known = KnownGuard::set(if on { &[Known::MemoryReads] } else { &[] });
-        with_max_flights(4, || until_taken(|| memory_reads_once(host, on, stores)));
+        let _known = KnownGuard::set(&[Known::MemoryReads][..usize::from(on)]);
+        let a = host.new_list().expect("a list");
+        let _map = crate::memory::bind(&a, crate::memory::OURS).expect("a page table");
+        a.note_memory_program(stores);
+        a.close();
+        let reads_only = on && !stores;
+        assert_eq!(a.marks_writes(), !reads_only, "on {on}, stores {stores}");
+        let mut w = Writes::default();
+        match a.ahead_writes(&mut w) {
+            Ok(()) => {
+                assert!(reads_only, "on {on}, stores {stores}: known");
+                let w = w.behind();
+                assert!(w.tables && !w.marks && w.spans.is_empty() && w.written.is_empty());
+            }
+            Err(why) => {
+                assert!(!reads_only, "a reading list unknown");
+                assert_eq!(why, Unknown::MemoryStores);
+            }
+        }
+        a.reset();
     }
+    // A table bound with no pipeline telling counts as storing.
+    let _known = KnownGuard::set(&[Known::MemoryReads]);
+    let a = host.new_list().expect("a list");
+    let _map = crate::memory::bind(&a, crate::memory::OURS).expect("a page table");
+    a.close();
+    assert!(a.marks_writes());
+    assert_eq!(
+        a.ahead_writes(&mut Writes::default()),
+        Err(Unknown::MemoryStores)
+    );
+    a.reset();
+}
+
+/// While a flight reading page tables is in the air
+/// (`VICTORY_MEMORY_READS_KNOWN`), a preparation behind it rewrites none:
+/// `memory::prepare` refuses where the table is to be rewritten (a copy
+/// made since) and leaves it as it is, for the caller to land the flight
+/// first (`flight::before_table_rewrite`). The flights in the air pass the
+/// tables on to the preparation behind them.
+#[test]
+fn a_page_table_a_flight_ahead_reads_is_not_rewritten() {
+    let Some(host) = host() else {
+        return;
+    };
+    let _one = crate::memory::tests::gpu_test_lock();
+    let a = host.new_list().expect("a list");
+    let _map = crate::memory::bind(&a, crate::memory::OURS).expect("a page table");
+    a.close();
+    // A copy made: the table is to be rewritten.
+    let (_p, _copy) = tracked_page();
+    assert!(
+        !crate::memory::prepare(crate::memory::OURS, true, |_, _, _| panic!("nothing asked")),
+        "refused while kept"
+    );
+    a.reset();
+    let (mut ahead, mut other) = (Writes::default(), Writes::default());
+    ahead.tables();
+    other.span(0x1000, 0x2000);
+    other.merge(&ahead);
+    assert!(
+        other.behind().tables,
+        "the tables of every flight in the air"
+    );
+    assert!(!Writes::default().behind().tables);
 }
 
 /// `VICTORY_FLY_BEHIND`'s line counts every launched flight once, by the
