@@ -319,10 +319,17 @@ impl WaitBudgets {
             compute_left(since, making_before, window, self.compute_budget)
         } else {
             let mut spent = self.graphics.lock().unwrap_or_else(|e| e.into_inner());
-            if spent.0 != frame {
-                *spent = (frame, Duration::ZERO);
+            if spent.0 != u64::MAX && frame < spent.0 {
+                // A thread that read an older frame number gets nothing,
+                // rather than resetting the newer frame's budget to spend
+                // again.
+                Duration::ZERO
+            } else {
+                if spent.0 == u64::MAX || frame > spent.0 {
+                    *spent = (frame, Duration::ZERO);
+                }
+                self.graphics_budget.saturating_sub(spent.1)
             }
-            self.graphics_budget.saturating_sub(spent.1)
         };
 
         if left.is_zero() {
@@ -504,6 +511,36 @@ mod tests {
         assert!(!second.ready);
         assert!(!second.used_compute_budget);
         assert_eq!(second.waited, Duration::ZERO);
+    }
+
+    /// A recording thread that read the frame number before another moved it
+    /// on neither waits nor resets the newer frame's graphics budget, so
+    /// that frame cannot spend its budget twice.
+    #[test]
+    fn stale_frame_does_not_reset_the_graphics_budget() {
+        let budgets =
+            WaitBudgets::with_budgets(Duration::from_millis(20), Duration::from_millis(500));
+        let done = (Mutex::new(()), Condvar::new());
+
+        // Frame 2 spends its whole graphics budget on a cold pipeline.
+        let newer = budgets.wait_for(2, false, || Duration::ZERO, || false, &done);
+        assert!(!newer.ready);
+        assert!(newer.waited >= Duration::from_millis(20));
+
+        // A thread still on frame 1 gets nothing.
+        let stale = budgets.wait_for(1, false, || Duration::ZERO, || false, &done);
+        assert!(!stale.ready);
+        assert_eq!(stale.waited, Duration::ZERO);
+
+        // Frame 2's budget is still spent.
+        let again = budgets.wait_for(2, false, || Duration::ZERO, || false, &done);
+        assert!(!again.ready);
+        assert_eq!(again.waited, Duration::ZERO);
+        assert_eq!(*budgets.graphics.lock().unwrap(), (2, newer.waited));
+
+        // The next frame gets a fresh budget.
+        let next = budgets.wait_for(3, false, || Duration::ZERO, || false, &done);
+        assert!(next.waited >= Duration::from_millis(20));
     }
 
     /// A compute pipeline that exceeds its per-pipeline compilation cap stops
