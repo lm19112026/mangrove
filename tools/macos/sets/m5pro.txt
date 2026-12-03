@@ -49,6 +49,17 @@ VICTORY_LIST_FAST=1
 # with VICTORY_TWIN_UAV_READS=1 and VICTORY_TWIN_CLEAR_SKIP=1, which left
 # no copy out in the cell and are not here.
 VICTORY_TABLE_MEMO=1
+# The ambient stand-in for the probe light the title fills by tracing rays
+# (docs/macos.md, "An ambient light in place of ray-traced indirect light"),
+# as the m1max, m5air-16gb, zerocopy and fps30 sets have it. Main holds the
+# ray-tracing structure builder back unless VICTORY_BVH_BUILDER=1, and the
+# screen probes' ray activation is left out with it (VICTORY_RAY_SKIP), so
+# the probes' resolve (CS_ScreenProbes_TemporalResolve) leaves next to
+# nothing: on an M5 Max in December everything the sun did not reach was
+# black (a backlit boat, skin in shade), with black blocks of 16x16 pixels
+# around characters and along foliage, the shape of the probes' tiles.
+# BareMetalVI turns its stand-in on by default while the builder is off.
+VICTORY_AMBIENT=1
 # Measured and left out: VICTORY_GPU_WRITES_GUARDED=1 with
 # VICTORY_INPLACE_MARKED_WIDENED=1 (#921, #922): +1.2 %, the interval
 # holding 0; VICTORY_PREP_AHEAD=ranges with VICTORY_SYNC_EARLY=1: +0.5 %;
