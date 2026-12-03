@@ -112,6 +112,20 @@
 //!   resource heap itself, and unordered access views among them; the
 //!   host then keeps everything the heap's views reach current, and
 //!   copies back what such views may have written.
+//! * **Records mode** (`VICTORY_RECORDS=1`, [`records_on`], off by default;
+//!   added 2026-12-01 after lobomfz/VIctory-xmem 37bb30f96; the shared names
+//!   are [`records_abi`]'s): a view taken from a table or the resource heap
+//!   is read through the record the title's heap holds where its descriptor
+//!   would be, in place, not through a host slot. The program asks for the
+//!   user-data dword `RootType::Other(`[`USER_RECORDS`]`)`, the first of the
+//!   host's reserved slots (the records view over the bound title view heap,
+//!   the rows table, the places table); a table's user dword is then the
+//!   title's own byte offset of the table in that heap. Textures and typed
+//!   buffers are the canonical views the places table names (misses read
+//!   the null slots above); raw, structured and constant buffers are title
+//!   memory at the address their record or its row gives ("Title memory"),
+//!   each dword past the view's end reading 0. Samplers and root views are
+//!   as above.
 //!
 //! * **Texture atomics** (added 2026-11-23): a texture UAV the shader uses
 //!   atomically is declared a 32-bit unsigned single-channel view; the
@@ -277,11 +291,15 @@ mod mesh_index_tests;
 mod mesh_size;
 mod deltas;
 mod rect;
+pub mod records_abi;
+pub use records_abi::*;
 pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
 pub use rect::{rectangle_gs, right_angle};
 #[cfg(all(test, windows))]
 mod memory_tests;
+#[cfg(test)]
+mod records_tests;
 mod sampler;
 #[cfg(all(test, windows))]
 mod semantics_tests;

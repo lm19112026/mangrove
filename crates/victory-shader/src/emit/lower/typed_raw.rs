@@ -57,6 +57,23 @@ impl Lower<'_> {
         }
     }
 
+    /// The raw handle of the typed view descriptor `src` names (`props`:
+    /// a raw buffer's). In records mode a typed view is still read through
+    /// its canonical slot, which the host made raw as it makes a title
+    /// slot, with the view-stride word there ([`Lower::view_handle`]); a
+    /// raw buffer asked for any other way is title memory read by address.
+    pub(super) fn typed_raw_handle(
+        &mut self,
+        site: Site,
+        src: &Source,
+        props: (u32, u32),
+    ) -> Result<V, Why> {
+        let before = std::mem::replace(&mut self.rec.typed_raw, true);
+        let h = self.handle(site, src, false, props);
+        self.rec.typed_raw = before;
+        h
+    }
+
     /// `a` if `a == b`, else `cond ? a : b`, of two constants.
     fn pick(&mut self, cond: V, a: u32, b: u32) -> V {
         let (x, y) = (self.s.m.i32(a), self.s.m.i32(b));

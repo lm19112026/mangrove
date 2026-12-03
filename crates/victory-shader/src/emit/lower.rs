@@ -44,6 +44,7 @@ mod round_mode;
 mod wave_shape;
 mod mesh;
 mod predicate;
+pub(super) mod records;
 mod retry;
 mod root_views;
 mod thread_limits;
@@ -410,6 +411,9 @@ struct Lower<'a> {
     /// Handles of descriptors chosen by control flow, made in their join
     /// block, by the choice (its `Debug` text), sampler heap and properties.
     join_handles: Map<(String, bool, (u32, u32)), V>,
+    /// Records v2: the heap index being made is of a descriptor chosen
+    /// among views at fixed places of tables (`records::fixed_chosen`).
+    choosing_fixed: bool,
     /// Blocks splitting the edge from one IR block to another.
     edges: Map<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -575,6 +579,7 @@ struct Lower<'a> {
     mode16: Option<u8>,
     /// Cube image sites (`dim` 3) whose descriptor is a `TextureCubeArray`.
     cube_arrays: HashSet<Site>,
+    rec: records::Records,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1061,6 +1066,7 @@ impl<'a> Lower<'a> {
             handles: Map::default(),
             entry_handles: Map::default(),
             join_handles: Map::default(),
+            choosing_fixed: false,
             edges: Map::default(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -1165,6 +1171,7 @@ impl<'a> Lower<'a> {
             round16: round16(p),
             mode16: Some(0),
             cube_arrays: cube_arrays(p, x.res),
+            rec: Default::default(),
         };
         l.lay_out_meet();
         l
@@ -2726,10 +2733,12 @@ impl<'a> Lower<'a> {
     /// `dx.op.rawBufferLoad.f32` of the handle, index, offset, mask and
     /// alignment in `args`, in `block`.
     fn raw_buffer_load(&mut self, block: usize, args: &[V]) -> V {
-        match self.tails.get(&args[0]) {
+        let r = match self.tails.get(&args[0]) {
             Some(&tail) => self.tail_load(block, args, tail),
             None => self.raw_op(block, args),
-        }
+        };
+        self.record_clamp(block, args, r);
+        r
     }
 
     fn raw_op(&mut self, block: usize, args: &[V]) -> V {
@@ -4778,11 +4787,20 @@ impl<'a> Lower<'a> {
             }
             _ => return Err("a scalar memory read as data"),
         };
-        let h = self.handle(site, &src, false, props)?;
-        // A typed view made raw: its length in elements, not bytes.
+        // A typed view made raw: its length in elements, not bytes (and in
+        // records mode its canonical view's, not a row's: `typed_raw_handle`).
         let typed_elements = super::typed_as_raw()
             && matches!(ui.fields, Fields::Buffer { .. })
             && (un.starts_with("buffer_load_format") || un.starts_with("buffer_store_format"));
+        if !typed_elements && let Some(n) = self.record_count(&src, props)? {
+            self.record_count_words(inst, code, count, first, n);
+            return Ok(());
+        }
+        let h = if typed_elements {
+            self.typed_raw_handle(site, &src, props)?
+        } else {
+            self.handle(site, &src, false, props)?
+        };
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -5270,6 +5288,9 @@ impl<'a> Lower<'a> {
     // count requires a descriptor-aligned computed offset.
     fn view_addresses(&mut self, inst: &Inst, site: Site, code: u8, count: u32) -> Result<(), Why> {
         const OTHER: Why = "a descriptor read only as data";
+        if records::active() {
+            return self.record_view_addresses(inst, site, code, count);
+        }
         let a = *self.scalar.get(&site).ok_or("a descriptor read only as data")?;
         let slot_count = match self.x.native.layout.get(a.param).map(|p| p.root) {
             Some(RootType::ResourceHeap) => 8, // title slots only
@@ -5638,6 +5659,9 @@ impl<'a> Lower<'a> {
     /// host's view-stride table, root SRV [`VIEW_STRIDES`].
     fn view_stride(&mut self, src: &Source) -> Result<V, Why> {
         const WHY: Why = "a structured buffer of unknown stride";
+        if self.by_record(src) {
+            return self.record_stride(src);
+        }
         let heap = |load: &Site| {
             self.scalar
                 .get(load)
@@ -5657,6 +5681,13 @@ impl<'a> Lower<'a> {
             Source::Loaded { load, first } => self.heap_index(*load, *first, false)?,
             Source::Phi { .. } => return Err(WHY),
             _ => self.lane_heap_index(src, false)?,
+        };
+        // Records v2: what was made is the title slot's locator; the view
+        // is at the canonical slot its cell names.
+        let index = if records::v2() {
+            self.picked_index(index)
+        } else {
+            index
         };
         let c = self.cur;
         let four = self.s.m.i32(4);
@@ -5778,10 +5809,18 @@ impl<'a> Lower<'a> {
                     return Ok(h);
                 }
                 let here = std::mem::replace(&mut self.cur, self.s.entry);
-                let index = self.entry_heap_index(address, *first, sampler);
-                let index = self.buffer_guard(src, index, sampler, props);
-                let h = self.s.heap_handle(self.cur, index, sampler, false, props);
+                // Records v2: a view at a fixed place of a table is read at
+                // the heap index the host passes for it.
+                let h = match (!sampler).then(|| self.fixed_table(src)).flatten() {
+                    Some(place) => self.user_view_handle(place, props),
+                    None => {
+                        let index = self.entry_heap_index(address, *first, sampler);
+                        let index = self.buffer_guard(src, index, sampler, props);
+                        self.view_handle(src, index, sampler, false, props)
+                    }
+                };
                 self.cur = here;
+                let h = h?;
                 self.entry_handles.insert(key, h);
                 Ok(h)
             }
@@ -5795,9 +5834,7 @@ impl<'a> Lower<'a> {
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.waterfall_loads.contains(load);
-                let h = self
-                    .s
-                    .heap_handle(self.cur, index, sampler, per_lane, props);
+                let h = self.view_handle(src, index, sampler, per_lane, props)?;
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -5905,10 +5942,18 @@ impl<'a> Lower<'a> {
                 }
                 let join = self.block[*block].ok_or("a descriptor chosen by control flow")?;
                 let here = std::mem::replace(&mut self.cur, join);
+                // Records v2: chosen among views at fixed places of tables,
+                // it is one of the heap indices the host passes for them.
+                let chosen = !sampler && self.fixed_chosen(src);
+                let before = std::mem::replace(&mut self.choosing_fixed, chosen);
                 let index = self.uniform_heap_index(src, sampler);
-                let h = index.map(|index| {
+                self.choosing_fixed = before;
+                let h = index.and_then(|index| {
+                    if chosen {
+                        return self.index_view_handle(index, props);
+                    }
                     let index = self.buffer_guard(src, index, sampler, props);
-                    self.s.heap_handle(self.cur, index, sampler, false, props)
+                    self.view_handle(src, index, sampler, false, props)
                 });
                 self.cur = here;
                 let h = h?;
@@ -5932,7 +5977,7 @@ impl<'a> Lower<'a> {
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
                 let index = self.buffer_guard(src, index, sampler, props);
-                Ok(self.s.heap_handle(self.cur, index, sampler, false, props))
+                self.view_handle(src, index, sampler, false, props)
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
@@ -5940,7 +5985,7 @@ impl<'a> Lower<'a> {
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
                 let index = self.buffer_guard(src, index, sampler, props);
-                Ok(self.s.heap_handle(self.cur, index, sampler, true, props))
+                self.view_handle(src, index, sampler, true, props)
             }
         }
     }
@@ -5953,6 +5998,9 @@ impl<'a> Lower<'a> {
     /// buffer one (a wild address: the texture's address shifted 8 bits
     /// down) and faulted the device.
     fn buffer_guard(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> V {
+        if records::active() {
+            return index;
+        }
         // Typed, raw and structured buffers (DXIL resource kinds 10-12).
         if sampler || !(10..=12).contains(&(props.0 & 0xFF)) || !self.is_heap_direct(src) {
             return index;
@@ -6010,6 +6058,9 @@ impl<'a> Lower<'a> {
         };
         let k = self.s.m.i32(offset.wrapping_add(4 * u32::from(first)));
         let addr = self.s.m.bin(entry, Bin::Add, base, k);
+        if let Some(at) = self.locator(entry, addr, sampler) {
+            return at;
+        }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         self.s.m.bin(entry, Bin::LShr, addr, shift)
     }
@@ -6020,6 +6071,15 @@ impl<'a> Lower<'a> {
     /// join's (nested if/else).
     fn uniform_heap_index(&mut self, src: &Source, sampler: bool) -> Result<V, Why> {
         match src {
+            // (Records v2: a view at a fixed place of a table, where the
+            // choice is among such, `records::fixed_chosen`.)
+            Source::Loaded { load, first }
+                if !sampler
+                    && self.choosing_fixed
+                    && let Some(place) = self.fixed_table_at(*load, *first) =>
+            {
+                self.user_view_index(place)
+            }
             Source::Loaded { load, first } => self.heap_index(*load, *first, sampler),
             Source::Phi { block, args } => {
                 let mut incoming = Vec::new();
@@ -6150,6 +6210,9 @@ impl<'a> Lower<'a> {
             .m
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
+        if let Some(at) = self.locator(c, at, sampler) {
+            return Ok(at);
+        }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         Ok(self.s.m.bin(c, Bin::LShr, at, shift))
     }
@@ -6189,6 +6252,9 @@ impl<'a> Lower<'a> {
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(li, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
+        }
+        if let Some(at) = self.locator(c, addr, sampler) {
+            return Ok(at);
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
@@ -10442,6 +10508,7 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        let index = self.record_elements(src, index, used, typed, &mut off)?;
         // A heap-indexed buffer read by element has no used-resource entry,
         // so no stride: its bytes are addressed as the hardware does, the
         // element times the view's stride (the host's table) plus the offset.
@@ -10565,7 +10632,7 @@ impl<'a> Lower<'a> {
                 if *offen || *offset != 0 || matches!(off, V::Inst(_)) {
                     return Err("a typed buffer store at an offset");
                 }
-                let h = self.handle(site, src, false, (11 | u, 0))?;
+                let h = self.typed_raw_handle(site, src, (11 | u, 0))?;
                 if d16 {
                     // Two halves a register, the low one first.
                     let c = self.cur;
@@ -10742,7 +10809,7 @@ impl<'a> Lower<'a> {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
                 return Err("a typed buffer load at an offset");
             }
-            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let h = self.typed_raw_handle(site, src, (11 | u, 0))?;
             let mut xs = self.typed_raw_load(h, index, count, mode)?;
             if d16 {
                 // Two halves a register, the low one first.

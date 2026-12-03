@@ -97,6 +97,10 @@ impl Lower<'_> {
             load: site,
             first: 0,
         };
+        if let Some(n) = self.record_count(&src, props)? {
+            self.record_count_words(inst, code, count, 0, n);
+            return Ok(());
+        }
         let h = self.handle(site, &src, false, props)?;
         let c = self.cur;
         let i32t = self.s.t.i32;
