@@ -27,17 +27,33 @@ impl Span {
             );
             return None;
         }
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
         let len = pages * crate::watch::PAGE;
-        // SAFETY: a fresh read-write allocation of ours.
-        let at = unsafe {
-            VirtualAlloc(
-                std::ptr::null(),
-                len,
-                MEM_RESERVE | MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-        } as usize;
-        assert_ne!(at, 0);
+        // Memory another test gave back may still have a copy of that test
+        // over it (a loose window, #1136): such memory is kept until a
+        // fresh allocation lies outside every copy, then given back.
+        let mut kept = Vec::new();
+        let at = loop {
+            // SAFETY: a fresh read-write allocation of ours.
+            let at = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    len,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            } as usize;
+            assert_ne!(at, 0);
+            if crate::shadow::over(at, at + len).is_empty() {
+                break at;
+            }
+            assert!(kept.len() < 256, "no memory outside other tests' copies");
+            kept.push(at);
+        };
+        for k in kept {
+            // SAFETY: ours, never used.
+            unsafe { VirtualFree(k as *mut _, 0, MEM_RELEASE) };
+        }
         assert!(crate::direct::span(at, len), "mirrored");
         Some(Span { at, len })
     }

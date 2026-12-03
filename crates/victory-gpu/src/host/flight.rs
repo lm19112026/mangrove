@@ -1313,7 +1313,6 @@ impl HostList {
                 .any(|&(at, _, bytes)| at < to && from < at.saturating_add(bytes))
     }
 }
-}
 
 // SAFETY: Every field is `Send` (D3D12 objects are free-threaded; `HostList`
 // and `Uploads` — including its owned upload list and `ReadyDrain` — are
