@@ -162,3 +162,148 @@ fn a_heap_textures_size_comes_from_its_view() {
 fn a_null_views_size_reads_as_one_texel() {
     assert_eq!(sizes([0, 0, 0, 0]), [1, 1]);
 }
+
+/// The size a program reads out of a writable 2D texture's descriptor, on
+/// every hardware adapter, with the size query asking for an undefined level
+/// (DXC's form) and for level 0 (`Options::uav_size_level0`).
+#[cfg(windows)]
+mod on_the_gpu {
+    use super::super::host::{Dispatch, Host, Root, View};
+    use super::super::{HostShader, lower};
+    use super::{SIZES, STORE, USE};
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    /// The texture UAV's descriptor (table dword 0) in s[8:15], the raw
+    /// UAV's (table dword 8) in s[20:23].
+    const TABLE: &[u32] = &[
+        0xBE82_0300, // s_mov_b32 s2, s0
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0xF40C_0201, // s_load_dwordx8 s[8:15], s[2:3], 0
+        0xFA00_0000,
+        0xF408_0501, // s_load_dwordx4 s[20:23], s[2:3], 32
+        0xFA00_0020,
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+
+    fn shader(level0: bool) -> HostShader {
+        let range = |table_offset_dwords, dwords| UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords,
+            user_data: 0,
+            slot: 0,
+        };
+        let words = [TABLE, USE, SIZES, STORE].concat();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 32,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![range(0, 8), range(8, 4)],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("decodes");
+        let st = structure::structure(&p).expect("structures");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("tracks");
+        let io = io::raise(&p, &native).expect("raises");
+        let l = lower::lower(&lower::Parts {
+            halves_rendezvous: false,
+            halves_first_meet: false,
+            halves_reduce_meet: false,
+            halves_wide_meet: false,
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            atomic_locks: false,
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            racy_minmax: false,
+            bias_as_gradients: false,
+            host_wave32: false,
+            narrow_waves: false,
+            uav_size_level0: level0,
+            view_marks: false,
+            write_marks: Default::default(),
+        })
+        .expect("translates");
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: l.dxil,
+            user_data: l.user_data,
+            static_samplers: Vec::new(),
+            samplers: l.samplers,
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            root_srv_bytes: l.root_srv_bytes,
+            memory: l.memory,
+            memory_writes: l.memory_writes,
+            memory_stores: l.memory_stores,
+            view_addresses: l.view_addresses,
+            heap: l.heap,
+            heap_writes: l.heap_writes,
+            heap_index_sources: Vec::new(),
+            view_marks: l.view_marks,
+            half_views: l.half_views,
+        }
+    }
+
+    #[test]
+    fn a_writable_textures_size_read_out_of_its_descriptor_on_every_gpu() {
+        let _one = super::super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let hosts = Host::each_hardware();
+        if hosts.is_empty() {
+            eprintln!("no SM 6.6 hardware device; skipped");
+        }
+        let views = [View::TextureUav(37, 21), View::RawUav(64)];
+        for (adapter, host) in &hosts {
+            for level0 in [false, true] {
+                let s = shader(level0);
+                let (root, pso) = host.compute_pipeline(&s).expect("pipeline");
+                let ud = vec![0u32; s.user_data_dwords().max(1) as usize];
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![(0, Root::Constants(ud))],
+                            views: &views,
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .expect("dispatch");
+                let got = [out[1][0], out[1][1]];
+                eprintln!("{adapter}: level 0 asked {level0}: width x height {got:?}");
+                if level0 {
+                    assert_eq!(got, [37, 21], "{adapter}");
+                }
+            }
+        }
+    }
+}
