@@ -1525,17 +1525,6 @@ fn gpu_upload_source(
         return None;
     };
     let offset = copy.offset(address);
-    {
-        use std::io::Write;
-        let _ = writeln!(
-            std::io::stderr(),
-            "DIAG gpu_upload_source: aliased {} start {:#x} len {:#x} address {address:#x} len {len:#x} offset {offset:#x} list7 {}",
-            copy.is_aliased(),
-            copy.range().0,
-            copy.range().1,
-            list.list7.is_some()
-        );
-    }
     if !offset.is_multiple_of(PLACEMENT) {
         note(2);
         return None;
@@ -1560,10 +1549,10 @@ fn gpu_upload_source(
 /// The barrier around a footprint upload read on the GPU ([`gpu_uploads`]):
 /// `before` it, what wrote the host copy (shaders, copies) is done; after
 /// it, the copy has read it before what writes there next. A global barrier
-/// where the host has enhanced barriers, naming those accesses (the D3D12
-/// runtime refuses a list whose global barrier takes `ACCESS_COMMON` there:
-/// `Close` fails with `E_INVALIDARG`), else a UAV barrier on every resource,
-/// as title copies on the GPU have (`HostList::copy_in_place`).
+/// where the host has enhanced barriers, naming those accesses (with
+/// `ACCESS_COMMON` there, Windows' D3D12 runtime refused the list: `Close`
+/// failed with `E_INVALIDARG`), else a UAV barrier on every resource, as
+/// title copies on the GPU have (`HostList::copy_in_place`).
 #[cfg(windows)]
 fn gpu_upload_barrier(list: &crate::host::HostList, before: bool) {
     use windows::Win32::Graphics::Direct3D12::*;

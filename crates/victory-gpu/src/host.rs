@@ -819,10 +819,6 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         }
     }
     tracing::error!("{text}");
-    {
-        use std::io::Write;
-        let _ = writeln!(std::io::stderr(), "DIAG host::fail: {text}");
-    }
     match ON_FAILURE.get() {
         Some(report) => report(&text),
         None => std::process::abort(),
