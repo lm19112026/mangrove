@@ -204,4 +204,116 @@ impl HostList {
         }
         true
     }
+
+    /// Whether the list's landing changes nothing a later submission's
+    /// preparation reads: no ranges or texels go back to title memory, no
+    /// shader marks, no work after it or bottom-of-pipe writes, and no
+    /// staging of its own uploads still read (`VICTORY_PREP_AHEAD`).
+    pub(crate) fn quiet_at_landing(&self) -> bool {
+        let marks = self.marks_writes();
+        let d = self.deferred();
+        !marks
+            && d.after.is_empty()
+            && d.writes.is_empty()
+            && d.texture_backs.is_empty()
+            && d.back_wanted.is_empty()
+            && !d.has_gpu_writes
+            && !d.has_textures
+    }
+
+    /// Why the list is not [`Self::quiet_at_landing`], as [`flight::NotQuiet`]
+    /// bits (the `VICTORY_PREP_AHEAD` probe).
+    pub(crate) fn not_quiet_reasons(&self) -> u8 {
+        use flight::NotQuiet as N;
+        let marks = self.marks_writes();
+        let d = self.deferred();
+        let mut bits = 0;
+        let mut set = |r: N, on: bool| bits |= u8::from(on) << r as u8;
+        set(
+            N::Declared,
+            d.gpu_write_steps.iter().any(|&i| {
+                matches!(
+                    d.copies.get(i as usize),
+                    Some(Step::GpuWrite(_, _, _, false, _))
+                )
+            }),
+        );
+        set(N::Marks, marks);
+        set(N::After, !d.after.is_empty());
+        set(N::BottomOfPipe, !d.writes.is_empty());
+        set(
+            N::ReadBack,
+            !d.texture_backs.is_empty() || !d.back_wanted.is_empty(),
+        );
+        set(N::Textures, d.has_textures);
+        bits
+    }
+
+    /// Whether shaders of the list may write direct title memory shown at
+    /// two addresses (`crate::direct`): writes it knows only by their marks
+    /// or not at all ([`HostList::marks_writes`]) while some page is shown
+    /// twice, a program using title memory through a page table, or a
+    /// declared write over such pages.
+    pub(crate) fn writes_shared_direct(&self) -> bool {
+        if !crate::direct::any_shared() {
+            return false;
+        }
+        if self.marks_writes() {
+            return true;
+        }
+        let d = self.deferred();
+        d.copies.iter().any(|s| match s {
+            Step::GpuWrite(_, at, len, _, _) => crate::direct::shares(*at, *len),
+            Step::Memory(_) => true,
+            _ => false,
+        })
+    }
+
+    /// Whether the list's shaders may mark what they write in the view
+    /// write bitmaps, which every landing takes
+    /// ([`crate::shadow::copy_back_marks`]).
+    /// With `VICTORY_MEMORY_READS_KNOWN`, programs using title memory that
+    /// only read there mark nothing ([`Self::memory_reads_only`]): their
+    /// bitmap is the list's own and takes the pages they missed, which are
+    /// not written.
+    pub(crate) fn marks_writes(&self) -> bool {
+        let unknown = self
+            .clamps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .hazard
+            .unknown;
+        let d = self.deferred();
+        Self::unknown_writes(unknown, &d)
+            || d.marks
+            || !d.missed.is_empty() && !Self::memory_reads_only(&d)
+            || d.gpu_write_steps.iter().any(|&i| {
+                matches!(
+                    d.copies.get(i as usize),
+                    Some(Step::GpuWrite(_, _, _, true, _))
+                )
+            })
+    }
+
+    /// `VICTORY_MARKS_BEHIND`: whether the copies the list's marked writes
+    /// can reach, as far as the list itself tells, are memory read in place
+    /// with no widened views: every copy it declared a marked shader write
+    /// of (`Err(HostCopy)` otherwise), and none with programs using title
+    /// memory (`Err(TitleMemory)`: their marks and withheld writes are by
+    /// landing). `Ok(true)` if a program writes through a heap's own views,
+    /// whose unordered views the caller checks ([`flight::marks_in_place`]).
+    pub(crate) fn marks_in_place(&self) -> Result<bool, flight::NotBehind> {
+        let d = self.deferred();
+        if !d.missed.is_empty() || !d.memory_keys.is_empty() || d.memory_marks {
+            return Err(flight::NotBehind::TitleMemory);
+        }
+        let host_copy = d.gpu_write_steps.iter().any(|&i| {
+            matches!(d.copies.get(i as usize), Some(Step::GpuWrite(copy, _, _, true, _))
+                if !(copy.is_aliased() && !copy.has_widened()))
+        });
+        if host_copy {
+            return Err(flight::NotBehind::HostCopy);
+        }
+        Ok(d.unknown_other)
+    }
 }

@@ -4280,18 +4280,31 @@ impl Host {
         for (_, address, len, _) in &back {
             flight::probe_wrote(*address, *len);
         }
-        crate::shadow::copy_back_marks_for(&withheld, withholding, scan_memory);
+        // `VICTORY_MARKS_BEHIND`: with a marking flight launched after it in
+        // the air it only peeks, and leaves the bits, the read marks and the
+        // counts below to the last lander.
+        let peek = flight::peeks_marks();
+        if peek {
+            flight::peeked(crate::shadow::peek_marks().len());
+        } else {
+            crate::shadow::copy_back_marks_for(&withheld, withholding, scan_memory);
+        }
         // Texture views left null that shaders read: made for what follows.
-        let read = crate::shadow::take_reads_for(
-            crate::descriptor::max_views_heap_count(),
-            scan_memory,
-        );
+        let read = if peek {
+            Vec::new()
+        } else {
+            crate::shadow::take_reads_for(crate::descriptor::max_views_heap_count(), scan_memory)
+        };
         if !read.is_empty() {
             crate::descriptor::make_read(&read);
         }
         // Lanes that gave up waiting for a 64-bit atomic's lock: their
         // updates may be lost (`victory_shader::emit`, "Atomic locks").
-        let gave_up = crate::shadow::take_gave_up();
+        let gave_up = if peek {
+            0
+        } else {
+            crate::shadow::take_gave_up()
+        };
         if gave_up > 0 {
             let before = GAVE_UP.fetch_add(gave_up, Ordering::Relaxed);
             let total = before + gave_up;
@@ -6368,82 +6381,6 @@ impl HostList {
 
     /// Summary of deferred CPU/GPU side effects on this list for submission
     /// coalescing (`crate::hold::can_join_batch`).
-    /// Whether the list's landing changes nothing a later submission's
-    /// preparation reads: no ranges or texels go back to title memory, no
-    /// shader marks, no work after it or bottom-of-pipe writes, and no
-    /// staging of its own uploads still read (`VICTORY_PREP_AHEAD`).
-    pub(crate) fn quiet_at_landing(&self) -> bool {
-        let marks = self.marks_writes();
-        let d = self.deferred();
-        !marks
-            && d.after.is_empty()
-            && d.writes.is_empty()
-            && d.texture_backs.is_empty()
-            && d.back_wanted.is_empty()
-            && !d.has_gpu_writes
-            && !d.has_textures
-    }
-
-    /// Whether the list's shaders may mark what they write in the view
-    /// write bitmaps, which every landing takes
-    /// ([`crate::shadow::copy_back_marks`]).
-    /// Why the list is not [`Self::quiet_at_landing`], as [`flight::NotQuiet`]
-    /// bits (the `VICTORY_PREP_AHEAD` probe).
-    pub(crate) fn not_quiet_reasons(&self) -> u8 {
-        use flight::NotQuiet as N;
-        let marks = self.marks_writes();
-        let d = self.deferred();
-        let mut bits = 0;
-        let mut set = |r: N, on: bool| bits |= u8::from(on) << r as u8;
-        set(
-            N::Declared,
-            d.gpu_write_steps.iter().any(|&i| {
-                matches!(d.copies.get(i as usize), Some(Step::GpuWrite(_, _, _, false, _)))
-            }),
-        );
-        set(N::Marks, marks);
-        set(N::After, !d.after.is_empty());
-        set(N::BottomOfPipe, !d.writes.is_empty());
-        set(N::ReadBack, !d.texture_backs.is_empty() || !d.back_wanted.is_empty());
-        set(N::Textures, d.has_textures);
-        bits
-    }
-
-    /// Whether shaders of the list may write direct title memory shown at
-    /// two addresses (`crate::direct`): writes it knows only by their marks
-    /// or not at all ([`HostList::marks_writes`]) while some page is shown
-    /// twice, a program using title memory through a page table, or a
-    /// declared write over such pages.
-    pub(crate) fn writes_shared_direct(&self) -> bool {
-        if !crate::direct::any_shared() {
-            return false;
-        }
-        if self.marks_writes() {
-            return true;
-        }
-        let d = self.deferred();
-        d.copies.iter().any(|s| match s {
-            Step::GpuWrite(_, at, len, _, _) => crate::direct::shares(*at, *len),
-            Step::Memory(_) => true,
-            _ => false,
-        })
-    }
-
-    /// With `VICTORY_MEMORY_READS_KNOWN`, programs using title memory that
-    /// only read there mark nothing ([`Self::memory_reads_only`]): their
-    /// bitmap is the list's own and takes the pages they missed, which are
-    /// not written.
-    pub(crate) fn marks_writes(&self) -> bool {
-        let unknown = self.clamps.lock().unwrap_or_else(|e| e.into_inner()).hazard.unknown;
-        let d = self.deferred();
-        Self::unknown_writes(unknown, &d)
-            || d.marks
-            || !d.missed.is_empty() && !Self::memory_reads_only(&d)
-            || d.gpu_write_steps.iter().any(|&i| {
-                matches!(d.copies.get(i as usize), Some(Step::GpuWrite(_, _, _, true, _)))
-            })
-    }
-
     pub(crate) fn batch_flags(&self) -> crate::hold::BatchFlags {
         let d = self.deferred();
         let mut flags = crate::hold::BatchFlags {
