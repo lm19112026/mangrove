@@ -479,6 +479,9 @@ pub(crate) enum Cmd {
     /// Host work on Metal (`VictoryMetalRecord`), on a command buffer of
     /// its own.
     Metal(std::sync::Arc<external::Recorded>),
+    /// What follows in the list is the title's work of this queue type
+    /// (`queues`, `VICTORY_QUEUE_TIMES`).
+    Queue(u8),
 }
 
 /// A command list's recorded commands plus metadata captured during recording.
@@ -597,6 +600,7 @@ impl ID3DBlob_Impl for Blob_Impl {
 mod alias;
 pub mod archive;
 mod cache;
+pub mod queues;
 mod cmds;
 mod debug;
 mod draw;

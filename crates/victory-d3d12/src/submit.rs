@@ -329,6 +329,9 @@ pub(crate) struct Batch {
     submission: u64,
     _holding: Holding,
     _lock: MutexGuard<'static, ()>,
+    /// The title queue type of the work being encoded (`queues`): its
+    /// command buffers hold work of no other.
+    pub tag: u8,
 }
 
 impl Batch {
@@ -376,6 +379,7 @@ impl Batch {
             submission,
             _holding: holding,
             _lock: lock,
+            tag: 0,
         }
     }
 
@@ -521,6 +525,22 @@ impl Batch {
     pub(crate) fn drew_many(&mut self, n: u64) {
         self.work += n as u32;
         add(S::Draws, n);
+    }
+
+    /// The work encoded next is the title's of queue type `kind`
+    /// (`queues`): where that changes between the compute queue's and the
+    /// rest, the command buffer so far is committed, so that each holds
+    /// work of one.
+    pub(crate) fn title_queue(&mut self, kind: u8) {
+        let tag = if kind == queues::COMPUTE {
+            queues::COMPUTE
+        } else {
+            0
+        };
+        if tag != self.tag {
+            self.commit();
+            self.tag = tag;
+        }
     }
 
     /// Notes a draw.
@@ -1022,6 +1042,7 @@ impl Batch {
                 committed_at: Instant::now(),
                 work: self.work,
                 last,
+                tag: self.tag,
             },
         };
         self.work = 0;
@@ -1135,6 +1156,8 @@ struct Meta {
     work: u32,
     /// The submission's last, which gives its memory back.
     last: bool,
+    /// The title queue type of its work (`queues`).
+    tag: u8,
 }
 
 // SAFETY: Metal objects may be waited for and released on any thread; the
@@ -1356,6 +1379,7 @@ fn finish(gpu: &Gpu, done: Done, report: bool) -> Option<(CommandBufferStatus, S
             let status = (wm.MTLCommandBuffer_status)(done.cmdbuf);
             let start = (wm.MTLCommandBuffer_property)(done.cmdbuf, property::GPU_START_TIME);
             let end = (wm.MTLCommandBuffer_property)(done.cmdbuf, property::GPU_END_TIME);
+            queues::ran(done.meta.tag, start, end);
             timeline::finished(timeline::Times {
                 submission: done.meta.submission,
                 seq: done.meta.seq,
@@ -1829,7 +1853,7 @@ pub(crate) fn report() {
     .collect();
     // Heaps written in GPU order (`patches`, `VICTORY_HEAP_PATCHES=1`).
     // Committed buffers made and taken again (`recycle`).
-    let buffers = crate::recycle::report(per);
+    let buffers = crate::recycle::report(per) + &crate::queues::report(per);
     let patched = if g(S::HeapPatches) > 0 {
         format!(
             "; heap slots written at submissions' heads {:.0} ({:.2} ms gathering them)",

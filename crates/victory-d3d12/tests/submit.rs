@@ -284,6 +284,24 @@ impl Kit {
         }
     }
 
+    /// A list of `n` dispatches of one group, after victory-gpu's marker of
+    /// title queue type `kind` (`victory_d3d12::queues`).
+    fn marked(&self, kind: u32, n: u32) -> ID3D12CommandList {
+        self.list(&self.one, |l| {
+            // SAFETY: an open list; the four bytes are copied when recorded.
+            unsafe {
+                l.SetMarker(
+                    victory_d3d12::queues::MARKER,
+                    Some(std::ptr::from_ref(&kind).cast()),
+                    4,
+                );
+                for _ in 0..n {
+                    l.Dispatch(1, 1, 1);
+                }
+            }
+        })
+    }
+
     /// A list of `n` dispatches of one group.
     fn dispatches(&self, n: u32) -> ID3D12CommandList {
         self.list(&self.one, |l| {
@@ -487,6 +505,35 @@ fn dispatch_signature(device: &ID3D12Device) -> ID3D12CommandSignature {
     }
     s.expect("a command signature")
 }
+
+/// Lists marked as the title's graphics, compute and graphics queue's work
+/// (`VICTORY_QUEUE_TIMES=1`, `victory_d3d12::queues`) in one submission:
+/// every dispatch runs, in order, and with the switch the compute queue's
+/// list is timed in a command buffer of its own, its dispatches counted.
+#[test]
+fn work_marked_as_the_compute_queues_is_timed_apart() {
+    let Some(k) = kit() else {
+        eprintln!("no Metal device (winemetal not installed): skipped");
+        return;
+    };
+    let (q, f) = (k.queue(), k.fence());
+    let before = victory_d3d12::queues::totals();
+    let start = k.count();
+    submit(&q, &[k.marked(0, 3), k.marked(2, 5), k.marked(0, 2)], &f, 1);
+    wait(&f, 1, 10, "the marked lists");
+    assert_eq!(k.count() - start, 10, "every dispatch ran");
+    // The completion thread counts a command buffer once it sees it done.
+    std::thread::sleep(Duration::from_millis(50));
+    let after = victory_d3d12::queues::totals();
+    let on = std::env::var("VICTORY_QUEUE_TIMES").is_ok_and(|v| v == "1");
+    if on {
+        assert!(after.0 > before.0, "a command buffer of the compute queue's work");
+        assert_eq!(after.1 - before.1, 5, "the compute queue's dispatches");
+    } else {
+        assert_eq!(after, before, "nothing timed apart without the switch");
+    }
+}
+
 
 /// Queue B waits for a fence queue A signals: A's signal submitted first,
 /// then B's wait submitted before A's signal (D3D12 holds B's work; ours
