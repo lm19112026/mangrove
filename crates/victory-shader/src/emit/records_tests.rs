@@ -607,6 +607,30 @@ mod gpu {
     /// lie inside.
     const CONSTANT_SIZE: u32 = 0x18;
 
+    /// Whether the host D3D12 is VIctory's own on Metal (its `d3d12.dll`
+    /// exports `VictoryPresentReadback`), where records mode runs.
+    fn ours() -> bool {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+        // SAFETY: plain module queries with NUL-terminated names.
+        unsafe {
+            let module = LoadLibraryA(c"d3d12.dll".as_ptr().cast());
+            !module.is_null()
+                && GetProcAddress(module, c"VictoryPresentReadback".as_ptr().cast()).is_some()
+        }
+    }
+
+    /// The view-stride table of a heap of `views`, with an entry (0) for
+    /// every slot a records program can read a word of, as the host's
+    /// records heaps have (`RECORDS_BASE`). Programs read the table as a root
+    /// view, which has no bounds: a miss reads the word of a null slot near
+    /// `HEAP_VIEWS`, which past a table of `views.len()` entries is memory
+    /// the device may not map (WARP faulted there).
+    fn strides_of(views: &[View]) -> Vec<u32> {
+        let mut strides = view_strides(views);
+        strides.resize(super::super::RECORDS_BASE as usize, 0);
+        strides
+    }
+
     fn texels() -> Vec<[f32; 4]> {
         vec![[1.0; 4], [2.0; 4], [3.0; 4], TEXEL]
     }
@@ -726,7 +750,7 @@ mod gpu {
             },
             View::Texture(2, 2, &blank),
         ];
-        let strides = view_strides(&views);
+        let strides = strides_of(&views);
         let out = host
             .dispatch(
                 &root,
@@ -787,7 +811,7 @@ mod gpu {
         ];
         // The table's slots 0-8: where each one's view is.
         let at = |dword: u32| [5, 4, 7, 2, 6, 1, 0, 0, 0][dword as usize / 8];
-        let strides = view_strides(&views);
+        let strides = strides_of(&views);
         let out = host
             .dispatch(
                 &root,
@@ -843,7 +867,7 @@ mod gpu {
                 View::TextureUav(2, 2),
                 typed,
             ];
-            let strides = view_strides(&views);
+            let strides = strides_of(&views);
             let slots = host
                 .dispatch(
                     &root,
@@ -877,7 +901,7 @@ mod gpu {
                 View::RawUav(1),
                 View::TextureUav(2, 2),
             ];
-            let strides = view_strides(&views);
+            let strides = strides_of(&views);
             let at = |dword: u32| [4, 1][dword as usize / 8];
             let v2 = host
                 .dispatch(
@@ -924,6 +948,14 @@ mod gpu {
     #[test]
     fn more_views_than_a_root_signature_has_dwords_are_passed_their_indices() {
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // Records v2 passes a program more than 64 dwords of user data,
+        // which only our D3D12 takes: records mode runs only there. D3DMetal
+        // faulted in its own code on this test, now and then, already on the
+        // slot path's program of 70 views.
+        if !ours() {
+            eprintln!("not our D3D12: skipped");
+            return;
+        }
         let native = many_program();
         let data: Vec<[u32; 1]> = (0..MANY as u32).map(|k| [0x7000_0000 + k]).collect();
         let want: Vec<u32> = data.iter().map(|d| d[0]).collect();
@@ -942,7 +974,7 @@ mod gpu {
                 data: d,
                 stride: Stride::Raw,
             }));
-            let strides = view_strides(&views);
+            let strides = strides_of(&views);
             let slots = host
                 .dispatch(
                     &root,
@@ -981,7 +1013,7 @@ mod gpu {
                 stride: Stride::Raw,
             }));
             views.push(View::RawUav(MANY as u32));
-            let strides = view_strides(&views);
+            let strides = strides_of(&views);
             let at = |dword: u32| match dword / 8 {
                 0 => MANY as u32 + 1,
                 k => MANY as u32 + 1 - k,
@@ -1148,7 +1180,7 @@ mod gpu {
             },
             View::NullBuffers,
         ];
-        let strides = view_strides(&views);
+        let strides = strides_of(&views);
         let out = host
             .dispatch(
                 &root,
@@ -1201,7 +1233,7 @@ mod gpu {
             View::Texture(2, 2, &tex),
             View::NullBuffers,
         ];
-        let strides = view_strides(&views);
+        let strides = strides_of(&views);
         let out = host
             .dispatch(
                 &root,
@@ -1279,7 +1311,7 @@ mod gpu {
             },
             View::NullBuffers,
         ];
-        let strides = view_strides(&views);
+        let strides = strides_of(&views);
         let out = host
             .dispatch(
                 &root,
@@ -1348,7 +1380,7 @@ mod gpu {
             },
             View::NullBuffers,
         ];
-        let strides = view_strides(&views);
+        let strides = strides_of(&views);
         let out = host
             .dispatch(
                 &root,
@@ -1410,7 +1442,7 @@ mod gpu {
                 },
                 View::NullBuffers,
             ];
-            let strides = view_strides(&views);
+            let strides = strides_of(&views);
             let slots = host
                 .dispatch(
                     &root,
@@ -1469,7 +1501,7 @@ mod gpu {
                 View::NullBuffers,
             ];
             assert_eq!(base + RECORDS_CELLS, 10);
-            let strides = view_strides(&views);
+            let strides = strides_of(&views);
             for (picks, want) in [
                 (constants, [a[1], b[1]]),
                 ([5 * 32, 3 * 32, 1, 0], [0, a[1]]),
