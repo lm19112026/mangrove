@@ -263,6 +263,7 @@ fn shader(l: lower::Lowered) -> super::HostShader {
         root_srv_bytes: l.root_srv_bytes,
         memory: l.memory,
         memory_writes: l.memory_writes,
+        memory_stores: l.memory_stores,
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,

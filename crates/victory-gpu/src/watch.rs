@@ -161,15 +161,60 @@ fn set_dirty(bit: Option<u32>, dirty: bool) {
     }
 }
 
-/// Whether the tracker with bit `bit` holds no changed page (see
-/// [`Tracked::clean`]).
-pub(crate) fn clean_bit(bit: Option<u32>) -> bool {
-    bit.is_some_and(|bit| DIRTY[bit as usize / 64].load(Ordering::Acquire) & 1 << (bit % 64) == 0)
+/// A bit per tracker, set while a list holds a write its landing makes into
+/// the tracker's memory on the CPU ([`landing_writes`]): the tracker counts
+/// as changed meanwhile, whatever its pages say, as [`DIRTY`]'s bit would.
+static LANDING: [AtomicU64; DIRTY_WORDS] = [const { AtomicU64::new(0) }; DIRTY_WORDS];
+
+/// How many holds each set bit of [`LANDING`] has.
+static LANDING_HOLDS: Mutex<std::collections::BTreeMap<u32, u32>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// The tracker with bit `bit` counts as changed while it is held (`on`, once
+/// per hold) for a write a landing makes into its memory on the CPU (a
+/// bottom-of-pipe write, a texture read back into a buffer:
+/// `VICTORY_BOTTOM_OF_PIPE_KNOWN`, `VICTORY_READ_BACK_KNOWN`), and as its
+/// pages say once every hold let go (`!on`). A preparation behind the
+/// flight making that write passes no such copy by unasked (a refresh ask,
+/// a heap's or page table's scan), so the copy is asked wherever it is
+/// reached and the refresh lands the flight first where it meets the
+/// write; the write itself marks its page changed when it lands.
+pub(crate) fn landing_writes(bit: u32, on: bool) {
+    let Some(word) = LANDING.get(bit as usize / 64) else {
+        return;
+    };
+    let mask = 1u64 << (bit % 64);
+    let mut holds = LANDING_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    if on {
+        let n = holds.entry(bit).or_insert(0);
+        *n += 1;
+        if *n == 1 {
+            word.fetch_or(mask, Ordering::Release);
+        }
+    } else if let Some(n) = holds.get_mut(&bit) {
+        *n -= 1;
+        if *n == 0 {
+            holds.remove(&bit);
+            word.fetch_and(!mask, Ordering::Release);
+        }
+    }
 }
 
-/// One 64-tracker word of [`DIRTY`], for callers scanning many trackers at once.
+/// Whether the tracker with bit `bit` holds no changed page (see
+/// [`Tracked::clean`]) and no landing holds a write into its memory
+/// ([`landing_writes`]).
+pub(crate) fn clean_bit(bit: Option<u32>) -> bool {
+    bit.is_some_and(|bit| {
+        let (word, mask) = (bit as usize / 64, 1u64 << (bit % 64));
+        (DIRTY[word].load(Ordering::Acquire) | LANDING[word].load(Ordering::Acquire)) & mask == 0
+    })
+}
+
+/// One 64-tracker word of [`DIRTY`], for callers scanning many trackers at
+/// once: with the trackers held for a landing's write ([`LANDING`]).
 pub(crate) fn dirty_word(word: usize) -> u64 {
     DIRTY.get(word).map_or(0, |w| w.load(Ordering::Acquire))
+        | LANDING.get(word).map_or(0, |w| w.load(Ordering::Acquire))
 }
 
 impl Drop for Changed {
@@ -2968,6 +3013,30 @@ pub(crate) mod tests {
         assert!(!b.clean() && !clean_bit(b.bit()));
         assert!(!clean_bit(None), "no bit: never clean");
         drop(b);
+        free(p);
+    }
+
+    /// A tracker held for a landing's write (`landing_writes`) is not clean
+    /// while any hold is left, whatever its pages say, its word shows it to
+    /// scans, and a take finding nothing changes neither.
+    #[test]
+    fn a_tracker_held_for_a_landing_is_not_clean_until_every_hold_let_go() {
+        let p = pool(1);
+        let t = track(p, PAGE, true).expect("pool memory is tracked");
+        assert_eq!(t.take(p, p + PAGE).len(), 1);
+        let bit = t.bit().expect("a bit");
+        let word = |b: u32| dirty_word(b as usize / 64) & 1 << (b % 64) != 0;
+        assert!(t.clean() && !word(bit));
+        landing_writes(bit, true);
+        landing_writes(bit, true);
+        assert!(!t.clean() && !clean_bit(Some(bit)) && word(bit), "held");
+        assert!(t.take(p, p + PAGE).is_empty(), "no page changed");
+        assert!(!t.clean(), "still held after a take");
+        landing_writes(bit, false);
+        assert!(!t.clean(), "one hold left");
+        landing_writes(bit, false);
+        assert!(t.clean() && !word(bit), "as its pages say");
+        drop(t);
         free(p);
     }
 

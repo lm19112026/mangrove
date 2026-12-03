@@ -624,19 +624,37 @@ fn layout(key: usize) -> Arc<Layout> {
 /// At submission, for a list using title memory with view heap `key`
 /// bound: the heap's page table names every host copy there is, each
 /// brought up to date (`add` takes a copy's range, once per submission
-/// until a step writes title memory).
-pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize)) {
+/// until a step writes title memory). False, with nothing done, where the
+/// table is to be rewritten and `keep` says the tables are not to be
+/// (programs of a flight this preparation is behind read them): the caller
+/// lands it first and asks again.
+#[must_use]
+pub(crate) fn prepare(
+    key: usize,
+    keep: bool,
+    mut add: impl FnMut(&Arc<Shadow>, usize, usize),
+) -> bool {
+    let mut refused = false;
     let layout = with_heap(key, |heap| {
         let mut shared = shared();
         let host = std::ptr::from_ref(heap) as usize;
         let (_, s) = shared.iter_mut().find(|(k, s)| *k == key && s.host == host)?;
         let now = crate::shadow::generation();
         if s.generation != now {
+            // The GPU reads it while that flight runs, and its landing
+            // looks its bits up in the layout it ran with.
+            if keep {
+                refused = true;
+                return None;
+            }
             s.rewrite(heap, now);
         }
         Some(s.layout.clone())
     })
     .flatten();
+    if refused {
+        return false;
+    }
     // Copies the title has not written since they took it are passed by
     // without touching them (the table names every copy, ~4,700 in the world).
     for l in layout.iter() {
@@ -652,6 +670,7 @@ pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize
             }
         }
     }
+    true
 }
 
 /// Number of 32-bit bitmap words covering block 0 (missing 256 MiB regions)
@@ -791,7 +810,7 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         );
         missed
     });
-    list.defer_after(move || {
+    list.defer_copy_back(move || {
         // A miss in an earlier binding can short-circuit this check on the
         // next execution. Only consume an all-zero result from this run.
         if scan_state.swap(SCAN_UNKNOWN, std::sync::atomic::Ordering::AcqRel) == SCAN_ALL_ZERO {

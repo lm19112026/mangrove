@@ -295,6 +295,24 @@ fn writeback_merge_matches_bytewise_oracle() {
     }
 }
 
+/// A list's hold on a host copy its landing writes on the CPU
+/// ([`Shadow::hold_for_landing`]): the copy and its tracker's bit, let go
+/// when dropped (the list reset).
+pub(crate) struct LandingHold(Arc<Shadow>, u32);
+
+impl LandingHold {
+    /// Whether it holds `copy`.
+    pub(crate) fn holds(&self, copy: &Arc<Shadow>) -> bool {
+        Arc::ptr_eq(&self.0, copy)
+    }
+}
+
+impl Drop for LandingHold {
+    fn drop(&mut self) {
+        crate::watch::landing_writes(self.1, false);
+    }
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
@@ -1444,6 +1462,15 @@ impl Shadow {
     /// [`Shadow::clean`] (none for memory that is not tracked: never clean).
     pub(crate) fn dirty_bit(&self) -> Option<u32> {
         self.tracked.as_ref().and_then(crate::watch::Tracked::bit)
+    }
+
+    /// The copy held as written for a write a landing makes into its memory
+    /// on the CPU (`crate::watch::landing_writes`) until what comes back is
+    /// dropped; none for memory that is not tracked, which is never clean.
+    pub(crate) fn hold_for_landing(self: &Arc<Self>) -> Option<LandingHold> {
+        let bit = self.dirty_bit()?;
+        crate::watch::landing_writes(bit, true);
+        Some(LandingHold(self.clone(), bit))
     }
 
     /// At submission: copies what changed of `[address, address + len)`

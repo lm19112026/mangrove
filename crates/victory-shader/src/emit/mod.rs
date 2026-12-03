@@ -471,6 +471,11 @@ pub struct HostShader {
     /// Whether the host binds the page bitmap `u0` in [`MEMORY_SPACE`]
     /// (pages written and pages missed): whenever [`HostShader::memory`].
     pub memory_writes: bool,
+    /// Whether it stores (or does atomics) into title memory at addresses it
+    /// computes: an access through a page's writable view. Without one it
+    /// only reads there, and the bits it sets in the page bitmap are pages
+    /// it missed (no copy holds them), never pages written.
+    pub memory_stores: bool,
     /// Whether it reads buffer views' title addresses or texture views'
     /// sizes from their descriptors: the host binds the view addresses `t1`
     /// in [`MEMORY_SPACE`] (module notes, "View addresses").
@@ -1378,6 +1383,7 @@ fn emit_pruned(
         root_srv_bytes: l.root_srv_bytes,
         memory: l.memory,
         memory_writes: l.memory_writes,
+        memory_stores: l.memory_stores,
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
@@ -2040,6 +2046,7 @@ mod tests {
             root_srv_bytes: Vec::new(),
             memory: false,
             memory_writes: false,
+            memory_stores: false,
             view_addresses: false,
             heap: false,
             heap_writes: false,
@@ -2060,6 +2067,7 @@ mod tests {
                 root_srv_bytes: Vec::new(),
                 memory: false,
                 memory_writes: false,
+                memory_stores: false,
                 view_addresses: false,
                 heap: false,
                 heap_writes: false,

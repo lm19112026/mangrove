@@ -174,6 +174,7 @@ fn lower(native: &NativeProgram) -> Result<HostShader, ShaderError> {
         root_srv_bytes: lowered.root_srv_bytes,
         memory: lowered.memory,
         memory_writes: lowered.memory_writes,
+        memory_stores: lowered.memory_stores,
         view_addresses: lowered.view_addresses,
         heap: lowered.heap,
         heap_writes: lowered.heap_writes,

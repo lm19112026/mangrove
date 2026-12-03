@@ -1482,13 +1482,13 @@ impl State {
                 if compute {
                     list.set_compute_srv(param, table);
                     if let Some(param) = stage.memory_dirty {
-                        list.note_unknown_gpu_write();
+                        list.note_memory_program(stage.memory_stores);
                         list.set_compute_uav(param, dirty);
                     }
                 } else {
                     list.set_graphics_srv(param, table);
                     if let Some(param) = stage.memory_dirty {
-                        list.note_unknown_gpu_write();
+                        list.note_memory_program(stage.memory_stores);
                         list.set_graphics_uav(param, dirty);
                     }
                 }
@@ -8287,6 +8287,7 @@ void main() {
                 root_uavs: vec![(2, 2), (3, 3)],
                 memory: None,
                 memory_dirty: None,
+                memory_stores: false,
                 view_addresses: None,
             }],
             rectangles: false,

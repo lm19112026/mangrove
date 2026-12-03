@@ -139,6 +139,11 @@ pub(crate) struct Lowered {
     pub memory: bool,
     /// Writes there (the written-pages bitmap).
     pub memory_writes: bool,
+    /// Stores or atomics into title memory at computed addresses: an
+    /// access through a page's writable view ([`Lower::memory`] with
+    /// `write`). Without one the program only reads there, and the pages
+    /// it marks in the bitmap are misses.
+    pub memory_stores: bool,
     /// Reads buffer views' addresses or texture views' sizes from
     /// descriptors (the view addresses).
     pub view_addresses: bool,
@@ -559,6 +564,8 @@ struct Lower<'a> {
     typed_raw_views: HashMap<(V, usize), typed_raw::RawView>,
     /// The offsets [`Lower::memory`] returned ([`Lower::raw_run`]).
     memory_offsets: HashSet<V>,
+    /// [`Lowered::memory_stores`].
+    memory_stores: bool,
     /// Reads of title memory that may cross onto the next page, by handle
     /// ([`Lower::page_tail`]).
     tails: Map<V, pages::Tail>,
@@ -1158,6 +1165,7 @@ impl<'a> Lower<'a> {
             memory_null: None,
             typed_raw_views: HashMap::new(),
             memory_offsets: HashSet::new(),
+            memory_stores: false,
             tails: Map::default(),
             one_page: false,
             counters: HashMap::new(),
@@ -1823,6 +1831,7 @@ impl<'a> Lower<'a> {
             half_views,
             memory,
             memory_writes,
+            memory_stores: self.memory_stores,
             view_addresses,
             heap: self.heap[0],
             heap_writes: self.heap[1],
@@ -5099,6 +5108,7 @@ impl<'a> Lower<'a> {
         write: bool,
         active: Option<V>,
     ) -> (V, V) {
+        self.memory_stores |= write;
         let e = self.memory_entry(lo, hi, write);
         let c = self.cur;
         // Writes always mark (written or missed pages), reads only misses.
