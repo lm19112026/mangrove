@@ -482,7 +482,17 @@ impl GateFence {
 #[cfg(test)]
 impl Gate {
     pub(crate) fn hold(host: &Host) -> Gate {
-        // SAFETY: plain creation; our queue waits on our fence.
+        Self::hold_after(host, None)
+    }
+
+    /// As [`Gate::hold`], the gate's fence signalled (to 0) by `signaller`
+    /// first: our D3D12 with `VICTORY_ASYNC_QUEUE=1` holds a queue on the
+    /// GPU only for a fence a queue of the other Metal queue signalled last.
+    pub(crate) fn hold_after(
+        host: &Host,
+        signaller: Option<&windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue>,
+    ) -> Gate {
+        // SAFETY: plain creation; our queues signal and wait on our fence.
         let fence = unsafe {
             let fence: windows::Win32::Graphics::Direct3D12::ID3D12Fence = host
                 .device
@@ -491,6 +501,9 @@ impl Gate {
                     windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE,
                 )
                 .expect("a gate fence");
+            if let Some(q) = signaller {
+                q.Signal(&fence, 0).expect("the signaller signals the gate");
+            }
             host.queue()
                 .Wait(&fence, 1)
                 .expect("the queue waits on the gate");
@@ -3611,7 +3624,17 @@ void main() {
             let (out_a, out_a_ptr) = host.mapped_buffer(64, true).expect("out_a");
             let (out_b, out_b_ptr) = host.mapped_buffer(64, true).expect("out_b");
 
-            let mut gate = Gate::hold(host);
+            // Our D3D12 with `VICTORY_ASYNC_QUEUE=1`: the async host queue
+            // is a compute queue on a Metal queue of its own, and the direct
+            // queue is held on the GPU for a gate the async queue signalled
+            // first. Without the switch our D3D12 runs both host queues on
+            // one Metal queue and holds neither.
+            let held = crate::host::gpu_copies::async_queue();
+            let mut gate = if held {
+                Gate::hold_after(host, host.async_queue().as_ref())
+            } else {
+                Gate::hold(host)
+            };
             host.execute_flight1_on(vec![quiet_copy(host, 0x1111_0001, &out_a)], vec![], false);
 
             let async_before = host.async_submitted.load(Ordering::Acquire);
@@ -3635,6 +3658,17 @@ void main() {
             );
             // SAFETY: async_target fence completed, so out_b is written.
             assert_eq!(unsafe { out_b_ptr.cast::<u32>().read_volatile() }, 0x7777_0007);
+            if held {
+                // SAFETY: a plain read of our mapped buffer.
+                let direct = unsafe { out_a_ptr.cast::<u32>().read_volatile() };
+                assert_ne!(
+                    direct, 0x1111_0001,
+                    "the direct queue's flight stays behind the gate while the async queue's runs"
+                );
+            }
+            eprintln!(
+                "async compute host queue ran beside the gated direct queue (held on our D3D12's first Metal queue: {held})"
+            );
 
             gate.open();
             host.finish_flight_now();

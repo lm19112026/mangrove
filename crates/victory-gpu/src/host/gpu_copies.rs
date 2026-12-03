@@ -27,6 +27,19 @@ pub(crate) fn ours() -> bool {
     })
 }
 
+/// Whether our D3D12 gives a compute queue a Metal queue of its own
+/// (`VICTORY_ASYNC_QUEUE=1`, off by default; read by `victory_d3d12` too,
+/// whose `lanes` hold a queue's `Wait` for a fence the other Metal queue's
+/// queue signalled on the GPU). With it, the second host queue of
+/// `VICTORY_ASYNC_COMPUTE=1` is made a compute queue on our D3D12, so its
+/// work runs beside the direct queue's instead of behind it on one Metal
+/// queue; a direct queue shares the first. D3DMetal's queues of either type
+/// already run side by side.
+pub(crate) fn async_queue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| ours() && crate::switch::on("VICTORY_ASYNC_QUEUE"))
+}
+
 /// Whether the title's buffer copies into title memory read in place run on
 /// the GPU in their list's order (`VICTORY_GPU_TITLE_COPIES=1`, off by
 /// default; our D3D12 with in-place title memory,
