@@ -7,6 +7,7 @@
 mod calls;
 mod descriptors;
 mod flight;
+mod known;
 mod gpu_copies;
 mod pipelines;
 #[cfg(test)]
@@ -3203,6 +3204,23 @@ struct Deferred {
     /// shaders read title memory with no copy (`crate::memory`); then what
     /// they wrote through views does not go back either.
     missed: Vec<Box<dyn Fn() -> bool + Send>>,
+    /// Of `after`, the page write-backs of programs using title memory
+    /// through a page table ([`HostList::defer_copy_back`]).
+    after_copy_back: usize,
+    /// Of `after`, texture read-backs into title buffers, by the title
+    /// memory `[from, to)` their footprint takes
+    /// ([`HostList::defer_footprint_readback`]).
+    footprint_backs: Vec<(usize, usize)>,
+    /// Its programs using title memory through page tables, as their
+    /// pipelines tell ([`HostList::note_memory_program`]): any told, any of
+    /// them storing there, and whether something else noted an unknown GPU
+    /// write ([`HostList::note_unknown_gpu_write`]).
+    memory_noted: bool,
+    memory_stores: bool,
+    unknown_other: bool,
+    /// Host copies its landing writes on the CPU at known bytes, held as
+    /// written until the list is reset ([`HostList::known_landing_write`]).
+    landing_holds: Vec<crate::shadow::LandingHold>,
 }
 
 struct DeferredReset {
@@ -3283,6 +3301,12 @@ impl Deferred {
             after,
             holds,
             missed,
+            after_copy_back,
+            footprint_backs,
+            memory_noted,
+            memory_stores,
+            unknown_other,
+            landing_holds,
         } = self;
 
         let backs = std::mem::take(texture_backs);
@@ -3316,6 +3340,9 @@ impl Deferred {
         clear_vec(memory_keys, 64);
         clear_vec(after, 64);
         clear_vec(missed, 64);
+        clear_vec(footprint_backs, 64);
+        // Let go: the copies are as their trackers say again.
+        clear_vec(landing_holds, 64);
 
         *budget_zeroed = false;
         *marks = false;
@@ -3327,6 +3354,10 @@ impl Deferred {
         *has_gpu_writes = false;
         *has_footprint_upload = false;
         *has_footprint_readback = false;
+        *after_copy_back = 0;
+        *memory_noted = false;
+        *memory_stores = false;
+        *unknown_other = false;
 
         DeferredReset {
             texture_backs: backs,
@@ -5979,6 +6010,7 @@ impl HostList {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .note_unknown();
+        self.deferred().unknown_other = true;
     }
 
     /// Notes that an inline indirect clamp was recorded in this list so later
@@ -6253,10 +6285,16 @@ impl HostList {
         self.deferred().after.push(Box::new(work));
     }
 
-    /// A texture copy writes its footprint into title memory on landing.
-    pub(crate) fn defer_footprint_readback(&self, work: impl Fn() + Send + 'static) {
+    /// A texture copy writes its footprint into title memory `[from, to)`
+    /// on landing.
+    pub(crate) fn defer_footprint_readback(
+        &self,
+        (from, to): (usize, usize),
+        work: impl Fn() + Send + 'static,
+    ) {
         let mut deferred = self.deferred();
         deferred.has_footprint_readback = true;
+        deferred.footprint_backs.push((from, to));
         deferred.after.push(Box::new(work));
     }
 
@@ -6356,51 +6394,6 @@ impl HostList {
         bits
     }
 
-    /// Adds what the list's landing writes to `w`
-    /// (`VICTORY_PREP_AHEAD=ranges`); `false` if that is not known before it
-    /// runs: work after it, read-backs, table textures, or a bottom-of-pipe
-    /// write into a host copy (shaders after it would read the copy's older
-    /// bytes until a refresh).
-    pub(crate) fn ahead_writes(&self, w: &mut flight::Writes) -> bool {
-        use flight::NotQuiet as N;
-        let known = (1 << N::Declared as u8)
-            | (1 << N::Marks as u8)
-            | (1 << N::BottomOfPipe as u8)
-            | (1 << N::Textures as u8);
-        if self.not_quiet_reasons() & !known != 0 {
-            return false;
-        }
-        if self.marks_writes() {
-            w.marks();
-        }
-        let d = self.deferred();
-        for &(at, _, bytes) in &d.writes {
-            if crate::shadow::find(at as u64, bytes as u64).is_some() {
-                return false;
-            }
-            w.span(at, at.saturating_add(bytes));
-        }
-        for &step_idx in &d.gpu_write_steps {
-            if let Some(Step::GpuWrite(shadow, address, len, marked, _)) =
-                d.copies.get(step_idx as usize)
-            {
-                let (copy, (start, size)) = (std::sync::Arc::as_ptr(shadow) as usize, shadow.range());
-                if shadow.is_aliased() && !shadow.has_widened() {
-                    if *marked {
-                        w.span(start as usize, (start + size) as usize);
-                    } else {
-                        w.span(*address, address.saturating_add(*len));
-                    }
-                } else if *marked {
-                    w.whole(copy, start as usize, (start + size) as usize);
-                } else {
-                    w.declared(copy, *address, address.saturating_add(*len));
-                }
-            }
-        }
-        true
-    }
-
     /// Whether shaders of the list may write direct title memory shown at
     /// two addresses (`crate::direct`): writes it knows only by their marks
     /// or not at all ([`HostList::marks_writes`]) while some page is shown
@@ -6421,12 +6414,16 @@ impl HostList {
         })
     }
 
+    /// With `VICTORY_MEMORY_READS_KNOWN`, programs using title memory that
+    /// only read there mark nothing ([`Self::memory_reads_only`]): their
+    /// bitmap is the list's own and takes the pages they missed, which are
+    /// not written.
     pub(crate) fn marks_writes(&self) -> bool {
         let unknown = self.clamps.lock().unwrap_or_else(|e| e.into_inner()).hazard.unknown;
         let d = self.deferred();
-        unknown
+        Self::unknown_writes(unknown, &d)
             || d.marks
-            || !d.missed.is_empty()
+            || !d.missed.is_empty() && !Self::memory_reads_only(&d)
             || d.gpu_write_steps.iter().any(|&i| {
                 matches!(d.copies.get(i as usize), Some(Step::GpuWrite(_, _, _, true, _)))
             })
@@ -7241,8 +7238,17 @@ impl HostList {
                     continue;
                 }
                 &Step::Memory(heap) => {
-                    if batch.need_memory(heap) {
-                        crate::memory::prepare(heap, |s, a, l| batch.add(s, a, l));
+                    // A flight in the air may read the table this would
+                    // rewrite (`VICTORY_MEMORY_READS_KNOWN`): landed first.
+                    if batch.need_memory(heap)
+                        && !crate::memory::prepare(heap, flight::ahead_reads_tables(), |s, a, l| {
+                            batch.add(s, a, l)
+                        })
+                    {
+                        flight::before_table_rewrite();
+                        let prepared =
+                            crate::memory::prepare(heap, false, |s, a, l| batch.add(s, a, l));
+                        debug_assert!(prepared, "a table rewritten");
                     }
                     continue;
                 }

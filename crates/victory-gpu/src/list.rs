@@ -1537,7 +1537,7 @@ pub(crate) fn read_back(list: &crate::host::HostList, dst: &CopyLocation, at: [u
     }
     list.copy_texture_region(&to, at[0], at[1], at[2], &from, copy_box.as_ref());
     let (data, title) = (data as usize, title as usize);
-    list.defer_footprint_readback(move || {
+    list.defer_footprint_readback((title, title.saturating_add(len as usize)), move || {
         for &(at, n) in &rows {
             let (at, n) = (at as usize, n as usize);
             let _own = crate::watch::own_write(crate::watch::Own::ReadBack);

@@ -624,11 +624,14 @@ pub(crate) enum Early {
     /// `VICTORY_PREP_AHEAD=ranges`: the new flight reads title memory on
     /// the CPU (a fill or texture staging that overlaps writes, or host work).
     CpuRead,
+    /// `VICTORY_MEMORY_READS_KNOWN`: the new flight's preparation rewrites a
+    /// page table that programs of the flight in the air read.
+    Tables,
 }
 
 /// [`AHEAD`]'s slots: flights prepared while one was in the air, of them
 /// launched while it still was, then one per [`Early`].
-const AHEAD_SLOTS: usize = 2 + Early::CpuRead as usize + 1;
+const AHEAD_SLOTS: usize = 2 + Early::Tables as usize + 1;
 
 /// Fence-wait microseconds incurred by preparation, indexed by the early
 /// landing reason. Copy-back and callbacks after the fence are excluded.
@@ -673,6 +676,10 @@ pub(crate) struct Writes {
     written: std::collections::HashSet<usize>,
     /// Whether its shaders mark what they write.
     marks: bool,
+    /// Whether its programs read title memory through page tables
+    /// (`VICTORY_MEMORY_READS_KNOWN`): a preparation behind it rewrites none
+    /// of them before it lands ([`before_table_rewrite`]).
+    tables: bool,
 }
 
 impl Writes {
@@ -701,12 +708,26 @@ impl Writes {
         self.marks = true;
     }
 
+    /// The flight's programs read title memory through page tables.
+    pub(crate) fn tables(&mut self) {
+        self.tables = true;
+    }
+
+    /// Adds a write its landing makes on the CPU into host copy `copy`'s
+    /// memory at known bytes (`VICTORY_BOTTOM_OF_PIPE_KNOWN`,
+    /// `VICTORY_READ_BACK_KNOWN`; the bytes go in as a [`Self::span`]): a
+    /// preparation behind it declares no shader write of the copy.
+    pub(crate) fn landing_write(&mut self, copy: usize) {
+        self.written.insert(copy);
+    }
+
     /// Unions `other` into `self` (call [`Self::behind`] or [`Self::seal`] before querying).
     fn merge(&mut self, other: &Self) {
         self.spans.extend_from_slice(&other.spans);
         self.whole.extend(&other.whole);
         self.written.extend(&other.written);
         self.marks |= other.marks;
+        self.tables |= other.tables;
     }
 
     /// Sorts and merges the spans.
@@ -776,6 +797,24 @@ impl Writes {
 /// Whether the current preparation has an in-flight footprint to check.
 pub(crate) fn has_ahead_footprint() -> bool {
     AHEAD_OF.with(|footprint| footprint.borrow().is_some())
+}
+
+/// Whether programs of a flight in the air that this thread prepares behind
+/// read title memory through page tables (`VICTORY_MEMORY_READS_KNOWN`):
+/// then no page table is rewritten before it lands
+/// ([`before_table_rewrite`]).
+pub(crate) fn ahead_reads_tables() -> bool {
+    AHEAD_OF.with(|w| w.borrow().as_ref().is_some_and(|w| w.tables))
+}
+
+/// Before a preparation rewrites a page table (`crate::memory::prepare`):
+/// lands the flights in the air first if programs of theirs read title
+/// memory through page tables (`VICTORY_MEMORY_READS_KNOWN`), as the GPU
+/// reads the table while they run and their landing looks bits up in it.
+pub(crate) fn before_table_rewrite() {
+    if ahead_reads_tables() {
+        land_ahead(Early::Tables);
+    }
 }
 
 /// Whether refreshing any range in `ranges` of copy `copy` conflicts with the
@@ -1005,6 +1044,106 @@ pub(crate) fn prep_ranges_enabled() -> bool {
     })
 }
 
+/// A rule that makes more of what a flight's landing writes known before
+/// it runs ([`HostList::ahead_writes`]), so that a preparation goes behind
+/// it instead of after its landing. Each is off by default and needs
+/// `VICTORY_PREP_AHEAD=ranges`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Known {
+    /// `VICTORY_MEMORY_READS_KNOWN`: programs using title memory through a
+    /// page table none of which stores there write nothing at the landing.
+    MemoryReads,
+    /// `VICTORY_READ_BACK_KNOWN`: a texture read back into a title buffer
+    /// (`CopyTextureRegion`) is a landing write of the footprint's bytes.
+    ReadBack,
+    /// `VICTORY_BOTTOM_OF_PIPE_KNOWN`: a bottom-of-pipe write into a host
+    /// copy is a landing write of its bytes.
+    BottomOfPipe,
+}
+
+impl Known {
+    const ALL: [Self; 3] = [Self::MemoryReads, Self::ReadBack, Self::BottomOfPipe];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::MemoryReads => "VICTORY_MEMORY_READS_KNOWN",
+            Self::ReadBack => "VICTORY_READ_BACK_KNOWN",
+            Self::BottomOfPipe => "VICTORY_BOTTOM_OF_PIPE_KNOWN",
+        }
+    }
+
+    /// Whether the rule is on (and `VICTORY_PREP_AHEAD=ranges` is).
+    pub(crate) fn on(self) -> bool {
+        #[cfg(test)]
+        {
+            let set = TEST_KNOWN.load(Ordering::Acquire);
+            if set & TEST_KNOWN_SET != 0 {
+                return set & (1 << self as u8) != 0 && prep_ranges_enabled();
+            }
+        }
+        static ON: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
+        let asked = ON.get_or_init(|| {
+            let on = Self::ALL.map(|k| crate::switch::on(k.name()));
+            for (k, &on) in Self::ALL.iter().zip(&on) {
+                let name = k.name();
+                if on && !prep_ranges_enabled() {
+                    tracing::warn!("{name} needs VICTORY_PREP_AHEAD=ranges (and Flight-1): off");
+                } else if on {
+                    tracing::info!("{name} on: a flight's landing writes known before it runs");
+                }
+            }
+            on
+        });
+        asked[self as usize] && prep_ranges_enabled()
+    }
+}
+
+/// Tests: [`Known::on`] for the rules whose bits are set, when
+/// [`TEST_KNOWN_SET`] is.
+#[cfg(test)]
+static TEST_KNOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+#[cfg(test)]
+const TEST_KNOWN_SET: u8 = 0x80;
+
+/// Tests: the [`Known`] rules in `on` (and no others) while it lives, as
+/// they were when dropped.
+#[cfg(test)]
+pub(crate) struct KnownGuard(u8);
+
+#[cfg(test)]
+impl KnownGuard {
+    pub(crate) fn set(on: &[Known]) -> Self {
+        let bits = on.iter().fold(TEST_KNOWN_SET, |b, &k| b | 1 << k as u8);
+        Self(TEST_KNOWN.swap(bits, Ordering::AcqRel))
+    }
+}
+
+#[cfg(test)]
+impl Drop for KnownGuard {
+    fn drop(&mut self) {
+        TEST_KNOWN.store(self.0, Ordering::Release);
+    }
+}
+
+/// Why what a flight's landing writes is not known before it runs
+/// ([`HostList::ahead_writes`]), the first such of its lists.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Unknown {
+    /// Programs using title memory through a page table that store there
+    /// (or were bound with no pipeline telling): their copy-back.
+    MemoryStores,
+    /// A texture read back into a title buffer.
+    ReadBack,
+    /// Other work after a list (diagnostics).
+    After,
+    /// Texture read-backs into title textures (`VICTORY_TEXTURE_BACK`).
+    TextureBacks,
+    /// A bottom-of-pipe write into a host copy, or one into memory read in
+    /// place.
+    BottomOfPipe,
+}
+
+
 /// The frame report's line for asynchronous submission, per frame over
 /// `frames` frames: nothing unless a flight was launched.
 pub(crate) fn log_frame(frames: f64) {
@@ -1071,7 +1210,7 @@ pub(crate) fn log_frame(frames: f64) {
              was {:.1}; landed it first for: not quiet at landing {:.1}, eviction {:.1}, view remake {:.1}, \
              barrier lists {:.1}, heap fill {:.1}, title copies {:.1}, marks of the new one {:.1}, no second \
              mark {:.1}; behind one not quiet by ranges {:.1} (VICTORY_PREP_AHEAD=ranges), landed it first for \
-             what it writes {:.1}, CPU reads {:.1}",
+             what it writes {:.1}, CPU reads {:.1}, page tables it reads {:.1}",
             per(ahead[0]),
             per(ahead[1]),
             per(ahead[2]),
@@ -1085,6 +1224,7 @@ pub(crate) fn log_frame(frames: f64) {
             per(BEHIND_BY_RANGES.swap(0, Ordering::Relaxed)),
             per(ahead[10]),
             per(ahead[11]),
+            per(ahead[12]),
         );
         #[cfg(feature = "diagnostics")]
         {
@@ -1599,7 +1739,7 @@ impl Host {
         let writes = (!quiet && prep_ranges_enabled())
             .then(|| {
                 let mut w = Writes::default();
-                segments.iter().all(|s| s.ahead_writes(&mut w)).then_some(w)
+                segments.iter().try_for_each(|s| s.ahead_writes(&mut w)).ok().map(|()| w)
             })
             .flatten();
         let split_count = native_boundaries.len();
@@ -1989,6 +2129,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
+
+    mod known_tests;
 
     use super::*;
     use crate::backend::{
