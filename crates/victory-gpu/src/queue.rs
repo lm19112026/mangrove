@@ -334,6 +334,7 @@ fn wake_submit() {
 #[cfg(windows)]
 fn submit_worker() {
     crate::cores::started(crate::cores::Role::Submit);
+    IS_WORKER.with(|w| w.set(true));
     loop {
         {
             let _idle = crate::hang::within(&HANG_IDLE);
@@ -346,11 +347,92 @@ fn submit_worker() {
         let started = std::time::Instant::now();
         {
             let _drain = crate::hang::lock(&SUBMIT_DRAIN, &HANG_DRAIN);
+            worker_part(WorkerPart::DrainLock, started);
             let _on = OnSubmit::enter();
             pump_ready_under_drain(Why::Submission);
         }
         WORKER_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// True on `victory-submit` ([`submit_worker`]): what it runs counts in
+    /// [`WORKER_PARTS`].
+    static IS_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calling thread is the submit worker (`victory-submit`).
+#[cfg(windows)]
+pub(crate) fn on_submit_worker() -> bool {
+    IS_WORKER.with(std::cell::Cell::get)
+}
+
+/// Parts of the submit worker's busy time ([`WORKER_US`]), in
+/// [`WORKER_PART_NAMES`]' order: what the frame report's "submit worker
+/// busy" line breaks it into besides the host submissions' landing,
+/// preparing and launching.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(crate) enum WorkerPart {
+    /// Waiting for `SUBMIT_DRAIN` (another thread pumping: a present's
+    /// drain, our own synchronous host work, a page mapping done at once).
+    DrainLock,
+    /// Taking the next ready work out of the queues (`HELD`, its lock too).
+    Picking,
+    /// Running host submissions (`Ready::Segments`), all of it.
+    Submissions,
+    /// Landing the flights in the air before a page mapping
+    /// (`CopyPageMappingsBatchX` queued behind its queue, [`direct_only`]
+    /// refusing it).
+    MappingLanding,
+    /// The page mapping itself.
+    Mapping,
+    /// Landing the flights in the air before any other queued action
+    /// (a queued present, our host work).
+    ActionLanding,
+    /// That action itself.
+    Action,
+    /// Fence signals the queues held.
+    Signals,
+    /// Noting the frames queued with presents that are prepared now.
+    Prepared,
+}
+
+/// [`WorkerPart`]'s names, for the frame report.
+#[cfg(windows)]
+pub(crate) const WORKER_PART_NAMES: [&str; 9] = [
+    "waiting for the queues' pump lock",
+    "taking ready work",
+    "host submissions",
+    "landing the flights in the air before a page mapping",
+    "page mappings",
+    "landing them before another queued action",
+    "other queued actions",
+    "fence signals",
+    "noting frames prepared",
+];
+
+/// Microseconds of each [`WorkerPart`] since the last [`take_worker_parts`].
+#[cfg(windows)]
+static WORKER_PARTS: [AtomicU64; WORKER_PART_NAMES.len()] =
+    [const { AtomicU64::new(0) }; WORKER_PART_NAMES.len()];
+
+/// Counts the time since `since` as `part`'s, on the submit worker only.
+#[cfg(windows)]
+fn worker_part(part: WorkerPart, since: std::time::Instant) {
+    if on_submit_worker() {
+        WORKER_PARTS[part as usize]
+            .fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
+/// [`WORKER_PARTS`] since the last call, cleared (the frame report).
+#[cfg(windows)]
+pub(crate) fn take_worker_parts() -> [u64; WORKER_PART_NAMES.len()] {
+    WORKER_PARTS
+        .each_ref()
+        .map(|a| a.swap(0, Ordering::Relaxed))
 }
 
 /// Microseconds `victory-submit` spent running queued work since the last
@@ -491,6 +573,7 @@ fn pump_ready_under_drain(why: Why) -> bool {
     let started = std::time::Instant::now();
     let mut ran = std::time::Duration::ZERO;
     loop {
+        let picking = std::time::Instant::now();
         let next = {
             let mut held = held();
             if held.is_empty() {
@@ -533,29 +616,47 @@ fn pump_ready_under_drain(why: Why) -> bool {
                 item
             }
         };
+        worker_part(WorkerPart::Picking, picking);
         let Some(ready) = next else {
             break;
         };
         moved_any = true;
         match ready {
             Ready::Action { queue, run } => {
+                // Counted apart on the submit worker: a page mapping, or
+                // something else.
+                let mapping = on_submit_worker() && is_mapping(&run);
+                let (landing, running) = if mapping {
+                    (WorkerPart::MappingLanding, WorkerPart::Mapping)
+                } else {
+                    (WorkerPart::ActionLanding, WorkerPart::Action)
+                };
                 // The queue's work before it is on the host GPU: land it
                 // (as the next preparation would), so its copy-back reaches
                 // memory as it was mapped, then act. A page mapping over
-                // direct title memory alone lands nothing (`direct_mapping`).
-                if !direct_mapping(&run) {
+                // direct title memory alone lands nothing (`mapping_refusal`).
+                let at = std::time::Instant::now();
+                if let Some(why) = mapping_refusal(&run) {
+                    if mapping {
+                        MAPPING_REFUSALS[why as usize].fetch_add(1, Ordering::Relaxed);
+                    }
                     host.finish_flight_now();
                 }
+                worker_part(landing, at);
+                let at = std::time::Instant::now();
                 run();
                 held().finish_running(&[queue]);
+                worker_part(running, at);
             }
             Ready::Signal { fence, value } => {
+                let at = std::time::Instant::now();
                 if !crate::host::flight1_enabled()
                     || !host.attach_signal(fence as This, value, true)
                 {
                     crate::fence::set(fence as This, value);
                     crate::fence::let_go(fence as This);
                 }
+                worker_part(WorkerPart::Signals, at);
             }
             Ready::Segments {
                 queues,
@@ -596,11 +697,14 @@ fn pump_ready_under_drain(why: Why) -> bool {
                 }
                 ran += at.elapsed();
                 held().finish_running(&queues);
+                worker_part(WorkerPart::Submissions, at);
             }
         }
         // What was taken is handed to the host GPU: frames queued with a
         // present before it may be prepared now (`VICTORY_ASYNC_PRESENT`).
+        let at = std::time::Instant::now();
         note_prepared();
+        worker_part(WorkerPart::Prepared, at);
     }
     if segments_count > 0 || unknown_count > 0 {
         let mut a = account();
@@ -2524,7 +2628,7 @@ extern "system" fn copy_page_mappings(
 /// A page mapping queued behind its queue's work, as the action the pump
 /// runs. With direct title memory it is noted ([`DIRECT_MAPPINGS`]): the
 /// pump then runs it without landing the flights in the air first when it
-/// maps direct memory alone ([`direct_mapping`]), and it decides again as
+/// maps direct memory alone ([`mapping_refusal`]), and it decides again as
 /// it runs, landing them itself if not.
 #[cfg(windows)]
 fn queued_mapping(
@@ -2565,11 +2669,77 @@ fn queued_mapping(
 /// in the air reads the old ones.
 #[cfg(windows)]
 pub(crate) fn direct_only(batches: &[(u64, Vec<PageRange>)]) -> bool {
+    direct_refusal(batches).is_none()
+}
+
+/// Why [`direct_only`] refuses a page mapping (it lands the flights in the
+/// air first), in [`REFUSAL_NAMES`]' order; counted for the submit
+/// worker's line ([`MAPPING_REFUSALS`]).
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum Refusal {
+    /// No direct title memory, no host, or a mapping not noted as one.
+    Off,
+    NotDirect,
+    ShownTwice,
+    Aliased,
+    Tracked,
+    HostCopy,
+    Widened,
+    FlightWrites,
+    /// It maps nothing (only skipped pages).
+    Nothing,
+}
+
+#[cfg(windows)]
+const REFUSAL_NAMES: [&str; 9] = [
+    "not a direct mapping",
+    "a page not in direct title memory",
+    "a page shown twice",
+    "a page shown at another address",
+    "a texture's or heap's tracker over a page",
+    "a host copy over a page",
+    "a widened view over a page",
+    "a flight in the air writing there at its landing",
+    "nothing mapped",
+];
+
+/// Page mappings the submit worker landed the flights in the air for, by
+/// [`Refusal`], since the last frame report.
+#[cfg(windows)]
+static MAPPING_REFUSALS: [AtomicU64; REFUSAL_NAMES.len()] =
+    [const { AtomicU64::new(0) }; REFUSAL_NAMES.len()];
+
+/// [`MAPPING_REFUSALS`] per frame over `frames`, the reasons that had any,
+/// cleared: "none" if no mapping landed the flights.
+#[cfg(windows)]
+pub(crate) fn take_mapping_refusals(frames: f64) -> String {
+    let parts: Vec<String> = REFUSAL_NAMES
+        .iter()
+        .zip(
+            MAPPING_REFUSALS
+                .each_ref()
+                .map(|a| a.swap(0, Ordering::Relaxed)),
+        )
+        .filter(|&(_, n)| n > 0)
+        .map(|(why, n)| format!("{why} {:.1}", n as f64 / frames))
+        .collect();
+    if parts.is_empty() {
+        "none".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// [`direct_only`]'s answer with its reason: `None` if the mapping may run
+/// with flights in the air.
+#[cfg(windows)]
+fn direct_refusal(batches: &[(u64, Vec<PageRange>)]) -> Option<Refusal> {
     if !crate::direct::active() {
-        return false;
+        return Some(Refusal::Off);
     }
     let Some(host) = crate::host::host() else {
-        return false;
+        return Some(Refusal::Off);
     };
     let mut any = false;
     for (destination, ranges) in batches {
@@ -2579,22 +2749,32 @@ pub(crate) fn direct_only(batches: &[(u64, Vec<PageRange>)]) -> bool {
             // Skipped pages (3) keep what they show.
             if r.kind != 3 && len > 0 {
                 let end = at.saturating_add(len);
-                if !crate::direct::covers(at, len)
-                    || crate::direct::shares(at, len)
-                    || crate::watch::aliased(at, len)
-                    || crate::watch::tracked_by_others(at, len)
-                    || crate::shadow::over(at, end).iter().any(|s| !s.is_aliased())
-                    || !crate::shadow::widened_in(at, end).is_empty()
-                    || host.flights_land_into(at, end)
-                {
-                    return false;
+                let refused = if !crate::direct::covers(at, len) {
+                    Some(Refusal::NotDirect)
+                } else if crate::direct::shares(at, len) {
+                    Some(Refusal::ShownTwice)
+                } else if crate::watch::aliased(at, len) {
+                    Some(Refusal::Aliased)
+                } else if crate::watch::tracked_by_others(at, len) {
+                    Some(Refusal::Tracked)
+                } else if crate::shadow::over(at, end).iter().any(|s| !s.is_aliased()) {
+                    Some(Refusal::HostCopy)
+                } else if !crate::shadow::widened_in(at, end).is_empty() {
+                    Some(Refusal::Widened)
+                } else if host.flights_land_into(at, end) {
+                    Some(Refusal::FlightWrites)
+                } else {
+                    None
+                };
+                if refused.is_some() {
+                    return refused;
                 }
                 any = true;
             }
             at = at.saturating_add(len);
         }
     }
-    any
+    (!any).then_some(Refusal::Nothing)
 }
 
 /// Tests: [`direct_only`] of one batch mapping `pages` pages at `at`.
@@ -2654,22 +2834,39 @@ fn forget_direct_mapping(k: usize) -> bool {
         .is_some()
 }
 
-/// Whether `action` is a page mapping that may run without landing the
-/// flights in the air now ([`direct_only`]).
+/// Whether `action` is a queued page mapping, for the submit worker's parts
+/// ([`WorkerPart::Mapping`]): known with direct title memory, which notes
+/// every mapping it queues ([`queued_mapping`]); without it, counted with
+/// the other actions.
 #[cfg(windows)]
-fn direct_mapping(action: &Action) -> bool {
+fn is_mapping(action: &Action) -> bool {
     if !crate::direct::active() {
         return false;
+    }
+    let k = action_key(action);
+    DIRECT_MAPPINGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|(x, t, _)| *x == k && t.strong_count() > 0)
+}
+
+/// `None` if `action` is a page mapping that may run without landing the
+/// flights in the air now ([`direct_only`]), else why not.
+#[cfg(windows)]
+fn mapping_refusal(action: &Action) -> Option<Refusal> {
+    if !crate::direct::active() {
+        return Some(Refusal::Off);
     }
     let k = action_key(action);
     let batches = {
         let m = DIRECT_MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
         let Some((_, _, b)) = m.iter().find(|(x, t, _)| *x == k && t.strong_count() > 0) else {
-            return false;
+            return Some(Refusal::Off);
         };
         b.clone()
     };
-    direct_only(&batches)
+    direct_refusal(&batches)
 }
 
 /// Maps `batches` of `pool` (`pool_pages` pages) with `map`.

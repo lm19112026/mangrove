@@ -711,7 +711,17 @@ enum Step {
 
 fn add_step(step: Step, d: std::time::Duration) {
     FLIGHT_US[step as usize].fetch_add(d.as_micros() as u64, Ordering::Relaxed);
+    // The submit worker's own share of the first three: what its busy line
+    // breaks its host submissions into (other threads run flights too, a
+    // present's drain).
+    if (step as usize) < WORKER_FLIGHT_US.len() && crate::queue::on_submit_worker() {
+        WORKER_FLIGHT_US[step as usize].fetch_add(d.as_micros() as u64, Ordering::Relaxed);
+    }
 }
+
+/// Of [`FLIGHT_US`]' landing, preparing and launching: the microseconds the
+/// submit worker spent so, since the last frame report.
+static WORKER_FLIGHT_US: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// The GPU's idle time before a flight launched at `launched`, split at
 /// when its work was there: from `free` (the GPU finished our last work)
@@ -1720,6 +1730,11 @@ pub(crate) fn log_frame(frames: f64) {
     split::log_frame(frames);
     let (flights, us) = take_flight_times();
     let worker = crate::queue::take_worker_us();
+    let parts = crate::queue::take_worker_parts();
+    let worker_steps = WORKER_FLIGHT_US
+        .each_ref()
+        .map(|a| a.swap(0, Ordering::Relaxed));
+    let refusals = crate::queue::take_mapping_refusals(frames);
     let ahead = AHEAD.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
     #[cfg(feature = "diagnostics")]
     let ahead_wait = AHEAD_WAIT_US
@@ -1745,13 +1760,39 @@ pub(crate) fn log_frame(frames: f64) {
     }
     let ms = |us: u64| us as f64 / 1e3 / frames;
     let [landing, preparing, launching, unasked, idle_preparing] = us.map(ms);
+    // The worker's busy time adds up: its parts (host submissions apart),
+    // and of its host submissions the flights' steps it ran and the work
+    // around them; the rest is its loop. The steps above count every
+    // thread's flights: those other threads ran (a present's drain) are
+    // named after.
+    use crate::queue::WorkerPart;
+    let submissions = parts[WorkerPart::Submissions as usize];
+    let own_steps: u64 = worker_steps.iter().sum();
+    let all_steps = us[0] + us[1] + us[2];
+    let named: Vec<String> = crate::queue::WORKER_PART_NAMES
+        .iter()
+        .zip(parts)
+        .enumerate()
+        .filter(|&(i, _)| i != WorkerPart::Submissions as usize)
+        .map(|(_, (name, us))| format!("{name} {:.1}", ms(us)))
+        .collect();
+    let rest = worker.saturating_sub(parts.iter().sum());
     tracing::info!(
         "host submissions in flight per frame: {:.1}; ms per frame: submit worker busy {:.1} (waiting for the last \
          to land {landing:.1}, preparing {preparing:.1}, launching {launching:.1}); host GPU idle before them \
-         {:.1} (nothing to run {unasked:.1}, preparing {idle_preparing:.1})",
+         {:.1} (nothing to run {unasked:.1}, preparing {idle_preparing:.1}); the worker's busy time by part: host \
+         submissions {:.1} (their landing, preparing and launching on it {:.1}, the work around them {:.1}), {}, \
+         its loop {:.1}; landing, preparing and launching on other threads {:.1}; page mappings that landed the \
+         flights in the air first, per frame by why: {refusals}",
         flights as f64 / frames,
         ms(worker),
         unasked + idle_preparing,
+        ms(submissions),
+        ms(own_steps),
+        ms(submissions.saturating_sub(own_steps)),
+        named.join(", "),
+        ms(rest),
+        ms(all_steps.saturating_sub(own_steps)),
     );
     let [early, early_us] = SYNCED_EARLY.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
     if sync_early_enabled() {
