@@ -778,6 +778,39 @@ pub fn tile_mapping_times() -> (u64, f64, f64, u64) {
     tiles::reserved::trace::times()
 }
 
+/// `VICTORY_D3D12_INDIRECT_SCOPE=1` (off by default; it matters with
+/// `VICTORY_D3D12_INDIRECT_ENCODERS=0` and
+/// `VICTORY_D3D12_DISPATCH_BARRIERS=d3d12`): an indirect dispatch in the open
+/// compute encoder goes behind a memory barrier only where a resource
+/// barrier came since the last dispatch, or a kernel of ours wrote its
+/// records, not always. D3D12 lets a dispatch read as arguments what earlier
+/// work wrote only behind a barrier of that buffer (a transition to
+/// `INDIRECT_ARGUMENT`, or an unordered-access barrier), and VIctory's own
+/// kernels that rewrite records put one behind them. Grand Theft Auto VI
+/// dispatches about 960 times a frame from records, each behind a memory
+/// barrier of its own without the switch.
+pub(crate) fn indirect_scope() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_D3D12_INDIRECT_SCOPE").is_ok_and(|v| v == "1");
+        if on {
+            let line = "victory-d3d12: an indirect dispatch goes behind a memory barrier only where a barrier came (VICTORY_D3D12_INDIRECT_SCOPE=1)";
+            tracing::info!("{line}");
+            eprintln!("{line}");
+        }
+        on
+    })
+}
+
+/// The memory barriers put between two dispatches of one compute encoder so
+/// far, by cause: behind a kernel of ours, a resource barrier, a UAV clear,
+/// an indirect dispatch's own (for its records), a list's start, every
+/// dispatch (`VICTORY_D3D12_DISPATCH_BARRIERS` other than `d3d12`). For
+/// tests.
+pub fn dispatch_barriers_by_cause() -> [u64; 6] {
+    submit::dispatch_barriers_ever()
+}
+
 /// Committed buffers taken again from the pool so far
 /// (`VICTORY_D3D12_BUFFER_POOL`). For tests.
 pub fn buffers_taken_again() -> u64 {
