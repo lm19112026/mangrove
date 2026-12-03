@@ -258,7 +258,7 @@ pub(crate) enum Why {
 }
 
 #[cfg(windows)]
-use crate::hold::{Item, Ready};
+use crate::hold::{Action, Item, Ready};
 
 /// Every queue's held work.
 #[cfg(windows)]
@@ -525,8 +525,11 @@ fn pump_ready_under_drain(why: Why) -> bool {
             Ready::Action { queue, run } => {
                 // The queue's work before it is on the host GPU: land it
                 // (as the next preparation would), so its copy-back reaches
-                // memory as it was mapped, then act.
-                host.finish_flight_now();
+                // memory as it was mapped, then act. A page mapping over
+                // direct title memory alone lands nothing (`direct_mapping`).
+                if !direct_mapping(&run) {
+                    host.finish_flight_now();
+                }
                 run();
                 held().finish_running(&[queue]);
             }
@@ -2181,7 +2184,9 @@ fn show(
         // eviction can replace the title resource's cached copy at any time.
         let overlay_state = other.as_ref().map(|copy| copy.state.swap(COPY_SOURCE, Relaxed));
         let overlay = other.as_ref().zip(overlay_state).map(|(copy, before)| (&copy.texture, before));
-        let shown = host.present_with_framegen(&texture, state, overlay, frame, fg_snap);
+        let shown = host.present_with_framegen(
+            &texture, state, overlay, frame, fg_snap, sdr_alternate.then_some(shown),
+        );
         black_frame = shown.unwrap_or(false);
         if let Some((copy, before)) = other.as_ref().zip(overlay_state) {
             copy.state.store(before, Relaxed);
@@ -2313,8 +2318,13 @@ extern "system" fn copy_page_mappings(
                 Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
                 Err(std::sync::TryLockError::WouldBlock) => None,
             };
+            // Direct title memory: at once with flights in the air too.
+            let direct = drain.is_some()
+                && crate::direct::active()
+                && host.has_in_flight()
+                && direct_only(&batches);
             let mut queues = held_for(Why::Sync);
-            if drain.is_some() && !host.has_in_flight() && queues.start_if_idle(queue) {
+            if drain.is_some() && (!host.has_in_flight() || direct) && queues.start_if_idle(queue) {
                 drop(queues);
                 let _on = OnSubmit::enter();
                 note_drain(Drain::MappingAtOnce);
@@ -2324,7 +2334,7 @@ extern "system" fn copy_page_mappings(
             }
             queues.push(
                 queue,
-                Item::Action(Box::new(move || map_pages(map, &batches, pool, pool_pages))),
+                Item::Action(queued_mapping(map, batches, pool, pool_pages)),
             );
             drop(queues);
             drop(drain);
@@ -2345,6 +2355,157 @@ extern "system" fn copy_page_mappings(
     let _ = this;
     map_pages(map, &batches, pool, pool_pages);
     S_OK
+}
+
+/// A page mapping queued behind its queue's work, as the action the pump
+/// runs. With direct title memory it is noted ([`DIRECT_MAPPINGS`]): the
+/// pump then runs it without landing the flights in the air first when it
+/// maps direct memory alone ([`direct_mapping`]), and it decides again as
+/// it runs, landing them itself if not.
+#[cfg(windows)]
+fn queued_mapping(
+    map: crate::resource::PageMapper,
+    batches: Vec<(u64, Vec<PageRange>)>,
+    pool: u64,
+    pool_pages: u32,
+) -> Action {
+    if !crate::direct::active() {
+        return Box::new(move || map_pages(map, &batches, pool, pool_pages));
+    }
+    let batches = std::sync::Arc::new(batches);
+    let token = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (mapped, mine) = (batches.clone(), token.clone());
+    let action: Action = Box::new(move || {
+        let direct = forget_direct_mapping(mine.load(Ordering::Acquire)) && direct_only(&mapped);
+        if !direct && let Some(host) = crate::host::host() {
+            host.finish_flight_now();
+        }
+        map_pages(map, &mapped, pool, pool_pages)
+    });
+    token.store(
+        note_direct_mapping(&action, &token, batches),
+        Ordering::Release,
+    );
+    action
+}
+
+/// Direct title memory (`crate::direct`): whether a page mapping of
+/// `batches` may run without landing the flights in the air first. It may
+/// when every page it maps or unmaps lies in memory the arena mirrors, no
+/// page there is shown at another address, and nothing in the air writes
+/// that memory when it lands: no copy of it but the arena's (a host copy,
+/// a widened view, a tiled copy), no tracker of its pages other than a host
+/// copy's (a texture's staging, a descriptor heap's), and no bottom-of-pipe
+/// write or read-back of a flight into it. The arena maps the new tiles for
+/// the next submission handed to the GPU (`crate::direct::take`); the work
+/// in the air reads the old ones.
+#[cfg(windows)]
+pub(crate) fn direct_only(batches: &[(u64, Vec<PageRange>)]) -> bool {
+    if !crate::direct::active() {
+        return false;
+    }
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    let mut any = false;
+    for (destination, ranges) in batches {
+        let mut at = *destination as usize;
+        for r in ranges {
+            let len = r.count as usize * PAGE as usize;
+            // Skipped pages (3) keep what they show.
+            if r.kind != 3 && len > 0 {
+                let end = at.saturating_add(len);
+                if !crate::direct::covers(at, len)
+                    || crate::direct::shares(at, len)
+                    || crate::watch::aliased(at, len)
+                    || crate::watch::tracked_by_others(at, len)
+                    || crate::shadow::over(at, end).iter().any(|s| !s.is_aliased())
+                    || !crate::shadow::widened_in(at, end).is_empty()
+                    || host.flights_land_into(at, end)
+                {
+                    return false;
+                }
+                any = true;
+            }
+            at = at.saturating_add(len);
+        }
+    }
+    any
+}
+
+/// Tests: [`direct_only`] of one batch mapping `pages` pages at `at`.
+#[cfg(all(windows, test))]
+pub(crate) fn direct_only_for_test(at: u64, pages: u32) -> bool {
+    direct_only(&[(
+        at,
+        vec![PageRange {
+            kind: 0,
+            start: 0,
+            count: pages,
+        }],
+    )])
+}
+
+/// Page mappings over direct title memory not yet run ([`direct_only`]):
+/// their actions' keys (their boxes' addresses), a token each action holds
+/// (an action dropped unrun leaves a dead one, so a later box at its
+/// address is not taken for it), and their batches.
+#[cfg(windows)]
+#[allow(clippy::type_complexity)]
+static DIRECT_MAPPINGS: std::sync::Mutex<
+    Vec<(
+        usize,
+        std::sync::Weak<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<Vec<(u64, Vec<PageRange>)>>,
+    )>,
+> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+fn action_key(action: &Action) -> usize {
+    (&raw const **action).cast::<()>() as usize
+}
+
+/// A page mapping's action over `batches`, holding `token`, about to be
+/// pushed: its key.
+#[cfg(windows)]
+fn note_direct_mapping(
+    action: &Action,
+    token: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    batches: std::sync::Arc<Vec<(u64, Vec<PageRange>)>>,
+) -> usize {
+    let k = action_key(action);
+    let mut m = DIRECT_MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
+    m.retain(|(_, t, _)| t.strong_count() > 0);
+    m.push((k, std::sync::Arc::downgrade(token), batches));
+    k
+}
+
+/// The mapping with key `k` runs: forgotten. Whether it was noted.
+#[cfg(windows)]
+fn forget_direct_mapping(k: usize) -> bool {
+    let mut m = DIRECT_MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
+    m.iter()
+        .position(|(x, _, _)| *x == k)
+        .map(|i| m.swap_remove(i))
+        .is_some()
+}
+
+/// Whether `action` is a page mapping that may run without landing the
+/// flights in the air now ([`direct_only`]).
+#[cfg(windows)]
+fn direct_mapping(action: &Action) -> bool {
+    if !crate::direct::active() {
+        return false;
+    }
+    let k = action_key(action);
+    let batches = {
+        let m = DIRECT_MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, _, b)) = m.iter().find(|(x, t, _)| *x == k && t.strong_count() > 0) else {
+            return false;
+        };
+        b.clone()
+    };
+    direct_only(&batches)
 }
 
 /// Maps `batches` of `pool` (`pool_pages` pages) with `map`.

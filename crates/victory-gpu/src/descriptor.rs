@@ -2065,7 +2065,7 @@ pub(crate) extern "system" fn create_heap(
         pending: Default::default(),
         #[cfg(windows)]
         written: (placed && visible && told.is_none())
-            .then(|| crate::watch::track(start as usize, size as usize, true))
+            .then(|| crate::watch::track_heap(start as usize, size as usize, true))
             .flatten(),
         #[cfg(windows)]
         gpu_records: std::sync::OnceLock::new(),

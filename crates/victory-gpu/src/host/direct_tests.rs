@@ -14,6 +14,8 @@
 //!   or stay on the arena with `VICTORY_DIRECT_ALIASES=1`.
 //! - A decommit keeps direct memory's pages, zeroed; a release lets its
 //!   heaps go once the work before is done.
+//! - A title copy into direct memory runs on the GPU in its list's order,
+//!   and reads what the submission before it wrote.
 //!
 //! `tools/macos/test-wine.sh -p victory-gpu --lib -- --test-threads=1 host::direct_tests`
 
@@ -444,6 +446,77 @@ fn holes_in_direct_memory_read_zero() {
     // Mapped again, it reads its new tile.
     m.show(1, Some(3));
     assert_eq!(gpu_word(m.page(1)), 0x103);
+}
+
+/// A title copy into direct memory runs on the GPU in its list's order,
+/// with no switch: after the shader before it that wrote its source, and
+/// before the shader after it that reads what it wrote. A snapshot of its
+/// bytes later in the list holds what it wrote (copied on the GPU; on
+/// D3DMetal, whose GPU writes no upload memory, into scratch it writes).
+#[test]
+fn title_copies_into_direct_memory_run_on_the_gpu_in_order() {
+    let Some(_on) = On::new() else { return };
+    let host = crate::host::host().unwrap();
+    let pass = Pass::new();
+    let m = Backed::new(4);
+    let (src, a, b, o) = (m.page(0), m.page(1) + 0x100, m.page(2) + 0x40, m.page(3));
+    write(src, |k| 0x1000 + k as u32);
+    write(b, |_| 0xdead_0000);
+    let list = host.new_list().unwrap();
+    pass.run(&list, src, a);
+    assert!(
+        list.gpu_title_copy(b, a, BYTES, false),
+        "into direct memory: on the GPU"
+    );
+    let (snap, at) = list.snapshot(b as u64, BYTES as u64).expect("a snapshot");
+    pass.run(&list, b, o);
+    let (out, out_ptr) = host.readback_buffer(BYTES as u64).unwrap();
+    // SAFETY: an open list; live buffers.
+    unsafe {
+        list.list.ResourceBarrier(&[super::uav_barrier()]);
+        list.list.CopyBufferRegion(&out, 0, &snap, at, BYTES as u64);
+    }
+    list.keep(&out);
+    list.close();
+    let flags = list.batch_flags();
+    assert!(
+        !flags.has_title_copy && !flags.has_cpu_read,
+        "no copy at submission"
+    );
+    host.execute(&[&list]);
+    assert_eq!(read(a), plus(0x1001), "the shader before it");
+    assert_eq!(read(b), plus(0x1001), "the copy after it");
+    assert_eq!(
+        read(o),
+        plus(0x1002),
+        "the shader after it read what it wrote"
+    );
+    // SAFETY: the copy has run.
+    let snapped: Vec<u32> = (0..WORDS)
+        .map(|k| unsafe { out_ptr.cast::<u32>().add(k).read_volatile() })
+        .collect();
+    assert_eq!(snapped, plus(0x1001), "the snapshot holds the copy's bytes");
+}
+
+/// Title copies across submissions: one submission's shader writes, the
+/// next one's copy reads it, and the title reads the copy's bytes after
+/// the fence.
+#[test]
+fn title_copies_across_submissions_read_what_the_one_before_wrote() {
+    let Some(_on) = On::new() else { return };
+    let host = crate::host::host().unwrap();
+    let pass = Pass::new();
+    let m = Backed::new(2);
+    write(m.page(0), |k| 0x3000 + k as u32);
+    let first = host.new_list().unwrap();
+    pass.run(&first, m.page(0), m.page(0) + 0x1000);
+    first.close();
+    host.execute(&[&first]);
+    let second = host.new_list().unwrap();
+    assert!(second.gpu_title_copy(m.page(1), m.page(0) + 0x1000, BYTES, false));
+    second.close();
+    host.execute(&[&second]);
+    assert_eq!(read(m.page(1)), plus(0x3001));
 }
 
 /// A page whose tile another page shows too is not read through the arena

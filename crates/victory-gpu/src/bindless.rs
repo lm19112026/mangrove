@@ -4545,14 +4545,14 @@ void main(uint3 id : SV_DispatchThreadID) {
         let seen_a = Some(Seen::Buffer(a.clone(), 0x1000_0000, 0x1000, false));
         let seen_b1 = Some(Seen::Buffer(b.clone(), 0x2000_0000, 0x1000, false));
         let seen_b2 = Some(Seen::Buffer(b.clone(), 0x2000_2000, 0x1000, false));
-        let epoch = crate::shadow::lookup_epoch();
-
+        // These entries are already resolved. Other tests can advance the
+        // global lookup epoch while this test exercises the hull cache.
         let mut retry = Vec::new();
         viewed.set_batch_resolved::<true>(
             &[
-                (0, BatchUpdate::Quick(&seen_a, epoch)),
-                (1, BatchUpdate::Quick(&seen_b1, epoch)),
-                (2, BatchUpdate::Quick(&seen_b1, epoch)),
+                (0, BatchUpdate::TestResolved(&seen_a)),
+                (1, BatchUpdate::TestResolved(&seen_b1)),
+                (2, BatchUpdate::TestResolved(&seen_b1)),
             ],
             &mut retry,
         );
@@ -4564,9 +4564,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         viewed.set_batch_resolved::<true>(
             &[
                 (0, BatchUpdate::Clear),
-                (1, BatchUpdate::Quick(&seen_b2, epoch)),
+                (1, BatchUpdate::TestResolved(&seen_b2)),
                 (2, BatchUpdate::Clear),
-                (1, BatchUpdate::Quick(&seen_a, epoch)),
+                (1, BatchUpdate::TestResolved(&seen_a)),
             ],
             &mut retry,
         );

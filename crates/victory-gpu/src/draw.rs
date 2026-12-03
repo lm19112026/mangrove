@@ -2897,6 +2897,12 @@ impl State {
         if kind_skipped(1) || crate::pipeline::left_out(self.pipeline as This) {
             return;
         }
+        // Drawn from the title list's next segment
+        // (`HostList::ask_rects_cut`).
+        if self.rects_after_gpu_copy(list, vertices, first) {
+            list.ask_rects_cut();
+            return;
+        }
         note_class(list, false);
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
@@ -2928,6 +2934,30 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             dropped(list, self.pipeline, "draw");
         }
+    }
+
+    /// Whether rectangles of vertices `first..first + count` would be
+    /// expanded on the CPU from vertices a title copy on the GPU wrote
+    /// earlier in `list` (`VICTORY_GPU_TITLE_COPIES=1`, direct title memory).
+    /// The expansion reads them at submission, before that copy ran
+    /// ([`HostList::ask_rects_cut`]). Any bound vertex buffer counts.
+    pub(crate) fn rects_after_gpu_copy(&self, list: &HostList, count: u32, first: u32) -> bool {
+        if !(crate::direct::active() || crate::host::gpu_title_copies())
+            || self.topology != RECTANGLES
+            || self.completes_rectangles()
+        {
+            return false;
+        }
+        let rects = u64::from(count / 3);
+        self.vertex.iter().any(|v| {
+            let stride = u64::from(v.stride);
+            v.address != 0
+                && stride != 0
+                && list.gpu_copied_over(
+                    (v.address + u64::from(first) * stride) as usize,
+                    (rects * 3 * stride) as usize,
+                )
+        })
     }
 
     /// Whether the bound pipeline's geometry shader completes rectangles.
@@ -3800,6 +3830,7 @@ const QUAD_STRIP: u32 = 20;
 #[cfg(test)]
 mod tests {
     mod copy_order;
+    mod direct_rects;
     mod flight;
     mod root_scalar;
     mod tracked_rows;

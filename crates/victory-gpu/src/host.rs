@@ -7,17 +7,23 @@
 mod calls;
 mod descriptors;
 mod flight;
+mod gpu_copies;
 mod pipelines;
+#[cfg(test)]
+mod direct_copy_tests;
 #[cfg(test)]
 mod direct_tests;
 #[cfg(test)]
 mod present_probe;
 pub(crate) mod same_copy;
+#[cfg(test)]
+mod title_copy_tests;
 pub(crate) use flight::{
     async_submit_enabled, flight1_enabled, probe_marked, wait_until_head_drained,
 };
 #[cfg(test)]
 pub(crate) use flight::{Gate, ModeGuard};
+pub(crate) use gpu_copies::gpu_title_copies;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -3178,6 +3184,10 @@ struct Deferred {
     has_heaps: bool,
     has_textures: bool,
     has_title_copy: bool,
+    /// What title copies on the GPU write ([`HostList::gpu_title_copy`]).
+    gpu_copied: Vec<(usize, usize)>,
+    /// [`HostList::ask_rects_cut`].
+    rects_cut: bool,
     has_gpu_writes: bool,
     /// Explicit footprint commands which read title memory during
     /// preparation or write it when the submission lands.
@@ -3265,6 +3275,8 @@ impl Deferred {
             has_heaps,
             has_textures,
             has_title_copy,
+            gpu_copied,
+            rects_cut,
             has_gpu_writes,
             has_footprint_upload,
             has_footprint_readback,
@@ -3300,6 +3312,7 @@ impl Deferred {
         clear_vec(writes, 64);
         clear_vec(waits, 64);
         clear_vec(gpu_write_steps, 1024);
+        clear_vec(gpu_copied, 64);
         clear_vec(memory_keys, 64);
         clear_vec(after, 64);
         clear_vec(missed, 64);
@@ -3310,6 +3323,7 @@ impl Deferred {
         *has_heaps = false;
         *has_textures = false;
         *has_title_copy = false;
+        *rects_cut = false;
         *has_gpu_writes = false;
         *has_footprint_upload = false;
         *has_footprint_readback = false;
@@ -5815,7 +5829,11 @@ impl HostList {
         if let Some(&gpu) = self.deferred().filled_scratch.get(&key) {
             return Some(gpu);
         }
-        let (gpu, to) = self.scratch(len)?;
+        let (buffer, at, gpu, to) = self.scratch_in(len, 256)?;
+        if self.copy_in_place(&buffer, at, src as usize, len as usize) {
+            self.deferred().filled_scratch.insert(key, gpu);
+            return Some(gpu);
+        }
         let mut deferred = self.deferred();
         deferred
             .copies
@@ -5834,6 +5852,11 @@ impl HostList {
             return Some((buffer.clone(), *at));
         }
         let (buffer, at, _, to) = self.scratch_in(len, 256)?;
+        if self.copy_in_place(&buffer, at, src as usize, len as usize) {
+            self.deferred().snapshots.insert(key, (buffer.clone(), at));
+            crate::rewritten::snapshot_taken(len);
+            return Some((buffer, at));
+        }
         let mut deferred = self.deferred();
         deferred
             .copies
@@ -6527,7 +6550,7 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).checked_next_multiple_of(256)?;
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = host.upload_buffer(len)?;
+            let (buffer, data) = gpu_copies::scratch_buffer(host, len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -6543,7 +6566,7 @@ impl HostList {
         if s.current == s.chunks.len() {
             let next = s.chunks.last().map_or(FIRST_SCRATCH_CHUNK, |c| 2 * c.capacity);
             let capacity = len.next_multiple_of(FIRST_SCRATCH_CHUNK).max(next).min(SCRATCH_CHUNK);
-            let (buffer, data) = host.upload_buffer(capacity)?;
+            let (buffer, data) = gpu_copies::scratch_buffer(host, capacity)?;
             name(&buffer, || format!("list scratch {capacity:#x}"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -9861,6 +9884,7 @@ impl Meter {
                     mb(same_bytes),
                     if same_copy::mode() == same_copy::Mode::Skip { ", left out" } else { "" },
                 );
+                gpu_copies::log_frame(report_frames);
             }
             let c = crate::rewritten::take();
             if c.late + c.snapshots + c.left + c.after_shader + c.tables > 0 {
@@ -10026,6 +10050,7 @@ impl Host {
             overlay,
             frame,
             crate::external::take_latest_framegen_snapshot(),
+            None,
         )
     }
 
@@ -10036,6 +10061,7 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
         fg_snap: Option<crate::external::FrameGenSnapshot>,
+        sdr_alternate: Option<usize>,
     ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -10107,7 +10133,9 @@ impl Host {
                         crate::composite::result_texture(&self.device, u64::from(width), height, format).ok();
                 }
                 if let Some(result) = &p.blended {
-                    blended = Some((compositor, result.clone()));
+                    blended = Some(crate::composite::PresentPass {
+                        compositor, target: result.clone(), format, overlay, grade,
+                    });
                 }
             }
         }
@@ -10195,33 +10223,17 @@ impl Host {
                 return Some(false);
             }
             const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            // What is copied to the back buffer: the blend or the picture,
-            // and the state it returns to afterwards.
-            let (source, state) = match &blended {
-                Some((compositor, result)) => {
-                    list.ResourceBarrier(&[transition(texture, state, READ)]);
-                    if let Some((o, ostate, _)) = overlay {
-                        list.ResourceBarrier(&[transition(o, D3D12_RESOURCE_STATES(ostate as i32), READ)]);
-                    }
-                    compositor.record(&self.device, &p.copy, (texture, picture_format),
-                        overlay.map(|(o, _, f)| (o, f)), result, format, grade);
-                    if let Some((o, ostate, _)) = overlay {
-                        list.ResourceBarrier(&[transition(o, READ, D3D12_RESOURCE_STATES(ostate as i32))]);
-                    }
-                    list.ResourceBarrier(&[
-                        transition(texture, READ, state),
-                        transition(result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                    ]);
-                    (result.clone(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
-                }
-                None => {
-                    list.ResourceBarrier(&[transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    (texture.clone(), state)
-                }
+            const COPY: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            const UAV: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            let prepare_source = |commands: &HostList, picture: &ID3D12Resource, before, after| {
+                crate::composite::prepare_present_source(
+                    &self.device, commands, (picture, picture_format, before), after, blended.as_ref(),
+                )
             };
-            let texture = &source;
+            let mut real_before = state;
             let mut mark_fg_present = false;
-            if crate::external::framegen_enabled() {
+            let fg_source_compatible = can_sample && desc.MipLevels == 1 && desc.DepthOrArraySize == 1;
+            if crate::external::framegen_enabled() && fg_source_compatible {
                 if p.framegen.is_none()
                     && let Some(mt) = crate::external::metal_texture(texture)
                 {
@@ -10238,9 +10250,14 @@ impl Host {
                     list_real.close();
                     p.copy_real = Some(list_real);
                 }
+                let viewport = crate::framegen::Viewport {
+                    picture: (native.0, native.1, desc.Format.0, picture_format),
+                    canvas: (width, height, format),
+                    render: fg_snap.as_ref().map(|snap| snap.render),
+                    sdr_alternate,
+                };
                 if let Some(Ok(fg)) = &mut p.framegen
-                    && let Some((prev_pic, interp_out)) =
-                        fg.ensure_surfaces(&self.device, width, height, format)
+                    && let Some((prev_pic, interp_out)) = fg.ensure_surfaces(&self.device, viewport)
                 {
                     let snap = fg_snap;
                     let can_interp = fg.has_prev()
@@ -10249,44 +10266,24 @@ impl Host {
                     if can_interp
                         && let (Some(snap), Some(copy_real)) = (snap, &mut p.copy_real)
                     {
-                        list.ResourceBarrier(&[
-                            transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, READ),
-                            transition(&prev_pic, D3D12_RESOURCE_STATE_COPY_DEST, READ),
-                        ]);
-                        if fg.record_interpolate(
-                            list,
-                            texture,
-                            &prev_pic,
-                            &interp_out,
-                            [width, height],
-                            snap,
-                        ) {
+                        if state != READ {
+                            list.ResourceBarrier(&[transition(texture, state, READ)]);
+                        }
+                        list.ResourceBarrier(&[transition(&prev_pic, D3D12_RESOURCE_STATE_COPY_DEST, READ)]);
+                        let recorded = fg.record_interpolate(list, texture, &prev_pic, &interp_out, snap);
+                        list.ResourceBarrier(&[transition(&prev_pic, READ, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        if state != READ {
+                            list.ResourceBarrier(&[transition(texture, READ, state)]);
+                        }
+                        if recorded {
+                            let (generated, generated_after) = prepare_source(&p.copy, &interp_out, UAV, UAV);
+                            list.ResourceBarrier(&[transition(
+                                &back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST,
+                            )]);
+                            list.CopyResource(&back, &generated);
                             list.ResourceBarrier(&[
-                                transition(
-                                    &interp_out,
-                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                ),
-                                transition(
-                                    &back,
-                                    D3D12_RESOURCE_STATE_PRESENT,
-                                    D3D12_RESOURCE_STATE_COPY_DEST,
-                                ),
-                            ]);
-                            list.CopyResource(&back, &interp_out);
-                            list.ResourceBarrier(&[
-                                transition(
-                                    &back,
-                                    D3D12_RESOURCE_STATE_COPY_DEST,
-                                    D3D12_RESOURCE_STATE_PRESENT,
-                                ),
-                                transition(
-                                    &interp_out,
-                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                ),
-                                transition(&prev_pic, READ, D3D12_RESOURCE_STATE_COPY_DEST),
-                                transition(texture, READ, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
+                                transition(&generated, COPY, generated_after),
                             ]);
                             p.copy.close();
                             if async_submit_enabled() || flight1_enabled() {
@@ -10306,27 +10303,33 @@ impl Host {
                             // Pass 2: real frame on the next back buffer + update prev_pic.
                             let index2 = p.swap_chain.GetCurrentBackBufferIndex();
                             let Ok(back2) = p.swap_chain.GetBuffer::<ID3D12Resource>(index2) else {
+                                fg.reset_pacing();
                                 return None;
                             };
                             copy_real.reset();
                             let list2 = &copy_real.list;
+                            if state != COPY {
+                                list2.ResourceBarrier(&[transition(texture, state, COPY)]);
+                            }
+                            list2.CopyResource(&prev_pic, texture);
+                            // The generated list completed before this compositor heap is reused.
+                            let (source, after) = prepare_source(copy_real, texture, COPY, state);
                             list2.ResourceBarrier(&[transition(
                                 &back2,
                                 D3D12_RESOURCE_STATE_PRESENT,
                                 D3D12_RESOURCE_STATE_COPY_DEST,
                             )]);
-                            list2.CopyResource(&back2, texture);
-                            list2.CopyResource(&prev_pic, texture);
+                            list2.CopyResource(&back2, &source);
                             #[cfg(feature = "diagnostics")]
                             let capture = crate::capture::wanted(frame)
-                                .then(|| crate::capture::read_back(&self.device, copy_real, texture))
+                                .then(|| crate::capture::read_back(&self.device, copy_real, &source))
                                 .flatten();
                             #[cfg(feature = "diagnostics")]
-                            let probe = crate::capture::probe(&self.device, copy_real, texture);
+                            let probe = crate::capture::probe(&self.device, copy_real, &source);
                             #[cfg(not(feature = "diagnostics"))]
                             let _ = frame;
                             list2.ResourceBarrier(&[
-                                transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
+                                transition(&source, COPY, after),
                                 transition(
                                     &back2,
                                     D3D12_RESOURCE_STATE_COPY_DEST,
@@ -10353,41 +10356,42 @@ impl Host {
                             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
                             #[cfg(not(feature = "diagnostics"))]
                             return Some(false);
-                        } else {
-                            // Restore barriers before falling back to normal real-frame present.
-                            list.ResourceBarrier(&[
-                                transition(&prev_pic, READ, D3D12_RESOURCE_STATE_COPY_DEST),
-                                transition(texture, READ, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                            ]);
                         }
                     }
                     // No interpolated frame this turn (first frame, reset, or no upscaler snapshot):
-                    // present real frame and seed `prev_pic` for the next pair.
+                    // Seed history from the active picture before scaling or blending the UI.
+                    if state != COPY {
+                        list.ResourceBarrier(&[transition(texture, state, COPY)]);
+                    }
                     list.CopyResource(&prev_pic, texture);
+                    real_before = COPY;
                     crate::external::present_pace(&p.swap_chain, 0.0);
                     fg.reset_pacing();
                     mark_fg_present = true;
                     crate::external::note_framegen_presented(false);
                 }
+            } else if let Some(Ok(fg)) = &mut p.framegen {
+                fg.reset_pacing();
             }
+            let (source, after) = prepare_source(&p.copy, texture, real_before, state);
             list.ResourceBarrier(&[transition(
                 &back,
                 D3D12_RESOURCE_STATE_PRESENT,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list.CopyResource(&back, texture);
+            list.CopyResource(&back, &source);
             #[cfg(test)]
             let present_probe = present_probe::record(self, &p.copy, &back);
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
-                .then(|| crate::capture::read_back(&self.device, &p.copy, texture))
+                .then(|| crate::capture::read_back(&self.device, &p.copy, &source))
                 .flatten();
             #[cfg(feature = "diagnostics")]
-            let probe = crate::capture::probe(&self.device, &p.copy, texture);
+            let probe = crate::capture::probe(&self.device, &p.copy, &source);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             list.ResourceBarrier(&[
-                transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
+                transition(&source, COPY, after),
                 transition(
                     &back,
                     D3D12_RESOURCE_STATE_COPY_DEST,

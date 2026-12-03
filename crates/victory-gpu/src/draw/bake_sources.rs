@@ -628,6 +628,11 @@ mod tests {
         use windows::Win32::Graphics::Dxgi::Common::*;
         use windows::core::{PCSTR, s};
 
+        // Beside a test that enables the heap worker, the worker sweeps this
+        // test's heap too: it detiles the texture first and leaves its upload
+        // for that test's submission, so this one finds the bytes unchanged
+        // and draws zeros (#748).
+        let _serial = crate::heap_worker::serial();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
