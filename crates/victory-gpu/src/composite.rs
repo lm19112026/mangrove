@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Result, s};
 
 use crate::backend::{HostCompute, HostExecution, HostGraphicsBindings};
+use crate::host::{HostList, transition};
 
 /// Whether to blend the overlay: on unless `VICTORY_PRESENT_COMPOSITE=0`.
 pub(crate) fn wanted() -> bool {
@@ -320,6 +321,69 @@ impl Compositor {
     }
 }
 
+pub(crate) struct PresentPass<'a> {
+    pub(crate) compositor: &'a Compositor,
+    pub(crate) target: ID3D12Resource,
+    pub(crate) format: DXGI_FORMAT,
+    pub(crate) overlay: Option<(&'a ID3D12Resource, u32, DXGI_FORMAT)>,
+    pub(crate) grade: Option<[f32; 3]>,
+}
+
+/// Prepare the back-buffer copy source, returning its state after the copy.
+/// A composed picture restores the input and overlay here. Each call that
+/// uses the compositor must finish executing before its heap is reused.
+pub(crate) fn prepare_present_source(
+    device: &ID3D12Device,
+    commands: &HostList,
+    (picture, format, before): (&ID3D12Resource, DXGI_FORMAT, D3D12_RESOURCE_STATES),
+    after: D3D12_RESOURCE_STATES,
+    pass: Option<&PresentPass<'_>>,
+) -> (ID3D12Resource, D3D12_RESOURCE_STATES) {
+    const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    const COPY: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    const UAV: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    let list = &commands.list;
+    // SAFETY: the command list is recording and all resources are live; callers
+    // give their current states and wait for execution before reusing them.
+    unsafe {
+        let Some(pass) = pass else {
+            if before != COPY {
+                list.ResourceBarrier(&[transition(picture, before, COPY)]);
+            }
+            return (picture.clone(), after);
+        };
+        if before != READ {
+            list.ResourceBarrier(&[transition(picture, before, READ)]);
+        }
+        if let Some((overlay, state, _)) = pass.overlay {
+            let state = D3D12_RESOURCE_STATES(state as i32);
+            if state != READ {
+                list.ResourceBarrier(&[transition(overlay, state, READ)]);
+            }
+        }
+        pass.compositor.record(
+            device,
+            commands,
+            (picture, format),
+            pass.overlay.map(|(texture, _, format)| (texture, format)),
+            &pass.target,
+            pass.format,
+            pass.grade,
+        );
+        if let Some((overlay, state, _)) = pass.overlay {
+            let state = D3D12_RESOURCE_STATES(state as i32);
+            if state != READ {
+                list.ResourceBarrier(&[transition(overlay, READ, state)]);
+            }
+        }
+        if after != READ {
+            list.ResourceBarrier(&[transition(picture, READ, after)]);
+        }
+        list.ResourceBarrier(&[transition(&pass.target, UAV, COPY)]);
+        (pass.target.clone(), UAV)
+    }
+}
+
 /// An output-sized texture the pass writes, in `format`.
 pub(crate) fn result_texture(
     device: &ID3D12Device,
@@ -376,6 +440,96 @@ mod tests {
     use crate::backend::{
         HostGpu, HostTextures, TextureCopyLocation, TextureFootprint, TextureState,
     };
+
+    #[test]
+    fn generated_and_real_pictures_share_the_active_viewport() {
+        let Some(host) = crate::host::host() else {
+            assert!(!crate::switch::on("VICTORY_TEST_NO_SKIP"), "viewport readback needs D3D12");
+            return;
+        };
+        const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        const W: u32 = 16;
+        const H: u32 = 9;
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let compose = Compositor::new(&host.device).unwrap();
+        let upload = host.new_list().unwrap();
+        let mut keep = Vec::new();
+        // The middle position is the synthetic interpolator's output. Moving
+        // the foreground uncovers the patterned background behind its left edge.
+        let frames = [1, 3, 5].map(|left| {
+            (0..W * H)
+                .map(|p| {
+                    let (x, y) = (p % W, p / W);
+                    if (left..left + 4).contains(&x) && (2..7).contains(&y) {
+                        [240, 32, 16, 255]
+                    } else {
+                        [x as u8 * 8, y as u8 * 16, 96, 255]
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        let pictures = frames.each_ref().map(|pixels| texture(W, H, pixels, &upload, &mut keep));
+        let mut ui = [[0; 4]; (W * H) as usize];
+        ui[1] = [32, 240, 64, 255];
+        let overlay = texture(W, H, &ui, &upload, &mut keep);
+        upload.close();
+        host.execute(&[&upload]);
+
+        for (width, height) in [(16, 9), (16, 20), (26, 9)] {
+            assert_eq!(fit_picture((W, H), (width, height)), (W, H));
+            let origin = ((width - W) / 2, (height - H) / 2);
+            let pass = PresentPass {
+                compositor: &compose,
+                target: result_texture(&host.device, width.into(), height, format).unwrap(),
+                format,
+                overlay: Some((&overlay, READ.0 as u32, format)),
+                grade: None,
+            };
+            let footprint = rgba8_footprint(width, height);
+            let stride = footprint.row_pitch;
+            let readback = buffer(
+                D3D12_HEAP_TYPE_READBACK,
+                u64::from(stride) * u64::from(height),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            for (picture, expected) in pictures.iter().zip(&frames) {
+                let run = host.new_list().unwrap();
+                let (source, after) = prepare_present_source(
+                    &host.device, &run, (picture, format, READ), READ, Some(&pass),
+                );
+                run.copy_texture_region(
+                    &TextureCopyLocation::PlacedFootprint { resource: &readback, footprint },
+                    0, 0, 0,
+                    &TextureCopyLocation::Subresource { resource: &source, index: 0 },
+                    None,
+                );
+                run.texture_barrier(&source, TextureState::COPY_SOURCE, TextureState(after.0 as u32));
+                run.close();
+                host.execute(&[&run]);
+                let mut data = std::ptr::null_mut();
+                // SAFETY: the readback has finished and the validated pitch spans every row.
+                unsafe { readback.Map(0, None, Some(&mut data)).unwrap() };
+                for y in 0..height {
+                    for x in 0..width {
+                        let expected = if (origin.0..origin.0 + W).contains(&x)
+                            && (origin.1..origin.1 + H).contains(&y)
+                        {
+                            let i = ((y - origin.1) * W + x - origin.0) as usize;
+                            if ui[i][3] != 0 { ui[i] } else { expected[i] }
+                        } else {
+                            [0, 0, 0, 255]
+                        };
+                        // SAFETY: x and y are within the mapped footprint.
+                        let actual = unsafe { *data.cast::<[u8; 4]>().add((y * stride / 4 + x) as usize) };
+                        assert_eq!(actual, expected, "canvas {width}x{height}, texel {x},{y}");
+                    }
+                }
+                // SAFETY: this test owns the mapped buffer.
+                unsafe { readback.Unmap(0, None) };
+            }
+            eprintln!("verified moving edges, exposed background and UI on {width}x{height}");
+        }
+    }
 
     /// A buffer of `len` bytes in `heap`, in `state`.
     fn buffer(heap: D3D12_HEAP_TYPE, len: u64, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {

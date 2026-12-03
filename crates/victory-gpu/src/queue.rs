@@ -2181,7 +2181,9 @@ fn show(
         // eviction can replace the title resource's cached copy at any time.
         let overlay_state = other.as_ref().map(|copy| copy.state.swap(COPY_SOURCE, Relaxed));
         let overlay = other.as_ref().zip(overlay_state).map(|(copy, before)| (&copy.texture, before));
-        let shown = host.present_with_framegen(&texture, state, overlay, frame, fg_snap);
+        let shown = host.present_with_framegen(
+            &texture, state, overlay, frame, fg_snap, sdr_alternate.then_some(shown),
+        );
         black_frame = shown.unwrap_or(false);
         if let Some((copy, before)) = other.as_ref().zip(overlay_state) {
             copy.state.store(before, Relaxed);

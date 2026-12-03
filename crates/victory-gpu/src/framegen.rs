@@ -133,6 +133,38 @@ impl FramePacer {
     }
 }
 
+/// The dimensions of the active picture and the presentation context it
+/// belongs to. HDR/SDR alternate planes may use the same format.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Viewport {
+    pub(crate) picture: (u32, u32, i32, DXGI_FORMAT),
+    pub(crate) canvas: (u32, u32, DXGI_FORMAT),
+    pub(crate) render: Option<[u32; 2]>,
+    pub(crate) sdr_alternate: Option<usize>,
+}
+
+impl Viewport {
+    fn active_size(self) -> [u32; 2] {
+        [self.picture.0, self.picture.1]
+    }
+}
+
+#[derive(Default)]
+struct History {
+    viewport: Option<Viewport>,
+    valid: bool,
+}
+
+impl History {
+    fn update(&mut self, viewport: Viewport) -> bool {
+        if self.viewport.replace(viewport) == Some(viewport) {
+            return false;
+        }
+        self.valid = false;
+        true
+    }
+}
+
 /// Per-presenter MetalFX Frame Generation state held by `host::Presenter`.
 pub(crate) struct FrameGenPresenter {
     client: &'static Client,
@@ -144,7 +176,7 @@ pub(crate) struct FrameGenPresenter {
     /// D3D12 UAV texture that `encode_ui_over` writes (`UNORDERED_ACCESS` between frames).
     interp_out: Option<(ID3D12Resource, u32, u32, DXGI_FORMAT)>,
     pipeline: Option<Pipeline>,
-    has_prev_valid: bool,
+    history: History,
     pacer: FramePacer,
 }
 
@@ -168,20 +200,23 @@ impl FrameGenPresenter {
             prev_picture: None,
             interp_out: None,
             pipeline: None,
-            has_prev_valid: false,
+            history: History::default(),
             pacer: FramePacer::new(),
         })
     }
 
     /// Ensures `prev_picture` (in `COPY_DEST`) and `interp_out` (in
-    /// `UNORDERED_ACCESS`) match `(width, height, format)`.
+    /// `UNORDERED_ACCESS`) match the active picture, before composition.
     pub(crate) fn ensure_surfaces(
         &mut self,
         device: &ID3D12Device,
-        width: u32,
-        height: u32,
-        format: DXGI_FORMAT,
+        viewport: Viewport,
     ) -> Option<(ID3D12Resource, ID3D12Resource)> {
+        if self.history.update(viewport) {
+            self.reset_pacing();
+        }
+        let [width, height] = viewport.active_size();
+        let format = viewport.picture.3;
         let prev_ok = self
             .prev_picture
             .as_ref()
@@ -197,11 +232,6 @@ impl FrameGenPresenter {
             )
             .ok()?;
             self.prev_picture = Some((tex, width, height, format));
-            self.has_prev_valid = false;
-            self.pacer.reset_window();
-            if let Some(p) = &mut self.pipeline {
-                p.primed = false;
-            }
         }
         let out_ok = self
             .interp_out
@@ -227,7 +257,7 @@ impl FrameGenPresenter {
 
     /// Whether a previous valid frame is stored in `prev_picture`.
     pub(crate) fn has_prev(&self) -> bool {
-        self.has_prev_valid
+        self.history.valid
     }
 
     /// Records the pure render-work time before presenting an interpolated +
@@ -240,6 +270,7 @@ impl FrameGenPresenter {
     /// for reset when interpolation is skipped (menus, transitions, resets, or
     /// surface recreation).
     pub(crate) fn reset_pacing(&mut self) {
+        self.history.valid = false;
         self.pacer.reset_window();
         if let Some(p) = &mut self.pipeline {
             p.primed = false;
@@ -249,7 +280,7 @@ impl FrameGenPresenter {
     /// Marks `prev_picture` as populated and records when the real frame's
     /// `Present()` returned.
     pub(crate) fn mark_real_presented(&mut self) {
-        self.has_prev_valid = true;
+        self.history.valid = true;
         self.pacer.mark_present_finished(Instant::now());
     }
 
@@ -267,7 +298,6 @@ impl FrameGenPresenter {
         current: &ID3D12Resource,
         previous: &ID3D12Resource,
         interp_out: &ID3D12Resource,
-        out_size: [u32; 2],
         snap: FrameGenSnapshot,
     ) -> bool {
         let (Some(curr_mt), Some(prev_mt), Some(out_mt)) = (
@@ -277,11 +307,14 @@ impl FrameGenPresenter {
         ) else {
             return false;
         };
-        let color_fmt = match curr_mt.pixel_format {
-            71 => 70, // RGBA8_UNORM_SRGB -> RGBA8_UNORM
-            81 => 80, // BGRA8_UNORM_SRGB -> BGRA8_UNORM
-            f => f,
+        let color_fmt = curr_mt.pixel_format;
+        if prev_mt.pixel_format != color_fmt || out_mt.pixel_format != color_fmt {
+            return false;
+        }
+        let Some(viewport) = self.history.viewport else {
+            return false;
         };
+        let out_size = viewport.active_size();
         let render = snap.render;
 
         let need_rebuild = !self.pipeline.as_ref().is_some_and(|p| {
@@ -538,7 +571,49 @@ fn create_texture(
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::FramePacer;
+    use super::{FramePacer, History, Viewport};
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R8G8B8A8_UNORM as SDR, DXGI_FORMAT_R10G10B10A2_UNORM as HDR,
+    };
+
+    #[test]
+    fn viewport_changes_invalidate_frame_history() {
+        let initial = Viewport {
+            picture: (1280, 720, SDR.0, SDR),
+            canvas: (1280, 720, SDR),
+            render: Some([853, 480]),
+            sdr_alternate: None,
+        };
+        let mut history = History::default();
+        for viewport in [
+            initial,
+            Viewport { canvas: (835, 1011, SDR), ..initial },
+            Viewport { canvas: (1600, 720, SDR), ..initial },
+            Viewport { picture: (1920, 1080, SDR.0, SDR), ..initial },
+            Viewport { render: Some([960, 540]), ..initial },
+            Viewport { picture: (1280, 720, HDR.0, HDR), canvas: (1280, 720, HDR), ..initial },
+            Viewport { picture: (1280, 720, HDR.0, HDR), canvas: (1280, 720, HDR), sdr_alternate: Some(1), ..initial },
+        ] {
+            assert!(history.update(viewport));
+            assert!(!history.valid);
+            history.valid = true;
+            assert!(!history.update(viewport));
+            assert!(history.valid);
+        }
+    }
+
+    #[test]
+    fn viewport_interpolation_uses_the_active_picture() {
+        for canvas in [(1280, 720, SDR), (835, 1011, SDR), (1600, 720, SDR)] {
+            let viewport = Viewport {
+                picture: (1280, 720, SDR.0, SDR),
+                canvas,
+                render: Some([853, 480]),
+                sdr_alternate: None,
+            };
+            assert_eq!(viewport.active_size(), [1280, 720]);
+        }
+    }
 
     #[test]
     fn pacer_excludes_present_waits_and_never_ratchets() {
