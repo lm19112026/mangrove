@@ -154,6 +154,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         for &l in lists {
             for segment in crate::list::segments(l) {
                 let waits = segment.waits();
+                // Whose queue it is, for a flight cut over two host queues
+                // (`VICTORY_ASYNC_QUEUE=1`, `host::split`).
+                crate::host::split::note_queue(&segment, queue(this).kind == 2);
                 held.push(this as usize, Item::Segment(segment, waits));
             }
             if let Some(snap) = crate::list::clone_framegen_snapshot(l) {
