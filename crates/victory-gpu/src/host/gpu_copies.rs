@@ -1,5 +1,6 @@
 //! Title copies on the GPU in their lists' order
-//! (`VICTORY_GPU_TITLE_COPIES=1`): a title copy into title memory read in place becomes
+//! (`VICTORY_GPU_TITLE_COPIES=1`, and always on direct title memory,
+//! `crate::direct`): a title copy into title memory read in place becomes
 //! a `CopyBufferRegion` where the title recorded it, and fills, snapshots
 //! and footprint uploads of bytes such a copy wrote are copied on the GPU
 //! after it ([`HostList::gpu_title_copy`], [`HostList::copy_in_place`]).
@@ -9,7 +10,7 @@ use std::sync::atomic::Ordering;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{HostList, uav_barrier};
+use super::{Host, HostList, global_barrier, uav_barrier};
 
 /// Whether the host D3D12 is VIctory's own on Metal (`crates/victory-d3d12`,
 /// `VICTORY_HOST=metal`): its `d3d12.dll` exports `VictoryPresentReadback`.
@@ -142,8 +143,8 @@ fn log_tracked_copy(
     );
 }
 
-/// Title copies since the last frame-rate line ([`gpu_title_copies`]): run
-/// on the GPU and their bytes; left on the CPU
+/// Title copies since the last frame-rate line ([`gpu_title_copies`], and
+/// direct title memory's): run on the GPU and their bytes; left on the CPU
 /// because the ranges overlap, the destination is not read in place, or
 /// something on the CPU holds its bytes (a widened view's copy of them, a
 /// tracker of its pages: a texture's staging, another address showing
@@ -177,6 +178,21 @@ pub(crate) fn take_gpu_copies() -> [u64; 12] {
     GPU_COPIES.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
 }
 
+/// The list scratch fills and snapshots go into, `len` bytes: upload
+/// memory, except with direct title memory on D3DMetal. Fills and
+/// snapshots of direct memory are GPU copies into scratch
+/// ([`HostList::copy_in_place`]), and D3DMetal's GPU writes no upload
+/// memory (D3D12 has it write none): there its scratch is CPU-visible
+/// memory shaders read and write.
+pub(super) fn scratch_buffer(host: &Host, len: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    use crate::backend::HostMemory;
+    if !ours() && crate::direct::enabled() {
+        host.shared_buffer(len)
+    } else {
+        host.upload_buffer(len)
+    }
+}
+
 /// The frame report's line for title copies on the GPU over
 /// `report_frames` frames, if any ran or stayed on the CPU for them.
 pub(super) fn log_frame(report_frames: f64) {
@@ -185,7 +201,7 @@ pub(super) fn log_frame(report_frames: f64) {
     let g = take_gpu_copies();
     if g.iter().any(|&n| n != 0) {
         tracing::info!(
-            "title copies on the GPU per frame (VICTORY_GPU_TITLE_COPIES=1): \
+            "title copies on the GPU per frame (VICTORY_GPU_TITLE_COPIES=1, direct title memory): \
              {:.1} ({:.2} MB); host copies of their destination brought up to date with them {:.1}; \
              left on the CPU: ranges overlapping {:.1}, destination not read in place {:.1}, a \
              widened view over it {:.1}, its pages tracked (a texture's staging) {:.1}, shown at \
@@ -209,15 +225,17 @@ pub(super) fn log_frame(report_frames: f64) {
 }
 
 impl HostList {
-    /// `VICTORY_GPU_TITLE_COPIES=1` ([`gpu_title_copies`]): the title's
-    /// copy of `len` bytes from `src` to `dst` runs on the GPU here, in the
-    /// list's order, instead of on the CPU while the submission is prepared
-    /// (where it must land the flight in the air first, as that flight's
-    /// shaders may read title memory read in place, and cut the list, as
-    /// the copy must follow what the list's work before it wrote). On our
-    /// D3D12 every encoder waits for the one before it (one `MTLFence`), so
-    /// the copy follows the work before it, the flights before included,
-    /// and the work after it follows the copy ([`HostList::copy_barrier`]).
+    /// The title's copy of `len` bytes from `src` to `dst` runs on the GPU
+    /// here, in the list's order, instead of on the CPU while the submission
+    /// is prepared (where it must land the flight in the air first, as that
+    /// flight's shaders may read title memory read in place, and cut the
+    /// list, as the copy must follow what the list's work before it wrote):
+    /// with `VICTORY_GPU_TITLE_COPIES=1` ([`gpu_title_copies`]), and always
+    /// into direct title memory (`crate::direct`), where a copy on the CPU
+    /// would write what earlier work still in the air reads. On our D3D12
+    /// every encoder waits for the one before it (one `MTLFence`), so the
+    /// copy follows the work before it, the flights before included, and the
+    /// work after it follows the copy ([`HostList::copy_barrier`]).
     ///
     /// Only into title memory read in place whose bytes no widened view
     /// copies, no tracker holds the pages of (a texture's staging; with
@@ -241,7 +259,7 @@ impl HostList {
         len: usize,
         overlapping: bool,
     ) -> bool {
-        if !gpu_title_copies() || len == 0 {
+        if !(gpu_title_copies() || crate::direct::covers(dst, len)) || len == 0 {
             return false;
         }
         if overlapping {
@@ -357,17 +375,36 @@ impl HostList {
     /// The barrier around a title copy, fill or snapshot on the GPU
     /// ([`HostList::gpu_title_copy`], [`HostList::copy_in_place`]): a UAV
     /// barrier, which on our D3D12 (one `MTLFence` between encoders) orders
-    /// the copy with the shaders around it.
+    /// the copy with the shaders around it. Direct title memory on another
+    /// host (D3DMetal) also gets a global barrier where the list has
+    /// enhanced barriers: there a UAV barrier does not order a copy with
+    /// the dispatches around it.
     fn copy_barrier(&self) {
         // SAFETY: an open list.
         unsafe { self.list.ResourceBarrier(&[uav_barrier()]) };
+        if !ours()
+            && crate::direct::active()
+            && let Some(cmd7) = &self.list7
+        {
+            // SAFETY: an open list.
+            unsafe {
+                global_barrier(
+                    cmd7,
+                    D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                );
+            }
+        }
     }
 
     /// Copies `len` bytes of title memory at `src` into `buffer` at `at` on
     /// the GPU, here in the list's order, if a title copy on the GPU earlier
-    /// in the list wrote any of them ([`HostList::gpu_title_copy`]): a fill
-    /// or snapshot at submission would read them before that copy ran.
-    /// Whether it did.
+    /// in the list wrote any of them ([`HostList::gpu_title_copy`]), or if
+    /// they lie in direct title memory (`crate::direct`): a fill or snapshot
+    /// at submission would read them before that copy ran, or before earlier
+    /// work still in the air wrote them. Whether it did.
     pub(crate) fn copy_in_place(
         &self,
         buffer: &ID3D12Resource,
@@ -375,7 +412,9 @@ impl HostList {
         src: usize,
         len: usize,
     ) -> bool {
-        if !self.gpu_copied_over(src, len) {
+        // On D3DMetal into scratch shaders write (`HostList::scratch_in`).
+        let direct = crate::direct::covers(src, len);
+        if !direct && !self.gpu_copied_over(src, len) {
             return false;
         }
         let (src64, len64) = (src as u64, len as u64);
@@ -384,7 +423,9 @@ impl HostList {
         else {
             // Partly outside the memory read in place: read at submission,
             // before the copy (counted).
-            gpu_copies_add(READS_STALE, 1);
+            if !direct {
+                gpu_copies_add(READS_STALE, 1);
+            }
             return false;
         };
         self.copy_barrier();

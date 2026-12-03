@@ -2938,11 +2938,11 @@ impl State {
 
     /// Whether rectangles of vertices `first..first + count` would be
     /// expanded on the CPU from vertices a title copy on the GPU wrote
-    /// earlier in `list` (`VICTORY_GPU_TITLE_COPIES=1`).
+    /// earlier in `list` (`VICTORY_GPU_TITLE_COPIES=1`, direct title memory).
     /// The expansion reads them at submission, before that copy ran
     /// ([`HostList::ask_rects_cut`]). Any bound vertex buffer counts.
     pub(crate) fn rects_after_gpu_copy(&self, list: &HostList, count: u32, first: u32) -> bool {
-        if !crate::host::gpu_title_copies()
+        if !(crate::direct::active() || crate::host::gpu_title_copies())
             || self.topology != RECTANGLES
             || self.completes_rectangles()
         {
@@ -3830,6 +3830,7 @@ const QUAD_STRIP: u32 = 20;
 #[cfg(test)]
 mod tests {
     mod copy_order;
+    mod direct_rects;
     mod flight;
     mod root_scalar;
     mod tracked_rows;

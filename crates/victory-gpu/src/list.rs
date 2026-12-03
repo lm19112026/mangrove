@@ -1207,8 +1207,8 @@ fn record_title_copy(this: This, dst: *mut u8, src: *const u8, len: usize, overl
         return;
     }
     let Some(current) = host_list(this) else { return };
-    // `VICTORY_GPU_TITLE_COPIES=1`: on the GPU in the list's order, with
-    // no cut and no landing.
+    // `VICTORY_GPU_TITLE_COPIES=1`, and direct title memory: on the GPU in
+    // the list's order, with no cut and no landing.
     if current.gpu_title_copy(dst as usize, src as usize, len, overlapping) {
         return;
     }
@@ -1350,8 +1350,8 @@ extern "system" fn copy_texture_region(
             let Some((buffer, at, staging)) = list.upload(bytes) else {
                 return;
             };
-            // Bytes a title copy on the GPU wrote earlier in the list are
-            // copied on the GPU after it.
+            // Bytes a title copy on the GPU wrote earlier in the list, and
+            // direct title memory, are copied on the GPU in the list's order.
             if !list.copy_in_place(&buffer, at, data as usize, bytes as usize) {
                 // The list owns this mapped D3D12 upload buffer. Wine can report
                 // its address as MEM_FREE, so use the host-upload path.
