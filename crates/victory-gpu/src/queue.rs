@@ -463,7 +463,7 @@ fn pump_ready_under_drain(why: Why) -> bool {
     let Some(host) = crate::host::host() else {
         return false;
     };
-    let fence = |f: usize| crate::fence::value(f as This);
+    let fence = held_fence;
     let max_lists = join_lists();
     let mut moved_any = false;
     let mut pieces = 0u32;
@@ -1003,7 +1003,7 @@ fn pump_work(held: &mut Holding, why: Why) {
         account().forced += 1;
         tracing::warn!(queue = kind(queue), ?waits, "held work runs without its waits after {VALVE:?} (safety valve)");
     }
-    let fence = |f: usize| crate::fence::value(f as This);
+    let fence = held_fence;
     let max_lists = join_lists();
     let will_write = |seg: &std::sync::Arc<crate::host::HostList>, wait: &crate::hold::ValueWait| {
         seg.will_write(wait)
@@ -1097,6 +1097,40 @@ struct Account {
     hazard_splits: u32,
     /// Time in the pump outside host submissions.
     pump: std::time::Duration,
+    /// The title's queue Waits for a fence value not reached yet, which
+    /// hold their queue's later work ([`wait`]), and of them those a signal
+    /// already queued behind a flight in the air meets (what
+    /// `VICTORY_LATE_FENCE=1` lets go at once, [`held_fence`]).
+    queue_waits: u32,
+    queue_waits_queued: u32,
+}
+
+/// A fence's value as the fence Waits of held work see it: the title's,
+/// or with `VICTORY_LATE_FENCE=1` the value a signal queued behind the
+/// flights in the air sets it to when they land, if higher
+/// ([`crate::host::late_fence_enabled`]). The work behind such a wait goes
+/// to the host queue behind those flights.
+#[cfg(windows)]
+fn held_fence(fence: usize) -> u64 {
+    let now = crate::fence::value(fence as This);
+    if !crate::host::late_fence_enabled() {
+        return now;
+    }
+    crate::host::host()
+        .and_then(|h| h.queued_signal(fence))
+        .map_or(now, |queued| now.max(queued))
+}
+
+/// Counts a queue Wait for `value` of `fence` that holds its queue's later
+/// work, for the frame line ([`Account::queue_waits`]).
+#[cfg(windows)]
+fn note_queue_wait(fence: usize, value: u64) {
+    let queued = crate::host::host()
+        .and_then(|h| h.queued_signal(fence))
+        .is_some_and(|v| v >= value);
+    let mut a = account();
+    a.queue_waits += 1;
+    a.queue_waits_queued += u32::from(queued);
 }
 
 #[cfg(windows)]
@@ -1119,7 +1153,13 @@ fn account_frame(frame: u64, drained: bool) {
     } else {
         Vec::new()
     };
-    if a.released.is_empty() && blocked.is_empty() && a.forced == 0 && a.unknown == 0 && a.mappings == 0 {
+    if a.released.is_empty()
+        && blocked.is_empty()
+        && a.forced == 0
+        && a.unknown == 0
+        && a.mappings == 0
+        && a.queue_waits == 0
+    {
         return;
     }
     let longest = a.released.iter().map(|r| r.1).max().unwrap_or_default();
@@ -1141,11 +1181,14 @@ fn account_frame(frame: u64, drained: bool) {
         pump_ms = a.pump.as_secs_f64() * 1e3,
         fence_waits,
         fence_wait_ms = fence_waited.as_secs_f64() * 1e3,
+        queue_waits = a.queue_waits,
+        queue_waits_queued = a.queue_waits_queued,
         "held work this frame (submissions; host submissions, segments; lists cut at waits; lists reset or released \
          while held, each keeping its own host list; segments that waited, released by \
          submission/signal/wait/fence/present/sync/timer/flight {by:?}; coalesced BoP waits and hazard splits; time in the pump \
-         outside host submissions; events the title waited on for fence values and their summed waits); held at the \
-         present: {}",
+         outside host submissions; events the title waited on for fence values and their summed waits; queue Waits for \
+         a fence value not reached yet, and of them those a signal queued behind a flight in the air meets, which \
+         VICTORY_LATE_FENCE=1 lets go at once); held at the present: {}",
         blocked.len()
     );
     tracing::debug!(
@@ -1253,16 +1296,20 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     S_OK
 }
-/// The queue's later work waits until the fence reaches `value`.
+/// The queue's later work waits until the fence reaches `value`
+/// (with `VICTORY_LATE_FENCE=1`, or until a signal that sets it there is
+/// queued behind a flight in the air, [`held_fence`]).
 ///
 /// shortcut: the fence is not kept alive while the queue waits for it;
-/// Grand Theft Auto VI makes no queue wait for a fence.
+/// Grand Theft Auto VI makes no queue wait for a fence (the held work's
+/// frame line counts those that hold work, `queue_waits`).
 extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
     #[cfg(windows)]
     if crate::host::host().is_some() && crate::fence::value(fence) < value {
+        note_queue_wait(fence as usize, value);
         let mut held = held_for(Why::Wait);
         held.push(this as usize, Item::FenceWait(fence as usize, value));
         if crate::host::async_submit_enabled() {

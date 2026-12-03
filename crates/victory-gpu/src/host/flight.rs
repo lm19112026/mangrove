@@ -938,6 +938,67 @@ pub(crate) fn prep_ahead_enabled() -> bool {
     })
 }
 
+#[cfg(test)]
+static TEST_LATE_FENCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether a title queue's `Wait(fence, value)` counts as met for the work
+/// it holds back once a signal of at least `value` is queued behind a
+/// flight in the air (`VICTORY_LATE_FENCE=1`, off by default;
+/// [`Host::queued_signal`]). The waiting work then goes to the host queue
+/// behind that flight instead of being held until it lands. The host queue
+/// runs its submissions in order, so the work runs after what the
+/// signalling queue gave before its signal, which is the order the wait
+/// asks for. Its preparation stays after what that flight's landing writes
+/// as any later submission's does: the flight lands first, or the
+/// preparation goes ahead of the landing only where `VICTORY_PREP_AHEAD`
+/// lets it ([`prep_ahead_enabled`]). The title's fences still move only
+/// when the flights land.
+///
+/// Off with `VICTORY_ASYNC_COMPUTE=1`: the title's compute queues then go
+/// to a second host queue, which runs beside the first, so the waiting
+/// work could run before the flight that carries the signal.
+///
+/// Ported from VIctory-xmem 9d72949 by `luniiya` (GPL-3.0), their #212.
+pub(crate) fn late_fence_enabled() -> bool {
+    #[cfg(test)]
+    match TEST_LATE_FENCE.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return !super::async_compute_enabled(),
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if !crate::switch::on("VICTORY_LATE_FENCE") {
+            return false;
+        }
+        if super::async_compute_enabled() {
+            tracing::warn!(
+                "VICTORY_LATE_FENCE=1 left off: with VICTORY_ASYNC_COMPUTE=1 the title's compute queues go to a \
+                 second host queue, which is not ordered with the first"
+            );
+            return false;
+        }
+        tracing::info!(
+            "a queue's fence wait is met by a signal queued behind a flight in the air (VICTORY_LATE_FENCE=1)"
+        );
+        true
+    })
+}
+
+/// Runs `f` with `VICTORY_LATE_FENCE` on or off.
+#[cfg(test)]
+fn with_late_fence<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(u8);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_LATE_FENCE.store(self.0, Ordering::Release);
+        }
+    }
+    let prev = TEST_LATE_FENCE.swap(if on { 2 } else { 1 }, Ordering::AcqRel);
+    let _restore = Restore(prev);
+    f()
+}
+
 /// `VICTORY_PREP_AHEAD=ranges` (off by default): a submission is also
 /// prepared behind a flight that is not quiet at landing, when what makes
 /// it so is known before it runs ([`HostList::ahead_writes`]): ranges its
@@ -1673,6 +1734,28 @@ impl Host {
             None => state.landing_signals.push((fence as usize, value)),
         }
         true
+    }
+
+    /// The highest value a title fence signal queued behind the flights in
+    /// the air, or behind the one landing, sets `fence` to when they land
+    /// ([`Self::attach_signal`]); `None` if none is queued for it. Without
+    /// `VICTORY_ASYNC_COMPUTE=1` every flight is on the one host queue, so
+    /// what it is given from now on runs after those flights.
+    pub(crate) fn queued_signal(&self, fence: usize) -> Option<u64> {
+        let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+        let landing: &[(usize, u64)] = if state.landing {
+            &state.landing_signals
+        } else {
+            &[]
+        };
+        state
+            .flights
+            .iter()
+            .flat_map(|f| &f.signals)
+            .chain(landing)
+            .filter(|&&(f, _)| f == fence)
+            .map(|&(_, v)| v)
+            .max()
     }
 
     /// Notes that a synchronous submission left the host GPU free at `at`,
@@ -3513,6 +3596,7 @@ void main() {
     static MAPPED: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
     mod direct_mapping_tests;
+    mod late_fence_tests;
     mod mapping_tests;
     mod present_tests;
 

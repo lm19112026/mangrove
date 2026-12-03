@@ -19,7 +19,8 @@ pub(crate) mod same_copy;
 #[cfg(test)]
 mod title_copy_tests;
 pub(crate) use flight::{
-    async_submit_enabled, flight1_enabled, probe_marked, wait_until_head_drained,
+    async_submit_enabled, flight1_enabled, late_fence_enabled, probe_marked,
+    wait_until_head_drained,
 };
 #[cfg(test)]
 pub(crate) use flight::{Gate, ModeGuard};
