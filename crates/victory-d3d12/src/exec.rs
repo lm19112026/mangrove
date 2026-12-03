@@ -165,9 +165,15 @@ impl State {
         self.roots.clear();
         self.roots_generation = batch.next_generation();
         self.gfx.reset(batch.next_generation());
-        // With encoders ordered as D3D12 orders them, a list starts behind
-        // everything before it, its first dispatch behind a barrier too.
-        self.barrier = order::mode() == order::Mode::D3d12;
+        // A list starts behind everything before it, its first dispatch
+        // behind a barrier too: where encoders are ordered as D3D12 orders
+        // them, and where dispatches in one encoder overlap
+        // (`VICTORY_D3D12_DISPATCH_BARRIERS=d3d12`), whose compute encoder
+        // goes on from the list before. Without it there, a list's first
+        // dispatch ran beside the last one of the list before and read what
+        // that had not written yet (`tests/order.rs`,
+        // `later_lists_and_submissions_read_what_earlier_ones_wrote`).
+        self.barrier = order::mode() == order::Mode::D3d12 || submit::concurrent_dispatches();
         self.barrier_why = if self.barrier { why::LIST } else { 0 };
         if !self.groups.is_empty() {
             self.groups.clear();
