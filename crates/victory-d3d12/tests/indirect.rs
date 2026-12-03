@@ -5,6 +5,12 @@
 //! to a counter: nothing that could fault or hang the GPU. Skipped where
 //! winemetal is not installed. Run with the Metal route's Wine:
 //! `tools/macos/test-wine.sh -p victory-d3d12 --test indirect`.
+//!
+//! `an_indirect_dispatch_waits_for_a_barrier_only_where_one_came` checks the
+//! memory barriers between dispatches where indirect dispatches share the
+//! encoder: run the file with `VICTORY_D3D12_DISPATCH_BARRIERS=d3d12
+//! VICTORY_D3D12_INDIRECT_ENCODERS=0`, without and with
+//! `VICTORY_D3D12_INDIRECT_SCOPE=1`.
 
 #![cfg(windows)]
 
@@ -182,14 +188,21 @@ fn pipeline(
     }
 }
 
+/// One list at a time, so that [`run`]'s counts are its list's.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Records what `record` puts in a fresh compute list after binding
-/// `root` and `pso`, runs it and waits for it.
+/// `root` and `pso`, runs it and waits for it. The memory barriers our
+/// D3D12 put between its dispatches, by cause
+/// (`victory_d3d12::dispatch_barriers_by_cause`).
 fn run(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     pso: &ID3D12PipelineState,
     record: impl FnOnce(&ID3D12GraphicsCommandList),
-) {
+) -> [u64; 6] {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let before = victory_d3d12::dispatch_barriers_by_cause();
     // SAFETY: plain D3D12 calls on objects that outlive them.
     unsafe {
         let queue: ID3D12CommandQueue = device
@@ -219,6 +232,8 @@ fn run(
             .expect("waited");
         assert_eq!(fence.GetCompletedValue(), 1, "the work is done");
     }
+    let after = victory_d3d12::dispatch_barriers_by_cause();
+    std::array::from_fn(|i| after[i] - before[i])
 }
 
 const COUNTER: &str = r#"
@@ -338,6 +353,103 @@ fn records_and_counts_written_before_are_read() {
             }
         });
         assert_eq!(words(&marks, 1)[0], 3, "count buffer {count}");
+    }
+}
+
+/// The causes in `victory_d3d12::dispatch_barriers_by_cause`.
+const BARRIER: usize = 1;
+const INDIRECT: usize = 4;
+
+/// An indirect dispatch right behind a dispatch in one list: with nothing
+/// between them (records the CPU wrote), behind an unordered-access
+/// barrier, and behind a transition of the records' buffer from unordered
+/// access to indirect arguments after a dispatch wrote them (as titles
+/// order it). Every group runs, and the written record is the one read.
+/// Where indirect dispatches share the open compute encoder and dispatches
+/// overlap (`VICTORY_D3D12_INDIRECT_ENCODERS=0`,
+/// `VICTORY_D3D12_DISPATCH_BARRIERS=d3d12`, encoders in a chain), the
+/// indirect dispatch goes behind a memory barrier of its own with nothing
+/// between only without `VICTORY_D3D12_INDIRECT_SCOPE=1`; behind either
+/// barrier it goes behind that barrier's, with or without the switch.
+#[test]
+fn an_indirect_dispatch_waits_for_a_barrier_only_where_one_came() {
+    let Some(device) = device() else { return };
+    let (root, counter) = pipeline(&device, COUNTER, &[root_uav(0), root_uav(1)]);
+    let (_, writer) = pipeline(&device, WRITER, &[root_uav(0), root_uav(1)]);
+    let (marks, args) = (buffer(&device, 256), buffer(&device, 256));
+    let sig = signature(&device);
+    let env = |k: &str| std::env::var(k).unwrap_or_default();
+    let shared = env("VICTORY_D3D12_DISPATCH_BARRIERS") == "d3d12"
+        && env("VICTORY_D3D12_INDIRECT_ENCODERS") == "0"
+        && !matches!(env("VICTORY_D3D12_ENCODER_ORDER").as_str(), "d3d12" | "none")
+        && env("VICTORY_D3D12_INDIRECT") != "cpu"
+        && env("VICTORY_D3D12_SYNC") != "1";
+    let scope = env("VICTORY_D3D12_INDIRECT_SCOPE") == "1";
+    let uav = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        ..Default::default()
+    };
+    // `first` runs one dispatch of one group, then `between` is recorded,
+    // then one indirect record of the counter.
+    let case = |first: &ID3D12PipelineState, between: Option<D3D12_RESOURCE_BARRIER>| {
+        fill(&marks, &[0]);
+        fill(&args, &[2, 1, 1, 0]);
+        let barriers = run(&device, &root, first, |l| {
+            // SAFETY: an open list; buffers that outlive the run; the
+            // barrier names a live resource.
+            unsafe {
+                l.SetComputeRootUnorderedAccessView(0, marks.GetGPUVirtualAddress());
+                l.SetComputeRootUnorderedAccessView(1, args.GetGPUVirtualAddress());
+                l.Dispatch(1, 1, 1);
+                if let Some(b) = &between {
+                    l.ResourceBarrier(std::slice::from_ref(b));
+                }
+                l.SetPipelineState(&counter);
+                l.ExecuteIndirect(&sig, 1, &args, 0, None, 0);
+            }
+        });
+        (words(&marks, 1)[0], barriers)
+    };
+    // Nothing between: the counter's own group and the record's two.
+    let (ran, barriers) = case(&counter, None);
+    assert_eq!(ran, 3, "nothing between");
+    if shared {
+        assert_eq!(
+            barriers[INDIRECT],
+            u64::from(!scope),
+            "the indirect dispatch's own barrier, nothing between ({barriers:?})"
+        );
+        assert_eq!(barriers.iter().sum::<u64>(), u64::from(!scope));
+    }
+    // An unordered-access barrier between.
+    let (ran, barriers) = case(&counter, Some(uav));
+    assert_eq!(ran, 3, "an unordered-access barrier between");
+    if shared {
+        assert_eq!(barriers[BARRIER], 1, "a resource barrier's ({barriers:?})");
+        assert_eq!(barriers.iter().sum::<u64>(), 1);
+    }
+    // The writer's record of three groups, read behind a transition of its
+    // buffer (the writer adds nothing to the marks).
+    let transition = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: a borrowed copy of the interface pointer, never
+                // released (`ManuallyDrop`), of a resource that outlives the
+                // list.
+                pResource: unsafe { std::mem::transmute_copy(&args) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                StateAfter: D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            }),
+        },
+    };
+    let (ran, barriers) = case(&writer, Some(transition));
+    assert_eq!(ran, 3, "the record the writer wrote, behind a transition");
+    if shared {
+        assert_eq!(barriers[BARRIER], 1, "the transition's ({barriers:?})");
+        assert_eq!(barriers.iter().sum::<u64>(), 1);
     }
 }
 

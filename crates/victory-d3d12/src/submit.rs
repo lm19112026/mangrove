@@ -1720,6 +1720,45 @@ pub(crate) enum S {
 const COUNTS: usize = S::Errors as usize + 1;
 static STATS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
+/// Why a memory barrier stands between two dispatches of one compute
+/// encoder (`exec::dispatch`), the first that holds.
+#[derive(Clone, Copy)]
+pub(crate) enum Cause {
+    /// A kernel of ours wrote before it.
+    Ours,
+    /// A resource barrier of the list.
+    Barrier,
+    /// A UAV clear, kept apart from the work around it.
+    Clear,
+    /// An indirect dispatch, for its records: always with
+    /// `VICTORY_D3D12_INDIRECT_ENCODERS=0`, unless
+    /// `VICTORY_D3D12_INDIRECT_SCOPE=1`.
+    Indirect,
+    /// The list's start.
+    List,
+    /// Every dispatch goes behind one (`VICTORY_D3D12_DISPATCH_BARRIERS`
+    /// other than `d3d12`).
+    Every,
+}
+
+const CAUSES: usize = Cause::Every as usize + 1;
+/// Memory barriers between dispatches by [`Cause`], since the last line.
+static DISPATCH_BARRIERS: [AtomicU64; CAUSES] = [const { AtomicU64::new(0) }; CAUSES];
+/// The same, never zeroed (`dispatch_barriers_by_cause`, for tests).
+static DISPATCH_BARRIERS_EVER: [AtomicU64; CAUSES] = [const { AtomicU64::new(0) }; CAUSES];
+
+/// Counts a memory barrier put between two dispatches of one encoder.
+pub(crate) fn dispatch_barrier(cause: Cause) {
+    DISPATCH_BARRIERS[cause as usize].fetch_add(1, Ordering::Relaxed);
+    DISPATCH_BARRIERS_EVER[cause as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The memory barriers between dispatches so far, by [`Cause`] in its
+/// order.
+pub(crate) fn dispatch_barriers_ever() -> [u64; CAUSES] {
+    std::array::from_fn(|i| DISPATCH_BARRIERS_EVER[i].load(Ordering::Relaxed))
+}
+
 pub(crate) fn add(s: S, n: u64) {
     STATS[s as usize].fetch_add(n, Ordering::Relaxed);
 }
@@ -1870,10 +1909,15 @@ pub(crate) fn report() {
     let line = timeline::line(unit, per, secs, g(S::GpuBusyNs), encoders);
     tracing::info!("{line}");
     eprintln!("{line}");
+    let causes: [f64; CAUSES] =
+        std::array::from_fn(|i| DISPATCH_BARRIERS[i].swap(0, Ordering::Relaxed) as f64 / per);
     let line = format!(
         "victory-d3d12: encoders per {unit} ordered {:?}: {:.1} resource barriers ({:.1} with a blit encoder kept open \
          across them), {:.1} fence waits ({:.2} an encoder), {:.1} joins; blit encoders opened after a blit encoder {:.1}, after compute or render work {:.1}, after none \
-         open {:.1}; compute encoders after a blit encoder {:.1}, after a render pass {:.1}, after none open {:.1}",
+         open {:.1}; compute encoders after a blit encoder {:.1}, after a render pass {:.1}, after none open {:.1}; \
+         memory barriers between dispatches of one encoder {:.1} (VICTORY_D3D12_INDIRECT_SCOPE {}): behind a kernel \
+         of ours {:.1}, a resource barrier {:.1}, a UAV clear {:.1}, an indirect dispatch's own {:.1}, a list's start \
+         {:.1}, every dispatch {:.1}",
         order::mode(),
         n(S::Barriers),
         n(S::BlitsKept),
@@ -1886,6 +1930,14 @@ pub(crate) fn report() {
         n(S::ComputeAfterBlit),
         n(S::ComputeAfterRender),
         n(S::ComputeAfterNone),
+        causes.iter().sum::<f64>(),
+        if crate::indirect_scope() { "on" } else { "off" },
+        causes[Cause::Ours as usize],
+        causes[Cause::Barrier as usize],
+        causes[Cause::Clear as usize],
+        causes[Cause::Indirect as usize],
+        causes[Cause::List as usize],
+        causes[Cause::Every as usize],
     );
     tracing::info!("{line}");
     eprintln!("{line}");
