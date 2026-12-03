@@ -69,8 +69,8 @@ pub(crate) struct Progress {
 }
 
 /// The statistics after the title's text: what has been loaded while the
-/// title loads (if `switches` show it), else the frame rate; `None`
-/// before a frame rate.
+/// title loads (if `switches` show it), followed by the frame rate once
+/// there is one, else the frame rate; `None` before a frame rate.
 pub(crate) fn stats(
     switches: Switches,
     rates: Option<&Rates>,
@@ -78,7 +78,12 @@ pub(crate) fn stats(
     progress: &Progress,
 ) -> Option<String> {
     if switches.load_status && loading(rates, since_present) {
-        return Some(loading_text(progress));
+        let loaded = loading_text(progress);
+        return Some(match rates {
+            // The frame rate stays in view while loading and in hitches.
+            Some(rates) => format!("{loaded}; {}", world_text(rates, switches.fg_fps)),
+            None => loaded,
+        });
     }
     rates.map(|rates| world_text(rates, switches.fg_fps))
 }
@@ -160,10 +165,12 @@ pub(crate) fn with_stats(caption: &[u16], stats: &str) -> Vec<u16> {
 }
 
 /// The statistics' shapes, a number written `#`.
-const SHAPES: [&str; 3] = [
+const SHAPES: [&str; 5] = [
     "# fps # ms/frame # draws/frame",
     "# fps (# fps with frame generation) # ms/frame # draws/frame",
     "loading: # shaders new, # from cache, # pipelines, # frames shown",
+    "loading: # shaders new, # from cache, # pipelines, # frames shown; # fps # ms/frame # draws/frame",
+    "loading: # shaders new, # from cache, # pipelines, # frames shown; # fps (# fps with frame generation) # ms/frame # draws/frame",
 ];
 
 /// Whether `text` has the exact shape of statistics we append. The
@@ -367,7 +374,9 @@ mod tests {
         let mut caption: Vec<u16> = base.encode_utf16().collect();
         for stats in [
             LOADING.to_owned(),
+            format!("{LOADING}; {}", world_text(&GENERATING, true)),
             world_text(&GENERATING, true),
+            format!("{LOADING}; {}", world_text(&WORLD, true)),
             world_text(&WORLD, true),
             LOADING.to_owned(),
         ] {
@@ -407,8 +416,9 @@ mod tests {
             assert_eq!(world(switches, &WORLD).as_deref(), Some(plain));
         }
 
-        // Loading: the status with it on, whatever frame generation's
-        // switch; the last frame rate, if any, with it off.
+        // Loading: the status with it on, followed by the frame rate once
+        // there is one (frame generation's part as its switch says); the
+        // last frame rate, if any, with it off.
         let slow = Rates {
             draws: 300.0,
             ..GENERATING
@@ -418,11 +428,17 @@ mod tests {
                 stats(switches, None, None, &PROGRESS).as_deref(),
                 Some(LOADING)
             );
-            assert_eq!(
-                stats(switches, Some(&slow), JUST, &PROGRESS).as_deref(),
-                Some(LOADING)
-            );
         }
+        assert_eq!(
+            stats(on, Some(&slow), JUST, &PROGRESS),
+            Some(format!(
+                "{LOADING}; 13 fps (26 fps with frame generation) 79.0 ms/frame 300 draws/frame"
+            ))
+        );
+        assert_eq!(
+            stats(fg_off, Some(&slow), JUST, &PROGRESS),
+            Some(format!("{LOADING}; 13 fps 79.0 ms/frame 300 draws/frame"))
+        );
         for switches in [load_off, all_off] {
             assert_eq!(stats(switches, None, None, &PROGRESS), None);
         }
