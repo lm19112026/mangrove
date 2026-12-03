@@ -493,6 +493,9 @@ impl SwapChain {
             "a present of swap chain {:#x}",
             std::ptr::from_ref(self) as usize
         )));
+        // Behind what is held too (`VictoryExecuteHeld`): committed at once,
+        // the present would run before it.
+        submit::wait_for_release();
         let fence = submit::fence(gpu);
         let wait = |kind: u16, next: *const CmdBase| CmdFence {
             base: CmdBase {

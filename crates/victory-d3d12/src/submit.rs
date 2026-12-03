@@ -37,11 +37,18 @@
 //! Encoding and committing hold one lock ([`lock`]), so the fence's updates
 //! reach Metal in the order its waits were encoded.
 //!
+//! A hold (`VictoryExecuteHeld`, [`execute_held`]) keeps a submission's
+//! command buffers, the signals after it and everything submitted after it
+//! uncommitted, in order, until its release (`VictoryRelease`): the
+//! submission is encoded while the GPU still runs the work before it, and
+//! committed once the caller has done what that work had to finish first.
+//! Nothing changes without one.
+//!
 //! Once a second, a line sums up the work and its times per frame (the
 //! frames the swap chains presented in that second).
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -338,7 +345,8 @@ impl Batch {
     /// The batch of one `ExecuteCommandLists` of `lists` lists on `queue`
     /// (its address, which names it in the stall report).
     pub(crate) fn new(gpu: &'static Gpu, queue: usize, lists: usize) -> Batch {
-        let lock = lock();
+        // The lock `execute_held` took for the held submission, or our own.
+        let lock = HANDED.with(|h| h.borrow_mut().take()).unwrap_or_else(lock);
         let submission = SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
         let holding = Holding::begin(format!(
             "submission #{submission} ({lists} lists) on queue {queue:#x}"
@@ -989,7 +997,11 @@ impl Batch {
         } else {
             commit_every()
         };
-        if sync() || profile() || fence(self.gpu) == 0 || self.work >= full {
+        // Not while held: nothing runs before the release, and every
+        // command buffer made counts against the queue's (64, `lib.rs`)
+        // until done, the held ones too.
+        let held = HOLDING.load(Ordering::Relaxed);
+        if sync() || profile() || fence(self.gpu) == 0 || (self.work >= full && !held) {
             self.commit();
         }
     }
@@ -1046,6 +1058,18 @@ impl Batch {
             },
         };
         self.work = 0;
+        // Held back, in order, while a hold lasts (`VictoryExecuteHeld`):
+        // committed and sent at its release.
+        if !(sync() || fence(self.gpu) == 0) {
+            let mut h = hold();
+            if h.holding {
+                if done.cmdbuf != 0 {
+                    self.committed += 1;
+                }
+                h.items.push(Item::Done(done));
+                return;
+            }
+        }
         if done.cmdbuf != 0 {
             done.meta.seq = COMMAND_BUFFERS.fetch_add(1, Ordering::Relaxed) + 1;
             self.committed += 1;
@@ -1070,10 +1094,12 @@ impl Batch {
     }
 
     /// Commits, then waits until the GPU has done everything committed so
-    /// far (for records read on the CPU).
+    /// far (for records read on the CPU). While a hold lasts, what is held
+    /// is released first ([`wait_for_release`]).
     pub(crate) fn drain(&mut self, why: Drain) {
         let started = Instant::now();
         self.commit();
+        wait_for_release();
         phase(Phase::Draining);
         wait_idle();
         phase(Phase::Encoding);
@@ -1203,10 +1229,20 @@ static PENDING: Mutex<Pending> = Mutex::new(Pending {
 static DONE_TICKET: AtomicU64 = AtomicU64::new(0);
 
 /// What has been sent and is not done yet, if anything: work an object let
-/// go now may still be used by ([`done_ticket`]).
+/// go now may still be used by ([`done_ticket`]). While a hold lasts, the
+/// work it holds is counted as sent too: it is sent at the release, after
+/// what was sent before.
 pub(crate) fn ticket() -> Option<u64> {
+    let held = {
+        let h = hold();
+        h.items
+            .iter()
+            .filter(|i| matches!(i, Item::Done(_)))
+            .count() as u64
+    };
     let p = pending();
-    (p.done < p.sent).then_some(p.sent)
+    let sent = p.sent + held;
+    (p.done < sent).then_some(sent)
 }
 
 /// The latest completed submission ticket (lock-free).
@@ -1238,6 +1274,25 @@ fn send(done: Done) {
 pub(crate) fn signal(queue: usize, fence: &ID3D12Fence, value: u64) -> windows_core::Result<()> {
     let f = fence.cast_object_ref::<Fence>()?;
     f.asked.fetch_max(value, Ordering::Relaxed);
+    // Behind the held work while a hold lasts.
+    {
+        let mut h = hold();
+        if h.holding {
+            h.items.push(Item::Reach(Reach {
+                fence: fence.clone(),
+                value,
+                queue,
+                at: Instant::now(),
+            }));
+            return Ok(());
+        }
+    }
+    reach_after(f, fence, queue, value);
+    Ok(())
+}
+
+/// Reaches `value` of `fence` (`f`) once the work sent before is done.
+fn reach_after(f: &Fence, fence: &ID3D12Fence, queue: usize, value: u64) {
     let mut p = pending();
     if p.in_flight == 0 && p.items.is_empty() {
         drop(p);
@@ -1251,7 +1306,191 @@ pub(crate) fn signal(queue: usize, fence: &ID3D12Fence, value: u64) -> windows_c
         }));
         ARRIVED.notify_one();
     }
-    Ok(())
+}
+
+/// A submission's command buffers and the fence signals behind them, and
+/// everything submitted after it on any queue, held back uncommitted until
+/// a release ([`execute_held`], [`release_held`]).
+struct Hold {
+    holding: bool,
+    items: Vec<Item>,
+    since: Option<Instant>,
+    /// Holds begun so far: the watchdog releases only the one it found
+    /// late.
+    begun: u64,
+    /// The holder of the encoder lock waits for the release (a CPU read
+    /// of records, a clear on the CPU, a present, a tile mapping waited
+    /// for on the CPU) and touches nothing until then.
+    encoder_waiting: bool,
+}
+
+static HOLD: Mutex<Hold> = Mutex::new(Hold {
+    holding: false,
+    items: Vec::new(),
+    since: None,
+    begun: 0,
+    encoder_waiting: false,
+});
+/// Notified at a release.
+static HOLD_RELEASED: Condvar = Condvar::new();
+/// [`Hold::holding`], read without the lock where a stale answer costs at
+/// most a command buffer more or less ([`Batch::after_encoder`]).
+static HOLDING: AtomicBool = AtomicBool::new(false);
+
+fn hold() -> MutexGuard<'static, Hold> {
+    HOLD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+thread_local! {
+    /// The encoder lock [`execute_held`] took for the held submission's
+    /// `ExecuteCommandLists` on this thread ([`Batch::new`] takes it).
+    static HANDED: std::cell::RefCell<Option<MutexGuard<'static, ()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Before work that needs the GPU to have run what came before (records
+/// read on the CPU, a clear on the CPU, a present, a tile mapping waited
+/// for on the CPU), by the holder of the encoder lock: while a hold lasts,
+/// waits until what is held is released (by the holder, or the watchdog),
+/// the lock kept. Never on the thread that releases.
+pub(crate) fn wait_for_release() {
+    let mut h = hold();
+    if !h.holding {
+        return;
+    }
+    h.encoder_waiting = true;
+    add(S::HoldWaits, 1);
+    let before = PHASE.load(Ordering::Relaxed);
+    phase(Phase::HoldWait);
+    while h.holding {
+        h = HOLD_RELEASED.wait(h).unwrap_or_else(|e| e.into_inner());
+    }
+    h.encoder_waiting = false;
+    drop(h);
+    PHASE.store(before, Ordering::Relaxed);
+}
+
+/// How long a hold may last before the watchdog releases it.
+const HOLD_LIMIT: Duration = Duration::from_secs(2);
+
+/// Runs `execute` (an `ExecuteCommandLists`, of no lists too) as the start
+/// of a hold: its command buffers, the signals after them and whatever is
+/// submitted after it stay uncommitted until [`release_held`]. The encoder
+/// lock is taken first and handed to `execute`'s submission: an encoding
+/// under way finishes before the hold begins, so nothing submitted before
+/// it is held. False (nothing run) where holds do not work (work waited for
+/// piece by piece, the profile's command buffers, a trace, one list at a
+/// time) or one lasts already.
+pub(crate) fn execute_held(gpu: &'static Gpu, execute: impl FnOnce()) -> bool {
+    if sync() || profile() || fence(gpu) == 0 || trace_on() || debug::serial_on() {
+        return false;
+    }
+    // Refused at once while a hold lasts, not after its release.
+    if hold().holding {
+        return false;
+    }
+    let encoder = lock();
+    {
+        let mut h = hold();
+        if h.holding {
+            return false;
+        }
+        h.holding = true;
+        HOLDING.store(true, Ordering::Relaxed);
+        h.since = Some(Instant::now());
+        h.begun += 1;
+        h.encoder_waiting = false;
+    }
+    hold_watchdog(gpu);
+    add(S::Holds, 1);
+    HANDED.with(|h| *h.borrow_mut() = Some(encoder));
+    execute();
+    // Not taken where `execute` made no submission.
+    drop(HANDED.with(|h| h.borrow_mut().take()));
+    true
+}
+
+/// 0 where no hold lasts, 1 while one does, 2 while one does and the
+/// holder of the encoder lock waits for its release (the call it is in
+/// returns only after the release).
+pub(crate) fn hold_state() -> u32 {
+    let h = hold();
+    match (h.holding, h.encoder_waiting) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => 2,
+    }
+}
+
+/// Commits what is held, in order, after the residency set took in what was
+/// made since; false if nothing was held.
+pub(crate) fn release_held(gpu: &Gpu) -> bool {
+    release_where(gpu, |_| true)
+}
+
+/// [`release_held`] where `which` says the lasting hold is the one meant.
+fn release_where(gpu: &Gpu, which: impl FnOnce(&Hold) -> bool) -> bool {
+    residency::flush(gpu);
+    let mut h = hold();
+    if !h.holding || !which(&h) {
+        return false;
+    }
+    h.holding = false;
+    HOLDING.store(false, Ordering::Relaxed);
+    if let Some(since) = h.since.take() {
+        add(S::HeldUs, since.elapsed().as_micros() as u64);
+    }
+    for item in std::mem::take(&mut h.items) {
+        match item {
+            Item::Done(mut done) => {
+                done.meta.committed_at = Instant::now();
+                if done.cmdbuf != 0 {
+                    done.meta.seq = COMMAND_BUFFERS.fetch_add(1, Ordering::Relaxed) + 1;
+                    LAST_COMMIT_US.store(since_start_us(), Ordering::Relaxed);
+                    add(S::HeldBuffers, 1);
+                    // SAFETY: a winemetal call on a command buffer whose
+                    // encoders were ended before it was held.
+                    unsafe { (gpu.wm.MTLCommandBuffer_commit)(done.cmdbuf) };
+                }
+                send(done);
+            }
+            Item::Reach(r) => {
+                if let Ok(f) = r.fence.cast_object_ref::<Fence>() {
+                    reach_after(f, &r.fence, r.queue, r.value);
+                }
+            }
+        }
+    }
+    drop(h);
+    HOLD_RELEASED.notify_all();
+    true
+}
+
+/// The watchdog: a hold that lasts past [`HOLD_LIMIT`] is released (the
+/// caller failed to), so the GPU does not wait for good.
+fn hold_watchdog(gpu: &'static Gpu) {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("victory-d3d12 hold watch".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let late = {
+                        let h = hold();
+                        (h.holding && h.since.is_some_and(|since| since.elapsed() > HOLD_LIMIT))
+                            .then_some(h.begun)
+                    };
+                    // That hold only: one begun since is not late.
+                    if let Some(begun) = late
+                        && release_where(gpu, |h| h.begun == begun)
+                    {
+                        add(S::HoldsTimedOut, 1);
+                        eprintln!("victory-d3d12: a hold lasted over {HOLD_LIMIT:?}: released (VictoryRelease missing)");
+                    }
+                }
+            });
+    });
 }
 
 /// The most command buffers in flight at once since the last line.
@@ -1746,6 +1985,14 @@ pub(crate) enum S {
     ComputeAfterNone,
     HeapPatches,
     HeapPatchUs,
+    /// Holds (`VictoryExecuteHeld`), the command buffers they held, the
+    /// microseconds from a hold's start to its release, encodings that
+    /// waited for a release, and holds the watchdog released.
+    Holds,
+    HeldBuffers,
+    HeldUs,
+    HoldWaits,
+    HoldsTimedOut,
     Errors,
 }
 
@@ -1887,6 +2134,21 @@ pub(crate) fn report() {
     } else {
         String::new()
     };
+    // Holds (`VictoryExecuteHeld`).
+    let held = if g(S::Holds) > 0 || g(S::HoldWaits) > 0 || g(S::HoldsTimedOut) > 0 {
+        format!(
+            "; holds {:.1} ({:.1} command buffers held, {:.2} ms held, {:.0} us a hold), encodings that waited \
+             for a release {:.1}, holds the watchdog released {}",
+            n(S::Holds),
+            n(S::HeldBuffers),
+            ms(S::HeldUs, 1e3),
+            g(S::HeldUs) as f64 / g(S::Holds).max(1) as f64,
+            n(S::HoldWaits),
+            g(S::HoldsTimedOut),
+        )
+    } else {
+        String::new()
+    };
     let line = format!(
         "victory-d3d12: per {unit} ({presents} presents in {secs:.1} s): {:.1} submissions of {:.1} lists, \
          {:.1} command buffers (at most {} in flight), encoders {:.1} render {:.1} compute {:.1} blit; \
@@ -1894,7 +2156,7 @@ pub(crate) fn report() {
          ms: in ExecuteCommandLists {:.1}, GPU busy {:.1} (command buffers end to end {:.1}); CPU waits \
          for the GPU: {}; pipelines made at a draw {:.1} ({:.1} ms), made {:.1} ({:.1} ms: conversions {:.1}, \
          Metal functions {:.1}, Metal pipeline states {:.1}), shaders converted \
-         {:.1} and read from the cache {:.1}; {} failed{paced}{patched}{buffers}",
+         {:.1} and read from the cache {:.1}; {} failed{paced}{held}{patched}{buffers}",
         n(S::Submissions),
         n(S::Lists),
         n(S::CommandBuffers),
@@ -2119,6 +2381,9 @@ pub(crate) enum Phase {
     PipelineVariant,
     NextDrawable,
     PresentWait,
+    /// Waiting for a hold's release (`VictoryRelease`) before work that
+    /// needs the GPU done with what is held ([`wait_for_release`]).
+    HoldWait,
 }
 
 static PHASE: AtomicU8 = AtomicU8::new(0);
@@ -2135,7 +2400,10 @@ fn phase_name() -> &'static str {
         3 => "waiting for the GPU to finish all it was given (a drain)",
         4 => "making a pipeline for a draw's vertex strides",
         5 => "asking the layer for a drawable",
-        _ => "waiting for its present to finish",
+        6 => "waiting for its present to finish",
+        _ => {
+            "waiting for a hold's release (VictoryRelease) before work that needs the GPU done with what is held"
+        }
     }
 }
 

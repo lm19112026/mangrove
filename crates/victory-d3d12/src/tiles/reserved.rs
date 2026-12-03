@@ -889,8 +889,8 @@ const CPU_WAIT_MS: u64 = 60_000;
 /// timeout (`kIOGPUCommandBufferCallbackErrorTimeout` after 5 s) and holds
 /// our queue's place on the GPU meanwhile. With 2 no command buffer of
 /// ours ever waits for the tiles event, and none signals it. Work held
-/// back uncommitted (`VictoryExecuteHeld`) is not waited for: with 2 a
-/// mapping does not stay behind it.
+/// back uncommitted (`VictoryExecuteHeld`) is before it too: such a
+/// mapping waits for the hold's release first (`submit::wait_for_release`).
 fn cpu_wait() -> u8 {
     #[cfg(test)]
     if let Some(mode) = tests::TEST_CPU_WAIT.with(std::cell::Cell::get) {
@@ -995,8 +995,10 @@ fn mapped(
     if on_cpu {
         let mut behind = std::time::Duration::ZERO;
         if !no_hazard {
-            // Behind everything before it: done before the pages change.
+            // Behind everything before it, what is held too
+            // (`VictoryExecuteHeld`): done before the pages change.
             let started = std::time::Instant::now();
+            submit::wait_for_release();
             submit::wait_idle();
             behind = started.elapsed();
         }
