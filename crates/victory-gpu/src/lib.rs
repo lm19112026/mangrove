@@ -155,6 +155,9 @@ mod tiled;
 mod direct;
 pub mod signature;
 mod switch;
+// `VICTORY_SYNC_PARALLEL=<n>`: a heap sync's slots made on several threads.
+#[cfg(windows)]
+mod sync_parallel;
 #[cfg(windows)]
 mod tdr;
 #[cfg(any(windows, test))]

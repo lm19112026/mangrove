@@ -1866,12 +1866,14 @@ impl HostHeap {
             }
         }
         let at = |i: u32| start + u64::from(i) * step;
-        if quick::on() && !self.sampler {
-            self.mirror_synced_batch::<true>(gathered, at);
-        } else {
-            self.mirror_synced_batch::<false>(gathered, at);
-        }
-        gathered.clear();
+        // `VICTORY_SYNC_PARALLEL`: in parts on several threads.
+        crate::sync_parallel::make(gathered, |part| {
+            if quick::on() && !self.sampler {
+                self.mirror_synced_batch::<true>(part, at);
+            } else {
+                self.mirror_synced_batch::<false>(part, at);
+            }
+        });
     }
 
     /// Offloads non-constant views (`kind == 0`, non-deferred `kind == 2`,
@@ -2777,12 +2779,17 @@ impl HostHeap {
                     self.counts.push(1);
                 }
             }
-            let _slots = self.made.all();
+            // `VICTORY_SYNC_PARALLEL`: a part holds its own slots' stripes.
+            let _slots = self.made.for_batch();
             let mut templates: Vec<Option<CachedTemplate>> =
                 (0..unique_keys.len()).map(|_| None).collect();
-            let mut next_template = staging.map_or(
-                if self.sampler { 1 } else { STAGING_NULL_SLOTS } + STAGING_NULL_RUN,
-                StagingHeap::templates_start,
+            // `VICTORY_SYNC_PARALLEL`: a part's templates in its own lane.
+            let (mut next_template, templates_end) = crate::sync_parallel::templates(
+                staging.map_or(
+                    if self.sampler { 1 } else { STAGING_NULL_SLOTS } + STAGING_NULL_RUN,
+                    StagingHeap::templates_start,
+                ),
+                staging.map_or(0, |st| st.count),
             );
             let mut kept_updates: Vec<(u32, Kept)> = Vec::with_capacity(stale.len());
             let mut copies = CopyQueue::with_capacity(stale.len());
@@ -2975,7 +2982,7 @@ impl HostHeap {
                             from_template += 1;
                             copies.push_one(self.cpu(index), tpl.src);
                             (tpl.kept.clone(), None)
-                        } else if next_template < st.count {
+                        } else if next_template < templates_end {
                             let t = next_template;
                             next_template += 1;
                             create_resolved(
@@ -3036,7 +3043,7 @@ impl HostHeap {
                         from_template += 1;
                         copies.push_one(self.cpu(index), tpl.src);
                         (tpl.kept.clone(), tpl.mark)
-                    } else if next_template < st.count {
+                    } else if next_template < templates_end {
                         let t = next_template;
                         next_template += 1;
                         let (k, m) = make_marked(
