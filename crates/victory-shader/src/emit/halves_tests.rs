@@ -2527,10 +2527,17 @@ fn literal_wave64_recovers_refusals_in_exactly_one_wave() {
         }
     }
     let words = literal_lane_reads(false);
-    for threads in [48, 96, 128] {
+    // A group of one console wave short of 64 threads is retried too
+    // (`first_lane_loops_in_a_group_of_one_console_wave_translate_in_whole_wave_halves`);
+    // this one the per-lane translation takes as it is.
+    let n = native(&words, true, 48, 0);
+    lower_halves(&n, true, true, false).expect("48 threads, per lane");
+    lower_halves(&n, true, true, true).expect("48 threads, through the retry");
+    for threads in [96, 128] {
         let n = native(&words, true, threads, 0);
-        // The retry is limited to 64 threads: other sizes translate as the
-        // per-lane translation does, or are refused as it refuses them.
+        // Groups of several console waves, whose branches are each
+        // wave's own, translate as the per-lane translation does, or are
+        // refused as it refuses them.
         let plain = lower_halves(&n, true, true, false).map(|_| ());
         let retried = lower_halves(&n, true, true, true).map(|_| ());
         assert_eq!(
@@ -2539,6 +2546,194 @@ fn literal_wave64_recovers_refusals_in_exactly_one_wave() {
             "{threads} threads"
         );
     }
+}
+
+/// The two shapes of first-lane read in a loop that Grand Theft Auto VI's
+/// `CS_ShadowTileBalanceRTCost` (a group of 8x6 threads, one console wave
+/// of 48 lanes) has, which no per-lane meet between the halves reaches:
+///
+/// * a register-index waterfall that saves EXEC over its own compare in
+///   VCC: each lane writes `l + 1` into `v[11 + key]` (`v_movreld_b32`),
+///   `key = l >> 4`, and `v3` is `v11 + 2 v12 + 4 v13`, `(l + 1) << key`;
+/// * a waterfall over the same key whose scalar, `key * 7`, leaves the loop
+///   from its last pass (a descriptor's size read so): `v4` is each lane's
+///   own `key * 7` plus the last pass's, which the console takes in the
+///   pass of its first lane with the largest key (lane 32, key 2), so 14;
+///   each half alone would end its own loop on its own largest key.
+///
+/// With `rows`, the group is 8 threads wide (`v0` x, `v1` y), as the
+/// title's: the flat id is made first.
+fn first_lane_loops_of_one_console_wave(rows: bool) -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    if rows {
+        w.extend([
+            0x3406_0283, // v_lshlrev_b32 v3, 3, v1
+            0x4A00_0700, // v_add_nc_u32 v0, v0, v3
+        ]);
+    }
+    w.extend([
+        0x3420_0085, // v_lshlrev_b32 v16, 5, v0
+        0x2C02_0084, // v_lshrrev_b32 v1, 4, v0
+        0x7E16_0280, // v_mov_b32 v11, 0
+        0x7E18_0280, // v_mov_b32 v12, 0
+        0x7E1A_0280, // v_mov_b32 v13, 0
+        0x4A0A_0081, // v_add_nc_u32 v5, 1, v0
+        0xBE94_047E, // s_mov_b64 s[20:21], exec
+        0x7E2C_0501, // index: v_readfirstlane_b32 s22, v1
+        0x7D84_0216, // v_cmp_eq_u32 vcc, s22, v1
+        0xBEEA_246A, // s_and_saveexec_b64 vcc, vcc
+        0xBEFC_0316, // s_mov_b32 m0, s22
+        0x7E16_8505, // v_movreld_b32 v11, v5
+        0x89FE_6A7E, // s_xor_b64 exec, exec, vcc
+        0xBF89_FFF9, // s_cbranch_execnz index
+        0xBEFE_0414, // s_mov_b64 exec, s[20:21]
+        0x340C_1881, // v_lshlrev_b32 v6, 1, v12
+        0x340E_1A82, // v_lshlrev_b32 v7, 2, v13
+        0x4A06_0D0B, // v_add_nc_u32 v3, v11, v6
+        0x4A06_0F03, // v_add_nc_u32 v3, v3, v7
+        0xBE98_047E, // s_mov_b64 s[24:25], exec
+        0x7E10_0501, // size: v_readfirstlane_b32 s8, v1
+        0x7DA4_0208, // v_cmpx_eq_u32 exec, s8, v1
+        0x9309_8708, // s_mul_i32 s9, s8, 7
+        0x7E08_0209, // v_mov_b32 v4, s9
+        0xBE98_3A18, // s_andn2_wrexec_b64 s[24:25], s[24:25]
+        0xBF89_FFFA, // s_cbranch_execnz size
+        0xBEFE_0414, // s_mov_b64 exec, s[20:21]
+        0x4A08_0809, // v_add_nc_u32 v4, s9, v4
+    ]);
+    w.extend(store(3, 0));
+    w.extend(store(4, 4));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// The console's `v3` and `v4` of [`first_lane_loops_of_one_console_wave`]
+/// in lane `l` of a group of 48.
+#[cfg(windows)]
+fn console_first_lane_loops(l: u32) -> [u32; 2] {
+    let key = l >> 4;
+    [(l + 1) << key, key * 7 + 14]
+}
+
+#[test]
+fn the_first_lane_loops_are_what_their_comments_say() {
+    for rows in [false, true] {
+        let words = first_lane_loops_of_one_console_wave(rows);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let text: Vec<String> = gfx10::decode(&code)
+            .expect("decodes")
+            .iter()
+            .map(|i| i.text(true))
+            .collect();
+        let mut want = Vec::new();
+        if rows {
+            want.extend(["v_lshlrev_b32 v3, 3, v1", "v_add_nc_u32 v0, v0, v3"]);
+        }
+        want.extend([
+            "v_lshlrev_b32 v16, 5, v0",
+            "v_lshrrev_b32 v1, 4, v0",
+            "v_mov_b32 v11, 0",
+            "v_mov_b32 v12, 0",
+            "v_mov_b32 v13, 0",
+            "v_add_nc_u32 v5, 1, v0",
+            "s_mov_b64 s[20:21], exec",
+            "v_readfirstlane_b32 s22, v1",
+            "v_cmp_eq_u32 vcc, s22, v1",
+            "s_and_saveexec_b64 vcc, vcc",
+            "s_mov_b32 m0, s22",
+            "v_movreld_b32 v11, v5",
+            "s_xor_b64 exec, exec, vcc",
+            "s_cbranch_execnz",
+            "s_mov_b64 exec, s[20:21]",
+            "v_lshlrev_b32 v6, 1, v12",
+            "v_lshlrev_b32 v7, 2, v13",
+            "v_add_nc_u32 v3, v11, v6",
+            "v_add_nc_u32 v3, v3, v7",
+            "s_mov_b64 s[24:25], exec",
+            "v_readfirstlane_b32 s8, v1",
+            "v_cmpx_eq_u32 exec, s8, v1",
+            "s_mul_i32 s9, s8, 7",
+            "v_mov_b32 v4, s9",
+            "s_andn2_wrexec_b64 s[24:25], s[24:25]",
+            "s_cbranch_execnz",
+            "s_mov_b64 exec, s[20:21]",
+            "v_add_nc_u32 v4, s9, v4",
+            "buffer_store_dword v3, v16, s[40:43], 0 offen",
+            "buffer_store_dword v4, v16, s[40:43], 0 offen offset:4",
+            "s_endpgm",
+        ]);
+        // The prologue's five words are four instructions.
+        assert_eq!(text.len(), PROLOGUE.len() - 1 + want.len(), "{text:#?}");
+        for (n, want) in want.iter().enumerate() {
+            let got = &text[PROLOGUE.len() - 1 + n];
+            assert!(got.starts_with(want), "{n}: {got:?}, not {want:?}");
+        }
+    }
+}
+
+/// A group of one console wave short of 64 threads (48, as 48 in a row or
+/// as the title's 8x6) whose first lanes are read in loops: the per-lane
+/// halves refuse it, and the whole-wave halves, now tried for any group of
+/// one console wave, translate it. Groups of several console waves are not
+/// retried.
+#[test]
+fn first_lane_loops_in_a_group_of_one_console_wave_translate_in_whole_wave_halves() {
+    let one_row = native(&first_lane_loops_of_one_console_wave(false), true, 48, 0);
+    let rows = native_2d(&first_lane_loops_of_one_console_wave(true), [8, 6]);
+    for (n, shape) in [(&one_row, "48x1"), (&rows, "8x6")] {
+        let why = lowered_with(n, true, true)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(why.contains("a first-lane read"), "{shape}: {why}");
+        let l = lower_halves(n, true, true, true)
+            .unwrap_or_else(|e| panic!("{shape}, whole-wave halves: {e}"));
+        assert_eq!(l.wave_size, Some(32), "{shape}");
+        // The meets do not reach into these loops: per lane, with every
+        // meeting form on, it stays refused.
+        let met =
+            with_first_meet(|| with_reduce_meet(|| with_wide_meet(|| lowered_with(n, true, true))));
+        assert!(met.is_err(), "{shape}: per lane, every meet");
+        #[cfg(windows)]
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            v.validate(&mut l.dxil.clone()).expect(shape);
+        }
+    }
+    for threads in [96, 128] {
+        let n = native(
+            &first_lane_loops_of_one_console_wave(false),
+            true,
+            threads,
+            0,
+        );
+        assert!(
+            lower_halves(&n, true, true, true).is_err(),
+            "{threads} threads: several console waves"
+        );
+    }
+}
+
+/// [`first_lane_loops_of_one_console_wave`] in a group of 48 threads gives
+/// the console's results in whole-wave halves on every GPU: each lane's own
+/// register written by the index waterfall, and the scalar of the console
+/// wave's last pass, not of its own half's.
+#[test]
+#[cfg(windows)]
+fn first_lane_loops_in_a_group_of_one_console_wave_match_the_console_on_every_gpu() {
+    let want: Vec<u32> = (0..48).flat_map(console_first_lane_loops).collect();
+    let failed = differences_in(
+        true,
+        &first_lane_loops_of_one_console_wave(false),
+        48,
+        2,
+        &want,
+        0,
+        true,
+        true,
+    );
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
 #[test]
