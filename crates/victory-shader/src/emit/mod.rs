@@ -335,6 +335,46 @@ fn thread_ticket_value(value: Option<&std::ffi::OsStr>) -> bool {
     value != Some(std::ffi::OsStr::new("0"))
 }
 
+/// Whether `v_rcp_f32`, `v_rcp_iflag_f32` and `v_rcp_f16` take the host's
+/// reciprocal, a division `1/x` allowed to be one (LLVM's `arcp`), where the
+/// default divides correctly rounded (`VICTORY_SHADER_FAST_RCP=1`, off by
+/// default; for the Metal route). The console's reciprocal is itself an
+/// approximation (RDNA2 ISA: 1 ULP), so neither form gives its bits; the
+/// host's stays within its bound (`semantics_tests`: the transcendental
+/// probes, and a sweep of 1.17 million inputs: at most 0.712 ULP from the
+/// exact quotient on an M5 Max, the last bit unlike the correctly rounded
+/// one for 9.6% of them), with the same infinities, zeros, NaNs and flushed
+/// denormals. There a correctly rounded division costs about 24 multiplies
+/// in a dependent chain and 9 in throughput, the host's reciprocal about
+/// one (`semantics_tests::reciprocals_timed`). The translation differs, so
+/// the shader cache keys on it.
+pub fn fast_rcp() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_FAST_RCP.with(|c| c.get()) {
+        return enabled;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_FAST_RCP").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_FAST_RCP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`fast_rcp`] as `enabled` on this thread.
+#[cfg(test)]
+pub(crate) fn with_fast_rcp<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_FAST_RCP.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(TEST_FAST_RCP.with(|c| c.replace(Some(enabled))));
+    f()
+}
+
 #[cfg(test)]
 std::thread_local! {
     static TEST_THREAD_TICKET: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };

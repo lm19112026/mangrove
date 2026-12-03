@@ -3137,6 +3137,18 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
+    /// `1 / f`: correctly rounded, or with [`super::fast_rcp`] the host's
+    /// reciprocal (a division allowed to be one: LLVM's `arcp`).
+    fn reciprocal(&mut self, f: V) -> V {
+        let c = self.cur;
+        let one = self.s.m.f32(1.0f32.to_bits());
+        if super::fast_rcp() {
+            let arcp = super::bitcode::ALLOW_RECIPROCAL;
+            return self.s.m.bin_flags(c, Bin::SDiv, one, f, arcp);
+        }
+        self.s.m.bin(c, Bin::SDiv, one, f)
+    }
+
     /// `0 × anything = 0`, as in D3D9. As on RDNA2, a denormal operand counts
     /// as zero, so the test is on the exponent bits rather than a float
     /// compare (whose result would depend on the host's denormal mode).
@@ -6759,10 +6771,10 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides
+                // (correctly rounded, or the host's reciprocal with `fast_rcp`).
                 let a = f(self, 0)?;
-                let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = self.reciprocal(a);
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -7639,8 +7651,7 @@ impl<'a> Lower<'a> {
                 }
                 "v_rcp_f16" => {
                     let a = self.half_fsrc(inst, 0)?;
-                    let one = self.s.m.f32(1.0f32.to_bits());
-                    self.s.m.bin(c, Bin::SDiv, one, a)
+                    self.reciprocal(a)
                 }
                 _ => {
                     let a = self.half_fsrc(inst, 0)?;

@@ -53,6 +53,10 @@ enum Const {
     Aggregate(Vec<u32>),
 }
 
+/// The fast-math flag allowing a division to be a reciprocal (LLVM 3.7's
+/// `arcp`, bit 4 of a binary operation's flags operand).
+pub(crate) const ALLOW_RECIPROCAL: u64 = 1 << 4;
+
 /// LLVM binary opcodes (the same codes serve the float forms).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Bin {
@@ -229,6 +233,10 @@ pub(crate) struct Module {
     /// (of that one dword, through that page's view) whose first field is
     /// then taken instead. [`Module::extract`] chooses.
     pub tails: Map<V, [Option<(V, V)>; 4]>,
+    /// Fast-math flags of floating-point binary operations, by instruction
+    /// (LLVM 3.7's bits: 1 unsafe algebra, 2 no NaNs, 4 no infinities, 8 no
+    /// signed zeros, 16 allow reciprocal); none for the others.
+    fmf: Map<u32, u64>,
 }
 
 impl Module {
@@ -480,6 +488,14 @@ impl Module {
             return prev;
         }
         self.push(block, ty, Op::Bin(op, a, b))
+    }
+    /// [`Module::bin`] of floats with the fast-math flags `flags`.
+    pub fn bin_flags(&mut self, block: usize, op: Bin, a: V, b: V, flags: u64) -> V {
+        let v = self.bin(block, op, a, b);
+        if let V::Inst(i) = v {
+            self.fmf.insert(i, flags);
+        }
+        v
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         if op == Cast::Bitcast
@@ -1197,7 +1213,10 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => match self.fmf.get(&i) {
+                        Some(&f) => w.record(2, &[rel(*a), rel(*b), *op as u64, f]),
+                        None => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    },
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
