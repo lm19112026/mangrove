@@ -566,6 +566,8 @@ pub(crate) fn sync_heaps() {
 /// caller (or not needed).
 #[cfg(windows)]
 pub(crate) fn sync_heaps_held() {
+    static HANG: crate::hang::Label = crate::hang::Label("a heap sync (descriptor::sync_heaps)");
+    let _sync = crate::hang::within(&HANG);
     if gpu::enabled() {
         crate::host::wait_until_head_drained();
     }
@@ -3423,6 +3425,9 @@ pub(crate) mod tests {
         assert_eq!(next_generation(GENERATION_MASK), 1);
         assert_eq!(next_generation(u32::MAX), 1);
     }
+
+    #[cfg(windows)]
+    mod hang_stress_tests;
 
     /// `VICTORY_PREP_OVERLAP=1` (`crate::prep_overlap`): heap syncs on
     /// `victory-prep-next` beside the worker, one at a time.

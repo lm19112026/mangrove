@@ -72,6 +72,7 @@ pub(crate) fn call(path: Path, lists: usize) {
 /// One submission sent on `path` (one or more native calls, then a signal).
 pub(crate) fn submission(path: Path) {
     SUBMISSIONS[path as usize].fetch_add(1, Ordering::Relaxed);
+    crate::hang::progress();
 }
 
 /// `n` lists of `kind` in a prepared submission.

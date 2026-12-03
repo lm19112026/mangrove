@@ -143,6 +143,20 @@ pub(crate) fn test_gate() -> impl Drop {
 /// takes the written ranges and makes their slots.
 static GATE: Mutex<()> = Mutex::new(());
 
+/// What the hang watchdog names (`crate::hang`, `VICTORY_HANG_DUMP=1`).
+static HANG_GATE: crate::hang::Label =
+    crate::hang::Label("the heap syncs' gate (VICTORY_PREP_OVERLAP, one sync at a time)");
+static HANG_IDLE: crate::hang::Label =
+    crate::hang::Label("victory-prep-next's wait for a kick (idle)");
+static HANG_AHEAD: crate::hang::Label =
+    crate::hang::Label("victory-prep-next's syncs for the next preparation");
+
+/// [`GATE`] held, marked for the hang watchdog.
+pub(crate) struct GateGuard {
+    _guard: MutexGuard<'static, ()>,
+    _mark: crate::hang::Mark,
+}
+
 thread_local! {
     /// Whether this thread syncs ahead (`victory-prep-next`, tests).
     static AHEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -152,7 +166,7 @@ thread_local! {
 /// in progress on another thread to finish making the slots it took. A sync
 /// not made ahead ends the syncs made for it ([`arrived`]); its wait is
 /// counted as the worker's.
-pub(crate) fn one_at_a_time() -> Option<MutexGuard<'static, ()>> {
+pub(crate) fn one_at_a_time() -> Option<GateGuard> {
     if !gated() {
         return None;
     }
@@ -160,6 +174,7 @@ pub(crate) fn one_at_a_time() -> Option<MutexGuard<'static, ()>> {
     if !ahead {
         arrived();
     }
+    let mark = crate::hang::waits(&HANG_GATE);
     let guard = match GATE.try_lock() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -177,7 +192,11 @@ pub(crate) fn one_at_a_time() -> Option<MutexGuard<'static, ()>> {
     if !ahead {
         STATS[Stat::Own as usize].fetch_add(1, Ordering::Relaxed);
     }
-    Some(guard)
+    mark.acquired();
+    Some(GateGuard {
+        _guard: guard,
+        _mark: mark,
+    })
 }
 
 /// Runs `f` as `victory-prep-next` does: its syncs count as ahead and do
@@ -280,6 +299,7 @@ fn start() {
 fn run() {
     loop {
         {
+            let _idle = crate::hang::within(&HANG_IDLE);
             let mut work = WORK.0.lock().unwrap_or_else(|e| e.into_inner());
             while !*work {
                 work = WORK.1.wait(work).unwrap_or_else(|e| e.into_inner());
@@ -287,6 +307,7 @@ fn run() {
             *work = false;
         }
         let kicked = Instant::now();
+        let _ahead = crate::hang::within(&HANG_AHEAD);
         loop {
             let started = Instant::now();
             let made = made_again();
@@ -316,6 +337,20 @@ fn run() {
             }
         }
     }
+}
+
+/// The overlap's state for the hang watchdog (`crate::hang`), read without
+/// waiting for a lock.
+pub(crate) fn hang_state() -> String {
+    if !on() {
+        return "VICTORY_PREP_OVERLAP off".into();
+    }
+    format!(
+        "VICTORY_PREP_OVERLAP: {}; {}; a sync not made ahead arrived since the last kick {}",
+        crate::hang::try_state(&GATE, "the gate", |_| String::new()),
+        crate::hang::try_state(&WORK.0, "victory-prep-next's kick", |w| format!("asked {w}")),
+        ARRIVED.load(Ordering::Acquire)
+    )
 }
 
 /// What the frame report's line counts, since the last one.

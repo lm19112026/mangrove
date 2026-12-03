@@ -279,6 +279,18 @@ static SUBMIT_DRAIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static SUBMIT_WORK: (std::sync::Mutex<bool>, std::sync::Condvar) =
     (std::sync::Mutex::new(false), std::sync::Condvar::new());
 
+/// What the hang watchdog names (`crate::hang`, `VICTORY_HANG_DUMP=1`).
+#[cfg(windows)]
+static HANG_DRAIN: crate::hang::Label = crate::hang::Label("SUBMIT_DRAIN (the queues' pump)");
+#[cfg(windows)]
+static HANG_HELD: crate::hang::Label = crate::hang::Label("HELD (every queue's held work)");
+#[cfg(windows)]
+static HANG_IDLE: crate::hang::Label =
+    crate::hang::Label("victory-submit's wait for work (idle)");
+#[cfg(windows)]
+static HANG_PRESENTS: crate::hang::Label =
+    crate::hang::Label("a wait for queued presents to be prepared or shown (PresentX)");
+
 #[cfg(windows)]
 thread_local! {
     /// True while this thread holds `SUBMIT_DRAIN` (so nested `Host::execute`
@@ -324,6 +336,7 @@ fn submit_worker() {
     crate::cores::started(crate::cores::Role::Submit);
     loop {
         {
+            let _idle = crate::hang::within(&HANG_IDLE);
             let mut work = SUBMIT_WORK.0.lock().unwrap_or_else(|e| e.into_inner());
             while !*work {
                 work = SUBMIT_WORK.1.wait(work).unwrap_or_else(|e| e.into_inner());
@@ -332,7 +345,7 @@ fn submit_worker() {
         }
         let started = std::time::Instant::now();
         {
-            let _drain = SUBMIT_DRAIN.lock().unwrap_or_else(|e| e.into_inner());
+            let _drain = crate::hang::lock(&SUBMIT_DRAIN, &HANG_DRAIN);
             let _on = OnSubmit::enter();
             pump_ready_under_drain(Why::Submission);
         }
@@ -609,7 +622,9 @@ fn pump_ready_under_drain(why: Why) -> bool {
 /// [`BLOCKED_US`] as `why`'s.
 #[cfg(windows)]
 fn pump_unlocked(why: Why) {
+    let waits = crate::hang::waits(&HANG_DRAIN);
     let _drain = lock_timed(&SUBMIT_DRAIN, &BLOCKED_US[why as usize][0]);
+    waits.acquired();
     let _on = OnSubmit::enter();
     let entered = std::time::Instant::now();
     pump_ready_under_drain(why);
@@ -630,7 +645,9 @@ pub(crate) fn drain_submit(why: Why) {
     }
     // The calling thread waits here for the submit worker's turn and the
     // flight in the air, then runs what is left: counted as `why`'s.
+    let waits = crate::hang::waits(&HANG_DRAIN);
     let _drain = lock_timed(&SUBMIT_DRAIN, &BLOCKED_US[why as usize][0]);
+    waits.acquired();
     let _on = OnSubmit::enter();
     let entered = std::time::Instant::now();
     loop {
@@ -744,6 +761,7 @@ pub(crate) fn on_flight_landed() {
 
 #[cfg(windows)]
 fn held() -> std::sync::MutexGuard<'static, Holding> {
+    let _waits = crate::hang::waits(&HANG_HELD);
     HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -773,6 +791,7 @@ fn add_run(why: Why, entered: std::time::Instant) {
 /// lock counted in [`BLOCKED_US`].
 #[cfg(windows)]
 fn held_for(why: Why) -> std::sync::MutexGuard<'static, Holding> {
+    let _waits = crate::hang::waits(&HANG_HELD);
     lock_timed(&HELD, &BLOCKED_US[why as usize][0])
 }
 
@@ -1947,6 +1966,7 @@ fn wait_presents(may_go: impl Fn(&Presents) -> bool) -> (std::time::Duration, bo
     let started = std::time::Instant::now();
     let mut idle = 0;
     let mut at_all = false;
+    let _waits = crate::hang::within(&HANG_PRESENTS);
     let went = loop {
         {
             let p = presents();
@@ -1981,6 +2001,21 @@ fn submit_worker_idle() -> bool {
     };
     !*SUBMIT_WORK.0.lock().unwrap_or_else(|e| e.into_inner())
         && !crate::host::host().is_some_and(crate::host::Host::has_in_flight)
+}
+
+/// The queues' state for the hang watchdog (`crate::hang`), read without
+/// waiting for a lock.
+#[cfg(windows)]
+pub(crate) fn hang_state() -> String {
+    let drain = crate::hang::try_state(&SUBMIT_DRAIN, "SUBMIT_DRAIN", |_| String::new());
+    let work = crate::hang::try_state(&SUBMIT_WORK.0, "victory-submit's work flag", |w| {
+        format!("asked {w}")
+    });
+    let held = crate::hang::try_state(&HELD, "HELD", |_| String::new());
+    format!(
+        "queues: {drain}; {work}; {held}; frames presented {}",
+        FRAMES.load(Ordering::Relaxed)
+    )
 }
 
 /// The frame report's line for [`QUEUED_PRESENTS`]: nothing unless presents
@@ -2226,6 +2261,7 @@ fn show(
     #[cfg(windows)] fg_snap: Option<crate::external::FrameGenSnapshot>,
 ) {
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::hang::progress();
     #[cfg(windows)]
     crate::slow_frames::presented(frame, &crate::host::SLOW_PHASE_NAMES);
     #[cfg(windows)]

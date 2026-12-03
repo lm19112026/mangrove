@@ -2575,6 +2575,9 @@ pub(crate) fn submitting() {
 /// The changes not taken yet, for host submission `value` (every change
 /// made before its hand-off); `None` if there are none.
 pub(crate) fn take(value: u64) -> Option<Batch> {
+    static HANG: crate::hang::Label =
+        crate::hang::Label("direct memory's mapping batch before a submission");
+    let _batch = crate::hang::within(&HANG);
     if started() {
         rezero();
     }

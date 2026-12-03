@@ -759,6 +759,14 @@ pub unsafe extern "system" fn VictoryRelease(queue: *mut c_void) -> HRESULT {
     }
 }
 
+/// `VictoryHangReport`: prints what our D3D12 holds and waits for now (the
+/// encoder lock, a hold, each lane's work in flight, the stall report):
+/// victory-gpu's hang watchdog (`VICTORY_HANG_DUMP=1`) calls it.
+#[unsafe(no_mangle)]
+pub extern "system" fn VictoryHangReport() {
+    submit::hang_report();
+}
+
 /// `VictoryHoldState`: 0 where no hold lasts, 1 while one does, 2 while one
 /// does and an encoding waits for its release (the `ExecuteCommandLists` or
 /// present it is in returns only after the release).

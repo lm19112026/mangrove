@@ -23,8 +23,8 @@ pub(crate) mod same_copy;
 #[cfg(test)]
 mod title_copy_tests;
 pub(crate) use flight::{
-    async_submit_enabled, flight1_enabled, late_fence_enabled, probe_marked, split,
-    wait_until_head_drained,
+    async_submit_enabled, flight_hang_state, flight1_enabled, late_fence_enabled, probe_marked,
+    split, wait_until_head_drained,
 };
 #[cfg(test)]
 pub(crate) use flight::{Gate, ModeGuard};
@@ -3640,7 +3640,7 @@ impl Host {
     pub(crate) fn execute_sync(&self, runs: &[&HostList], barrier_before: &[bool]) {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = crate::hang::lock(&self.submitted, &flight::HANG_SUBMITTED);
         let _holding = Holding::enter();
         self.finish_flight_locked(&mut submitted, None, None);
 
@@ -4501,6 +4501,8 @@ impl Host {
     ) {
         use std::sync::atomic::AtomicU64;
         static MISSED: AtomicU64 = AtomicU64::new(0);
+        static HANG: crate::hang::Label = crate::hang::Label("a wait for a host GPU fence");
+        let _waits = crate::hang::within(&HANG);
         let started = std::time::Instant::now();
         let mut next_log_secs = 1u64;
         let mut logged_hang = false;

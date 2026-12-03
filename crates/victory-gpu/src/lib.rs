@@ -87,6 +87,7 @@ mod guard_fast;
 mod heap_worker;
 #[cfg(any(windows, test))]
 mod heap_fit;
+mod hang;
 #[cfg(any(windows, test))]
 mod hdr_probe;
 mod hold;

@@ -668,6 +668,10 @@ impl Held {
     /// Waits on `cv`, clearing [`HOLDING`] and hold-time accounting while
     /// [`GUARDS`] is released.
     fn wait(&mut self, cv: &'static Condvar) {
+        static HANG: crate::hang::Label = crate::hang::Label(
+            "a wait for title-memory guards in progress (watch: pages being guarded or opened)",
+        );
+        let _waits = crate::hang::within(&HANG);
         self.drain_opened_under_lock();
         self.record_hold_segment();
         let guard = self.guard.take().expect("held until dropped");

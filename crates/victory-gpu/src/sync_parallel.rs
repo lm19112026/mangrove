@@ -207,8 +207,14 @@ pub(crate) fn make_in_parts(
     }
     gathered.clear();
     let busy = AtomicU64::new(0);
+    static HANG_PART: crate::hang::Label =
+        crate::hang::Label("a part of a heap sync's slots (VICTORY_SYNC_PARALLEL)");
+    static HANG_PARTS: crate::hang::Label =
+        crate::hang::Label("a heap sync's parts, made beside it (VICTORY_SYNC_PARALLEL)");
+    let _parts = crate::hang::within(&HANG_PARTS);
     let timed = |lane: u32, part: &mut Gathered| {
         let began = std::time::Instant::now();
+        let _part = crate::hang::within(&HANG_PART);
         with_lane(lane, parts, || make(part));
         busy.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
     };

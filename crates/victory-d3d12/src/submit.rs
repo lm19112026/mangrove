@@ -3497,6 +3497,34 @@ fn describe(gpu: &Gpu, cmdbuf: Handle, m: &Meta) -> String {
     )
 }
 
+/// For victory-gpu's hang watchdog (`VICTORY_HANG_DUMP=1`, through
+/// `VictoryHangReport`): whether the encoder lock is held, a hold, each
+/// lane's command buffers in flight and signals queued, then the stall
+/// report of the first lane (what is encoded, pending, waited for).
+pub(crate) fn hang_report() {
+    let encoder = match ENCODE.try_lock() {
+        Ok(_) => "free".to_string(),
+        Err(std::sync::TryLockError::Poisoned(_)) => "poisoned".to_string(),
+        Err(std::sync::TryLockError::WouldBlock) => format!("held ({})", phase_name()),
+    };
+    let lanes: Vec<String> = (0..crate::lanes::count())
+        .map(|l| {
+            let p = pending_of(l);
+            format!(
+                "lane {l}: {} command buffers in flight, {} items queued",
+                p.in_flight,
+                p.items.len()
+            )
+        })
+        .collect();
+    eprintln!(
+        "victory-d3d12 (hang watchdog): the encoder lock {encoder}; hold state {}; {}",
+        hold_state(),
+        lanes.join("; ")
+    );
+    report_stall("asked by victory-gpu's hang watchdog", 0);
+}
+
 /// Prints what every queue has pending: the submission being encoded (not
 /// committed yet), the command buffer the completion thread waits for, the
 /// command buffers and signals behind it in order, the CPU's fence waits and

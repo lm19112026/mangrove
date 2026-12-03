@@ -219,6 +219,54 @@ static HOLDS_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 pub(super) static TEST_REFUSE_HOLD: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// What the hang watchdog names (`crate::hang`, `VICTORY_HANG_DUMP=1`).
+static HANG_FINISHER_IDLE: crate::hang::Label =
+    crate::hang::Label("victory-flight's wait for a flight in the air (idle)");
+static HANG_FINISHER_GPU: crate::hang::Label =
+    crate::hang::Label("victory-flight's wait for the host GPU to finish the oldest flight");
+static HANG_LAUNCHED: crate::hang::Label =
+    crate::hang::Label("a wait for victory-launch to hand a flight to the host queue");
+static HANG_HEAD: crate::hang::Label =
+    crate::hang::Label("a wait for our D3D12 to drain the head of the launch in progress");
+static HANG_LAND: crate::hang::Label = crate::hang::Label("a flight's landing");
+/// `Host::submitted`, as the hang watchdog names it.
+pub(super) static HANG_SUBMITTED: crate::hang::Label =
+    crate::hang::Label("Host::submitted (one submission at a time, its landings too)");
+
+/// The launch worker's and flights' state for the hang watchdog
+/// (`crate::hang`), read without waiting for a lock.
+pub(crate) fn flight_hang_state() -> String {
+    format!(
+        "launches: enqueued {}, launched {} (fence {}), active {}",
+        ENQUEUED_LAUNCHES.load(Ordering::Acquire),
+        LAUNCHED_COUNT.load(Ordering::Acquire),
+        LAUNCHED_FENCE.load(Ordering::Acquire),
+        ACTIVE_LAUNCH_SEQ.load(Ordering::Acquire),
+    )
+}
+
+impl Host {
+    /// `Host::submitted` and the flights in the air for the hang watchdog,
+    /// read without waiting for a lock.
+    pub(crate) fn hang_state(&self) -> String {
+        let submitted = crate::hang::try_state(&self.submitted, "Host::submitted", |s| {
+            format!("{s} begun")
+        });
+        let flight = crate::hang::try_state(&self.flight, "the flight state", |f| {
+            format!(
+                "{} in the air (fences {:?}), landing {}",
+                f.flights.len(),
+                f.flights.iter().map(|f| f.fence_value).collect::<Vec<_>>(),
+                f.landing
+            )
+        });
+        format!(
+            "host: {submitted}; {flight}; submissions done {}",
+            super::SUBMISSIONS_DONE.load(Ordering::Acquire)
+        )
+    }
+}
+
 /// Flights in the air launched held and not yet released (one at a time):
 /// a landing looks for one only then.
 static HELD_IN_AIR: AtomicU64 = AtomicU64::new(0);
@@ -237,6 +285,7 @@ pub(crate) fn wait_until_launched(fence_value: u64) {
     if LAUNCHED_COUNT.load(Ordering::Acquire) >= ENQUEUED_LAUNCHES.load(Ordering::Acquire) {
         return;
     }
+    let _waits = crate::hang::within(&HANG_LAUNCHED);
     let mut g = LAUNCH_DONE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     while LAUNCHED_FENCE.load(Ordering::Acquire) < fence_value
         && LAUNCHED_COUNT.load(Ordering::Acquire) < ENQUEUED_LAUNCHES.load(Ordering::Acquire)
@@ -255,6 +304,7 @@ pub(crate) fn wait_all_launched() {
     if LAUNCHED_COUNT.load(Ordering::Acquire) >= target {
         return;
     }
+    let _waits = crate::hang::within(&HANG_LAUNCHED);
     let mut g = LAUNCH_DONE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     while LAUNCHED_COUNT.load(Ordering::Acquire) < target {
         g = LAUNCH_DONE.wait(g).unwrap_or_else(|e| e.into_inner());
@@ -296,6 +346,7 @@ pub(crate) fn wait_until_head_drained() {
         return;
     }
     // `patches::apply` finishes in ~50 us at the top of `ExecuteCommandLists`.
+    let _waits = crate::hang::within(&HANG_HEAD);
     loop {
         // SAFETY: zero-arg atomic read exported by `victory-d3d12`.
         let drained = unsafe { head_fn() };
@@ -2032,7 +2083,7 @@ impl Host {
         }
 
         let asked = std::time::Instant::now();
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = crate::hang::lock(&self.submitted, &HANG_SUBMITTED);
         let _holding = Holding::enter();
         let ahead = prep_ahead_enabled();
         let limit = max_flights();
@@ -2642,7 +2693,7 @@ impl Host {
         if !self.has_in_flight() {
             return false;
         }
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = crate::hang::lock(&self.submitted, &HANG_SUBMITTED);
         let _holding = Holding::enter();
         self.finish_flight_locked(&mut submitted, None, None)
     }
@@ -2713,6 +2764,7 @@ impl Host {
             flight.held.is_none(),
             "a held flight lands before its release"
         );
+        let _landing = crate::hang::within(&HANG_LAND);
         wait_until_launched(flight.fence_value);
         let gpu_done = if flight.waited {
             let fence = if flight.is_async {
@@ -2892,6 +2944,7 @@ fn spawn_flight_worker() {
             };
             loop {
                 let (fence_value, queue_fence_value, is_async, waited) = {
+                    let _idle = crate::hang::within(&HANG_FINISHER_IDLE);
                     let mut state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
                     while state.flights.is_empty() {
                         state = host
@@ -2906,6 +2959,7 @@ fn spawn_flight_worker() {
                 // `Host::submitted`, ensuring `victory-launch` already signaled it.
                 wait_until_launched(fence_value);
                 if waited {
+                    let _waits = crate::hang::within(&HANG_FINISHER_GPU);
                     host.wait_for_queue_on_event(is_async, host.flight_event, queue_fence_value, 250);
                 }
                 let gpu_done = std::time::Instant::now();
@@ -2926,7 +2980,7 @@ fn spawn_flight_worker() {
                     continue;
                 }
                 let landed = {
-                    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut submitted = crate::hang::lock(&host.submitted, &HANG_SUBMITTED);
                     let _holding = Holding::enter();
                     host.finish_flight_locked(&mut submitted, Some(fence_value), Some(gpu_done))
                 };

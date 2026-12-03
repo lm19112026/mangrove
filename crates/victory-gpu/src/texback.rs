@@ -704,7 +704,9 @@ pub(crate) fn land(back: &Back) {
     // `host::copy_mapped` via `watch::writing`). `watch::title_memory_remapped`
     // and `watch::title_memory_unmapping` call `texback::remapped` and
     // `texback::unmapping` before locking `guards()`, preserving this DAG.
-    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    static HANG: crate::hang::Label =
+        crate::hang::Label("TICKETS (a texture readback landing into title memory)");
+    let _ticket_guard = crate::hang::lock(&TICKETS, &HANG);
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped.is_power_of_two() {
@@ -1716,35 +1718,46 @@ mod tests {
         }
     }
 
-    /// BareMetalVI's water case is `SW_64KB_D_X`, an XOR mode `Layout::tile`
-    /// has no addressing for (#1207 item 2): the readback is counted as not
-    /// tiled, and the title memory keeps what it had rather than bytes in
-    /// another layout.
+    /// BareMetalVI's water case is `SW_64KB_D_X`, an XOR mode (#1207 item
+    /// 2). With the XOR modes' addresses (`victory_formats::texture_xor`)
+    /// it is tiled like the others: the GPU's texels land in title memory at
+    /// the layout's addresses, and nothing is counted as not tiled. (Without
+    /// those addresses the readback was counted as not tiled and the title
+    /// memory kept what it had.)
     #[cfg(windows)]
     #[test]
-    fn an_xor_mode_ocean_map_is_not_tiled_and_title_memory_keeps_what_it_had() {
+    fn an_xor_mode_ocean_map_lands_in_title_memory_in_its_layout() {
         let Some(host) = crate::host::host() else {
             return;
         };
         let _guard = KindGuard::spec(parse_spec(None));
-        let mut backing = vec![0xCCu8; 512 << 10];
+        // Four 64 KiB blocks at a 64 KiB boundary inside the buffer, and
+        // bytes of the title's after them.
+        let mut buffer = vec![0xCCu8; 6 << 16];
+        let skip = buffer.as_ptr().align_offset(1 << 16);
+        let backing = &mut buffer[skip..][..5 << 16];
         let res = make_placed_2d(256, 256, 41, 0x4, 0x11a, backing.as_mut_ptr());
         let (tiles, at, size) = crate::resource::title_texture(res).expect("title layout");
         assert_eq!(
             tiles.desc.swizzle,
             victory_formats::texture::Swizzle::SW_64KB_D_X
         );
-        assert!(!tiles.addressable());
+        assert!(tiles.addressable());
+        assert_eq!((at, size), (backing.as_ptr() as usize, 4 << 16));
+        let want = heights(256, 256, 3.0);
         let before = counts();
         let list = host.new_list().expect("new list");
-        record_gpu_fill_r32f(host, &list, res, &heights(256, 256, 0.0));
+        record_gpu_fill_r32f(host, &list, res, &want);
         list.texture_written(res);
         list.close();
         assert_eq!(list.texture_back_ranges(), vec![(at, at + size)]);
         host.execute(&[&list]);
         let after = counts();
-        assert!(after[3] > before[3], "not counted as untiled");
-        assert!(backing.iter().all(|&b| b == 0xCC), "title memory changed");
+        assert!(after[0] > before[0], "not counted as landed");
+        assert_eq!(after[3], before[3], "counted as not tiled");
+        let got = as_floats(&detiled(&tiles, &backing[..size], 256 * 4, 256));
+        assert!(got == want, "title memory is not the GPU's texels");
+        assert!(backing[size..].iter().all(|&b| b == 0xCC), "the title's bytes past it changed");
         list.reset();
         release_resource(res);
     }
