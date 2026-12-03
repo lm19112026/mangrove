@@ -60,6 +60,13 @@ VICTORY_TABLE_MEMO=1
 # around characters and along foliage, the shape of the probes' tiles.
 # BareMetalVI turns its stand-in on by default while the builder is off.
 VICTORY_AMBIENT=1
+# The sun-shadow min/max program (CS_ComputeMinMax, 07f451a14b13fecb) asks
+# its writable image's size for level 0: VIctory's own D3D12 on Metal, as
+# D3DMetal, answers the undefined level DXC writes with 0, the program then
+# writes one flat value, and sun shadows came out lit or shadowed in whole
+# 16x16 tiles along every shadow's border (docs/macos.md). The list, not 1:
+# level 0 in every program gave speckles on skin on D3DMetal.
+VICTORY_UAV_SIZE_LEVEL0=07f451a14b13fecb
 # Measured and left out: VICTORY_GPU_WRITES_GUARDED=1 with
 # VICTORY_INPLACE_MARKED_WIDENED=1 (#921, #922): +1.2 %, the interval
 # holding 0; VICTORY_PREP_AHEAD=ranges with VICTORY_SYNC_EARLY=1: +0.5 %;
