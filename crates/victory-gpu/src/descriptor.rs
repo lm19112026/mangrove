@@ -524,8 +524,20 @@ pub(crate) fn sync_batch_slots() -> usize {
 /// world 1,300-14,400 slots a frame, against a few hundred views made by
 /// calls). Called before each submission: shaders take descriptors from the
 /// heap at indices in their data, where a slot never mirrored reads nothing.
+///
+/// With `VICTORY_PREP_OVERLAP=1` `victory-prep-next` also syncs while the
+/// worker prepares (`crate::prep_overlap`), one sync at a time: this one
+/// waits for one in progress to make the slots it took.
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
+    let _one = crate::prep_overlap::one_at_a_time();
+    sync_heaps_held();
+}
+
+/// [`sync_heaps`], with [`crate::prep_overlap::one_at_a_time`] held by the
+/// caller (or not needed).
+#[cfg(windows)]
+pub(crate) fn sync_heaps_held() {
     if gpu::enabled() {
         crate::host::wait_until_head_drained();
     }
@@ -3198,5 +3210,365 @@ pub(crate) mod tests {
         assert_eq!(next_generation(1), 2);
         assert_eq!(next_generation(GENERATION_MASK), 1);
         assert_eq!(next_generation(u32::MAX), 1);
+    }
+
+    /// `VICTORY_PREP_OVERLAP=1` (`crate::prep_overlap`): heap syncs on
+    /// `victory-prep-next` beside the worker, one at a time.
+    #[cfg(windows)]
+    mod overlap_tests {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        /// Distinct sampler records, as the title copies them into its heap.
+        fn sampler_records() -> Vec<[u8; 16]> {
+            let mut out = Vec::new();
+            for filter in [0u32, 1, 4, 5, 16, 17, 20, 21] {
+                for mode in 1u32..=4 {
+                    let mut rec = [0u64; 2];
+                    let mut desc = [0u32; 13];
+                    desc[..4].copy_from_slice(&[filter, mode, mode, mode]);
+                    (desc[5], desc[11]) = (1, 0x7f7f_ffff);
+                    create_sampler(std::ptr::null(), &desc, rec.as_mut_ptr() as u64);
+                    // SAFETY: 16 bytes of `rec`.
+                    out.push(unsafe { std::mem::transmute::<[u64; 2], [u8; 16]>(rec) });
+                }
+            }
+            out
+        }
+
+        /// The made key of a record (`HostHeap::made_key`): its second and
+        /// third words.
+        fn key(rec: &[u8; 16]) -> u64 {
+            let word = |i: usize| {
+                u64::from(u32::from_le_bytes(
+                    rec[4 * i..4 * i + 4].try_into().unwrap(),
+                ))
+            };
+            word(2) << 32 | word(1)
+        }
+
+        /// A sync waits for one in progress on another thread: that one took
+        /// the written ranges, and their slots must be made before the
+        /// submission that asked for this sync runs.
+        #[test]
+        fn a_sync_waits_for_one_ahead_in_progress() {
+            let _serial = crate::prep_overlap::test_serial();
+            let _gate = crate::prep_overlap::test_gate();
+            let (held, holding) = std::sync::mpsc::channel();
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    crate::prep_overlap::as_ahead(|| {
+                        let gate = crate::prep_overlap::one_at_a_time();
+                        assert!(gate.is_some(), "syncs go one at a time");
+                        held.send(()).unwrap();
+                        std::thread::sleep(Duration::from_millis(80));
+                        drop(gate);
+                    });
+                });
+                holding.recv().unwrap();
+                let started = Instant::now();
+                sync_heaps();
+                assert!(
+                    started.elapsed() >= Duration::from_millis(60),
+                    "the sync went ahead of the one in progress ({:?})",
+                    started.elapsed()
+                );
+            });
+        }
+
+        /// The title writes records into its heap while another thread
+        /// syncs over and over, as `victory-prep-next` does; each sync of
+        /// the worker's after the writes finds every slot made from the last
+        /// record written to it, whichever thread took the page.
+        #[test]
+        fn a_sync_after_syncs_ahead_has_every_record_written_before_it() {
+            let _serial = crate::prep_overlap::test_serial();
+            let _gate = crate::prep_overlap::test_gate();
+            let _going = crate::prep_overlap::test_keep_going();
+            const PAGES: usize = 2;
+            let memory = crate::watch::tests::pool(PAGES);
+            let count = (PAGES * crate::watch::PAGE / 16) as u32;
+            let desc = HeapDesc {
+                kind: SAMPLERS,
+                count,
+                flags: SHADER_VISIBLE,
+                nodes: 1,
+            };
+            let placement = Placement {
+                address: memory as u64,
+                size: u64::from(count) * 16,
+            };
+            let h = owner(desc, placement);
+            if let Some(host) = heap(h.0).host() {
+                let records = sampler_records();
+                let done = AtomicBool::new(false);
+                let mut seed = 0x2545_f491_u64;
+                let mut next = move || {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as usize
+                };
+                let ahead = std::thread::scope(|s| {
+                    let ahead = s.spawn(|| {
+                        let mut n = 0u64;
+                        while !done.load(Ordering::Acquire) {
+                            n += u64::from(crate::prep_overlap::sync_once());
+                            std::thread::yield_now();
+                        }
+                        n
+                    });
+                    for round in 0..300 {
+                        let mut last = std::collections::HashMap::new();
+                        for _ in 0..1 + next() % 96 {
+                            let i = (next() % count as usize) as u32;
+                            let rec = &records[next() % records.len()];
+                            // SAFETY: slot `i` of the heap's memory, ours;
+                            // its page is guarded (our handler opens it).
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    rec.as_ptr(),
+                                    (memory + i as usize * 16) as *mut u8,
+                                    16,
+                                );
+                            }
+                            last.insert(i, key(rec));
+                        }
+                        sync_heaps();
+                        for (&i, &k) in &last {
+                            assert_eq!(
+                                host.made_key(i),
+                                Some(k),
+                                "round {round}: slot {i} made from its last record"
+                            );
+                        }
+                    }
+                    done.store(true, Ordering::Release);
+                    ahead.join().unwrap()
+                });
+                assert!(ahead > 0, "syncs ran ahead");
+            }
+            drop(h);
+            crate::watch::tests::free(memory);
+        }
+
+        /// A kick starts `victory-prep-next`, which syncs again until a sync
+        /// of the worker's begins; that sync waits for the one in progress,
+        /// and none is made ahead after it until the next kick.
+        #[test]
+        fn a_kick_syncs_ahead_until_the_workers_sync_begins() {
+            let _serial = crate::prep_overlap::test_serial();
+            struct Off;
+            impl Drop for Off {
+                fn drop(&mut self) {
+                    crate::prep_overlap::TEST_OVERLAP.store(false, Ordering::Release);
+                }
+            }
+            crate::prep_overlap::TEST_OVERLAP.store(true, Ordering::Release);
+            let _off = Off;
+            // `prep_overlap`'s counters: kicks, and syncs on victory-prep-next.
+            const KICKS: usize = 0;
+            const SYNCS: usize = 2;
+            // Other tests run beside this one: their heap syncs end the syncs
+            // ahead too, and their submissions kick. A round they disturbed
+            // is tried again.
+            let (mut most, mut checked) = (0, false);
+            for _ in 0..50 {
+                let _ = crate::prep_overlap::take_for_test();
+                crate::prep_overlap::kick();
+                // Syncs ahead begin, and are made again
+                // (`VICTORY_PREP_OVERLAP_MS` 1 by default).
+                let started = Instant::now();
+                let mut ran = 0;
+                while ran < 2 && started.elapsed() < Duration::from_secs(2) {
+                    std::thread::sleep(Duration::from_millis(2));
+                    ran += crate::prep_overlap::take_for_test()[SYNCS];
+                }
+                most = most.max(ran);
+                if ran < 2 {
+                    continue;
+                }
+                // The worker's own sync ends them (one in progress finishes
+                // first, while the worker waits for it; its count may come
+                // a little later).
+                sync_heaps();
+                let early = crate::prep_overlap::take_for_test();
+                std::thread::sleep(Duration::from_millis(30));
+                let late = crate::prep_overlap::take_for_test();
+                std::thread::sleep(Duration::from_millis(60));
+                let after = crate::prep_overlap::take_for_test();
+                // A kick since then (another test's submission) starts
+                // syncs ahead again, as it should.
+                if early[KICKS] + late[KICKS] + after[KICKS] > 0 {
+                    eprintln!("kicked again by another test: {early:?} {late:?} {after:?}");
+                    continue;
+                }
+                assert_eq!(
+                    after[SYNCS], 0,
+                    "no sync ahead after the worker's began: {after:?}"
+                );
+                checked = true;
+                break;
+            }
+            assert!(
+                checked,
+                "victory-prep-next synced again after a kick (at most {most} syncs in a round)"
+            );
+        }
+
+        /// The submit worker's time a frame with and without the next
+        /// preparation's heap sync beside the rest of this one, as a world
+        /// frame of Grand Theft Auto VI has them (~45k slots made again a
+        /// frame, four big host submissions, 15 ms of other preparing each):
+        /// a title thread writes constant buffer views into a heap of 256k
+        /// slots in title memory and submits four times a frame, at most a
+        /// frame ahead; the worker syncs at each submission, then spins for
+        /// the rest of its preparing. Prints the worker's ms a frame, in its
+        /// syncs and whole. `--ignored --nocapture bench_prep_overlap`;
+        /// `PREP_OVERLAP_BENCH_OTHER_US` sets the rest of a submission's
+        /// preparing (default 15000).
+        #[test]
+        #[ignore = "times the submit worker's heap syncs with and without the overlap"]
+        fn bench_prep_overlap() {
+            let _serial = crate::prep_overlap::test_serial();
+            const SLOTS: u32 = 1 << 18;
+            const SUBS: usize = 4;
+            const CHANGED: usize = 11_000;
+            const FRAMES: usize = 16;
+            const WARM: usize = 3;
+            const RING: usize = 4 << 20;
+            let other = Duration::from_micros(
+                std::env::var("PREP_OVERLAP_BENCH_OTHER_US")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(15_000),
+            );
+            let pages = SLOTS as usize * 32 / crate::watch::PAGE;
+            let memory = crate::watch::tests::pool(pages);
+            let ring = crate::watch::tests::pool(RING / crate::watch::PAGE);
+            crate::shadow::register(ring, ring as u64, RING as u64);
+            let h = owner(
+                HeapDesc {
+                    kind: VIEWS_KIND,
+                    count: SLOTS,
+                    flags: SHADER_VISIBLE,
+                    nodes: 1,
+                },
+                Placement {
+                    address: memory as u64,
+                    size: u64::from(SLOTS) * 32,
+                },
+            );
+            if heap(h.0).host().is_none() {
+                crate::shadow::unregister(ring, ring as u64);
+                return; // no host GPU here
+            }
+            // Constant buffer views into the ring, as the title's per-draw
+            // constants: records of ours, copied into the heap as bytes.
+            let records: Vec<[u32; 3]> = (0..4096usize)
+                .map(|n| {
+                    let address = ring as u64 + (n % 8192) as u64 * 512;
+                    let mut rec = [0u32; 8];
+                    create_cbv(
+                        std::ptr::null(),
+                        &[address as u32, (address >> 32) as u32, 256, 0],
+                        rec.as_mut_ptr() as u64,
+                    );
+                    [rec[0], rec[1], rec[2]]
+                })
+                .collect();
+            struct Off;
+            impl Drop for Off {
+                fn drop(&mut self) {
+                    crate::prep_overlap::TEST_OVERLAP.store(false, Ordering::Release);
+                }
+            }
+            let _off = Off;
+            // (the overlap, the title's writes spread over its part's time).
+            for (overlap, paced) in [(false, false), (true, false), (false, true), (true, true)] {
+                crate::prep_overlap::TEST_OVERLAP.store(overlap, Ordering::Release);
+                let (submit, submitted) = std::sync::mpsc::sync_channel::<()>(SUBS);
+                let mut sync_time = Duration::ZERO;
+                let mut wall = Duration::ZERO;
+                let _ = crate::prep_overlap::take_for_test();
+                std::thread::scope(|s| {
+                    // The title: a frame's writes in four parts, each
+                    // submitted; paced, a part's writes spread over the
+                    // worker's time for a submission, as the title's threads
+                    // write while it runs.
+                    s.spawn(|| {
+                        let mut seed = 0x9e37_79b9_u64;
+                        let mut next = move || {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 7;
+                            seed ^= seed << 17;
+                            seed as usize
+                        };
+                        let page_slots = crate::watch::PAGE / 32;
+                        for _ in 0..(WARM + FRAMES) * SUBS {
+                            // ~32 pages a part, ~340 slots each.
+                            for _ in 0..32 {
+                                let page = next() % pages;
+                                for _ in 0..CHANGED / 32 {
+                                    let i = page * page_slots + next() % page_slots;
+                                    let k = next() % records.len();
+                                    // SAFETY: slot `i` of the heap's memory.
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            records[k].as_ptr().cast::<u8>(),
+                                            (memory + i * 32) as *mut u8,
+                                            12,
+                                        );
+                                    }
+                                }
+                                if paced {
+                                    std::thread::sleep(other / 40);
+                                }
+                            }
+                            submit.send(()).unwrap();
+                        }
+                    });
+                    // The submit worker.
+                    let mut frame_started = Instant::now();
+                    for n in 0..(WARM + FRAMES) * SUBS {
+                        submitted.recv().unwrap();
+                        if n == WARM * SUBS {
+                            frame_started = Instant::now();
+                            sync_time = Duration::ZERO;
+                        }
+                        let syncing = Instant::now();
+                        sync_heaps();
+                        sync_time += syncing.elapsed();
+                        crate::prep_overlap::kick();
+                        let spin = Instant::now();
+                        while spin.elapsed() < other {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    wall = frame_started.elapsed();
+                });
+                // The last kick's syncs end with this sync.
+                sync_heaps();
+                let stats = crate::prep_overlap::take_for_test();
+                eprintln!(
+                    "overlap {}, title {}: submit worker {:.1} ms a frame, {:.1} of it in its heap syncs (the rest \
+                     {:.1} ms a submission); victory-prep-next: {} syncs, {:.1} ms, {} slots; the worker's waits \
+                     for one {} ({:.1} ms)",
+                    if overlap { "on" } else { "off" },
+                    if paced { "paced" } else { "back to back" },
+                    wall.as_secs_f64() * 1e3 / FRAMES as f64,
+                    sync_time.as_secs_f64() * 1e3 / FRAMES as f64,
+                    other.as_secs_f64() * 1e3,
+                    stats[2],
+                    stats[3] as f64 / 1e6,
+                    stats[4],
+                    stats[6],
+                    stats[7] as f64 / 1e6,
+                );
+            }
+            drop(h);
+            crate::shadow::unregister(ring, ring as u64);
+        }
     }
 }

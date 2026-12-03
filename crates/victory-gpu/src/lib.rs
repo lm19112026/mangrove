@@ -178,6 +178,10 @@ pub mod cores;
 pub mod darwin;
 #[cfg(windows)]
 mod census;
+// `VICTORY_PREP_OVERLAP=1`: the next preparation's heap sync beside the rest
+// of this one, and the gate that keeps heap syncs one at a time.
+#[cfg(windows)]
+mod prep_overlap;
 #[cfg(windows)]
 mod twin;
 #[cfg(windows)]
