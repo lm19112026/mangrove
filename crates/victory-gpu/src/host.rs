@@ -7,17 +7,21 @@
 mod calls;
 mod descriptors;
 mod flight;
+mod gpu_copies;
 mod pipelines;
 #[cfg(test)]
 mod direct_tests;
 #[cfg(test)]
 mod present_probe;
 pub(crate) mod same_copy;
+#[cfg(test)]
+mod title_copy_tests;
 pub(crate) use flight::{
     async_submit_enabled, flight1_enabled, probe_marked, wait_until_head_drained,
 };
 #[cfg(test)]
 pub(crate) use flight::{Gate, ModeGuard};
+pub(crate) use gpu_copies::gpu_title_copies;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -3178,6 +3182,10 @@ struct Deferred {
     has_heaps: bool,
     has_textures: bool,
     has_title_copy: bool,
+    /// What title copies on the GPU write ([`HostList::gpu_title_copy`]).
+    gpu_copied: Vec<(usize, usize)>,
+    /// [`HostList::ask_rects_cut`].
+    rects_cut: bool,
     has_gpu_writes: bool,
     /// Explicit footprint commands which read title memory during
     /// preparation or write it when the submission lands.
@@ -3265,6 +3273,8 @@ impl Deferred {
             has_heaps,
             has_textures,
             has_title_copy,
+            gpu_copied,
+            rects_cut,
             has_gpu_writes,
             has_footprint_upload,
             has_footprint_readback,
@@ -3300,6 +3310,7 @@ impl Deferred {
         clear_vec(writes, 64);
         clear_vec(waits, 64);
         clear_vec(gpu_write_steps, 1024);
+        clear_vec(gpu_copied, 64);
         clear_vec(memory_keys, 64);
         clear_vec(after, 64);
         clear_vec(missed, 64);
@@ -3310,6 +3321,7 @@ impl Deferred {
         *has_heaps = false;
         *has_textures = false;
         *has_title_copy = false;
+        *rects_cut = false;
         *has_gpu_writes = false;
         *has_footprint_upload = false;
         *has_footprint_readback = false;
@@ -5815,7 +5827,11 @@ impl HostList {
         if let Some(&gpu) = self.deferred().filled_scratch.get(&key) {
             return Some(gpu);
         }
-        let (gpu, to) = self.scratch(len)?;
+        let (buffer, at, gpu, to) = self.scratch_in(len, 256)?;
+        if self.copy_in_place(&buffer, at, src as usize, len as usize) {
+            self.deferred().filled_scratch.insert(key, gpu);
+            return Some(gpu);
+        }
         let mut deferred = self.deferred();
         deferred
             .copies
@@ -5834,6 +5850,11 @@ impl HostList {
             return Some((buffer.clone(), *at));
         }
         let (buffer, at, _, to) = self.scratch_in(len, 256)?;
+        if self.copy_in_place(&buffer, at, src as usize, len as usize) {
+            self.deferred().snapshots.insert(key, (buffer.clone(), at));
+            crate::rewritten::snapshot_taken(len);
+            return Some((buffer, at));
+        }
         let mut deferred = self.deferred();
         deferred
             .copies
@@ -9861,6 +9882,7 @@ impl Meter {
                     mb(same_bytes),
                     if same_copy::mode() == same_copy::Mode::Skip { ", left out" } else { "" },
                 );
+                gpu_copies::log_frame(report_frames);
             }
             let c = crate::rewritten::take();
             if c.late + c.snapshots + c.left + c.after_shader + c.tables > 0 {

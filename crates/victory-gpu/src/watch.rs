@@ -114,7 +114,9 @@ pub(crate) const PAGE: usize = 64 << 10;
 /// The pages a tracker has not taken since they changed, what it saves of
 /// pages it armed, its bit in [`DIRTY`] (none: always taken as dirty),
 /// whether it is a host buffer copy's (the only trackers [`retake`] marks),
-/// and any pages retaken/remapped whose baseline hashes must be discarded.
+/// any pages retaken/remapped whose baseline hashes must be discarded, the
+/// bytes `[start, end)` it tracks, and whether it is a descriptor heap's
+/// ([`track_heap`]).
 struct Changed(
     Mutex<BTreeSet<usize>>,
     Mutex<Saved>,
@@ -122,6 +124,8 @@ struct Changed(
     bool,
     std::sync::atomic::AtomicBool,
     Mutex<BTreeSet<usize>>,
+    (usize, usize),
+    bool,
 );
 
 /// A bit per tracker, set while it holds changed pages: set and cleared
@@ -730,16 +734,22 @@ fn aliases(g: &Guards, pages: &[usize]) -> Vec<(usize, usize)> {
 /// Only the pages of the range that are such memory are tracked; the rest is
 /// never guarded and is copied whole at each use, as memory with no tracker.
 pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
-    track_as(start, len, views, false)
+    track_as(start, len, views, false, false)
+}
+
+/// [`track`] for a shader-visible descriptor heap (named so by
+/// [`others_over`]).
+pub(crate) fn track_heap(start: usize, len: usize, views: bool) -> Option<Tracked> {
+    track_as(start, len, views, false, true)
 }
 
 /// [`track`] for a host buffer copy: what shaders write lands in it, so a
 /// [`retake`] of its memory marks it.
 pub(crate) fn track_copy(start: usize, len: usize, views: bool) -> Option<Tracked> {
-    track_as(start, len, views, true)
+    track_as(start, len, views, true, false)
 }
 
-fn track_as(start: usize, len: usize, views: bool, copy: bool) -> Option<Tracked> {
+fn track_as(start: usize, len: usize, views: bool, copy: bool, heap: bool) -> Option<Tracked> {
     if len == 0 || !fault_tracking() {
         return None;
     }
@@ -769,6 +779,8 @@ fn track_as(start: usize, len: usize, views: bool, copy: bool) -> Option<Tracked
         copy,
         std::sync::atomic::AtomicBool::new(false),
         Mutex::default(),
+        (start, end),
+        heap,
     ));
     let mut g = guards();
     for &page in &pages {
@@ -2481,6 +2493,54 @@ pub(crate) fn alias_links(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
         .range(first..last)
         .map(|(&p, o)| (p, o.clone()))
         .collect()
+}
+
+/// Whether a tracker other than a host buffer copy's (a texture's staging)
+/// holds a page of `[at, at + len)` or a page showing the same memory
+/// elsewhere: what writes there and does not fault must tell it before it
+/// reads them. (A host copy's tracker is told when the copy is written.)
+pub(crate) fn tracked_by_others(at: usize, len: usize) -> bool {
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    let g = guards();
+    let other = |p: &usize| g.holders.get(p).is_some_and(|h| h.iter().any(|c| !c.3));
+    (first..last).any(|p| other(&p))
+        || g.alias_of
+            .range(first..last)
+            .any(|(_, others)| others.iter().any(other))
+}
+
+/// The trackers other than host buffer copies' that hold a page of
+/// `[at, at + len)` or of a page showing the same memory elsewhere (what
+/// [`tracked_by_others`] finds): the bytes each tracks, as `[start, end)`,
+/// whether it is a descriptor heap's, and whether those bytes share one
+/// with the range (on the page that shows it: an alias's bytes are taken at
+/// the same offset in its page). Trackers take whole 64 KiB pages, so a
+/// texture's staging over one end of a page holds the page while bytes
+/// elsewhere on it are no texel of it.
+pub(crate) fn others_over(at: usize, len: usize) -> Vec<(usize, usize, bool, bool)> {
+    let end = at.saturating_add(len);
+    let (first, last) = (at / PAGE, end.div_ceil(PAGE));
+    let g = guards();
+    let mut found: Vec<(usize, usize, bool, bool)> = Vec::new();
+    let mut note = |page: usize, from: usize, to: usize| {
+        for c in g.holders.get(&page).into_iter().flatten().filter(|c| !c.3) {
+            let (start, stop) = c.6;
+            let hit = start < to && from < stop;
+            match found.iter_mut().find(|f| (f.0, f.1) == (start, stop)) {
+                Some(f) => f.3 |= hit,
+                None => found.push((start, stop, c.7, hit)),
+            }
+        }
+    };
+    for page in first..last {
+        let (from, to) = (at.max(page * PAGE), end.min((page + 1) * PAGE));
+        note(page, from, to);
+        for &other in g.alias_of.get(&page).into_iter().flatten() {
+            let shift = |x: usize| x - page * PAGE + other * PAGE;
+            note(other, shift(from), shift(to));
+        }
+    }
+    found
 }
 
 /// Handles a write access violation at `at`. Returns `true` when execution

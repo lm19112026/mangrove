@@ -1207,6 +1207,11 @@ fn record_title_copy(this: This, dst: *mut u8, src: *const u8, len: usize, overl
         return;
     }
     let Some(current) = host_list(this) else { return };
+    // `VICTORY_GPU_TITLE_COPIES=1`: on the GPU in the list's order, with
+    // no cut and no landing.
+    if current.gpu_title_copy(dst as usize, src as usize, len, overlapping) {
+        return;
+    }
     let into = if current.needs_completion_before_title_copy() {
         split_before_cpu_copy(this, current)
     } else {
@@ -1345,9 +1350,13 @@ extern "system" fn copy_texture_region(
             let Some((buffer, at, staging)) = list.upload(bytes) else {
                 return;
             };
-            // The list owns this mapped D3D12 upload buffer. Wine can report
-            // its address as MEM_FREE, so use the host-upload path.
-            list.defer_fill(staging, data, bytes as usize);
+            // Bytes a title copy on the GPU wrote earlier in the list are
+            // copied on the GPU after it.
+            if !list.copy_in_place(&buffer, at, data as usize, bytes as usize) {
+                // The list owns this mapped D3D12 upload buffer. Wine can report
+                // its address as MEM_FREE, so use the host-upload path.
+                list.defer_fill(staging, data, bytes as usize);
+            }
             src_footprint.offset = at;
             #[cfg(feature = "diagnostics")]
             {
@@ -2262,6 +2271,17 @@ mod state {
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
+        // Rectangles whose vertices a title copy on the GPU wrote earlier in
+        // the segment are drawn from the next one, prepared once this one
+        // ran (`HostList::ask_rects_cut`).
+        if let Some(current) = super::host_list(this)
+            && current.take_rects_cut()
+        {
+            super::split_before_cpu_copy(this, current).order_as_title_copy();
+            with_state(this, |list, s| {
+                s.draw(list, vertices, instances, first, first_instance)
+            });
+        }
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
