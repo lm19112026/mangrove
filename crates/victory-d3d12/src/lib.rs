@@ -331,6 +331,9 @@ impl Device_Impl {
 pub struct Queue {
     pub(crate) device: ID3D12Device2,
     pub(crate) desc: D3D12_COMMAND_QUEUE_DESC,
+    /// The lane it encodes into (`lanes`): 1 for a compute queue with
+    /// `VICTORY_ASYNC_QUEUE=1`, else 0.
+    pub(crate) lane: usize,
 }
 
 #[implement(ID3D12CommandAllocator)]
@@ -516,6 +519,8 @@ pub struct Fence {
     /// The highest value a queue or the CPU asked it to reach, for the
     /// stall report (`submit::watch`).
     pub(crate) asked: std::sync::atomic::AtomicU64,
+    /// Its side on the GPU between lanes (`lanes`).
+    pub(crate) gpu: Mutex<lanes::FenceGpu>,
 }
 
 #[implement(ID3D12DescriptorHeap)]
@@ -616,6 +621,7 @@ pub mod heaps;
 mod indirect;
 mod keeper;
 mod kernels;
+mod lanes;
 mod memheap;
 mod msvc;
 mod order;
