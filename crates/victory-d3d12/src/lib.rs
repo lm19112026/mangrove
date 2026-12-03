@@ -660,6 +660,78 @@ pub extern "system" fn VictoryPipelineArchiveWrite() {
     archive::write_at_end();
 }
 
+/// `VictoryExecuteHeld`: `ExecuteCommandLists` of `count` lists on `queue`
+/// (none: only the hold begins), encoded now and held uncommitted, with the
+/// signals after them and whatever is submitted after them on any queue,
+/// until [`VictoryRelease`] (or a watchdog after 2 s from the hold's start,
+/// with an error line). It begins once an encoding under way has finished,
+/// so nothing submitted before it is held. Work submitted during the hold
+/// that must see the GPU done with what came before (records read on the
+/// CPU, a buffer UAV clear on the CPU, a tile mapping waited for on the
+/// CPU) and presents wait for the release, in the call that submitted them
+/// ([`VictoryHoldState`] 2): never from the thread that releases. `S_FALSE`
+/// (nothing executed) where holds do not work here (`VICTORY_D3D12_SYNC`,
+/// no `MTLFence`, the profile, the trace, one list at a time) or one lasts
+/// already.
+///
+/// # Safety
+/// `queue` is a live `ID3D12CommandQueue` of ours; `lists` holds `count`
+/// entries (or is null where `count` is 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn VictoryExecuteHeld(
+    queue: *mut c_void,
+    lists: *const Option<ID3D12CommandList>,
+    count: u32,
+) -> HRESULT {
+    let Some(gpu) = gpu() else {
+        return E_FAIL;
+    };
+    if queue.is_null() || (lists.is_null() && count > 0) {
+        return E_POINTER;
+    }
+    // SAFETY: by the caller.
+    let Some(q) = (unsafe { ID3D12CommandQueue::from_raw_borrowed(&queue) }) else {
+        return E_POINTER;
+    };
+    let lists: &[Option<ID3D12CommandList>] = if count == 0 {
+        &[]
+    } else {
+        // SAFETY: by the caller.
+        unsafe { std::slice::from_raw_parts(lists, count as usize) }
+    };
+    // SAFETY: lists of the caller's, on our queue.
+    let held = submit::execute_held(gpu, || unsafe { q.ExecuteCommandLists(lists) });
+    if held { S_OK } else { S_FALSE }
+}
+
+/// `VictoryRelease`: commits what is held, in order, after the residency
+/// set took in what was made since; `S_FALSE` if nothing was held (the
+/// watchdog released it).
+///
+/// # Safety
+/// `queue` is null or a live `ID3D12CommandQueue` of ours (holds are one
+/// for all queues).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn VictoryRelease(queue: *mut c_void) -> HRESULT {
+    let _ = queue;
+    let Some(gpu) = gpu() else {
+        return E_FAIL;
+    };
+    if submit::release_held(gpu) {
+        S_OK
+    } else {
+        S_FALSE
+    }
+}
+
+/// `VictoryHoldState`: 0 where no hold lasts, 1 while one does, 2 while one
+/// does and an encoding waits for its release (the `ExecuteCommandLists` or
+/// present it is in returns only after the release).
+#[unsafe(no_mangle)]
+pub extern "system" fn VictoryHoldState() -> u32 {
+    submit::hold_state()
+}
+
 /// `D3D12CreateDevice`: a device on the Mac's GPU, whatever adapter is named.
 ///
 /// # Safety
