@@ -823,6 +823,13 @@ mod tests {
 
     #[cfg(windows)]
     fn make_placed_2d_r32f(width: u64, height: u32, backing: *mut u8) -> This {
+        make_placed_2d_r32f_in(width, height, 0, backing)
+    }
+
+    /// As [`make_placed_2d_r32f`], in the console layout `layout` (`0x100 |
+    /// swizzle mode`; 0 the layout library's pick).
+    #[cfg(windows)]
+    fn make_placed_2d_r32f_in(width: u64, height: u32, layout: u32, backing: *mut u8) -> This {
         let mut out: This = std::ptr::null();
         let hr = crate::resource::create_placed_2d_for_test(
             backing,
@@ -830,6 +837,7 @@ mod tests {
             height,
             41,  // DXGI_FORMAT_R32_FLOAT
             0x4, // ALLOW_UNORDERED_ACCESS
+            layout,
             &mut out,
         );
         assert_eq!(hr, crate::object::S_OK, "create placed 2D R32_FLOAT texture");
@@ -931,6 +939,64 @@ mod tests {
             .map(|&c| f32::from_le_bytes(c))
             .collect();
         assert_eq!(got, expected);
+
+        list.reset();
+        release_resource(res);
+    }
+
+    /// The ocean's height map in the layout of BareMetalVI's water read-back
+    /// test (ba2fa6d9 by theappartment): a 256x256 R32_FLOAT texture in
+    /// `SW_64KB_D_X`, a pipe and bank XOR mode. Until the XOR modes had
+    /// addresses its read-back was dropped ("texture readback could not be
+    /// retiled"); now the GPU's texels land in title memory in that layout.
+    #[cfg(windows)]
+    #[test]
+    fn gpu_written_texture_in_an_xor_mode_lands_in_title_memory() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let _guard = KindGuard::set(vec![(256, 256, 41)]);
+        // Four 64 KiB blocks, at a 64 KiB boundary inside the buffer.
+        let mut buffer = vec![0xCCu8; 5 << 16];
+        let skip = buffer.as_ptr().align_offset(1 << 16);
+        let backing = &mut buffer[skip..][..4 << 16];
+        let res = make_placed_2d_r32f_in(256, 256, 0x11a, backing.as_mut_ptr());
+        let (layout, at, size) = crate::resource::title_texture(res).expect("title texture layout");
+        assert_eq!(
+            layout.desc.swizzle,
+            victory_formats::texture::Swizzle::SW_64KB_D_X
+        );
+        assert_eq!((at, size), (backing.as_ptr() as usize, 4 << 16));
+
+        let expected: Vec<f32> = (0..256 * 256)
+            .map(|i| (i % 256) as f32 / 255.0 + (i / 256) as f32)
+            .collect();
+        let list = host.new_list().expect("new list");
+        record_gpu_fill_r32f(host, &list, res, &expected);
+        list.texture_written(res);
+        list.close();
+        assert!(list.has_texture_backs());
+        assert_eq!(list.texture_back_ranges(), vec![(at, at + size)]);
+
+        host.execute(&[&list]);
+
+        let mut detiled = vec![0u8; 256 * 256 * 4];
+        layout
+            .detile(&backing[..size], 0, 0, &mut detiled, 256 * 4, 256 * 256 * 4)
+            .expect("detile landed title memory");
+        let got: Vec<f32> = detiled
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        assert_eq!(got, expected);
+        // Texel (x, y) is where the layout's equations put it.
+        for (x, y) in [(1u32, 0u32), (0, 1), (77, 201)] {
+            let o = layout.offset(0, x, y, 0).unwrap() as usize;
+            let want = expected[(y * 256 + x) as usize].to_le_bytes();
+            assert_eq!(backing[o..o + 4], want, "({x},{y})");
+        }
 
         list.reset();
         release_resource(res);

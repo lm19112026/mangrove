@@ -1941,7 +1941,7 @@ pub(crate) fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<St
         );
         return None;
     };
-    if layout.desc.swizzle.xor() {
+    if layout.desc.swizzle.xor() && !(xor_uploads() && layout.addressable()) {
         once!(?desc, "texture contents in an XOR mode not uploaded");
         return None;
     }
@@ -2000,6 +2000,18 @@ pub(crate) fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<St
 /// Whether tracked writes into a subresource that owns a changed page detile
 /// and upload only the touched rows (`VICTORY_DIRTY_ROWS=0` falls back to
 /// detiling the whole subresource).
+/// Opt-in (`VICTORY_TEXTURE_XOR=1`): title textures in the pipe and bank XOR modes (`_X`, `_T`)
+/// are detiled from title memory and uploaded like the others, by the equations of
+/// `victory_formats::texture` (`SW_4KB_R_X` and multisampled ones still are not). Off, they are
+/// not uploaded, as before the modes had addresses: their host textures hold only what the host
+/// renders into them. Off by default because the addresses rest on an assumed pipe configuration
+/// and a pipe-bank XOR of 0, and because textures that showed nothing would then show the title's
+/// memory.
+fn xor_uploads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_XOR").is_some_and(|v| v == "1"))
+}
+
 fn dirty_rows_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| dirty_rows_from_env(std::env::var_os("VICTORY_DIRTY_ROWS").as_deref()))

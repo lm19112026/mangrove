@@ -13,7 +13,9 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use victory_formats::texture::{Dimension, Error, Layout, Swizzle, Texture, TextureDesc};
+use victory_formats::texture::{
+    Dimension, Error, Layout, PipeConfig, Swizzle, Texture, TextureDesc,
+};
 
 use super::xasync::{E_FAIL, E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
@@ -148,16 +150,21 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
     if !mode_allowed(desc, dimension, swizzle) {
         return None;
     }
-    let texture = Texture::new(&TextureDesc {
-        dimension,
-        width: u32::try_from(desc.width).ok()?,
-        height: desc.height,
-        depth_or_array: u32::from(desc.depth_or_array),
-        mips: u32::from(desc.mips),
-        format: desc.format,
-        samples: desc.samples.max(1),
-        swizzle,
-    })
+    // The XOR modes' addresses for the host's pipe configuration (`VICTORY_TEXTURE_PIPES`), as
+    // the host's own copies of the title's textures (`victory-gpu`'s `texture_layout`).
+    let texture = Texture::new_for(
+        &TextureDesc {
+            dimension,
+            width: u32::try_from(desc.width).ok()?,
+            height: desc.height,
+            depth_or_array: u32::from(desc.depth_or_array),
+            mips: u32::from(desc.mips),
+            format: desc.format,
+            samples: desc.samples.max(1),
+            swizzle,
+        },
+        PipeConfig::host(),
+    )
     .ok()?;
     // The layout struct has room for 15 mips.
     (texture.planes[0].layout.mips.len() <= MIPS).then_some(texture)
@@ -654,6 +661,43 @@ mod tests {
         assert_eq!(bit, 0);
         assert_eq!(offset(c, 0, 0, 128, 0, 0, 0, std::ptr::null_mut()), 0);
         slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+    }
+
+    /// A texture in an XOR mode (the water read-back's 256x256 R32_FLOAT in `SW_64KB_D_X`): copies
+    /// in and out of it and its element offsets follow its layout, where they failed (`E_NOTIMPL`,
+    /// offset 0) before the XOR modes had addresses.
+    #[test]
+    fn copies_and_offsets_of_an_xor_mode_follow_its_layout() {
+        type Offset = extern "system" fn(This, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
+        type Into = extern "system" fn(This, *mut u8, u32, u32, *const u8, u32, u32) -> HRESULT;
+        type From =
+            extern "system" fn(This, *mut u8, u32, u32, u32, *const u8, u32, u32) -> HRESULT;
+        let d = desc(256, 256, 1, 41, 0x11a);
+        let c = create(&d);
+        let (offset, into, from): (Offset, Into, From) = (slot(c, 6), slot(c, 8), slot(c, 9));
+        let l = &texture(&d).unwrap().planes[0].layout;
+        assert_eq!(l.desc.swizzle, Swizzle::SW_64KB_D_X);
+        let rows: Vec<u8> = (0..256u32 * 256)
+            .flat_map(|i| (i as f32).to_le_bytes())
+            .collect();
+        let mut tiled = vec![0u8; l.size as usize];
+        assert_eq!(
+            into(c, tiled.as_mut_ptr(), 0, 0, rows.as_ptr(), 1024, 0),
+            S_OK
+        );
+        for (x, y) in [(0u32, 0u32), (1, 0), (0, 1), (100, 37), (255, 255)] {
+            let at = offset(c, 0, 0, u64::from(x), y, 0, 0, std::ptr::null_mut());
+            assert_eq!(Ok(at), l.offset(0, x, y, 0), "({x},{y})");
+            let i = (y * 256 + x) as usize * 4;
+            assert_eq!(tiled[at as usize..][..4], rows[i..i + 4], "({x},{y})");
+        }
+        let mut back = vec![0u8; rows.len()];
+        assert_eq!(
+            from(c, back.as_mut_ptr(), 0, 0, 0, tiled.as_ptr(), 1024, 0),
+            S_OK
+        );
+        assert_eq!(back, rows);
+        assert_eq!(release(c), 0);
     }
 
     #[test]

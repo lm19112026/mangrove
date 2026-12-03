@@ -159,16 +159,21 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
-    texture::Texture::new(&TextureDesc {
-        dimension,
-        width: u32::try_from(desc.width).ok()?,
-        height: desc.height,
-        depth_or_array: u32::from(desc.depth_or_array_size),
-        mips: u32::from(desc.mip_levels),
-        format: desc.format,
-        samples: desc.sample_count.max(1),
-        swizzle,
-    })
+    // The XOR modes' addresses depend on the GPU's pipes: the host's assumed configuration
+    // (`VICTORY_TEXTURE_PIPES`), the same as `victory-hle`'s `xg` copies with.
+    texture::Texture::new_for(
+        &TextureDesc {
+            dimension,
+            width: u32::try_from(desc.width).ok()?,
+            height: desc.height,
+            depth_or_array: u32::from(desc.depth_or_array_size),
+            mips: u32::from(desc.mip_levels),
+            format: desc.format,
+            samples: desc.sample_count.max(1),
+            swizzle,
+        },
+        texture::PipeConfig::host(),
+    )
     .ok()
 }
 
@@ -1572,7 +1577,9 @@ pub(crate) fn title_texture(this: This) -> Option<(texture::Layout, usize, usize
     Some((plane.layout, r.data() as usize, size))
 }
 
-/// Creates a 2D title texture placed at `backing` for GPU unit tests.
+/// Creates a 2D title texture placed at `backing` for GPU unit tests, in
+/// the console layout `layout` (0: the layout library's pick, `0x100 |
+/// swizzle mode`, 1 linear).
 #[cfg(all(windows, test))]
 pub(crate) fn create_placed_2d_for_test(
     backing: *mut u8,
@@ -1580,6 +1587,7 @@ pub(crate) fn create_placed_2d_for_test(
     height: u32,
     format: u32,
     flags: u32,
+    layout: u32,
     out: *mut This,
 ) -> HRESULT {
     const TEXTURE_2D: u32 = 3;
@@ -1593,7 +1601,7 @@ pub(crate) fn create_placed_2d_for_test(
         format,
         sample_count: 1,
         sample_quality: 0,
-        layout: 0,
+        layout,
         flags,
     };
     create_at_address(
