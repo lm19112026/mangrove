@@ -821,6 +821,16 @@ impl ID3D12DeviceChild_Impl for Queue_Impl {
 
 impl ID3D12Pageable_Impl for Queue_Impl {}
 
+static HEAD_DRAINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns the monotonic count of `ExecuteCommandLists` submissions whose
+/// submission-head patches and GPU view updates have drained into a command
+/// buffer batch (`VICTORY_ASYNC_LAUNCH=1`).
+#[unsafe(no_mangle)]
+pub extern "system" fn VictoryHeadDrained() -> u64 {
+    HEAD_DRAINED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 impl ID3D12CommandQueue_Impl for Queue_Impl {
     fn UpdateTileMappings(
         &self,
@@ -906,6 +916,7 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         gpu_views::apply_writes(&mut batch);
         patches::apply(&mut batch);
         let mut exec_state = exec::State::default();
+        HEAD_DRAINED.fetch_add(1, std::sync::atomic::Ordering::Release);
         for list in lists.iter().flatten() {
             if let Ok(list) = list.cast_object_ref::<List>() {
                 // A closed list may be executed again, so it keeps its

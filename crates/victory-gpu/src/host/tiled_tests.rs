@@ -1698,3 +1698,218 @@ root_uav.Store(0, k0 + cbv_val + root_srv.Load(0) + table_srv.Load(0));
     assert_eq!(cs_got, 42);
     assert_eq!(gfx_got, 43210);
 }
+
+#[test]
+fn host_b5g5r5a1_srv_load_preserves_channel_order() {
+    use crate::backend::{
+        HostCompute, HostExecution, HostGraphicsBindings, HostTextures, TextureCopyLocation,
+        TextureFootprint, TextureState,
+    };
+    use crate::compute::{Param, pipeline, srv};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::core::s;
+
+    let require_gpu = std::env::var_os("VICTORY_REQUIRE_GPU_TESTS").is_some();
+    let Some(host) = super::host() else {
+        assert!(!require_gpu, "the packed texture test requires a host GPU");
+        return;
+    };
+    if let Ok(expected) = std::env::var("VICTORY_EXPECT_D3D12_BACKEND") {
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use windows::core::w;
+
+        // SAFETY: the live host has loaded d3d12.dll. Only query the export.
+        let is_metal = unsafe {
+            let module = GetModuleHandleW(w!("d3d12.dll")).expect("loaded d3d12.dll");
+            GetProcAddress(module, s!("VictoryPipelineArchiveWrite")).is_some()
+        };
+        let actual = if is_metal { "metal" } else { "system" };
+        assert_eq!(actual, expected, "packed texture D3D12 backend");
+        eprintln!("packed texture backend={actual}");
+    }
+    let _mode = super::ModeGuard::new(false, false);
+
+    const FORMAT: DXGI_FORMAT = DXGI_FORMAT_B5G5R5A1_UNORM;
+    const WIDTH: u32 = 4;
+    const ROW_PITCH: u32 = 256;
+    const OUTPUT_BYTES: usize = WIDTH as usize * std::mem::size_of::<[u32; 4]>();
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: FORMAT,
+        ..Default::default()
+    };
+    // SAFETY: the live device receives the matching writable format feature structure.
+    let supported = unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut support).cast(),
+            std::mem::size_of_val(&support) as u32,
+        )
+    }
+    .is_ok()
+        && support.Support1.0 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD.0 != 0;
+    if !supported {
+        assert!(!require_gpu, "B5G5R5A1 shader loads are required");
+        return;
+    }
+
+    let make_resource = |desc: &D3D12_RESOURCE_DESC, state| {
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: valid default-heap resource description and owned out-pointer.
+        unsafe {
+            host.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                desc,
+                state,
+                None,
+                &mut resource,
+            )
+        }
+        .expect("packed texture test resource");
+        resource.expect("packed texture test resource")
+    };
+    let texture = make_resource(
+        &D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(WIDTH),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        },
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    let output = make_resource(
+        &D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: OUTPUT_BYTES as u64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        },
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
+    let (upload, upload_ptr) = host
+        .upload_buffer(u64::from(ROW_PITCH))
+        .expect("upload buffer");
+    let (readback, readback_ptr) = host
+        .readback_buffer(OUTPUT_BYTES as u64)
+        .expect("readback buffer");
+    let packed = [0x8000u16, 0x7c00, 0x03e0, 0x001f];
+    // SAFETY: the mapped upload row can hold all four little-endian texels.
+    unsafe {
+        upload_ptr
+            .cast::<[u16; 4]>()
+            .write_unaligned(packed.map(u16::to_le));
+    }
+
+    // SAFETY: the live device receives a valid one-slot shader-visible heap description.
+    let heap: ID3D12DescriptorHeap = unsafe {
+        host.device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+    }
+    .expect("packed texture descriptor heap");
+    // SAFETY: the live heap has a slot for the texture's default SRV.
+    let (srv_handle, output_address) = unsafe {
+        host.device.CreateShaderResourceView(
+            &texture,
+            None,
+            heap.GetCPUDescriptorHandleForHeapStart(),
+        );
+        (
+            heap.GetGPUDescriptorHandleForHeapStart(),
+            output.GetGPUVirtualAddress(),
+        )
+    };
+    let (root, pso) = pipeline(
+        r#"
+Texture2D<float4> src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[numthreads(4, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    float4 rgba = src.Load(int3(id.x, 0, 0));
+    dst.Store4(id.x * 16u, uint4(round(rgba * float4(31.0, 31.0, 31.0, 1.0))));
+}
+"#,
+        s!("host_b5g5r5a1_srv_load"),
+        0,
+        &[Param::Table(&[srv(0, 1)]), Param::Uav { register: 0 }],
+    )
+    .expect("packed texture sampling pipeline");
+
+    let footprint = TextureFootprint {
+        offset: 0,
+        format: FORMAT.0 as u32,
+        width: WIDTH,
+        height: 1,
+        depth: 1,
+        row_pitch: ROW_PITCH,
+    };
+    let list = host.new_list().expect("packed texture command list");
+    list.copy_texture_region(
+        &TextureCopyLocation::Subresource {
+            resource: &texture,
+            index: 0,
+        },
+        0,
+        0,
+        0,
+        &TextureCopyLocation::PlacedFootprint {
+            resource: &upload,
+            footprint,
+        },
+        None,
+    );
+    list.texture_barrier(
+        &texture,
+        TextureState::COPY_DEST,
+        TextureState::NON_PIXEL_SHADER_RESOURCE,
+    );
+    list.set_descriptor_heaps(&[&heap]);
+    list.set_compute_root_signature(&root);
+    list.set_pipeline_state(&pso);
+    list.set_compute_descriptor_table(0, &srv_handle);
+    list.set_compute_uav(1, output_address);
+    list.dispatch(1, 1, 1);
+    list.buffer_barrier(
+        &output,
+        BufferState::UnorderedAccess,
+        BufferState::CopySource,
+    );
+    list.copy_buffer(&readback, 0, &output, 0, OUTPUT_BYTES as u64);
+    HostCommands::close(&list);
+    host.execute(&[&list]);
+    // SAFETY: execution completed and the mapped readback covers four uint4 values.
+    let actual = unsafe {
+        host.device
+            .GetDeviceRemovedReason()
+            .expect("live packed texture device");
+        readback_ptr.cast::<[[u32; 4]; 4]>().read_unaligned()
+    };
+    assert_eq!(
+        actual,
+        [[0, 0, 0, 1], [31, 0, 0, 0], [0, 31, 0, 0], [0, 0, 31, 0]],
+        "B5G5R5A1 texels must isolate alpha, red, green, and blue"
+    );
+}

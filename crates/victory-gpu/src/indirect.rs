@@ -304,6 +304,10 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 static const uint GROUPS = 1u << 20;
 static const uint PAST = 0xffffffffu;
+#ifdef WHOLE_GROUP_TILES
+groupshared uint tile_cost_lo;
+groupshared uint tile_cost_hi;
+#endif
 uint word(uint s, uint at) {
     if (s == 0u) { return src0[at]; }
     if (s == 1u) { return src1[at]; }
@@ -375,6 +379,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint left = 0u;
     if (lane == 0u) {
         left = BUDGET - min(budgetWords[0], BUDGET);
+#ifdef WHOLE_GROUP_TILES
+        tile_cost_lo = 0u;
+        tile_cost_hi = 0u;
+#endif
     }
 #ifdef ACTIVE_GROUP_TILES
     // The address is bound while recording. The count is read when the
@@ -391,6 +399,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     // only wait at them.
     uint tiles = 8u;
 #endif
+#ifdef WHOLE_GROUP_TILES
+    if (tiles != 0u) {
+        GroupMemoryBarrierWithGroupSync();
+    }
+#endif
     for (uint tile = 0u; tile < tiles; tile++) {
         uint j = tile * 64u + lane;
         uint head = 0u;
@@ -403,17 +416,39 @@ void main(uint3 id : SV_DispatchThreadID) {
             cost = clamped(head & 15u, (head >> 4) & 15u, (head >> 8) & 255u, from, to);
         }
         budget.Store(64u + lane * 4u, cost);
+#ifdef WHOLE_GROUP_TILES
+        // A record costs at most 2^26, so each 32-lane sum fits in a uint.
+        if (cost != 0u) {
+            if (lane < 32u) {
+                InterlockedAdd(tile_cost_lo, cost);
+            } else {
+                InterlockedAdd(tile_cost_hi, cost);
+            }
+        }
+#endif
         AllMemoryBarrierWithGroupSync();
         if (lane == 0u && tile * 64u < count) {
-            for (uint i = 0u; i < 64u; i++) {
-                uint c = budgetWords[16u + i];
-                if (c > left) {
-                    budget.Store(64u + i * 4u, PAST);
-                    if (take_rest != 0u) {
-                        left = 0u;
+#ifdef WHOLE_GROUP_TILES
+            // Clamp the halves before adding so even a full 2^32 tile cannot wrap.
+            const uint over = BUDGET + 1u;
+            uint total = min(over, min(over, tile_cost_lo) + min(over, tile_cost_hi));
+            tile_cost_lo = 0u;
+            tile_cost_hi = 0u;
+            if (total <= left) {
+                left -= total;
+            } else
+#endif
+            {
+                for (uint i = 0u; i < 64u; i++) {
+                    uint c = budgetWords[16u + i];
+                    if (c > left) {
+                        budget.Store(64u + i * 4u, PAST);
+                        if (take_rest != 0u) {
+                            left = 0u;
+                        }
+                    } else {
+                        left -= c;
                     }
-                } else {
-                    left -= c;
                 }
             }
         }
@@ -455,7 +490,12 @@ fn group_clamp() -> Option<&'static GroupClamp> {
         .get_or_init(|| {
             // A/B control on hosts that can build both variants.
             let active = crate::switch::on_by_default("VICTORY_CLAMP_ACTIVE_TILES");
-            match prefer_active_tiles(active, make_group_clamp) {
+            match prefer_active_tiles(active, |active| {
+                if active && let Ok(clamp) = make_group_clamp(true, true) {
+                    return Ok(clamp);
+                }
+                make_group_clamp(active, false)
+            }) {
                 Ok(clamp) => Some(clamp),
                 Err(e) => {
                     tracing::warn!(
@@ -479,7 +519,7 @@ fn prefer_active_tiles<T, E>(
     build(false)
 }
 
-fn make_group_clamp(active_tiles: bool) -> windows::core::Result<GroupClamp> {
+fn make_group_clamp(active_tiles: bool, whole_tiles: bool) -> windows::core::Result<GroupClamp> {
     use crate::compute::Param;
     let mut params = vec![
         Param::Constants {
@@ -501,7 +541,12 @@ fn make_group_clamp(active_tiles: bool) -> windows::core::Result<GroupClamp> {
             register: 1,
             space: 0,
         });
-        active_source = format!("#define ACTIVE_GROUP_TILES\n{GROUP_SOURCE}");
+        let whole_source = if whole_tiles {
+            "#define WHOLE_GROUP_TILES\n"
+        } else {
+            ""
+        };
+        active_source = format!("#define ACTIVE_GROUP_TILES\n{whole_source}{GROUP_SOURCE}");
         (active_source.as_str(), s!("clamp groups active tiles"))
     } else {
         (GROUP_SOURCE, s!("clamp groups"))
@@ -509,14 +554,14 @@ fn make_group_clamp(active_tiles: bool) -> windows::core::Result<GroupClamp> {
     let (root, pso, digest) = crate::compute::pipeline_with_digest(source, name, 0, &params)
         .inspect_err(|e| {
             if active_tiles {
-                tracing::info!(error = %e, "active clamp tiles unavailable");
+                tracing::info!(whole_tiles, error = %e, "active clamp tiles unavailable");
             }
         })?;
     if (cfg!(feature = "diagnostics") || crate::switch::on("VICTORY_D3D12_PROFILE"))
         && let Some(digest) = digest
     {
         let label: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        tracing::info!(active_tiles, digest = %label, "group clamp pipeline");
+        tracing::info!(active_tiles, whole_tiles, digest = %label, "group clamp pipeline");
     }
     Ok(GroupClamp {
         root,
@@ -2949,17 +2994,29 @@ void main() {
         }
     }
 
-    /// Force both PSOs, including on hosts that would otherwise fall back.
+    /// Force the fixed, active, and whole-tile PSOs on the same host.
     /// The table is at a nonzero aligned offset and its count is filled only
     /// after closing the list. Check the entire output, including padding,
     /// untouched slots and both budget policies at tile boundaries.
     #[test]
-    #[ignore = "requires a D3D12 host that can build the active-tile pipeline"]
+    #[ignore = "requires a D3D12 host that can build all group clamp variants"]
     fn group_tiles_read_the_final_count_and_preserve_budget_order() {
         use super::*;
         let host = host().expect("GPU host for forced group clamp variants");
-        let fixed = make_group_clamp(false).expect("fixed group clamp pipeline");
-        let active = make_group_clamp(true).expect("active group clamp pipeline");
+        let variants = [
+            (
+                "fixed",
+                make_group_clamp(false, false).expect("fixed group clamp pipeline"),
+            ),
+            (
+                "active",
+                make_group_clamp(true, false).expect("active group clamp pipeline"),
+            ),
+            (
+                "whole-tile",
+                make_group_clamp(true, true).expect("whole-tile group clamp pipeline"),
+            ),
+        ];
         const MARK: u32 = 0x5a5a_a5a5;
         let jobs = GROUP_JOBS as usize;
         let bytes = u64::from(GROUP_SLOT);
@@ -2993,7 +3050,12 @@ void main() {
         ];
         let records: Vec<_> = (0..jobs)
             .map(|i| {
-                let (kind, stride, prefix, cost) = cases[i % cases.len()];
+                let case = match (i / 64, i % cases.len()) {
+                    (0, 5) => 0, // A cheap first tile, starting with costs [7, 4, 3, 0].
+                    (1, _) => 5, // The maximum legal cost in every lane.
+                    (_, case) => case,
+                };
+                let (kind, stride, prefix, cost) = cases[case];
                 let mut raw = std::array::from_fn::<_, 8, _>(|w| (8 * i + w + 91) as u32);
                 raw[..3].copy_from_slice(&prefix);
                 let job = group_job(
@@ -3021,28 +3083,39 @@ void main() {
                 (kind, stride as usize / 4, raw, cost)
             })
             .collect();
-        assert!(
-            records
+        let first_tile_cost: u32 = records[..64].iter().map(|record| record.3).sum();
+        assert_eq!(first_tile_cost, 3240);
+        assert_eq!(
+            records[64..128]
                 .iter()
                 .map(|record| u64::from(record.3))
-                .sum::<u64>()
-                > u64::from(u32::MAX)
+                .sum::<u64>(),
+            1u64 << 32,
         );
 
         let runs = [
             (0, BUDGET + 1),
             (1, BUDGET),
             (63, BUDGET - 10),
+            (63, 0),
             (64, 0),
+            (64, BUDGET - first_tile_cost),
+            (64, BUDGET - first_tile_cost + 1),
             (65, BUDGET - 10),
+            (65, 0),
             (127, 0),
             (128, BUDGET - 10),
+            (128, 0),
             (511, 0),
             (512, BUDGET - 10),
             (513, BUDGET / 2),
         ];
         for rest in [false, true] {
-            let lists = [host.new_list().unwrap(), host.new_list().unwrap()];
+            let lists = [
+                host.new_list().unwrap(),
+                host.new_list().unwrap(),
+                host.new_list().unwrap(),
+            ];
             for (count, used) in runs {
                 let mut expected = vec![MARK; output_words];
                 let mut left = BUDGET - used.min(BUDGET);
@@ -3060,7 +3133,7 @@ void main() {
                     let start = (i + 1) * slot_words;
                     expected[start..start + words].copy_from_slice(&raw[..words]);
                 }
-                for (clamp, list) in [&fixed, &active].into_iter().zip(&lists) {
+                for ((variant, clamp), list) in variants.iter().zip(&lists) {
                     // SAFETY: the previous execution waited; these are mapped
                     // buffers of ours. No shader touches the table or source.
                     unsafe {
@@ -3086,13 +3159,16 @@ void main() {
                     host.execute(&[list]);
                     // SAFETY: GPU writes are complete, mapped pointers are live.
                     unsafe {
-                        assert_eq!(budget_ptr.cast::<u32>().read_volatile(), BUDGET - left);
+                        assert_eq!(
+                            budget_ptr.cast::<u32>().read_volatile(),
+                            BUDGET - left,
+                            "budget, count {count}, used {used}, rest {rest}, {variant}",
+                        );
                         for (i, &word) in expected.iter().enumerate() {
                             assert_eq!(
                                 out_ptr.cast::<u32>().add(i).read_volatile(),
                                 word,
-                                "word {i}, count {count}, rest {rest}, active {}",
-                                clamp.active_tiles
+                                "word {i}, count {count}, used {used}, rest {rest}, {variant}",
                             );
                         }
                     }

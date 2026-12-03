@@ -15,6 +15,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 #[cfg(windows)]
 pub(crate) mod gpu;
 #[cfg(windows)]
+pub(crate) mod gpu_views;
+#[cfg(windows)]
 pub(crate) mod host;
 // Also built for tests, which run where `host` cannot.
 #[cfg(any(windows, test))]
@@ -161,10 +163,10 @@ impl Heap {
     }
 
     /// GPU VA of this heap's title descriptor record memory for
-    /// `VICTORY_GPU_HEAPS=1`, lazily wrapped on first sync.
+    /// `VICTORY_GPU_HEAPS=1` / `VICTORY_GPU_VIEWS=1`, lazily wrapped on first sync.
     #[cfg(windows)]
     pub(crate) fn gpu_records_va(&self) -> Option<u64> {
-        if self.desc.kind != VIEWS_KIND || !gpu::enabled() {
+        if self.desc.kind != VIEWS_KIND || !(gpu::enabled() || gpu_views::enabled()) {
             return None;
         }
         let step = u64::from(increment(self.desc.kind)?);
@@ -427,6 +429,8 @@ pub(crate) fn log_sync(frames: f64) {
     gpu::log_stats(frames);
     #[cfg(windows)]
     crate::port_descriptors::log(frames);
+    #[cfg(windows)]
+    gpu_views::log_stats(frames);
 }
 
 /// `VICTORY_VIEW_PROBE=1` (off by default): counts views a heap sync
@@ -522,6 +526,9 @@ pub(crate) fn sync_batch_slots() -> usize {
 /// heap at indices in their data, where a slot never mirrored reads nothing.
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
+    if gpu::enabled() {
+        crate::host::wait_until_head_drained();
+    }
     /// A heap's start, its address, and the ranges written since the last sync.
     type Written = (u64, usize, Vec<(usize, usize)>);
     // The written ranges of every heap, taken in one short hold of the lock.
@@ -893,14 +900,17 @@ pub(crate) fn read_textures(slots: &[u32]) -> std::collections::HashSet<usize> {
 /// made for the lists that recorded them.
 #[cfg(windows)]
 pub(crate) fn evict(textures: &std::collections::HashSet<usize>) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    for &(_, _, at) in heaps.iter() {
-        // SAFETY: registered heaps are live (removed when dropped).
-        let heap = unsafe { &*(at as *const Heap) };
-        if let (Some(Some(host)), VIEWS_KIND) = (heap.host.get(), heap.desc.kind) {
-            host.evict(textures);
+    {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        for &(_, _, at) in heaps.iter() {
+            // SAFETY: registered heaps are live (removed when dropped).
+            let heap = unsafe { &*(at as *const Heap) };
+            if let (Some(Some(host)), VIEWS_KIND) = (heap.host.get(), heap.desc.kind) {
+                host.evict(textures);
+            }
         }
     }
+    gpu_views::on_textures_evicted(textures);
 }
 
 /// Gives back dynamic slots of the host heap behind the title heap at
@@ -1518,29 +1528,38 @@ pub(crate) fn views_forgot() -> u64 {
 
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
-    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
-    let Some(entries) = views.by_resource.remove(&resource) else {
-        return;
-    };
-    let mut removed = false;
-    for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
-        // Entries freed through a view's other resource may hold another
-        // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
-            continue;
+    let removed = {
+        let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
+        let Some(entries) = views.by_resource.remove(&resource) else {
+            return;
+        };
+        let mut removed = false;
+        for i in entries {
+            let (view, generation) = views.list[i as usize].clone();
+            // Entries freed through a view's other resource may hold another
+            // view by now.
+            if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
+                continue;
+            }
+            views.index.remove(&view);
+            views.list[i as usize].1 = next_generation(generation);
+            set_view_gen(i, 0);
+            // The view's other resource (a counter) keeps a stale entry, which
+            // `forget` of that resource skips.
+            views.free.push(i);
+            removed = true;
         }
-        views.index.remove(&view);
-        views.list[i as usize].1 = next_generation(generation);
-        set_view_gen(i, 0);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
-        views.free.push(i);
-        removed = true;
-    }
+        if removed {
+            VIEWS_FORGOT.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        removed
+    };
+    #[cfg(windows)]
     if removed {
-        VIEWS_FORGOT.fetch_add(1, std::sync::atomic::Ordering::Release);
+        gpu_views::on_resource_forgot(resource);
     }
+    #[cfg(not(windows))]
+    let _ = removed;
 }
 
 /// A current view whose resources cannot be freed while it is used: it holds

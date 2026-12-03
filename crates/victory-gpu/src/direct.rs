@@ -755,7 +755,10 @@ pub(crate) fn enabled() -> bool {
 /// wired whole once resident (spike A3: +4.6 GB for 4.5 GiB). GTA held
 /// 11.7 GB of them in the world next to a process of ~20 GB, so
 /// 32 GiB, above the aliasing of title buffers' 20 GiB (`crate::alias`).
+/// Wine reports a 32 GB Mac as one page short of 32 GiB (#1121), so the test
+/// allows up to 1 GiB less.
 const LEAST_RAM: u64 = 32 << 30;
+const RAM_SLACK: u64 = 1 << 30;
 
 /// Whether `VICTORY_DIRECT_MEMORY`'s value turns it on with `ram` bytes of
 /// memory: unset or `0` off (the default comes from a GTA A/B), `force` on,
@@ -764,7 +767,7 @@ fn decide(value: Option<&str>, ram: Option<u64>) -> bool {
     match value {
         None | Some("0") => false,
         Some("force") => true,
-        Some(_) => ram.is_some_and(|r| r >= LEAST_RAM),
+        Some(_) => ram.is_some_and(|r| r + RAM_SLACK > LEAST_RAM),
     }
 }
 
@@ -2985,6 +2988,7 @@ mod tests {
         assert!(!decide(Some("0"), Some(128 * GIB)));
         assert!(decide(Some("1"), Some(128 * GIB)));
         assert!(decide(Some("1"), Some(32 * GIB)));
+        assert!(decide(Some("1"), Some(32 * GIB - 4096)), "a 32 GB Mac under Wine");
         assert!(
             !decide(Some("1"), Some(24 * GIB)),
             "24 GB Macs: GTA's 11.7 GB of heaps are wired"

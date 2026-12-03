@@ -1296,6 +1296,22 @@ impl HostHeap {
         })
     }
 
+    /// GPU virtual addresses of the `(strides, marks, addresses, address_slots)`
+    /// side tables for `VictoryTranslateViewsAhead`.
+    fn side_table_gpu_addrs(&self) -> (u64, u64, u64, u32) {
+        let gpu_of = |res: Option<&ID3D12Resource>| -> u64 {
+            // SAFETY: live D3D12 buffer resource.
+            res.map_or(0, |b| unsafe { b.GetGPUVirtualAddress() })
+        };
+        let strides = gpu_of(self.strides());
+        let marks = gpu_of(self.marks());
+        let (addresses, address_slots) = match self.addresses.get() {
+            Some(Some((_, _, gpu))) => (*gpu + 16, self.count),
+            _ => (0, 0),
+        };
+        (strides, marks, addresses, address_slots)
+    }
+
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Kept) {
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
@@ -1344,6 +1360,120 @@ impl HostHeap {
                 }
             }
         }
+    }
+
+}
+
+enum GpuViewOp {
+    Null(u32),
+    Live {
+        index: u32,
+        key: u64,
+        ready: u64,
+        r_idx: usize,
+    },
+}
+
+/// Preallocated scratch containers reused across `translate_gpu_views` calls
+/// to avoid per-sync allocations.
+struct GpuViewsScratch {
+    unique_keys: Vec<u64>,
+    key_to_idx: HashMap<u64, usize, crate::census_maps::Hashing>,
+    slot_kidx: Vec<Option<usize>>,
+    candidates: Vec<(u32, [u32; 3])>,
+    remaining: Vec<(u32, [u32; 3])>,
+    active: Vec<(u32, [u32; 3], Option<usize>)>,
+    need_key_indices: Vec<usize>,
+    key_map: Vec<Option<usize>>,
+    batch_keys: Vec<u64>,
+    live_candidates: Vec<(u32, [u32; 3])>,
+    live_kidx: Vec<Option<usize>>,
+    ops: Vec<GpuViewOp>,
+    indices: Vec<u32>,
+    template_ids: Vec<Option<usize>>,
+    template_kept: Vec<Kept>,
+    kept_updates: Vec<(u32, KeptUpdate)>,
+    again: Vec<u32>,
+    retired: Vec<RetiredView>,
+}
+
+impl GpuViewsScratch {
+    fn new() -> Self {
+        Self {
+            unique_keys: Vec::new(),
+            key_to_idx: HashMap::with_hasher(crate::census_maps::Hashing::Fold),
+            slot_kidx: Vec::new(),
+            candidates: Vec::new(),
+            remaining: Vec::new(),
+            active: Vec::new(),
+            need_key_indices: Vec::new(),
+            key_map: Vec::new(),
+            batch_keys: Vec::new(),
+            live_candidates: Vec::new(),
+            live_kidx: Vec::new(),
+            ops: Vec::new(),
+            indices: Vec::new(),
+            template_ids: Vec::new(),
+            template_kept: Vec::new(),
+            kept_updates: Vec::new(),
+            again: Vec::new(),
+            retired: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.unique_keys.clear();
+        self.key_to_idx.clear();
+        self.slot_kidx.clear();
+        self.candidates.clear();
+        self.remaining.clear();
+        self.active.clear();
+        self.need_key_indices.clear();
+        self.key_map.clear();
+        self.batch_keys.clear();
+        self.live_candidates.clear();
+        self.live_kidx.clear();
+        self.ops.clear();
+        self.indices.clear();
+        self.template_ids.clear();
+        self.template_kept.clear();
+        self.kept_updates.clear();
+        self.again.clear();
+        self.retired.clear();
+    }
+}
+
+thread_local! {
+    static GPU_VIEWS_SCRATCH: std::cell::RefCell<GpuViewsScratch> =
+        std::cell::RefCell::new(GpuViewsScratch::new());
+}
+
+enum KeptUpdate {
+    Clear,
+    Template(usize),
+}
+
+impl HostHeap {
+    fn keep_batch_entries(
+        &self,
+        updates: &mut Vec<(u32, KeptUpdate)>,
+        templates: &[Kept],
+        retired: &mut Vec<RetiredView>,
+    ) {
+        if updates.is_empty() {
+            return;
+        }
+        let resolved: Vec<(u32, Kept)> = updates
+            .drain(..)
+            .filter_map(|(index, update)| {
+                let resource = match update {
+                    KeptUpdate::Clear => None,
+                    KeptUpdate::Template(tid) => templates.get(tid)?.clone(),
+                };
+                Some((index, resource))
+            })
+            .collect();
+        self.keep_batch(resolved, retired);
     }
 
     /// Batched [`HostHeap::keep`]: applies all slot updates under one hold of
@@ -1719,6 +1849,15 @@ impl HostHeap {
         }
         if let Some(records_gpu) = records_gpu
             && !self.sampler
+            && crate::descriptor::gpu_views::enabled()
+        {
+            self.translate_gpu_views(gathered, records_gpu, start, step);
+            if gathered.is_empty() {
+                return;
+            }
+        }
+        if let Some(records_gpu) = records_gpu
+            && !self.sampler
             && crate::descriptor::gpu::enabled()
         {
             self.translate_gpu_constants(gathered, records_gpu, start, step);
@@ -1733,6 +1872,364 @@ impl HostHeap {
             self.mirror_synced_batch::<false>(gathered, at);
         }
         gathered.clear();
+    }
+
+    /// Offloads non-constant views (`kind == 0`, non-deferred `kind == 2`,
+    /// and zero/foreign clears) to the GPU via `VictoryTranslateViewsAhead`.
+    /// Materializes newly seen views once into a staging slot, writes their
+    /// `ViewRow` (and `PlacedKey`) via `VictoryWriteAhead`, and queues the
+    /// translation across the heap and side tables.
+    fn translate_gpu_views(
+        &self,
+        gathered: &mut Vec<(u32, [u32; 3])>,
+        records_gpu: u64,
+        start: u64,
+        step: u64,
+    ) {
+        use crate::descriptor::gpu::{self, HeapRun};
+        use crate::descriptor::gpu_views::{self, MaterializedView};
+        use crate::descriptor::{KIND_SHIFT, PLACED};
+
+        let started = std::time::Instant::now();
+        let at_once = placed_at_once();
+        let at = |i: u32| start + u64::from(i) * step;
+
+        let (again, retired) = GPU_VIEWS_SCRATCH.with(|cell| {
+            let mut scratch_guard = cell.borrow_mut();
+            let s = &mut *scratch_guard;
+            s.clear();
+
+            for &(index, record) in gathered.iter() {
+                if index >= self.count {
+                    s.remaining.push((index, record));
+                    continue;
+                }
+                let [tag, view_i, generation] = record;
+                if tag != VIEW_TAG || generation == 0 {
+                    s.candidates.push((index, record));
+                    s.slot_kidx.push(None);
+                    continue;
+                }
+                let kind = generation >> KIND_SHIFT;
+                if kind != 0 && kind != PLACED {
+                    s.remaining.push((index, record));
+                    continue;
+                }
+                if kind == 0
+                    && (view_i >= gpu_views::KIND0_CAPACITY || !view_gen_current(view_i, generation))
+                {
+                    s.remaining.push((index, record));
+                    continue;
+                }
+                let key = u64::from(generation) << 32 | u64::from(view_i);
+                let next_idx = s.unique_keys.len();
+                let kidx = match s.key_to_idx.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        s.unique_keys.push(key);
+                        *e.insert(next_idx)
+                    }
+                };
+                s.candidates.push((index, record));
+                s.slot_kidx.push(Some(kidx));
+            }
+
+            if s.candidates.is_empty() {
+                return (Vec::new(), Vec::new());
+            }
+
+            let pins = views_at_batch(&s.unique_keys);
+            let eligible: Vec<Option<&View>> = pins
+                .iter()
+                .map(|pin| {
+                    let view = pin.as_deref()?;
+                    if is_sampler(view) != self.sampler || defer_placed(view, at_once) {
+                        return None;
+                    }
+                    Some(view)
+                })
+                .collect();
+
+            s.key_map.resize(s.unique_keys.len(), None);
+            let candidate_count = s.candidates.len();
+            s.active.reserve(candidate_count);
+            for c_idx in 0..candidate_count {
+                let (index, record) = s.candidates[c_idx];
+                match s.slot_kidx[c_idx] {
+                    None => s.active.push((index, record, None)),
+                    Some(kidx) => {
+                        if eligible[kidx].is_some() {
+                            if s.key_map[kidx].is_none() {
+                                s.key_map[kidx] = Some(s.need_key_indices.len());
+                                s.need_key_indices.push(kidx);
+                            }
+                            s.active.push((index, record, Some(kidx)));
+                        } else {
+                            s.remaining.push((index, record));
+                        }
+                    }
+                }
+            }
+
+            if s.active.is_empty() {
+                return (Vec::new(), Vec::new());
+            }
+
+            for &k in &s.need_key_indices {
+                s.batch_keys.push(s.unique_keys[k]);
+            }
+            let (resolved_list, published) = {
+                let key_to_idx = &s.key_to_idx;
+                let batch_keys = &s.batch_keys;
+                gpu_views::resolve_or_publish_batch(batch_keys, |key, staging_cpu| {
+                    let kidx = key_to_idx[&key];
+                    let view = eligible[kidx]?;
+                    let (kept, mark) = make_marked(view, staging_cpu);
+                    let kept = kept?;
+                    let entry = gpu_views::descriptor_entry(staging_cpu.ptr)?;
+                    let stride = view_stride(view) | view_kind(view);
+                    let address = view_address_words(view);
+                    let resources = view.resources();
+                    let (seen, seen_epoch) = crate::bindless::resolve_view_entry(view, true);
+                    let lookup_epoch = buffer_range(view).is_some().then_some(seen_epoch);
+                    Some(MaterializedView {
+                        entry,
+                        stride,
+                        mark,
+                        address,
+                        is_tex: is_texture(view),
+                        kept,
+                        resources,
+                        lookup_epoch,
+                        seen,
+                        seen_epoch,
+                    })
+                })
+            };
+
+            let active_count = s.active.len();
+            s.live_candidates.reserve(active_count);
+            s.live_kidx.reserve(active_count);
+            for a_idx in 0..active_count {
+                let (index, record, orig_kidx) = s.active[a_idx];
+                if let Some(kidx) = orig_kidx {
+                    let r_idx = s.key_map[kidx].expect("mapped");
+                    if resolved_list[r_idx].is_none() {
+                        s.remaining.push((index, record));
+                        continue;
+                    }
+                }
+                s.live_candidates.push((index, record));
+                s.live_kidx.push(orig_kidx);
+            }
+
+            if s.live_candidates.is_empty() {
+                return (Vec::new(), Vec::new());
+            }
+
+            let mut fell_back = false;
+            {
+                let _slots = self.made.all();
+                let s = &mut *s;
+                let live = live_records(&s.live_candidates, &at);
+                let live_len = s.live_candidates.len();
+                s.ops.reserve(live_len);
+                s.indices.reserve(live_len);
+                let mut null_count = 0u64;
+                let mut kind0_count = 0u64;
+                let mut kind2_count = 0u64;
+
+                for (entry_idx, &live_opt) in live.iter().enumerate() {
+                    let (index, snapshot) = s.live_candidates[entry_idx];
+                    let Some(live_rec) = live_opt else {
+                        continue;
+                    };
+                    if live_rec != snapshot {
+                        s.again.push(index);
+                        continue;
+                    }
+                    match s.live_kidx[entry_idx] {
+                        None => {
+                            if self.made.get(index) != Some(0) {
+                                s.ops.push(GpuViewOp::Null(index));
+                                s.indices.push(index);
+                                null_count += 1;
+                            }
+                        }
+                        Some(kidx) => {
+                            let key = s.unique_keys[kidx];
+                            if self.made.get(index) == Some(key) {
+                                continue;
+                            }
+                            let r_idx = s.key_map[kidx].expect("mapped");
+                            let row = resolved_list[r_idx].as_ref().expect("resolved");
+                            let ready = if row.is_tex && row.kept.is_none() { 0 } else { key };
+                            let kind = ((key >> 32) as u32) >> KIND_SHIFT;
+                            if kind == 0 {
+                                kind0_count += 1;
+                            } else {
+                                kind2_count += 1;
+                            }
+                            s.ops.push(GpuViewOp::Live {
+                                index,
+                                key,
+                                ready,
+                                r_idx,
+                            });
+                            s.indices.push(index);
+                        }
+                    }
+                }
+
+                if !s.ops.is_empty() {
+                    if s.indices.windows(2).any(|w| w[0] > w[1]) {
+                        s.indices.sort_unstable();
+                        s.indices.dedup();
+                    }
+                    let runs: Vec<HeapRun> = gpu::coalesce_runs(&s.indices);
+                    let (strides_gpu, marks_gpu, addresses_gpu, address_slots) =
+                        self.side_table_gpu_addrs();
+                    if let Some(dying_count) = gpu_views::translate_views_ahead(
+                        &self.heap,
+                        self.count,
+                        records_gpu,
+                        step as u32,
+                        VIEW_TAG,
+                        strides_gpu,
+                        marks_gpu,
+                        addresses_gpu,
+                        address_slots,
+                        &runs,
+                    ) {
+                        s.template_ids.resize(resolved_list.len(), None);
+                        s.kept_updates.reserve(s.ops.len());
+                        let mut viewed_updates: Vec<(u32, crate::bindless::BatchUpdate<'_>)> =
+                            Vec::with_capacity(s.ops.len());
+                        let texture_epoch = crate::shadow::lookup_epoch();
+
+                        let mut set_word = usize::MAX;
+                        let mut set_mask = 0u64;
+                        let mut clr_word = usize::MAX;
+                        let mut clr_mask = 0u64;
+
+                        let ops_len = s.ops.len();
+                        for o_idx in 0..ops_len {
+                            match s.ops[o_idx] {
+                                GpuViewOp::Null(index) => {
+                                    self.ready[index as usize].store(0, Ordering::Relaxed);
+                                    self.synced[index as usize].store(0, Ordering::Relaxed);
+                                    self.made.set(index, 0);
+                                    let word = (index / 64) as usize;
+                                    if word != clr_word {
+                                        if clr_word != usize::MAX && clr_mask != 0 {
+                                            self.made_nonzero[clr_word]
+                                                .fetch_and(!clr_mask, Ordering::Release);
+                                        }
+                                        clr_word = word;
+                                        clr_mask = 0;
+                                    }
+                                    clr_mask |= 1u64 << (index & 63);
+                                    if self.kept(index) {
+                                        s.kept_updates.push((index, KeptUpdate::Clear));
+                                    }
+                                    viewed_updates.push((index, crate::bindless::BatchUpdate::Clear));
+                                }
+                                GpuViewOp::Live {
+                                    index,
+                                    key,
+                                    ready,
+                                    r_idx,
+                                } => {
+                                    self.ready[index as usize].store(ready, Ordering::Release);
+                                    self.synced[index as usize].store(key, Ordering::Release);
+                                    self.made.set(index, key);
+                                    let word = (index / 64) as usize;
+                                    if word != set_word {
+                                        if set_word != usize::MAX && set_mask != 0 {
+                                            self.made_nonzero[set_word]
+                                                .fetch_or(set_mask, Ordering::Release);
+                                        }
+                                        set_word = word;
+                                        set_mask = 0;
+                                    }
+                                    set_mask |= 1u64 << (index & 63);
+
+                                    let row = resolved_list[r_idx].as_ref().expect("resolved");
+                                    if let Some(tid) = s.template_ids[r_idx] {
+                                        s.kept_updates.push((index, KeptUpdate::Template(tid)));
+                                    } else if row.kept.is_some() {
+                                        let tid = s.template_kept.len();
+                                        s.template_kept.push(row.kept.clone());
+                                        s.template_ids[r_idx] = Some(tid);
+                                        s.kept_updates.push((index, KeptUpdate::Template(tid)));
+                                    } else if self.kept(index) {
+                                        s.kept_updates.push((index, KeptUpdate::Clear));
+                                    }
+                                    let epoch = if matches!(
+                                        row.seen,
+                                        Some(crate::bindless::Seen::Buffer(..))
+                                    ) {
+                                        row.seen_epoch
+                                    } else {
+                                        texture_epoch
+                                    };
+                                    viewed_updates.push((
+                                        index,
+                                        crate::bindless::BatchUpdate::Quick(&row.seen, epoch),
+                                    ));
+                                }
+                            }
+                        }
+                        if clr_word != usize::MAX && clr_mask != 0 {
+                            self.made_nonzero[clr_word].fetch_and(!clr_mask, Ordering::Release);
+                        }
+                        if set_word != usize::MAX && set_mask != 0 {
+                            self.made_nonzero[set_word].fetch_or(set_mask, Ordering::Release);
+                        }
+                        if !s.kept_updates.is_empty() {
+                            self.keep_batch_entries(
+                                &mut s.kept_updates,
+                                &s.template_kept,
+                                &mut s.retired,
+                            );
+                        }
+                        if !viewed_updates.is_empty() {
+                            let retry_start = s.again.len();
+                            self.viewed
+                                .set_batch_resolved::<true>(&viewed_updates, &mut s.again);
+                            for &retry_idx in &s.again[retry_start..] {
+                                self.ready[retry_idx as usize].store(0, Ordering::Relaxed);
+                                self.synced[retry_idx as usize].store(0, Ordering::Relaxed);
+                                self.made.set(retry_idx, u64::MAX);
+                                self.set_made_nonzero(retry_idx, true);
+                            }
+                        }
+                        gpu_views::record_stats(
+                            s.ops.len() as u64,
+                            null_count,
+                            kind0_count,
+                            kind2_count,
+                            runs.len() as u64,
+                            published,
+                            dying_count as u64,
+                            started.elapsed().as_micros() as u64,
+                        );
+                    } else {
+                        fell_back = true;
+                    }
+                }
+            }
+
+            if !fell_back {
+                std::mem::swap(gathered, &mut s.remaining);
+            }
+            (std::mem::take(&mut s.again), std::mem::take(&mut s.retired))
+        });
+
+        crate::host::retire_all(retired);
+        for index in again {
+            self.mirror(index, at(index), false);
+        }
     }
 
     /// Offloads aliased inline CBV slots (`kind == 1`) from `gathered` to the
@@ -4078,19 +4575,24 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
     buffer_element(buffer.StructureByteStride, raw, desc.Format.0).unwrap_or(0)
 }
 
+pub(super) fn view_address_words(view: &View) -> [u32; 4] {
+    if let Some(words) = texture_words(view) {
+        words
+    } else {
+        let (address, len) = buffer_range(view).unwrap_or_default();
+        let records = if len == 0 { 0 } else { buffer_records(view).unwrap_or(0) };
+        [address as u32, (address >> 32) as u32 & 0xFFFF, records, 0]
+    }
+}
+
 /// Writes slot `index`'s words into the view addresses at `data` (the
 /// caller keeps `index` below [`HostHeap::address_slots`]), 16 bytes a
 /// slot: a buffer view's title address and record count, a texture view's
 /// size fields ([`texture_words`]), or zeros for anything else.
 fn write_address(data: usize, index: usize, view: Option<&View>) {
-    if let Some(words) = view.and_then(texture_words) {
-        // SAFETY: the mapped view addresses hold 16 bytes per slot.
-        unsafe { ((data + 16 * index) as *mut [u32; 4]).write_unaligned(words) };
-    } else {
-        let (address, len) = view.and_then(buffer_range).unwrap_or_default();
-        let records = if len == 0 { 0 } else { view.and_then(buffer_records).unwrap_or(0) };
-        write_buffer_address(data, index, address, records);
-    }
+    let words = view.map_or([0; 4], view_address_words);
+    // SAFETY: the mapped view addresses hold 16 bytes per slot.
+    unsafe { ((data + 16 * index) as *mut [u32; 4]).write_unaligned(words) };
 }
 
 /// A buffer descriptor's dword 2: bytes for a raw view, elements for
@@ -4283,13 +4785,13 @@ fn unordered_range_and_align(base: u64, words: &[u32; 10]) -> Option<(u64, u64, 
 /// The host resource a slot made by [`make`] views, and the view's own copy
 /// of title memory ([`crate::shadow::for_view`]): the slot holds it, so that
 /// draws reading the view find and refresh that copy.
-type Held = (ID3D12Resource, Option<HeldSource>);
+pub(super) type Held = (ID3D12Resource, Option<HeldSource>);
 
 /// The fields keep the normal and widened copies alive for as long as the
 /// slot shows them.
 #[allow(dead_code)]
 #[derive(Clone)]
-enum HeldSource {
+pub(super) enum HeldSource {
     Shadow(std::sync::Arc<crate::shadow::Shadow>),
     /// A widened three-channel view and the normal shadow it reads.
     Widened(
@@ -4301,7 +4803,7 @@ enum HeldSource {
 }
 
 /// What a slot made by [`make`] holds, if anything.
-type Kept = Option<Held>;
+pub(super) type Kept = Option<Held>;
 
 /// `VICTORY_EVICT_INDEX=1` (off by default), read when a heap is made.
 ///
