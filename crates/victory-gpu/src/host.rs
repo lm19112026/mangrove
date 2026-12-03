@@ -6264,6 +6264,14 @@ impl HostList {
         self.deferred().has_footprint_readback
     }
 
+    /// A footprint upload the GPU reads from a host copy refreshed when the
+    /// list is submitted (`VICTORY_GPU_UPLOADS`): that refresh reads title
+    /// memory during preparation as a fill does, so the list waits, as with
+    /// a fill, for a footprint readback before it in the same piece to land.
+    pub(crate) fn note_footprint_refresh(&self) {
+        self.deferred().has_footprint_upload = true;
+    }
+
     /// CPU title copy, CPU footprint upload, and GPU footprint readback.
     pub(crate) fn copy_ordering(&self) -> (bool, bool, bool) {
         let deferred = self.deferred();
@@ -9885,6 +9893,7 @@ impl Meter {
                     if same_copy::mode() == same_copy::Mode::Skip { ", left out" } else { "" },
                 );
                 gpu_copies::log_frame(report_frames);
+                crate::list::log_gpu_uploads(report_frames);
             }
             let c = crate::rewritten::take();
             if c.late + c.snapshots + c.left + c.after_shader + c.tables > 0 {
