@@ -1726,6 +1726,10 @@ pub(crate) enum S {
     GpuSumNs,
     Presents,
     PresentUs,
+    /// Of `PresentUs`: asking the layer for a drawable, and waiting for the
+    /// encoder lock.
+    PresentDrawableUs,
+    PresentLockUs,
     Barriers,
     BlitsKept,
     FenceWaits,
@@ -1846,7 +1850,14 @@ pub(crate) fn report() {
         drains(S::DrainsIndirect, S::DrainIndirectUs, "indirect on the CPU"),
         drains(S::DrainsClear, S::DrainClearUs, "CPU UAV clears"),
         (g(S::WaitUs) > 0).then(|| format!("synchronous work {:.1} ms", ms(S::WaitUs, 1e3))),
-        (g(S::PresentUs) > 0).then(|| format!("presents {:.1} ms", ms(S::PresentUs, 1e3))),
+        (g(S::PresentUs) > 0).then(|| {
+            format!(
+                "presents {:.1} ms (of them {:.1} asking for a drawable, {:.1} waiting for the encoder lock)",
+                ms(S::PresentUs, 1e3),
+                ms(S::PresentDrawableUs, 1e3),
+                ms(S::PresentLockUs, 1e3)
+            )
+        }),
     ]
     .into_iter()
     .flatten()
