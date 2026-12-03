@@ -1092,7 +1092,7 @@ const SCC_MIN_MAX: &str = "s_min and s_max set SCC from the result";
 const FLOOR_CVT: &str = "v_cvt_flr and v_cvt_rpi: NaN and the half";
 const MED3_ZERO: &str = "v_med3_f32 orders -0 and +0 as the host does";
 const CONSTANT_CMP: &str = "a constant compare removes the WARP device";
-/// A fused f16 result (`v_fma_f16`, `v_pk_fma_f16`, `v_fma_mix{lo,hi}_f16`)
+/// A fused f16 result (`v_pk_fma_f16`, `v_pk_fmac_f16`, `v_fma_mix{lo,hi}_f16`)
 /// whose single rounding the lowering's f32 intermediate changes: the f32
 /// value lands on an f16 tie the exact one is not on (1 f16 ULP; the
 /// exact result needs more than f32 between the multiply-add and the
@@ -2241,8 +2241,7 @@ fn sixteen_bit_probes() -> Vec<Probe> {
             ),
             move |i, r| fma3(i, i[3], r),
             |i| vec![i[0], i[1], i[2]],
-        )
-        .shows(F16_DOUBLE, |i| twice(h(i[0]).mul_add(h(i[1]), h(i[2])))),
+        ),
         // v_fmac_f16 accumulates into v5's low half (v5 = c).
         f16_tags(
             probe(
@@ -2253,8 +2252,7 @@ fn sixteen_bit_probes() -> Vec<Probe> {
             ),
             move |i, r| fma3(i, i[2], r),
             |i| vec![i[0], i[1], i[2]],
-        )
-        .shows(F16_DOUBLE, |i| twice(h(i[0]).mul_add(h(i[1]), h(i[2])))),
+        ),
         // v_pack_b32_f16 and v_cvt_f16_f32 with an f32 operand.
         probe(
             vop3(0x311, 5, [v(1), v(2), 0], NONE),
@@ -3471,3 +3469,228 @@ fn reciprocals_timed() {
         }
     }
 }
+
+// ---- 16-bit multiply-adds ----
+//
+// Ported from BareMetalVI's `f16_fma_tests` (#708, #759, by `5ame-24`,
+// GPL-3.0): the exact reference, the inputs, the tie and the probe's
+// instructions, in this file's harness.
+
+/// Whether the half in the low bits of `h` is a NaN.
+fn f16_nan(h: u32) -> bool {
+    h & 0x7FFF > 0x7C00
+}
+
+/// `x` (positive) shifted right by `n`, rounded to nearest even.
+fn round_shift(x: u128, n: u32) -> u128 {
+    let (q, rest, half) = (x >> n, x & ((1 << n) - 1), 1 << (n - 1));
+    if rest > half || rest == half && q & 1 == 1 {
+        q + 1
+    } else {
+        q
+    }
+}
+
+/// The console's `v_fma_f16` and `v_fmac_f16` (RDNA2 ISA: fused) of the
+/// halves in the low bits: the exact `a * b + c` rounded once to the nearest
+/// half, ties to even, denormal halves kept; computed exactly in units of
+/// 2^-48 (a half is a multiple of 2^-24, the product of two of 2^-48). A NaN
+/// is 0x7E00 (compared as any NaN).
+fn fma16(a: u32, b: u32, c: u32) -> u32 {
+    let (a, b, c) = (a & 0xFFFF, b & 0xFFFF, c & 0xFFFF);
+    if [a, b, c].iter().any(|h| h & 0x7C00 == 0x7C00) {
+        let f = |h: u32| f64::from(from_f16(h));
+        let r = f(a) * f(b) + f(c);
+        return if r.is_nan() {
+            0x7E00
+        } else if r > 0.0 {
+            0x7C00
+        } else {
+            0xFC00
+        };
+    }
+    // In units of 2^-24.
+    let units = |h: u32| -> i128 {
+        let (e, f) = (h >> 10 & 0x1F, i128::from(h & 0x3FF));
+        let m = if e == 0 { f } else { (f | 0x400) << (e - 1) };
+        if h & 0x8000 != 0 { -m } else { m }
+    };
+    let sum = units(a) * units(b) + (units(c) << 24);
+    if sum == 0 {
+        // An exact zero: the sign both addends share, else +0.
+        let (product, addend) = ((a ^ b) & 0x8000, c & 0x8000);
+        return if product == addend { product } else { 0 };
+    }
+    let sign = if sum < 0 { 0x8000 } else { 0 };
+    let mag = sum.unsigned_abs();
+    let log2 = 127 - mag.leading_zeros();
+    let bits = if log2 < 34 {
+        // Below the smallest normal half (2^-14 = 2^34 units): a denormal,
+        // or that normal.
+        round_shift(mag, 24) as u32
+    } else {
+        let (mut e, mut q) = (log2 - 33, round_shift(mag, log2 - 10));
+        if q == 2048 {
+            (e, q) = (e + 1, 1024);
+        }
+        if e >= 31 {
+            0x7C00
+        } else {
+            e << 10 | (q - 1024) as u32
+        }
+    };
+    bits | sign
+}
+
+/// `n` halves, a fixed pseudo-random mix: a quarter special ones (zeros,
+/// denormals, the normal limits, infinities, NaNs), a quarter of moderate
+/// size (2^-3 to 2^3, where products and sums round), the rest any bits.
+fn f16_fma_halves(n: usize) -> Vec<u32> {
+    const SPECIAL: &[u32] = &[
+        0x0000, 0x8000, 0x0001, 0x8001, 0x03FF, 0x83FF, 0x0400, 0x8400, 0x3C00, 0xBC00, 0x3BFF,
+        0x3C01, 0x7BFF, 0xFBFF, 0x7C00, 0xFC00, 0x7E00, 0x7C01, 0x3800, 0x0200, 0x1000, 0x5640,
+    ];
+    let mut x = 0x2545_F491u32;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let bits = x >> 8 & 0xFFFF;
+            match x & 3 {
+                0 => SPECIAL[(x >> 24) as usize % SPECIAL.len()],
+                // Exponent field 12 to 18, any sign and mantissa.
+                1 => bits & 0x83FF | (12 + (x >> 26) % 7) << 10,
+                _ => bits,
+            }
+        })
+        .collect()
+}
+
+/// The tie: `(2^-11 + 2^-21) * -(1 - 2^-10) + (1 + 2^-10)` is
+/// `1 + 2^-11 + 2^-31`, just above the halfway point between 1 and the next
+/// half, so 0x3C01; in f32 it is that halfway point, which goes to even
+/// (0x3C00). A product rounded to a half first gives 0x3C00 too.
+const F16_FMA_TIE: [u32; 4] = [0x1001 | 0xBBFE << 16, 0x3C01 | 0x3C01 << 16, 0, OLD];
+
+/// Per lane `v1 = a | b << 16` and `v2 = c | d << 16`; the results start as
+/// `v4`, the destinations' old bits:
+/// - v5: `v_fma_f16` into each half (op_sel): `a*b + c` low, `a*b + d` high;
+/// - v6: `v_fmac_f16` into a copy of v2 (b moved to v11's low half):
+///   `a*b + c` low, d kept;
+/// - v7: `v_fma_f16` with `abs` and `neg`: `-|a|*b - c` low, the high half
+///   kept;
+/// - v8: `v_fma_f16` with `clamp`: `a*b + c` clamped to [0, 1] low, the high
+///   half kept.
+///
+/// [`F16_FMA_TIE`] first, then 4,095 lanes of [`f16_fma_halves`]: 20,480
+/// multiply-adds.
+fn f16_fma_probe() -> Probe {
+    let fma = |vdst: u8, m: M| vop3(0x34B, vdst, [v(1), v(1), v(2)], m);
+    let b = M {
+        opsel: 0b0010,
+        ..NONE
+    };
+    let body = [
+        &fma(5, b)[..],
+        &fma(
+            5,
+            M {
+                opsel: 0b1110,
+                ..NONE
+            },
+        ),
+        &[
+            vop1(0x01, 6, v(2)),
+            vop2(0x16, 11, int(16), 1),
+            vop2(0x36, 6, v(1), 11),
+        ],
+        &fma(
+            7,
+            M {
+                abs: 0b001,
+                neg: 0b101,
+                ..b
+            },
+        ),
+        &fma(8, M { clamp: true, ..b }),
+    ]
+    .concat();
+    let halves = f16_fma_halves(4 * 4096);
+    let mut inputs: Vec<[u32; 4]> = halves
+        .chunks(4)
+        .enumerate()
+        .map(|(n, h)| {
+            [
+                h[0] | h[1] << 16,
+                h[2] | h[3] << 16,
+                0,
+                OLD ^ (n as u32).wrapping_mul(0x9E37_79B9),
+            ]
+        })
+        .collect();
+    inputs[0] = F16_FMA_TIE;
+    probe(body, inputs, Kind::Halves { ulps: 0 }, |i| {
+        let (a, b, c, d) = (i[0] & 0xFFFF, i[0] >> 16, i[1] & 0xFFFF, i[1] >> 16);
+        let old = i[3] & 0xFFFF_0000;
+        let r = fma16(a, b, c);
+        // The clamp gives +0 for NaN and for -0 ([`mods_out`]).
+        let clamped = if f16_nan(r) || r & 0x8000 != 0 {
+            0
+        } else {
+            r.min(0x3C00)
+        };
+        vec![
+            r | fma16(a, b, d) << 16,
+            r | d << 16,
+            old | fma16(a & 0x7FFF | 0x8000, b, c ^ 0x8000),
+            old | clamped,
+        ]
+    })
+}
+
+/// [`fma16`] rounds once: BareMetalVI's checks of its reference.
+#[test]
+fn the_half_multiply_add_reference_rounds_once() {
+    assert_eq!(fma16(0x1001, 0xBBFE, 0x3C01), 0x3C01, "the tie");
+    assert_eq!(fma16(0x3C00, 0x3C00, 0x3C00), 0x4000, "1*1 + 1");
+    assert_eq!(
+        fma16(0x0001, 0x3800, 0x0000),
+        0x0000,
+        "2^-24 * 0.5 ties to even 0"
+    );
+    assert_eq!(
+        fma16(0x0001, 0x3E00, 0x0000),
+        0x0002,
+        "2^-24 * 1.5 rounds to 2^-23"
+    );
+    assert_eq!(
+        fma16(0x7BFF, 0x3C00, 0x7BFF),
+        0x7C00,
+        "65504 + 65504 overflows"
+    );
+    assert_eq!(fma16(0x3C00, 0x8000, 0x8000), 0x8000, "-0 + -0");
+    assert_eq!(fma16(0x3C00, 0x3C00, 0xBC00), 0x0000, "1 - 1 is +0");
+    assert!(f16_nan(fma16(0x7C00, 0x0000, 0x3C00)), "inf * 0");
+    assert_eq!(
+        fma16(0x03FF, 0x3C00, 0x0001),
+        0x0400,
+        "denormals sum to the smallest normal"
+    );
+    // The f32 multiply-add narrowed to a half lands on the tie and goes to
+    // even.
+    let f = |h: u32| from_f16(h);
+    let in_f32 = f(0x1001).mul_add(f(0xBBFE), f(0x3C01));
+    assert_eq!(to_f16(f64::from(in_f32), false), 0x3C00, "rounded twice");
+}
+
+/// `v_fma_f16` and `v_fmac_f16` as the default lowers them (in f32,
+/// [`super::lower`]'s `fma_f16`) give the console's bits for
+/// [`f16_fma_probe`]'s 20,480 multiply-adds, with modifiers and clamp, and
+/// the halves they do not write. `v_fmac_f16` used to round twice (an f32
+/// FMad, then narrowed): the tie gave 0x3C00.
+#[test]
+fn half_multiply_adds_round_once() {
+    assert_clean(check(&[f16_fma_probe()]));
+}
+
