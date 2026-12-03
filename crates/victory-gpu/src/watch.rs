@@ -3089,6 +3089,84 @@ pub(crate) mod tests {
         crate::guard_fast::set_for_test(None);
     }
 
+    /// `VICTORY_GUARD_FAST`: a fault taken by the guard lock's holder opens
+    /// the page at once (`open_under_lock`), but `READY` is cleared only when
+    /// the holder drains it. Inside that window a second copy commits the page
+    /// without the lock and copies it; the holder writes again, then drains.
+    /// The drain marks the page changed in every copy after that fast commit,
+    /// so both copies read it again, and the commit after the drain goes the
+    /// locked way. Thread counts only (`PASSES`): the global ones are shared.
+    #[test]
+    fn a_fast_commit_inside_an_under_lock_open_is_read_again_after_the_drain() {
+        use crate::guard_fast::{READY, word};
+        crate::guard_fast::set_for_test(Some(true));
+        let p = pool(1);
+        let half = PAGE / 2;
+        let a = track(p, half, true).expect("pool memory is tracked");
+        let b = track(p + half, half, true).expect("pool memory is tracked");
+        let read = |at: usize, len: usize| -> Vec<u8> {
+            let mut v = vec![0u8; len];
+            // SAFETY: bytes of our pool, readable while guarded.
+            unsafe { std::ptr::copy_nonoverlapping(at as *const u8, v.as_mut_ptr(), len) };
+            v
+        };
+        let passes = || PASSES.with(std::cell::Cell::get);
+        PASSES.with(|n| n.set(0));
+        assert_eq!(a.take_split(p, p + half), (vec![(p, p + half)], Vec::new()));
+        assert_eq!(passes(), 1, "the first copy guards the page");
+        assert!(a.clean() && !b.clean(), "the second copy has not taken its half yet");
+        assert_ne!(word(p / PAGE) & READY, 0, "guarded and quiet: READY");
+
+        let g = guards();
+        // SAFETY: a byte of the second copy's half; the holder faults on it.
+        unsafe { ((p + half + 8) as *mut u8).write_volatile(1) };
+        assert_ne!(word(p / PAGE) & READY, 0, "the window: open, and READY until the drain");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let b_ref = &b;
+        let (runs, in_window, passes_there, clean_there) = std::thread::scope(|s| {
+            let second = s.spawn(move || {
+                // The shadow check would wait for the holder's guard lock
+                // after the fast commit: off on this thread.
+                crate::guard_fast::set_for_test(Some(true));
+                crate::guard_fast::set_shadow_for_test(Some(false));
+                let runs = b_ref.take_split(p + half, p + PAGE);
+                let copy = read(p + half, half);
+                let done = (runs, PASSES.with(std::cell::Cell::get), b_ref.clean());
+                let _ = tx.send(copy);
+                crate::guard_fast::set_shadow_for_test(None);
+                crate::guard_fast::set_for_test(None);
+                done
+            });
+            // A take that went for the guard lock would wait for this holder.
+            let in_window = rx.recv_timeout(std::time::Duration::from_secs(10));
+            // SAFETY: the same half, open since the fault: the holder writes again.
+            unsafe { ((p + half + 16) as *mut u8).write_volatile(2) };
+            drop(g);
+            let (runs, passes_there, clean_there) = second.join().expect("the second copy's take");
+            (runs, in_window, passes_there, clean_there)
+        });
+        let shadow_b = in_window.expect("the second copy committed inside the window without the guard lock");
+        assert_eq!(runs, (vec![(p + half, p + PAGE)], Vec::new()));
+        assert_eq!(passes_there, 0, "committed fast: no pass on the second copy's thread");
+        assert!(clean_there, "the fast commit cleared the second copy's change");
+        assert_ne!(shadow_b, read(p + half, half), "its copy misses the holder's second write");
+
+        assert_eq!(word(p / PAGE) & READY, 0, "the drain cleared READY");
+        assert!(!a.clean() && !b.clean(), "the drain marked the page changed in both copies after the fast commit");
+        assert_eq!(b.take_split(p + half, p + PAGE), (vec![(p + half, p + PAGE)], Vec::new()));
+        assert_eq!(passes(), 2, "not READY: the commit after the drain goes the locked way");
+        let shadow_b = read(p + half, half);
+        assert_eq!(a.take_split(p, p + half), (vec![(p, p + half)], Vec::new()));
+        assert_eq!(passes(), 2, "guarded again by that pass: the first copy commits fast");
+        let shadow_a = read(p, half);
+        assert!(a.clean() && b.clean());
+        assert_eq!((shadow_a, shadow_b), (read(p, half), read(p + half, half)), "both copies equal memory");
+        assert_eq!(read(p + half + 8, 9), [1, 0, 0, 0, 0, 0, 0, 0, 2], "with both of the holder's writes");
+        drop((a, b));
+        free(p);
+        crate::guard_fast::set_for_test(None);
+    }
+
     #[test]
     fn take_split_many_batches_contiguous_ranges_into_one_protect() {
         let p = pool(8);
