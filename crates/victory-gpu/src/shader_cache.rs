@@ -865,6 +865,7 @@ fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
         root_srv_bytes,
         memory,
         memory_writes,
+        memory_stores,
         view_addresses,
         heap,
         heap_writes,
@@ -925,7 +926,8 @@ fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
             | u32::from(*view_addresses) << 2
             | u32::from(*heap) << 3
             | u32::from(*heap_writes) << 4
-            | u32::from(*view_marks) << 5,
+            | u32::from(*view_marks) << 5
+            | u32::from(*memory_stores) << 6,
     );
     let encode_binding = |out: &mut Vec<u8>, b: BufferBinding| match b {
         BufferBinding::Table {
@@ -1149,6 +1151,7 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         root_srv_bytes,
         memory: memory & 1 != 0,
         memory_writes: memory & 2 != 0,
+        memory_stores: memory & 64 != 0,
         view_addresses: memory & 4 != 0,
         heap: memory & 8 != 0,
         heap_writes: memory & 16 != 0,
@@ -1474,6 +1477,7 @@ mod tests {
             root_srv_bytes: vec![(1, 48), (5, 16384)],
             memory: true,
             memory_writes: true,
+            memory_stores: true,
             view_addresses: true,
             heap: true,
             heap_writes: true,
