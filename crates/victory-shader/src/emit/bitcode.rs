@@ -8,6 +8,8 @@
 use std::collections::HashMap;
 
 use crate::structure::Map;
+#[cfg(test)]
+pub(crate) mod eval;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
