@@ -910,6 +910,20 @@ impl<S> Held<S> {
             .min()
     }
 
+    /// When the oldest list segment any queue still holds was pushed,
+    /// wherever it waits in its queue: the title's GPU work, without the
+    /// fence waits, Signals and our actions (page mappings, presents)
+    /// between its segments (`VICTORY_PREPARED_LISTS=1`, `crate::queue`).
+    #[cfg(any(windows, test))]
+    pub(crate) fn oldest_segment_pushed(&self) -> Option<Instant> {
+        self.queues
+            .iter()
+            .flat_map(|(_, items)| items.iter())
+            .filter(|(item, ..)| matches!(item, Item::Segment(..)))
+            .map(|&(_, at, _)| at)
+            .min()
+    }
+
     /// Whether no queue holds anything and none is currently running.
     pub(crate) fn is_empty(&self) -> bool {
         self.running.is_empty() && self.queues.is_empty()
@@ -2059,5 +2073,45 @@ mod tests {
             ["run: a c1 c2", "signal 5 1", "signal 5 2"]
         );
         assert_eq!((p.pieces, p.hazard_splits), (1, 0));
+    }
+
+    /// What holds a present's frame from counting as prepared with
+    /// `VICTORY_PREPARED_LISTS=1`: the oldest list segment, wherever it
+    /// waits in its queue, and not the fence waits, Signals and actions
+    /// pushed before it.
+    #[test]
+    fn the_oldest_segment_skips_fence_waits_signals_and_actions() {
+        let mut held: Held<&'static str> = Held::default();
+        // A mapping queue: a fence wait, a page mapping and a Signal, pushed
+        // first; then the direct queue's lists.
+        held.push(3, Item::FenceWait(9, 1));
+        held.push(3, Item::Action(Box::new(|| {})));
+        held.push(3, Item::Signal(9, 2));
+        let lists = Instant::now();
+        held.push(0, Item::Segment("a", vec![]));
+        held.push(0, Item::Segment("b", vec![]));
+        let after = Instant::now();
+        let oldest = held.oldest_segment_pushed().expect("a segment");
+        assert!(
+            oldest >= lists && oldest <= after,
+            "the oldest segment is a list's"
+        );
+        // A list behind the fence wait on its own queue still counts, when
+        // it is older than the others.
+        let mut behind: Held<&'static str> = Held::default();
+        behind.push(3, Item::FenceWait(9, 1));
+        behind.push(3, Item::Segment("c", vec![]));
+        let between = Instant::now();
+        behind.push(0, Item::Segment("a", vec![]));
+        assert!(
+            behind
+                .oldest_segment_pushed()
+                .is_some_and(|at| at <= between)
+        );
+        // Nothing but actions and fence waits: no segment.
+        let mut only: Held<&'static str> = Held::default();
+        only.push(1, Item::FenceWait(4, 1));
+        only.push(2, Item::Action(Box::new(|| {})));
+        assert_eq!(only.oldest_segment_pushed(), None);
     }
 }
