@@ -135,7 +135,10 @@ impl RecordsBacking {
     /// Wraps title descriptor memory `[start, start + size)` for GPU read-only
     /// access by `heap_translate`.
     pub(crate) fn wrap(start: u64, size: u64) -> Option<Self> {
-        if start == 0 || size == 0 || !enabled() {
+        if start == 0
+            || size == 0
+            || !(enabled() || crate::descriptor::gpu_views::enabled())
+        {
             return None;
         }
         let end = start.checked_add(size)?;
