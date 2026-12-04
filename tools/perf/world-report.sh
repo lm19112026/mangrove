@@ -1,6 +1,6 @@
 #!/bin/sh
-# Medians of VIctory logs' world frame-rate lines: tools/perf/world-report.sh <log>...
-exec python3 - "$@" <<'VICTORY_PERF_PY'
+# Medians of Mangrove logs' world frame-rate lines: tools/perf/world-report.sh <log>...
+exec python3 - "$@" <<'MANGROVE_PERF_PY'
 """For each log: the frame, preparing, GPU and copy-back milliseconds and the
 draws of the frame-rate lines that count as the world (at least MIN draws a
 frame, default 1000; set MIN=300 for runs that leave work out), from 60 s
@@ -59,4 +59,4 @@ for path in paths:
         f"{name:14s} n={len(rows):3d} frame {med[0]:5.0f} prep {med[1]:4.0f} "
         f"gpu {med[2]:4.0f} back {med[3]:3.0f} draws {med[4]:5.0f}  gpu/draw {per_draw:4.0f} us"
     )
-VICTORY_PERF_PY
+MANGROVE_PERF_PY

@@ -2,7 +2,7 @@
  "what": "Benchmarks of Grand Theft Auto VI in the prologue cell on a 24 GB M4 Pro, 3 December 2026; findings in docs/m4-pro.md",
  "mac": "MacBook Pro (Mac16,8), Apple M4 Pro (14 CPU cores), 24 GB, macOS 27.2.1 (26B131), with the CrossOver Wine that setup.sh builds and D3DMetal 4.0 beta 3",
  "build": "release builds of main 3e9ce50 (rounds r1 to r7) and 6e5ea76 (round r8)",
- "method": "tools/macos/bench-ab.sh, three runs a side alternated after a warm-up run, VICTORY_BENCH_WARMUP=900 and 180 measured frames, --console series-s, VICTORY_KEYS='2-150/1:Enter' and VICTORY_INPUT_REPLAY=tools/macos/bench/stand-still.json. Every run set VICTORY_SET=24gb VICTORY_UPSCALER=6 VICTORY_STEP_OVER=pool VICTORY_SKIP_BINK=1 VICTORY_TIME_STEP_MAX=0.25 VICTORY_MAPDATA_BUDGET=40; 'switches' lists what a run set beyond that. world_reports_settled are medians of the last 24 frame-rate lines with at least 90 % of the run's average draws.",
+ "method": "tools/macos/bench-ab.sh, three runs a side alternated after a warm-up run, MANGROVE_BENCH_WARMUP=900 and 180 measured frames, --console series-s, MANGROVE_KEYS='2-150/1:Enter' and MANGROVE_INPUT_REPLAY=tools/macos/bench/stand-still.json. Every run set MANGROVE_SET=24gb MANGROVE_UPSCALER=6 MANGROVE_STEP_OVER=pool MANGROVE_SKIP_BINK=1 MANGROVE_TIME_STEP_MAX=0.25 MANGROVE_MAPDATA_BUDGET=40; 'switches' lists what a run set beyond that. world_reports_settled are medians of the last 24 frame-rate lines with at least 90 % of the run's average draws.",
  "runs": [
   {
    "label": "A1",
@@ -137,7 +137,7 @@
    "label": "B1",
    "round": "r1-route",
    "switches": {
-    "VICTORY_HOST": "metal"
+    "MANGROVE_HOST": "metal"
    },
    "world_reports_settled": {
     "frame_ms": 181.4,
@@ -182,7 +182,7 @@
    "label": "B2",
    "round": "r1-route",
    "switches": {
-    "VICTORY_HOST": "metal"
+    "MANGROVE_HOST": "metal"
    },
    "world_reports_settled": {
     "frame_ms": 181.3,
@@ -227,7 +227,7 @@
    "label": "B3",
    "round": "r1-route",
    "switches": {
-    "VICTORY_HOST": "metal"
+    "MANGROVE_HOST": "metal"
    },
    "world_reports_settled": {
     "frame_ms": 181.9,
@@ -272,7 +272,7 @@
    "label": "A1",
    "round": "r2-async-present",
    "switches": {
-    "VICTORY_HOST": "metal"
+    "MANGROVE_HOST": "metal"
    },
    "world_reports_settled": {
     "frame_ms": 180.2,
@@ -317,7 +317,7 @@
    "label": "A2",
    "round": "r2-async-present",
    "switches": {
-    "VICTORY_HOST": "metal"
+    "MANGROVE_HOST": "metal"
    },
    "world_reports_settled": {
     "frame_ms": 183.1,
@@ -362,7 +362,7 @@
    "label": "A3",
    "round": "r2-async-present",
    "switches": {
-    "VICTORY_HOST": "metal"
+    "MANGROVE_HOST": "metal"
    },
    "world_reports_settled": {
     "frame_ms": 180.4,
@@ -407,9 +407,9 @@
    "label": "B1",
    "round": "r2-async-present",
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_ASYNC_PRESENT": "1",
-    "VICTORY_DEFER_RECORD": "1"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_ASYNC_PRESENT": "1",
+    "MANGROVE_DEFER_RECORD": "1"
    },
    "world_reports_settled": {
     "frame_ms": 186.6,
@@ -454,9 +454,9 @@
    "label": "B2",
    "round": "r2-async-present",
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_ASYNC_PRESENT": "1",
-    "VICTORY_DEFER_RECORD": "1"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_ASYNC_PRESENT": "1",
+    "MANGROVE_DEFER_RECORD": "1"
    },
    "world_reports_settled": {
     "frame_ms": 184.6,
@@ -501,9 +501,9 @@
    "label": "B3",
    "round": "r2-async-present",
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_ASYNC_PRESENT": "1",
-    "VICTORY_DEFER_RECORD": "1"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_ASYNC_PRESENT": "1",
+    "MANGROVE_DEFER_RECORD": "1"
    },
    "world_reports_settled": {
     "frame_ms": 184.4,
@@ -548,7 +548,7 @@
    "label": "A1",
    "round": "r3-writes-guarded",
    "switches": {
-    "VICTORY_HOST": "metal"
+    "MANGROVE_HOST": "metal"
    },
    "world_reports_settled": {
     "frame_ms": 180.6,
@@ -593,7 +593,7 @@
    "label": "A2",
    "round": "r3-writes-guarded",
    "switches": {
-    "VICTORY_HOST": "metal"
+    "MANGROVE_HOST": "metal"
    },
    "world_reports_settled": {
     "frame_ms": 181.7,
@@ -638,7 +638,7 @@
    "label": "A3",
    "round": "r3-writes-guarded",
    "switches": {
-    "VICTORY_HOST": "metal"
+    "MANGROVE_HOST": "metal"
    },
    "world_reports_settled": {
     "frame_ms": 181.8,
@@ -683,8 +683,8 @@
    "label": "B1",
    "round": "r3-writes-guarded",
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_GPU_WRITES_GUARDED": "1"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_GPU_WRITES_GUARDED": "1"
    },
    "world_reports_settled": {
     "frame_ms": 181.4,
@@ -729,8 +729,8 @@
    "label": "B2",
    "round": "r3-writes-guarded",
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_GPU_WRITES_GUARDED": "1"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_GPU_WRITES_GUARDED": "1"
    },
    "world_reports_settled": {
     "frame_ms": 185.3,
@@ -775,8 +775,8 @@
    "label": "B3",
    "round": "r3-writes-guarded",
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_GPU_WRITES_GUARDED": "1"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_GPU_WRITES_GUARDED": "1"
    },
    "world_reports_settled": {
     "frame_ms": 183.6,
@@ -821,7 +821,7 @@
    "label": "A1",
    "round": "r4-m5pro-lines",
    "switches": {
-    "VICTORY_HOST": "metal"
+    "MANGROVE_HOST": "metal"
    },
    "world_reports_settled": {
     "frame_ms": 180.9,
@@ -866,7 +866,7 @@
    "label": "A2",
    "round": "r4-m5pro-lines",
    "switches": {
-    "VICTORY_HOST": "metal"
+    "MANGROVE_HOST": "metal"
    },
    "world_reports_settled": {
     "frame_ms": 183.1,
@@ -911,7 +911,7 @@
    "label": "A3",
    "round": "r4-m5pro-lines",
    "switches": {
-    "VICTORY_HOST": "metal"
+    "MANGROVE_HOST": "metal"
    },
    "world_reports_settled": {
     "frame_ms": 182.4,
@@ -956,13 +956,13 @@
    "label": "B1",
    "round": "r4-m5pro-lines",
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_PLACED_AT_ONCE": "keep",
-    "VICTORY_HEAP_WALK_CACHE": "1",
-    "VICTORY_SLOT_STRIPES": "1",
-    "VICTORY_SLOT_GROUP": "1",
-    "VICTORY_LIST_FAST": "1",
-    "VICTORY_TABLE_MEMO": "1"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_PLACED_AT_ONCE": "keep",
+    "MANGROVE_HEAP_WALK_CACHE": "1",
+    "MANGROVE_SLOT_STRIPES": "1",
+    "MANGROVE_SLOT_GROUP": "1",
+    "MANGROVE_LIST_FAST": "1",
+    "MANGROVE_TABLE_MEMO": "1"
    },
    "world_reports_settled": {
     "frame_ms": 158.8,
@@ -1007,13 +1007,13 @@
    "label": "B2",
    "round": "r4-m5pro-lines",
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_PLACED_AT_ONCE": "keep",
-    "VICTORY_HEAP_WALK_CACHE": "1",
-    "VICTORY_SLOT_STRIPES": "1",
-    "VICTORY_SLOT_GROUP": "1",
-    "VICTORY_LIST_FAST": "1",
-    "VICTORY_TABLE_MEMO": "1"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_PLACED_AT_ONCE": "keep",
+    "MANGROVE_HEAP_WALK_CACHE": "1",
+    "MANGROVE_SLOT_STRIPES": "1",
+    "MANGROVE_SLOT_GROUP": "1",
+    "MANGROVE_LIST_FAST": "1",
+    "MANGROVE_TABLE_MEMO": "1"
    },
    "world_reports_settled": {
     "frame_ms": 159.3,
@@ -1058,13 +1058,13 @@
    "label": "B3",
    "round": "r4-m5pro-lines",
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_PLACED_AT_ONCE": "keep",
-    "VICTORY_HEAP_WALK_CACHE": "1",
-    "VICTORY_SLOT_STRIPES": "1",
-    "VICTORY_SLOT_GROUP": "1",
-    "VICTORY_LIST_FAST": "1",
-    "VICTORY_TABLE_MEMO": "1"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_PLACED_AT_ONCE": "keep",
+    "MANGROVE_HEAP_WALK_CACHE": "1",
+    "MANGROVE_SLOT_STRIPES": "1",
+    "MANGROVE_SLOT_GROUP": "1",
+    "MANGROVE_LIST_FAST": "1",
+    "MANGROVE_TABLE_MEMO": "1"
    },
    "world_reports_settled": {
     "frame_ms": 158.8,
@@ -1109,7 +1109,7 @@
    "label": "A1",
    "round": "r5-combined",
    "switches": {
-    "VICTORY_HOST": "metal"
+    "MANGROVE_HOST": "metal"
    },
    "world_reports_settled": {
     "frame_ms": 182.4,
@@ -1154,7 +1154,7 @@
    "label": "A2",
    "round": "r5-combined",
    "switches": {
-    "VICTORY_HOST": "metal"
+    "MANGROVE_HOST": "metal"
    },
    "world_reports_settled": {
     "frame_ms": 181.9,
@@ -1199,7 +1199,7 @@
    "label": "A3",
    "round": "r5-combined",
    "switches": {
-    "VICTORY_HOST": "metal"
+    "MANGROVE_HOST": "metal"
    },
    "world_reports_settled": {
     "frame_ms": 180.4,
@@ -1244,13 +1244,13 @@
    "label": "B1",
    "round": "r5-combined",
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_PLACED_AT_ONCE": "keep",
-    "VICTORY_HEAP_WALK_CACHE": "1",
-    "VICTORY_SLOT_STRIPES": "1",
-    "VICTORY_SLOT_GROUP": "1",
-    "VICTORY_LIST_FAST": "1",
-    "VICTORY_TABLE_MEMO": "1"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_PLACED_AT_ONCE": "keep",
+    "MANGROVE_HEAP_WALK_CACHE": "1",
+    "MANGROVE_SLOT_STRIPES": "1",
+    "MANGROVE_SLOT_GROUP": "1",
+    "MANGROVE_LIST_FAST": "1",
+    "MANGROVE_TABLE_MEMO": "1"
    },
    "world_reports_settled": {
     "frame_ms": 158.7,
@@ -1295,13 +1295,13 @@
    "label": "B2",
    "round": "r5-combined",
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_PLACED_AT_ONCE": "keep",
-    "VICTORY_HEAP_WALK_CACHE": "1",
-    "VICTORY_SLOT_STRIPES": "1",
-    "VICTORY_SLOT_GROUP": "1",
-    "VICTORY_LIST_FAST": "1",
-    "VICTORY_TABLE_MEMO": "1"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_PLACED_AT_ONCE": "keep",
+    "MANGROVE_HEAP_WALK_CACHE": "1",
+    "MANGROVE_SLOT_STRIPES": "1",
+    "MANGROVE_SLOT_GROUP": "1",
+    "MANGROVE_LIST_FAST": "1",
+    "MANGROVE_TABLE_MEMO": "1"
    },
    "world_reports_settled": {
     "frame_ms": 157.2,
@@ -1346,13 +1346,13 @@
    "label": "B3",
    "round": "r5-combined",
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_PLACED_AT_ONCE": "keep",
-    "VICTORY_HEAP_WALK_CACHE": "1",
-    "VICTORY_SLOT_STRIPES": "1",
-    "VICTORY_SLOT_GROUP": "1",
-    "VICTORY_LIST_FAST": "1",
-    "VICTORY_TABLE_MEMO": "1"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_PLACED_AT_ONCE": "keep",
+    "MANGROVE_HEAP_WALK_CACHE": "1",
+    "MANGROVE_SLOT_STRIPES": "1",
+    "MANGROVE_SLOT_GROUP": "1",
+    "MANGROVE_LIST_FAST": "1",
+    "MANGROVE_TABLE_MEMO": "1"
    },
    "world_reports_settled": {
     "frame_ms": 159.9,
@@ -1526,12 +1526,12 @@
    "label": "B1",
    "round": "r6-m5pro-lines-d3dmetal",
    "switches": {
-    "VICTORY_PLACED_AT_ONCE": "keep",
-    "VICTORY_HEAP_WALK_CACHE": "1",
-    "VICTORY_SLOT_STRIPES": "1",
-    "VICTORY_SLOT_GROUP": "1",
-    "VICTORY_LIST_FAST": "1",
-    "VICTORY_TABLE_MEMO": "1"
+    "MANGROVE_PLACED_AT_ONCE": "keep",
+    "MANGROVE_HEAP_WALK_CACHE": "1",
+    "MANGROVE_SLOT_STRIPES": "1",
+    "MANGROVE_SLOT_GROUP": "1",
+    "MANGROVE_LIST_FAST": "1",
+    "MANGROVE_TABLE_MEMO": "1"
    },
    "world_reports_settled": {
     "frame_ms": 165.1,
@@ -1576,12 +1576,12 @@
    "label": "B2",
    "round": "r6-m5pro-lines-d3dmetal",
    "switches": {
-    "VICTORY_PLACED_AT_ONCE": "keep",
-    "VICTORY_HEAP_WALK_CACHE": "1",
-    "VICTORY_SLOT_STRIPES": "1",
-    "VICTORY_SLOT_GROUP": "1",
-    "VICTORY_LIST_FAST": "1",
-    "VICTORY_TABLE_MEMO": "1"
+    "MANGROVE_PLACED_AT_ONCE": "keep",
+    "MANGROVE_HEAP_WALK_CACHE": "1",
+    "MANGROVE_SLOT_STRIPES": "1",
+    "MANGROVE_SLOT_GROUP": "1",
+    "MANGROVE_LIST_FAST": "1",
+    "MANGROVE_TABLE_MEMO": "1"
    },
    "world_reports_settled": {
     "frame_ms": 165.7,
@@ -1626,12 +1626,12 @@
    "label": "B3",
    "round": "r6-m5pro-lines-d3dmetal",
    "switches": {
-    "VICTORY_PLACED_AT_ONCE": "keep",
-    "VICTORY_HEAP_WALK_CACHE": "1",
-    "VICTORY_SLOT_STRIPES": "1",
-    "VICTORY_SLOT_GROUP": "1",
-    "VICTORY_LIST_FAST": "1",
-    "VICTORY_TABLE_MEMO": "1"
+    "MANGROVE_PLACED_AT_ONCE": "keep",
+    "MANGROVE_HEAP_WALK_CACHE": "1",
+    "MANGROVE_SLOT_STRIPES": "1",
+    "MANGROVE_SLOT_GROUP": "1",
+    "MANGROVE_LIST_FAST": "1",
+    "MANGROVE_TABLE_MEMO": "1"
    },
    "world_reports_settled": {
     "frame_ms": 166.4,
@@ -1676,13 +1676,13 @@
    "label": "A1",
    "round": "r7-no-heap-walk-cache",
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_PLACED_AT_ONCE": "keep",
-    "VICTORY_HEAP_WALK_CACHE": "1",
-    "VICTORY_SLOT_STRIPES": "1",
-    "VICTORY_SLOT_GROUP": "1",
-    "VICTORY_LIST_FAST": "1",
-    "VICTORY_TABLE_MEMO": "1"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_PLACED_AT_ONCE": "keep",
+    "MANGROVE_HEAP_WALK_CACHE": "1",
+    "MANGROVE_SLOT_STRIPES": "1",
+    "MANGROVE_SLOT_GROUP": "1",
+    "MANGROVE_LIST_FAST": "1",
+    "MANGROVE_TABLE_MEMO": "1"
    },
    "world_reports_settled": {
     "frame_ms": 158.5,
@@ -1727,13 +1727,13 @@
    "label": "A2",
    "round": "r7-no-heap-walk-cache",
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_PLACED_AT_ONCE": "keep",
-    "VICTORY_HEAP_WALK_CACHE": "1",
-    "VICTORY_SLOT_STRIPES": "1",
-    "VICTORY_SLOT_GROUP": "1",
-    "VICTORY_LIST_FAST": "1",
-    "VICTORY_TABLE_MEMO": "1"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_PLACED_AT_ONCE": "keep",
+    "MANGROVE_HEAP_WALK_CACHE": "1",
+    "MANGROVE_SLOT_STRIPES": "1",
+    "MANGROVE_SLOT_GROUP": "1",
+    "MANGROVE_LIST_FAST": "1",
+    "MANGROVE_TABLE_MEMO": "1"
    },
    "world_reports_settled": {
     "frame_ms": 157.3,
@@ -1778,13 +1778,13 @@
    "label": "A3",
    "round": "r7-no-heap-walk-cache",
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_PLACED_AT_ONCE": "keep",
-    "VICTORY_HEAP_WALK_CACHE": "1",
-    "VICTORY_SLOT_STRIPES": "1",
-    "VICTORY_SLOT_GROUP": "1",
-    "VICTORY_LIST_FAST": "1",
-    "VICTORY_TABLE_MEMO": "1"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_PLACED_AT_ONCE": "keep",
+    "MANGROVE_HEAP_WALK_CACHE": "1",
+    "MANGROVE_SLOT_STRIPES": "1",
+    "MANGROVE_SLOT_GROUP": "1",
+    "MANGROVE_LIST_FAST": "1",
+    "MANGROVE_TABLE_MEMO": "1"
    },
    "world_reports_settled": {
     "frame_ms": 157.1,
@@ -1829,13 +1829,13 @@
    "label": "B1",
    "round": "r7-no-heap-walk-cache",
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_PLACED_AT_ONCE": "keep",
-    "VICTORY_HEAP_WALK_CACHE": "0",
-    "VICTORY_SLOT_STRIPES": "1",
-    "VICTORY_SLOT_GROUP": "1",
-    "VICTORY_LIST_FAST": "1",
-    "VICTORY_TABLE_MEMO": "1"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_PLACED_AT_ONCE": "keep",
+    "MANGROVE_HEAP_WALK_CACHE": "0",
+    "MANGROVE_SLOT_STRIPES": "1",
+    "MANGROVE_SLOT_GROUP": "1",
+    "MANGROVE_LIST_FAST": "1",
+    "MANGROVE_TABLE_MEMO": "1"
    },
    "world_reports_settled": {
     "frame_ms": 162.5,
@@ -1880,13 +1880,13 @@
    "label": "B2",
    "round": "r7-no-heap-walk-cache",
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_PLACED_AT_ONCE": "keep",
-    "VICTORY_HEAP_WALK_CACHE": "0",
-    "VICTORY_SLOT_STRIPES": "1",
-    "VICTORY_SLOT_GROUP": "1",
-    "VICTORY_LIST_FAST": "1",
-    "VICTORY_TABLE_MEMO": "1"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_PLACED_AT_ONCE": "keep",
+    "MANGROVE_HEAP_WALK_CACHE": "0",
+    "MANGROVE_SLOT_STRIPES": "1",
+    "MANGROVE_SLOT_GROUP": "1",
+    "MANGROVE_LIST_FAST": "1",
+    "MANGROVE_TABLE_MEMO": "1"
    },
    "world_reports_settled": {
     "frame_ms": 165.7,
@@ -1931,13 +1931,13 @@
    "label": "B3",
    "round": "r7-no-heap-walk-cache",
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_PLACED_AT_ONCE": "keep",
-    "VICTORY_HEAP_WALK_CACHE": "0",
-    "VICTORY_SLOT_STRIPES": "1",
-    "VICTORY_SLOT_GROUP": "1",
-    "VICTORY_LIST_FAST": "1",
-    "VICTORY_TABLE_MEMO": "1"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_PLACED_AT_ONCE": "keep",
+    "MANGROVE_HEAP_WALK_CACHE": "0",
+    "MANGROVE_SLOT_STRIPES": "1",
+    "MANGROVE_SLOT_GROUP": "1",
+    "MANGROVE_LIST_FAST": "1",
+    "MANGROVE_TABLE_MEMO": "1"
    },
    "world_reports_settled": {
     "frame_ms": 165.1,
@@ -1982,7 +1982,7 @@
    "label": "A1",
    "round": "r8-main-6e5ea76-five-lines",
    "switches": {
-    "VICTORY_HOST": "metal"
+    "MANGROVE_HOST": "metal"
    },
    "world_reports_settled": {
     "frame_ms": 183.6,
@@ -2027,7 +2027,7 @@
    "label": "A2",
    "round": "r8-main-6e5ea76-five-lines",
    "switches": {
-    "VICTORY_HOST": "metal"
+    "MANGROVE_HOST": "metal"
    },
    "world_reports_settled": {
     "frame_ms": 182.4,
@@ -2072,7 +2072,7 @@
    "label": "A3",
    "round": "r8-main-6e5ea76-five-lines",
    "switches": {
-    "VICTORY_HOST": "metal"
+    "MANGROVE_HOST": "metal"
    },
    "world_reports_settled": {
     "frame_ms": 183.2,
@@ -2117,12 +2117,12 @@
    "label": "B1",
    "round": "r8-main-6e5ea76-five-lines",
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_HEAP_WALK_CACHE": "1",
-    "VICTORY_SLOT_STRIPES": "1",
-    "VICTORY_SLOT_GROUP": "1",
-    "VICTORY_LIST_FAST": "1",
-    "VICTORY_TABLE_MEMO": "1"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_HEAP_WALK_CACHE": "1",
+    "MANGROVE_SLOT_STRIPES": "1",
+    "MANGROVE_SLOT_GROUP": "1",
+    "MANGROVE_LIST_FAST": "1",
+    "MANGROVE_TABLE_MEMO": "1"
    },
    "world_reports_settled": {
     "frame_ms": 157.4,
@@ -2167,12 +2167,12 @@
    "label": "B2",
    "round": "r8-main-6e5ea76-five-lines",
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_HEAP_WALK_CACHE": "1",
-    "VICTORY_SLOT_STRIPES": "1",
-    "VICTORY_SLOT_GROUP": "1",
-    "VICTORY_LIST_FAST": "1",
-    "VICTORY_TABLE_MEMO": "1"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_HEAP_WALK_CACHE": "1",
+    "MANGROVE_SLOT_STRIPES": "1",
+    "MANGROVE_SLOT_GROUP": "1",
+    "MANGROVE_LIST_FAST": "1",
+    "MANGROVE_TABLE_MEMO": "1"
    },
    "world_reports_settled": {
     "frame_ms": 157.6,
@@ -2217,12 +2217,12 @@
    "label": "B3",
    "round": "r8-main-6e5ea76-five-lines",
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_HEAP_WALK_CACHE": "1",
-    "VICTORY_SLOT_STRIPES": "1",
-    "VICTORY_SLOT_GROUP": "1",
-    "VICTORY_LIST_FAST": "1",
-    "VICTORY_TABLE_MEMO": "1"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_HEAP_WALK_CACHE": "1",
+    "MANGROVE_SLOT_STRIPES": "1",
+    "MANGROVE_SLOT_GROUP": "1",
+    "MANGROVE_LIST_FAST": "1",
+    "MANGROVE_TABLE_MEMO": "1"
    },
    "world_reports_settled": {
     "frame_ms": 159.2,

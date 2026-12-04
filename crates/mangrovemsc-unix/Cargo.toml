@@ -1,0 +1,17 @@
+[package]
+name = "mangrovemsc-unix"
+description = "The Mac side of mangrovemsc: Apple's Metal Shader Converter for Mangrove's Windows code under Wine (#221)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mangrove-shader.workspace = true
+
+[lints]
+workspace = true

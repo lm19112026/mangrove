@@ -1,0 +1,319 @@
+//! Which flights' landing writes are known before they run
+//! (`MANGROVE_PREP_AHEAD=ranges`), with the rules that make more of them
+//! known ([`flight::Known`]).
+
+use super::{Deferred, HostList, Step, flight};
+
+impl HostList {
+    /// [`Self::defer_after`] for the page write-back of programs using title
+    /// memory through a page table (`crate::memory::bind`).
+    pub(crate) fn defer_copy_back(&self, work: impl Fn() + Send + 'static) {
+        let mut deferred = self.deferred();
+        deferred.after_copy_back += 1;
+        deferred.after.push(Box::new(work));
+    }
+
+    /// A program of the list uses title memory through a page table (it
+    /// binds the page bitmap); `stores`: it stores there
+    /// (`HostShader::memory_stores`), else it only reads. Noted as a
+    /// command that may write any title buffer, as before; with
+    /// `MANGROVE_MEMORY_READS_KNOWN` a list whose only such note is from
+    /// programs that only read writes nothing unknown
+    /// ([`Self::unknown_writes`]).
+    pub(crate) fn note_memory_program(&self, stores: bool) {
+        let was = {
+            let mut clamps = self.clamps.lock().unwrap_or_else(|e| e.into_inner());
+            let was = clamps.hazard.unknown;
+            clamps.note_unknown();
+            was
+        };
+        let mut d = self.deferred();
+        // Unknown before the first such program: something else said so
+        // (too many write ranges to keep, which leaves no other trace).
+        if was && !d.memory_noted {
+            d.unknown_other = true;
+        }
+        d.memory_noted = true;
+        d.memory_stores |= stores;
+    }
+
+    /// Whether programs using title memory through page tables are all
+    /// the list has and none of them stores there, as their pipelines tell
+    /// (with `MANGROVE_MEMORY_READS_KNOWN`): its shaders write no title
+    /// buffer through a page table, its page bitmap takes the pages they
+    /// missed only, and their copy-back after it puts nothing back.
+    pub(super) fn memory_reads_only(d: &Deferred) -> bool {
+        d.memory_noted && !d.memory_stores && flight::Known::MemoryReads.on()
+    }
+
+    /// Whether an earlier command of the list may write title buffers at
+    /// addresses not known before it runs, given whether one was noted
+    /// (`unknown`, [`Self::note_unknown_gpu_write`]): not when only
+    /// programs reading title memory said so ([`Self::memory_reads_only`]).
+    pub(super) fn unknown_writes(unknown: bool, d: &Deferred) -> bool {
+        unknown && (d.unknown_other || !Self::memory_reads_only(d))
+    }
+
+    /// Adds what the list's landing writes to `w`
+    /// (`MANGROVE_PREP_AHEAD=ranges`); why not if that is not known before it
+    /// runs: work after it, read-backs, table textures, or a bottom-of-pipe
+    /// write into a host copy (shaders after it would read the copy's older
+    /// bytes until a refresh).
+    ///
+    /// Known with their rules on ([`flight::Known`]): the page write-back
+    /// after programs using title memory none of which stores there
+    /// (`MANGROVE_MEMORY_READS_KNOWN`: it puts nothing back; the flight reads
+    /// the page tables, which no preparation behind it rewrites), a texture
+    /// read back into a title buffer (`MANGROVE_READ_BACK_KNOWN`) and a
+    /// bottom-of-pipe write into a host copy (`MANGROVE_BOTTOM_OF_PIPE_KNOWN`):
+    /// writes of known bytes the landing makes on the CPU
+    /// ([`Self::known_landing_write`]).
+    pub(crate) fn ahead_writes(&self, w: &mut flight::Writes) -> Result<(), flight::Unknown> {
+        use flight::{Known, NotQuiet as N, Unknown};
+        let reasons = self.not_quiet_reasons();
+        let marks = self.marks_writes();
+        let mut d = self.deferred();
+        if reasons & (1 << N::ReadBack as u8) != 0 {
+            return Err(Unknown::TextureBacks);
+        }
+        if reasons & (1 << N::After as u8) != 0 {
+            let copy_backs = if Self::memory_reads_only(&d) {
+                d.after_copy_back
+            } else {
+                0
+            };
+            let backs = if Known::ReadBack.on() {
+                d.footprint_backs.len()
+            } else {
+                0
+            };
+            if copy_backs + backs < d.after.len() {
+                return Err(if copy_backs < d.after_copy_back {
+                    Unknown::MemoryStores
+                } else if backs < d.footprint_backs.len() {
+                    Unknown::ReadBack
+                } else {
+                    Unknown::After
+                });
+            }
+        }
+        if marks {
+            w.marks();
+        }
+        if !d.memory_keys.is_empty() {
+            w.tables();
+        }
+        let d = &mut *d;
+        if !d.footprint_backs.is_empty() {
+            let backs = std::mem::take(&mut d.footprint_backs);
+            let known = backs
+                .iter()
+                .all(|&(from, to)| Self::known_landing_write(&mut d.landing_holds, from, to, w));
+            d.footprint_backs = backs;
+            if !known {
+                return Err(Unknown::ReadBack);
+            }
+        }
+        let bottom_of_pipe = Known::BottomOfPipe.on();
+        for &(at, _, bytes) in &d.writes {
+            let to = at.saturating_add(bytes);
+            if bottom_of_pipe {
+                if !Self::known_landing_write(&mut d.landing_holds, at, to, w) {
+                    return Err(Unknown::BottomOfPipe);
+                }
+                continue;
+            }
+            if crate::shadow::find(at as u64, bytes as u64).is_some() {
+                return Err(Unknown::BottomOfPipe);
+            }
+            w.span(at, to);
+        }
+        for &step_idx in &d.gpu_write_steps {
+            if let Some(Step::GpuWrite(shadow, address, len, marked, _)) =
+                d.copies.get(step_idx as usize)
+            {
+                let (copy, (start, size)) =
+                    (std::sync::Arc::as_ptr(shadow) as usize, shadow.range());
+                if shadow.is_aliased() && !shadow.has_widened() {
+                    if *marked {
+                        w.span(start as usize, (start + size) as usize);
+                    } else {
+                        w.span(*address, address.saturating_add(*len));
+                    }
+                } else if *marked {
+                    w.whole(copy, start as usize, (start + size) as usize);
+                } else {
+                    w.declared(copy, *address, address.saturating_add(*len));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds a write the list's landing makes on the CPU into title memory
+    /// `[from, to)` (`MANGROVE_READ_BACK_KNOWN`, `MANGROVE_BOTTOM_OF_PIPE_KNOWN`)
+    /// to `w` as one of known bytes: those bytes, and every host copy holding
+    /// any of them as one it writes, held as written in `holds` until the
+    /// list is reset (`crate::watch::landing_writes`). No preparation then
+    /// passes such a copy by as clean before the write lands (a refresh
+    /// ask, a heap's, slot's or page table's scan): each asks for a refresh,
+    /// which lands the flight first where it meets the bytes
+    /// (`flight::conflicts_refresh`), as for declared writes. A copy made
+    /// after this starts with every page changed and is asked the same way;
+    /// memory that is not tracked is never clean. The write marks its page
+    /// changed when it lands.
+    ///
+    /// Pages showing the same memory at other addresses
+    /// (`crate::watch::alias_pages`) are written too: their copies are held
+    /// and their pages added whole, so a copy over another address of the
+    /// memory is no copy passed by as clean either.
+    ///
+    /// False where memory read in place holds any of the bytes: shaders
+    /// launched behind it would read the title's bytes, which only the
+    /// landing changes.
+    fn known_landing_write(
+        holds: &mut Vec<crate::shadow::LandingHold>,
+        from: usize,
+        to: usize,
+        w: &mut flight::Writes,
+    ) -> bool {
+        let page = crate::watch::PAGE;
+        let aliases = crate::watch::alias_pages(from, to.saturating_sub(from));
+        let ranges = std::iter::once((from, to)).chain(aliases.into_iter().map(|p| {
+            (
+                p.saturating_mul(page),
+                p.saturating_add(1).saturating_mul(page),
+            )
+        }));
+        for (from, to) in ranges {
+            if crate::shadow::has_aliased_overlap(from as u64, to as u64) {
+                return false;
+            }
+            for copy in crate::shadow::over(from, to) {
+                if copy.is_aliased() {
+                    return false;
+                }
+                if !holds.iter().any(|h| h.holds(&copy))
+                    && let Some(hold) = copy.hold_for_landing()
+                {
+                    holds.push(hold);
+                }
+                w.landing_write(std::sync::Arc::as_ptr(&copy) as usize);
+            }
+            w.span(from, to);
+        }
+        true
+    }
+
+    /// Whether the list's landing changes nothing a later submission's
+    /// preparation reads: no ranges or texels go back to title memory, no
+    /// shader marks, no work after it or bottom-of-pipe writes, and no
+    /// staging of its own uploads still read (`MANGROVE_PREP_AHEAD`).
+    pub(crate) fn quiet_at_landing(&self) -> bool {
+        let marks = self.marks_writes();
+        let d = self.deferred();
+        !marks
+            && d.after.is_empty()
+            && d.writes.is_empty()
+            && d.texture_backs.is_empty()
+            && d.back_wanted.is_empty()
+            && !d.has_gpu_writes
+            && !d.has_textures
+    }
+
+    /// Why the list is not [`Self::quiet_at_landing`], as [`flight::NotQuiet`]
+    /// bits (the `MANGROVE_PREP_AHEAD` probe).
+    pub(crate) fn not_quiet_reasons(&self) -> u8 {
+        use flight::NotQuiet as N;
+        let marks = self.marks_writes();
+        let d = self.deferred();
+        let mut bits = 0;
+        let mut set = |r: N, on: bool| bits |= u8::from(on) << r as u8;
+        set(
+            N::Declared,
+            d.gpu_write_steps.iter().any(|&i| {
+                matches!(
+                    d.copies.get(i as usize),
+                    Some(Step::GpuWrite(_, _, _, false, _))
+                )
+            }),
+        );
+        set(N::Marks, marks);
+        set(N::After, !d.after.is_empty());
+        set(N::BottomOfPipe, !d.writes.is_empty());
+        set(
+            N::ReadBack,
+            !d.texture_backs.is_empty() || !d.back_wanted.is_empty(),
+        );
+        set(N::Textures, d.has_textures);
+        bits
+    }
+
+    /// Whether shaders of the list may write direct title memory shown at
+    /// two addresses (`crate::direct`): writes it knows only by their marks
+    /// or not at all ([`HostList::marks_writes`]) while some page is shown
+    /// twice, a program using title memory through a page table, or a
+    /// declared write over such pages.
+    pub(crate) fn writes_shared_direct(&self) -> bool {
+        if !crate::direct::any_shared() {
+            return false;
+        }
+        if self.marks_writes() {
+            return true;
+        }
+        let d = self.deferred();
+        d.copies.iter().any(|s| match s {
+            Step::GpuWrite(_, at, len, _, _) => crate::direct::shares(*at, *len),
+            Step::Memory(_) => true,
+            _ => false,
+        })
+    }
+
+    /// Whether the list's shaders may mark what they write in the view
+    /// write bitmaps, which every landing takes
+    /// ([`crate::shadow::copy_back_marks`]).
+    /// With `MANGROVE_MEMORY_READS_KNOWN`, programs using title memory that
+    /// only read there mark nothing ([`Self::memory_reads_only`]): their
+    /// bitmap is the list's own and takes the pages they missed, which are
+    /// not written.
+    pub(crate) fn marks_writes(&self) -> bool {
+        let unknown = self
+            .clamps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .hazard
+            .unknown;
+        let d = self.deferred();
+        Self::unknown_writes(unknown, &d)
+            || d.marks
+            || !d.missed.is_empty() && !Self::memory_reads_only(&d)
+            || d.gpu_write_steps.iter().any(|&i| {
+                matches!(
+                    d.copies.get(i as usize),
+                    Some(Step::GpuWrite(_, _, _, true, _))
+                )
+            })
+    }
+
+    /// `MANGROVE_MARKS_BEHIND`: whether the copies the list's marked writes
+    /// can reach, as far as the list itself tells, are memory read in place
+    /// with no widened views: every copy it declared a marked shader write
+    /// of (`Err(HostCopy)` otherwise), and none with programs using title
+    /// memory (`Err(TitleMemory)`: their marks and withheld writes are by
+    /// landing). `Ok(true)` if a program writes through a heap's own views,
+    /// whose unordered views the caller checks ([`flight::marks_in_place`]).
+    pub(crate) fn marks_in_place(&self) -> Result<bool, flight::NotBehind> {
+        let d = self.deferred();
+        if !d.missed.is_empty() || !d.memory_keys.is_empty() || d.memory_marks {
+            return Err(flight::NotBehind::TitleMemory);
+        }
+        let host_copy = d.gpu_write_steps.iter().any(|&i| {
+            matches!(d.copies.get(i as usize), Some(Step::GpuWrite(copy, _, _, true, _))
+                if !(copy.is_aliased() && !copy.has_widened()))
+        });
+        if host_copy {
+            return Err(flight::NotBehind::HostCopy);
+        }
+        Ok(d.unknown_other)
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "mangrovemsc"
+description = "The Windows side of mangrovemsc: a Wine builtin DLL whose calls reach Apple's Metal Shader Converter on the Mac side (#221)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
+
+[lints]
+workspace = true

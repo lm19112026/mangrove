@@ -15,14 +15,14 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
-    // Source patches applied to the Wine VIctory runs on (tools/macos/patches).
+    // Source patches applied to the Wine Mangrove runs on (tools/macos/patches).
     "patch",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
     ".gitattributes",
     ".editorconfig",
-    ".victory-root",
+    ".mangrove-root",
     "pre-commit",
     "LICENSE",
     "LICENSE-MIT",
@@ -31,7 +31,7 @@ const ALLOWED_NAMES: &[&str] = &[
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
 const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/victory-formats/src/bcpack-tables.bin",
+    "crates/mangrove-formats/src/bcpack-tables.bin",
     "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
 )];
 

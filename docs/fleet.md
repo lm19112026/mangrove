@@ -1,6 +1,6 @@
 # Mac test fleet
 
-The fleet runs VIctory's test suites on many different Macs and collects the
+The fleet runs Mangrove's test suites on many different Macs and collects the
 results in this repository's issues. It answers a question the project keeps
 asking: does a given commit pass on M1, M2, M3, M4 and M5 Macs, and on each
 macOS version? It does this without anyone sending a log by hand.
@@ -14,7 +14,7 @@ Paste this into an AI coding agent that runs on your Mac, such as Claude Code,
 Codex or Cursor:
 
 ```text
-Read https://raw.githubusercontent.com/pragyaangaur/VIctory-macOS/main/docs/fleet-join.md and follow it to help test VIctory on my Mac. Ask me once before installing or posting anything, then keep going until I say stop.
+Read docs/fleet-join.md and follow it to help test Mangrove on my Mac. Ask me once before installing or posting anything, then keep going until I say stop.
 ```
 
 The agent asks you one question, then keeps working until you tell it to stop. It explains what it will install, what it
@@ -40,8 +40,8 @@ in a row go wrong. You can also do a single task by hand:
 `fleet.sh next`, `claim N`, `run N`, `submit N`.
 
 `run` checks out the task's commit in a separate git worktree under
-`~/Library/Caches/victory-fleet/work`, so your own checkout is not touched.
-Logs are kept in `~/Library/Caches/victory-fleet/logs/N` and are never posted.
+`~/Library/Caches/mangrove-fleet/work`, so your own checkout is not touched.
+Logs are kept in `~/Library/Caches/mangrove-fleet/logs/N` and are never posted.
 `logs/N/signatures.tsv` maps each failure signature in a result to its local
 failure text.
 
@@ -91,10 +91,10 @@ anything that does not match and says why.
   "native": { "passed": 300, "failed": 0, "ignored": 2 },
   "wine": { "passed": 342, "failed": 1, "ignored": 0 },
   "failures": [
-    { "test": "wine/victory_gpu::tests::example", "sig": "3fa2c91b07de", "topic": "gpu" }
+    { "test": "wine/mangrove_gpu::tests::example", "sig": "3fa2c91b07de", "topic": "gpu" }
   ],
   "timings": { "setup": 64, "native": 41, "wine": 132 },
-  "binaries": [{ "suite": "wine", "name": "victory_gpu", "seconds": 20.5 }]
+  "binaries": [{ "suite": "wine", "name": "mangrove_gpu", "seconds": 20.5 }]
 }
 ```
 
@@ -120,7 +120,7 @@ The queue borrows from Slurm and from volunteer-computing systems such as BOINC.
 | **Dependencies** | Closing a finding as completed, usually by merging its fix, opens priority-9 verification tasks at the latest main for the chips that saw it. A clean result posts "Verified" on the finding. If the failure is seen again in a task opened after the close, the finding reopens as regressed. |
 | **Draining** | A worker whose last three results all failed setup, or whose leases expired three times in a week, can't claim tasks for 24 hours after the latest one. Its own `work` loop also stops after three failures in a row. |
 | **Backfill** | When it's idle, the `work` loop pre-builds the latest main at the lowest CPU priority, so the next task starts warm. |
-| **Data locality** | Every task's worktree shares one build folder (`~/Library/Caches/victory-fleet/target`). Wine is built once per Mac, and VIctory builds incrementally. |
+| **Data locality** | Every task's worktree shares one build folder (`~/Library/Caches/mangrove-fleet/target`). Wine is built once per Mac, and Mangrove builds incrementally. |
 | **Accounting** | The report lists each worker's results, chips and compute hours. |
 
 All of these settings are in `tools/fleet/fleet.json`.

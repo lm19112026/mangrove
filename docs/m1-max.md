@@ -2,17 +2,17 @@
 
 What one tester measured in a day of runs on an M1 Max: what kept the game from starting, what the Wine setup cost, and where a world frame's time goes. The numbers come from 60 unattended benchmark runs and about a dozen hands-on runs. Every benchmark run is in [`tools/perf/results/m1max-world-20261127.json`](../tools/perf/results/m1max-world-20261127.json), with its build, its switches and its report.
 
-The Mac: a MacBook Pro (MacBookPro18,2) with an M1 Max and 64 GB, on macOS 26.6.2, with High Power Mode on. The game ran in a CrossOver 26.3 bottle (Series X profile unless noted), with `VICTORY_FAULT_TRACKING=1` and `VICTORY_PATCH_MASKED=all`.
+The Mac: a MacBook Pro (MacBookPro18,2) with an M1 Max and 64 GB, on macOS 26.6.2, with High Power Mode on. The game ran in a CrossOver 26.3 bottle (Series X profile unless noted), with `MANGROVE_FAULT_TRACKING=1` and `MANGROVE_PATCH_MASKED=all`.
 
-Where it ended up: standing still in the world with ray tracing off, the frame takes a median of 670 ms (about 1.5 fps), 95th percentile 697 ms. About 490 ms of that is the GPU, 150 ms is preparing host work on the CPU and 25 ms is copying back. In the morning it had been 1.5 to 1.7 s a frame. The switches in main that this setup uses are collected in `tools/macos/sets/m1max.txt` (`VICTORY_SET=m1max`).
+Where it ended up: standing still in the world with ray tracing off, the frame takes a median of 670 ms (about 1.5 fps), 95th percentile 697 ms. About 490 ms of that is the GPU, 150 ms is preparing host work on the CPU and 25 ms is copying back. In the morning it had been 1.5 to 1.7 s a frame. The switches in main that this setup uses are collected in `tools/macos/sets/m1max.txt` (`MANGROVE_SET=m1max`).
 
 ## How the runs were measured
 
 A benchmark run needs no one at the Mac:
 
-- `VICTORY_KEYS='2-150/1:Enter'` presses Enter once a second for the first 150 s, which passes the title's "press a button" screen and the menus. Without it a run waits at the title.
-- `VICTORY_INPUT_REPLAY=<file>` with one range line and every stick at 0 (`{"from":0,"to":1000000,"lx":0.0,"ly":0.0,"rx":0.0,"ry":0.0,"lt":0.0,"rt":0.0}`) keeps the character standing still, so each run sees the same scene.
-- `VICTORY_BENCH_WARMUP=60 VICTORY_BENCH_EXIT_FRAMES=240 VICTORY_BENCH_OUT=<file>.json` measures 240 world frames after 60 warm-up frames, writes the median, p95, p99, 1% low, draws and black frames, and exits cleanly.
+- `MANGROVE_KEYS='2-150/1:Enter'` presses Enter once a second for the first 150 s, which passes the title's "press a button" screen and the menus. Without it a run waits at the title.
+- `MANGROVE_INPUT_REPLAY=<file>` with one range line and every stick at 0 (`{"from":0,"to":1000000,"lx":0.0,"ly":0.0,"rx":0.0,"ry":0.0,"lt":0.0,"rt":0.0}`) keeps the character standing still, so each run sees the same scene.
+- `MANGROVE_BENCH_WARMUP=60 MANGROVE_BENCH_EXIT_FRAMES=240 MANGROVE_BENCH_OUT=<file>.json` measures 240 world frames after 60 warm-up frames, writes the median, p95, p99, 1% low, draws and black frames, and exits cleanly.
 
 A run reaches the world in about 50 s and takes about 4.5 minutes in all. Scene content still differs from run to run, so single runs vary 15% or more: compare draws as well as frame times. Over the morning's runs, frame time fitted `ms = 390 + 0.075 * draws` with a residual standard deviation of 52 ms (D3DMetal 3.0, ray tracing off). Comparing a run's residual against that line separates a switch's effect from a busier scene. `tools/perf/world-report.sh <log>...` prints the medians of a log's world frame-rate lines (frame, preparing, GPU, copy-back, draws).
 
@@ -26,11 +26,11 @@ From 04:18 most launches stalled, with any build, including one that had reached
 
 Each stretch of stalls matched a `cargo build --release` running on the same Mac. A launch with the build paused (`kill -STOP` on cargo and its rustc children), otherwise the same, signed in 0.8 s after the input step and reached the world in 4.5 minutes. Later iCloud Drive did the same: `~/Documents` was an iCloud Drive folder, and `bird` and `fileproviderd` spent about two cores syncing 11 GB of build output written there. Three launches with them busy never signed in or took four minutes. The next launch with both paused signed in one second after the input step.
 
-So contention on the host exposes a lost wakeup or race somewhere in VIctory or Wine, which is not found yet. The stalled title thread waits in `+0x1e10090` until a streaming module's pending counters reach 0 (module `0xFFFF` means all of them), called from `+0x1c82c0f`, the engine's loop that loads every requested object by polling with `Sleep` and `SetEvent`. The counters are in the engine object that the getter at `+0x4d9eda0` returns, from offset `0x13a80`: 49 modules of `0xC0` bytes, each with five 64-bit counters `0x18` apart. `VICTORY_STREAM_WATCH=<seconds>` logs the modules with requests left. The fifth counter does not follow the pipeline backlog.
+So contention on the host exposes a lost wakeup or race somewhere in Mangrove or Wine, which is not found yet. The stalled title thread waits in `+0x1e10090` until a streaming module's pending counters reach 0 (module `0xFFFF` means all of them), called from `+0x1c82c0f`, the engine's loop that loads every requested object by polling with `Sleep` and `SetEvent`. The counters are in the engine object that the getter at `+0x4d9eda0` returns, from offset `0x13a80`: 49 modules of `0xC0` bytes, each with five 64-bit counters `0x18` apart. `MANGROVE_STREAM_WATCH=<seconds>` logs the modules with requests left. The fifth counter does not follow the pipeline backlog.
 
 Before a playtest, check that no build runs (`pgrep -f 'cargo build'`) and that iCloud Drive is quiet (`ps -o pcpu= -p $(pgrep -x bird)`). Keep build output out of iCloud Drive folders (iCloud skips a folder whose name ends in `.nosync`).
 
-Ruled out along the way: save data and the telemetry cache, leftover Wine processes, power and battery, screen lock, window focus, `coreaudiod`, MTLCompilerService crashes, iCloud-evicted game files, host pipeline creation, the DirectStorage queues (no stuck warnings), Wine's audio path (`VICTORY_SILENT_AUDIO=1`), Wine's thread-stack scan (`ntdll-skip-host-mappings.patch`), the saved pipeline library, fault tracking (`VICTORY_FAULT_TRACKING=0` stalled too) and failing `ReadFile` retries.
+Ruled out along the way: save data and the telemetry cache, leftover Wine processes, power and battery, screen lock, window focus, `coreaudiod`, MTLCompilerService crashes, iCloud-evicted game files, host pipeline creation, the DirectStorage queues (no stuck warnings), Wine's audio path (`MANGROVE_SILENT_AUDIO=1`), Wine's thread-stack scan (`ntdll-skip-host-mappings.patch`), the saved pipeline library, fault tracking (`MANGROVE_FAULT_TRACKING=0` stalled too) and failing `ReadFile` retries.
 
 ### DirectStorage reads held for a Submit
 
@@ -38,7 +38,7 @@ DirectStorage reads that the title held for a Submit, released later by the watc
 
 ### 256-bit stores in the title's DLLs
 
-With fault tracking on, the game froze in the world on Rosetta's `EmulateForward` at a 256-bit store in `xboxbvhbuilder.dll` (`+0x14b2f`) when only the executable's wide-store list was given. Series 1.0.2.1's ray-tracing structure builder DLL has 122 such stores. With a list for every mapped image (`cargo xtask wide-stores` over the cache's images, read through `VICTORY_PATCH_WIDE_DIR`), it no longer froze there.
+With fault tracking on, the game froze in the world on Rosetta's `EmulateForward` at a 256-bit store in `xboxbvhbuilder.dll` (`+0x14b2f`) when only the executable's wide-store list was given. Series 1.0.2.1's ray-tracing structure builder DLL has 122 such stores. With a list for every mapped image (`cargo xtask wide-stores` over the cache's images, read through `MANGROVE_PATCH_WIDE_DIR`), it no longer froze there.
 
 ## The Wine setup
 
@@ -64,14 +64,14 @@ D3DMetal keys its compiled-shader cache by the executable's name (`$(getconf DAR
 
 ### D3DMetal 4.0 beta 3
 
-On one build, D3DMetal 4.0 beta 3 drew more for less GPU time than CrossOver 26.3's D3DMetal 3.0: 4,300 to 5,000 draws a frame against 3,800 to 3,900, in 518 to 526 ms of GPU against 546 to 565 ms, at about the same frame median (698 ms against 686 to 725 ms; runs `b-d3dm4-1`, `b-d3dm4-2` and `b-base1` to `b-base3`). A later build on 4.0 beta 3 ran at a 694 ms median and 822 ms 95th percentile, where the build before it on 3.0 had 712 and 1,004 ms (`d4-base`, `x-base`), with no black frames. D3DMetal 3.0 reports `enhanced_barriers=false`, so `VICTORY_CLAMP_SYNC` (#588) does nothing there. This agrees with "Use D3DMetal 4.0 beta 3" in `macos.md`.
+On one build, D3DMetal 4.0 beta 3 drew more for less GPU time than CrossOver 26.3's D3DMetal 3.0: 4,300 to 5,000 draws a frame against 3,800 to 3,900, in 518 to 526 ms of GPU against 546 to 565 ms, at about the same frame median (698 ms against 686 to 725 ms; runs `b-d3dm4-1`, `b-d3dm4-2` and `b-base1` to `b-base3`). A later build on 4.0 beta 3 ran at a 694 ms median and 822 ms 95th percentile, where the build before it on 3.0 had 712 and 1,004 ms (`d4-base`, `x-base`), with no black frames. D3DMetal 3.0 reports `enhanced_barriers=false`, so `MANGROVE_CLAMP_SYNC` (#588) does nothing there. This agrees with "Use D3DMetal 4.0 beta 3" in `macos.md`.
 
 ### Other things seen
 
 - Each launch leaks a Wine audio client every time the title creates its spatial audio again.
 - `ReportCrash` uses a whole core while MTLCompilerService crashes during pipeline builds.
 - Two games at once froze the whole Mac (GPU memory), as #554 found on a 32 GB Mac.
-- `sample <pid> 4` works on the game and on `wineserver`, but cannot unwind through Wine's boundary between PE and Unix code, so VIctory's and the title's frames do not show. Count threads by their last named frame instead. For how busy the GPU is: `ioreg -r -d 1 -c IOAccelerator | grep 'Device Utilization'` (61 to 92% in the world here).
+- `sample <pid> 4` works on the game and on `wineserver`, but cannot unwind through Wine's boundary between PE and Unix code, so Mangrove's and the title's frames do not show. Count threads by their last named frame instead. For how busy the GPU is: `ioreg -r -d 1 -c IOAccelerator | grep 'Device Utilization'` (61 to 92% in the world here).
 
 ## Where a world frame goes
 
@@ -94,7 +94,7 @@ Compute is the largest share. The M1 has no dynamic caching, no hardware mesh sh
 
 ### The costly compute programs
 
-Timing each command in a host list of its own (`VICTORY_GPU_TIMING` in a diagnostics build) named three programs. Leaving each one out, by the program name in its shader container, gave what it costs a normal frame. Isolated timing overstates large passes, because each isolated list also carries the copies that its first use triggers, so trust the leave-out figures:
+Timing each command in a host list of its own (`MANGROVE_GPU_TIMING` in a diagnostics build) named three programs. Leaving each one out, by the program name in its shader container, gave what it costs a normal frame. Isolated timing overstates large passes, because each isolated list also carries the copies that its first use triggers, so trust the leave-out figures:
 
 | Program | What it is | Leaving it out saved | Notes |
 | --- | --- | ---: | --- |
@@ -104,17 +104,17 @@ Timing each command in a host list of its own (`VICTORY_GPU_TIMING` in a diagnos
 
 Leaving all three out ruined the picture (smeared and blown out), so it is no fast mode. The shadow cascades (`MS_VS_CascadeShadows_*`, about 630 depth-only mesh draws a frame) and pedestrian skinning (`CS_PedStandardSkinning`) come next in the timing.
 
-`VICTORY_ATOMIC_LOCKS=0` looked like it saved about 160 ms, but that came from programs not running. Without the locks D3DMetal reports no 64-bit typed atomics, so every pipeline that uses them is refused ("no host pipeline: the host GPU has no 64-bit atomics on typed heap resources"): about 65 alpha pre-pass draws a frame (characters, hair, fences, decals; up to 89 instances a draw) and `CS_VisHair`. Chain-link fences vanished and hair lost strands.
+`MANGROVE_ATOMIC_LOCKS=0` looked like it saved about 160 ms, but that came from programs not running. Without the locks D3DMetal reports no 64-bit typed atomics, so every pipeline that uses them is refused ("no host pipeline: the host GPU has no 64-bit atomics on typed heap resources"): about 65 alpha pre-pass draws a frame (characters, hair, fences, decals; up to 89 instances a draw) and `CS_VisHair`. Chain-link fences vanished and hair lost strands.
 
-So the lock mechanics themselves are not what costs. A lock early-out for a min/max the texel already covers gained about 1%. 2^20 lock words, `VICTORY_ATOMIC_UMAX=1`, 16 lock rounds instead of 4, and pixel programs' 64-bit atomics through rasterizer-ordered views gained nothing. Dropping the lock and its fences for compute programs' 64-bit min and max saved about 29 ms of GPU a frame (`y-racy`, `p-sync`), with no difference visible in side-by-side captures. Hair and fences were the things to watch.
+So the lock mechanics themselves are not what costs. A lock early-out for a min/max the texel already covers gained about 1%. 2^20 lock words, `MANGROVE_ATOMIC_UMAX=1`, 16 lock rounds instead of 4, and pixel programs' 64-bit atomics through rasterizer-ordered views gained nothing. Dropping the lock and its fences for compute programs' 64-bit min and max saved about 29 ms of GPU a frame (`y-racy`, `p-sync`), with no difference visible in side-by-side captures. Hair and fences were the things to watch.
 
 ### Preparing host work
 
 Per frame, from a diagnostics build's copy statistics: about 300 ms of real list work on the GPU, 52 ms setting watches (31.8 ms of it in about 3,700 `VirtualProtect` calls, one per 64 KiB page, which are aliased and cannot be coalesced), 53 ms in the guard fault handler (764 faults, about 70 µs each under Rosetta and Wine), 26 ms of moves and 25 ms of copy-back. 951 enhanced barrier calls became 951 global UAV barriers. D3DMetal's CPU encoding is not a bottleneck (sampled).
 
-Of the CPU preparation's wall time, syncing the title's descriptor heaps ("heap slots the title copied") took 71 to 85 ms for about 260,000 to 280,000 slots, about 60% of it. Refresh batches took 23 to 28 ms, heap texture uploads about 13.5 ms and preludes about 3 ms. The cost is the views made again in D3DMetal, which are serialized on the heap's lock, not the scan: syncing pages on four workers saved only about 11 ms. `VICTORY_STALE_LEFT=1` gained nothing.
+Of the CPU preparation's wall time, syncing the title's descriptor heaps ("heap slots the title copied") took 71 to 85 ms for about 260,000 to 280,000 slots, about 60% of it. Refresh batches took 23 to 28 ms, heap texture uploads about 13.5 ms and preludes about 3 ms. The cost is the views made again in D3DMetal, which are serialized on the heap's lock, not the scan: syncing pages on four workers saved only about 11 ms. `MANGROVE_STALE_LEFT=1` gained nothing.
 
-Each frame is about ten host submissions, each fully serialized: wait for the one before, prepare, launch. So preparation and copy-back (about 150 ms) never overlap the GPU. `VICTORY_PREP_AHEAD=1` (#584) gained nothing here, because about 5.4 of the 5.6 flights a frame write something back and are not quiet at landing. Overlapping them needs a lazy copy-back.
+Each frame is about ten host submissions, each fully serialized: wait for the one before, prepare, launch. So preparation and copy-back (about 150 ms) never overlap the GPU. `MANGROVE_PREP_AHEAD=1` (#584) gained nothing here, because about 5.4 of the 5.6 flights a frame write something back and are not quiet at landing. Overlapping them needs a lazy copy-back.
 
 Leaving pages that the title writes every frame unguarded ("hot pages") was worse in the world: copies grew from about 250 MB to 1 GB a frame, and frames from 0.45 s to between 2.6 and 5.3 s, because every view's refresh copied the unguarded page again. It would need per-page copy deduplication first.
 
@@ -125,22 +125,22 @@ Measured against the frame-time line or a matched baseline, on D3DMetal 3.0 unle
 | Switch | Result |
 | --- | --- |
 | barrier calls with no title work since the list's last one left out | +3.7% |
-| `VICTORY_RENDER_SCALE=0.5` | -3.3% |
-| `VICTORY_ATOMIC_UMAX=1` | +1% |
-| `VICTORY_JOIN_LISTS=256` | +1.2% (still about 10 host submissions a frame) |
-| `VICTORY_SHADER_LOOP_LIMIT=4096` | no gain |
+| `MANGROVE_RENDER_SCALE=0.5` | -3.3% |
+| `MANGROVE_ATOMIC_UMAX=1` | +1% |
+| `MANGROVE_JOIN_LISTS=256` | +1.2% (still about 10 host submissions a frame) |
+| `MANGROVE_SHADER_LOOP_LIMIT=4096` | no gain |
 | `ROSETTA_ADVERTISE_AVX=1` | +1.4%, against +2.9% for a baseline on battery |
-| `VICTORY_CLAMP_SYNC=1` with title barriers kept to their stages (D3DMetal 4.0 beta 3) | GPU 528 ms against 512 ms |
-| `VICTORY_PREP_AHEAD=1` (#584) | no gain (flights not quiet) |
-| `VICTORY_RAY_SKIP=1` | no gain |
-| `VICTORY_LINK_MESH_OUTPUTS=all` | no gain (cold run) |
+| `MANGROVE_CLAMP_SYNC=1` with title barriers kept to their stages (D3DMetal 4.0 beta 3) | GPU 528 ms against 512 ms |
+| `MANGROVE_PREP_AHEAD=1` (#584) | no gain (flights not quiet) |
+| `MANGROVE_RAY_SKIP=1` | no gain |
+| `MANGROVE_LINK_MESH_OUTPUTS=all` | no gain (cold run) |
 | the title's `settings.xml` graphics options | ignored by the console build: the same draws |
-| Series S profile | about 3% less CPU only; before #615 it needed `VICTORY_UPSCALER=6` or it divided by zero at `+0x28f03e8` |
+| Series S profile | about 3% less CPU only; before #615 it needed `MANGROVE_UPSCALER=6` or it divided by zero at `+0x28f03e8` |
 
-The one large gain was holding the ray-tracing structure builder back with the ambient light in its place (`VICTORY_AMBIENT=1`): 716 ms against 820 ms a frame on the same build. Main now holds the builder back unless `VICTORY_BVH_BUILDER=1`.
+The one large gain was holding the ray-tracing structure builder back with the ambient light in its place (`MANGROVE_AMBIENT=1`): 716 ms against 820 ms a frame on the same build. Main now holds the builder back unless `MANGROVE_BVH_BUILDER=1`.
 
 About a fifth of the bench reports' world frames are counted as having no draws. They are not empty: under asynchronous submission each frame submits the same 17 submissions (about 250 segments), and the next frame then counts up to twice the draws.
 
 ## What is left
 
-The two remaining large levers are structural. The title's asynchronous compute could run on a second host queue, where VIctory now serializes every title queue into one stream of flights. CPU preparation could overlap the GPU, which needs copy-back to be lazy. On the GPU, `CS_VisHair`'s loop of 64-bit atomics is the single most expensive thing in the frame on an M1, and a faster exact 64-bit max is tracked in #240.
+The two remaining large levers are structural. The title's asynchronous compute could run on a second host queue, where Mangrove now serializes every title queue into one stream of flights. CPU preparation could overlap the GPU, which needs copy-back to be lazy. On the GPU, `CS_VisHair`'s loop of 64-bit atomics is the single most expensive thing in the frame on an M1, and a faster exact 64-bit max is tracked in #240.

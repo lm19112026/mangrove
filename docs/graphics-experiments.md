@@ -4,26 +4,26 @@ Two independent environment flags apply the recovered code edits in memory befor
 
 | Flag | Edit | Experimental limit |
 | --- | --- | --- |
-| `VICTORY_SHADER_ARENA_420MIB=1` | Forces the shader-context arena capacity request to 420 MiB. The original code selects 900 or 420 MiB. | This changes requested capacity, not a measured physical-RAM total. The smaller arena may exhaust during shader/material loading. |
-| `VICTORY_SUPPRESS_LIGHT_SHADOW_BITS=1` | Suppresses a branch in a light-property reader, so it does not set descriptor mask `0x140` when the numeric shadow property is above `0.5`. | The downstream meaning of both bits and coverage of all light types remain unverified. This is not a global shadows-off or flat-lighting mode. |
+| `MANGROVE_SHADER_ARENA_420MIB=1` | Forces the shader-context arena capacity request to 420 MiB. The original code selects 900 or 420 MiB. | This changes requested capacity, not a measured physical-RAM total. The smaller arena may exhaust during shader/material loading. |
+| `MANGROVE_SUPPRESS_LIGHT_SHADOW_BITS=1` | Suppresses a branch in a light-property reader, so it does not set descriptor mask `0x140` when the numeric shadow property is above `0.5`. | The downstream meaning of both bits and coverage of all light types remain unverified. This is not a global shadows-off or flat-lighting mode. |
 
-The implementation is in `crates/victory-loader/src/graphics_experiments.rs`, called by `apps/victory/src/run.rs` only with `--execute`. It checks the original executable's BLAKE3 identity, mapped-image bounds, instruction signatures, and original edit-site bytes. A mismatch leaves that experiment unapplied and prints why. Each flag is handled independently. No game file or prepared image cache file is modified, and no shader cache clearing is needed for these code edits.
+The implementation is in `crates/mangrove-loader/src/graphics_experiments.rs`, called by `apps/mangrove/src/run.rs` only with `--execute`. It checks the original executable's BLAKE3 identity, mapped-image bounds, instruction signatures, and original edit-site bytes. A mismatch leaves that experiment unapplied and prints why. Each flag is handled independently. No game file or prepared image cache file is modified, and no shader cache clearing is needed for these code edits.
 
 ## Test each flag
 
 Use the original executable, with the same existing settings you normally use to reach the world. The standalone patched EXEs from the analysis directory have different hashes and are deliberately refused by these guards.
 
 ```sh
-VICTORY_SHADER_ARENA_420MIB=1 tools/macos/victory.sh run --execute 'Z:\path\to\game_scarlett_master.exe'
+MANGROVE_SHADER_ARENA_420MIB=1 tools/macos/mangrove.sh run --execute 'Z:\path\to\game_scarlett_master.exe'
 ```
 
 ```sh
-VICTORY_SUPPRESS_LIGHT_SHADOW_BITS=1 tools/macos/victory.sh run --execute 'Z:\path\to\game_scarlett_master.exe'
+MANGROVE_SUPPRESS_LIGHT_SHADOW_BITS=1 tools/macos/mangrove.sh run --execute 'Z:\path\to\game_scarlett_master.exe'
 ```
 
-Add `VICTORY_SET=16gb` or your usual environment flags to either command if you normally use them. Leave the other experiment unset or set it to `0` when measuring one change. Both can also be enabled together.
+Add `MANGROVE_SET=16gb` or your usual environment flags to either command if you normally use them. Leave the other experiment unset or set it to `0` when measuring one change. Both can also be enabled together.
 
-The startup log should contain one line per requested flag beginning with `graphics experiment VICTORY_...: applied;`. A `not applied;` line means the edit was refused. There is no silent fallback to another build's offsets.
+The startup log should contain one line per requested flag beginning with `graphics experiment MANGROVE_...: applied;`. A `not applied;` line means the edit was refused. There is no silent fallback to another build's offsets.
 
 The supported original build has BLAKE3 identity:
 
@@ -39,14 +39,14 @@ The two exact edits and their environment flags were absent before this change. 
 
 | Existing control | What it covers |
 | --- | --- |
-| `VICTORY_OUTPUT`, `VICTORY_RENDER_SCALE`, `VICTORY_UPSCALER` | Output size and upscaler settings, including the stored settings' resolution handling. See `crates/victory-loader/src/resolution.rs`. |
-| `VICTORY_NO_DRAWS`, `VICTORY_SKIP_PIPELINES` | Omitting host GPU work for diagnostics. These do not reduce the title's world/map simulation. |
-| `VICTORY_RAY_SKIP`, `VICTORY_AMBIENT=1`, and `VICTORY_AMBIENT=estimate` | Existing ray-pass skipping and replacement indirect lighting. The default ray-skip setting already omits activation and shadow rays in frames where the BVH builder is held back. This differs from the new descriptor-reader edit. See [macOS notes](macos.md). |
-| `VICTORY_GPU_BUDGET_MB`, `VICTORY_SET=16gb` | Host texture budgeting and existing low-memory settings. These do not apply the new shader arena edit. |
-| `VICTORY_SKIP_BINK` | Skipping movies; it does not select a smaller map or bypass story state. |
+| `MANGROVE_OUTPUT`, `MANGROVE_RENDER_SCALE`, `MANGROVE_UPSCALER` | Output size and upscaler settings, including the stored settings' resolution handling. See `crates/mangrove-loader/src/resolution.rs`. |
+| `MANGROVE_NO_DRAWS`, `MANGROVE_SKIP_PIPELINES` | Omitting host GPU work for diagnostics. These do not reduce the title's world/map simulation. |
+| `MANGROVE_RAY_SKIP`, `MANGROVE_AMBIENT=1`, and `MANGROVE_AMBIENT=estimate` | Existing ray-pass skipping and replacement indirect lighting. The default ray-skip setting already omits activation and shadow rays in frames where the BVH builder is held back. This differs from the new descriptor-reader edit. See [macOS notes](macos.md). |
+| `MANGROVE_GPU_BUDGET_MB`, `MANGROVE_SET=16gb` | Host texture budgeting and existing low-memory settings. These do not apply the new shader arena edit. |
+| `MANGROVE_SKIP_BINK` | Skipping movies; it does not select a smaller map or bypass story state. |
 
 Keep these existing settings the same on both sides of a comparison. Existing ray-pass skipping may hide a visual or performance difference from the new light-descriptor edit.
 
-The recovered title argument names `+disableSharedPools`, `+enableSharedPools`, `-skipToIIS`, and `+randomDebugMemoryFilling` have no dedicated VIctory aliases. Their parser recognition was established, but their usefulness for reducing graphics or memory was not. The CLI accepts a tail after `--`, but currently discards the parsed `title_args` vector; an in-process title can still see the host command line. In particular, `-skipToIIS` was observed to inspect `argv[1]`, which is not an explicitly constructed title argument list here. It is not presented as a reliable startup shortcut.
+The recovered title argument names `+disableSharedPools`, `+enableSharedPools`, `-skipToIIS`, and `+randomDebugMemoryFilling` have no dedicated Mangrove aliases. Their parser recognition was established, but their usefulness for reducing graphics or memory was not. The CLI accepts a tail after `--`, but currently discards the parsed `title_args` vector; an in-process title can still see the host command line. In particular, `-skipToIIS` was observed to inspect `argv[1]`, which is not an explicitly constructed title argument list here. It is not presented as a reliable startup shortcut.
 
 Internal visual-settings paths and development/content names remain investigation leads. No verified smallest-LOD override, lowest-texture preset, global flat-lighting mode, or bootable test-map route was recovered, so no flag claims to provide those behaviors.

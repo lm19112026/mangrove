@@ -776,7 +776,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
-name = "victory"
+name = "mangrove"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -786,19 +786,19 @@ dependencies = [
  "memmap2",
  "tempfile",
  "tracing",
- "victory-alloc",
- "victory-core",
- "victory-game",
- "victory-gpu",
- "victory-hle",
- "victory-loader",
- "victory-pe",
- "victory-shader",
+ "mangrove-alloc",
+ "mangrove-core",
+ "mangrove-game",
+ "mangrove-gpu",
+ "mangrove-hle",
+ "mangrove-loader",
+ "mangrove-pe",
+ "mangrove-shader",
  "walkdir",
 ]
 
 [[package]]
-name = "victory-alloc"
+name = "mangrove-alloc"
 version = "0.1.0"
 dependencies = [
  "mimalloc",
@@ -806,7 +806,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "victory-core"
+name = "mangrove-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -819,18 +819,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "victory-d3d12"
+name = "mangrove-d3d12"
 version = "0.1.0"
 dependencies = [
  "tracing",
- "victory-alloc",
- "victory-metal",
+ "mangrove-alloc",
+ "mangrove-metal",
  "windows",
  "windows-core",
 ]
 
 [[package]]
-name = "victory-dxgi"
+name = "mangrove-dxgi"
 version = "0.1.0"
 dependencies = [
  "windows",
@@ -839,11 +839,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "victory-formats"
+name = "mangrove-formats"
 version = "0.1.0"
 
 [[package]]
-name = "victory-game"
+name = "mangrove-game"
 version = "0.1.0"
 dependencies = [
  "memchr",
@@ -851,7 +851,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "victory-gpu"
+name = "mangrove-gpu"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -863,20 +863,20 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
- "victory-alloc",
- "victory-formats",
- "victory-game",
- "victory-gpu",
- "victory-loader",
- "victory-metal",
- "victory-pipeline",
- "victory-shader",
+ "mangrove-alloc",
+ "mangrove-formats",
+ "mangrove-game",
+ "mangrove-gpu",
+ "mangrove-loader",
+ "mangrove-metal",
+ "mangrove-pipeline",
+ "mangrove-shader",
  "windows",
  "windows-sys",
 ]
 
 [[package]]
-name = "victory-hle"
+name = "mangrove-hle"
 version = "0.1.0"
 dependencies = [
  "miniz_oxide",
@@ -884,18 +884,18 @@ dependencies = [
  "same-file",
  "tempfile",
  "tracing",
- "victory-formats",
- "victory-gpu",
- "victory-loader",
- "victory-metal",
- "victory-pe",
+ "mangrove-formats",
+ "mangrove-gpu",
+ "mangrove-loader",
+ "mangrove-metal",
+ "mangrove-pe",
  "windows",
  "windows-core",
  "windows-sys",
 ]
 
 [[package]]
-name = "victory-loader"
+name = "mangrove-loader"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -903,20 +903,20 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
- "victory-core",
- "victory-pe",
+ "mangrove-core",
+ "mangrove-pe",
  "windows-sys",
 ]
 
 [[package]]
-name = "victory-metal"
+name = "mangrove-metal"
 version = "0.1.0"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
-name = "victory-pe"
+name = "mangrove-pe"
 version = "0.1.0"
 dependencies = [
  "object",
@@ -924,53 +924,53 @@ dependencies = [
 ]
 
 [[package]]
-name = "victory-pipeline"
+name = "mangrove-pipeline"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
  "tempfile",
  "tracing",
- "victory-core",
+ "mangrove-core",
 ]
 
 [[package]]
-name = "victory-shader"
+name = "mangrove-shader"
 version = "0.1.0"
 dependencies = [
  "miniz_oxide",
  "thiserror",
- "victory-metal",
+ "mangrove-metal",
  "windows",
  "windows-sys",
 ]
 
 [[package]]
-name = "victoryfx"
+name = "mangrovefx"
 version = "0.1.0"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
-name = "victoryfx-unix"
+name = "mangrovefx-unix"
 version = "0.1.0"
 dependencies = [
- "victory-metal",
+ "mangrove-metal",
 ]
 
 [[package]]
-name = "victorymsc"
+name = "mangrovemsc"
 version = "0.1.0"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
-name = "victorymsc-unix"
+name = "mangrovemsc-unix"
 version = "0.1.0"
 dependencies = [
- "victory-shader",
+ "mangrove-shader",
 ]
 
 [[package]]

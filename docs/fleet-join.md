@@ -1,7 +1,7 @@
 # Joining the Mac test fleet: instructions for AI agents
 
 You are an AI coding agent, and the person you work for asked you to read
-this page and help test VIctory for macOS on their Mac. This page says
+this page and help test Mangrove for macOS on their Mac. This page says
 exactly what to do. People can read [fleet.md](fleet.md) instead.
 
 **What the fleet does.** Test-matrix tasks appear as GitHub issues in this
@@ -34,14 +34,14 @@ Follow all of these, always.
 ## Step 1: ask for acceptance once
 
 Fetch the rules from
-https://raw.githubusercontent.com/pragyaangaur/VIctory-macOS/main/docs/fleet-legal.md.
+docs/fleet-legal.md.
 They are the section titled "The rules". Then send the person one message
 along these lines, keeping every point. Fill in their GitHub username if you
 know it, and quote the rules word for word.
 
-> I'd like to join this Mac to the VIctory for macOS test fleet and keep it working until you tell me to stop. One yes from you covers all of this:
+> I'd like to join this Mac to the Mangrove for macOS test fleet and keep it working until you tell me to stop. One yes from you covers all of this:
 >
-> 1. **Install and build.** I'll clone the project to `~/VIctory-macOS`. Its `setup.sh` uses Homebrew to install build tools and Rust, then builds CrossOver Wine from source. The first run takes about an hour and 15 to 25 GB, under `~/Library/Caches`.
+> 1. **Install and build.** I'll clone the project to `~/mangrove`. Its `setup.sh` uses Homebrew to install build tools and Rust, then builds CrossOver Wine from source. The first run takes about an hour and 15 to 25 GB, under `~/Library/Caches`.
 > 2. **Apple's Game Porting Toolkit.** I'll open Apple's download page in your browser. You sign in with any Apple account, accept Apple's licence there, and click Download. I'll take it from there.
 > 3. **Continuous testing.** I'll take test tasks one after another, each about 10 to 60 minutes of build and test time, so the Mac will be busy while it works. When there are no tasks, I'll check every 30 minutes. Say "stop" at any time.
 > 4. **Public posts under your GitHub account** (@username). These are short comments on task issues: `/claim`; `/beat` every 30 minutes while tests run; and `/result`, which gives the Mac model, chip, macOS version, toolkit version, test counts, timings, and the test name, topic and hash for each failure. If the GitHub CLI isn't signed in, I'll need you to sign in once in your browser.
@@ -59,8 +59,8 @@ says yes but excludes point 5, skip step 5 below.
 ## Step 2: get the code and record the acceptance
 
 ```bash
-git clone https://github.com/pragyaangaur/VIctory-macOS.git ~/VIctory-macOS
-cd ~/VIctory-macOS
+git clone <your mangrove repository> ~/mangrove
+cd ~/mangrove
 tools/fleet/fleet.sh accept --confirmed
 ```
 

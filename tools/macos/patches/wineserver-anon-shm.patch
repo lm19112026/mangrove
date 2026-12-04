@@ -4,7 +4,7 @@ An anonymous section (CreateFileMapping with no file) is a temp file in the
 server directory, mapped by every view. On macOS that makes it a file
 mapping: under memory pressure the kernel writes its dirty pages back to
 the file and reads them in again, page by page at the disk's speed, rather
-than compressing them as it does the process's other memory. VIctory's
+than compressing them as it does the process's other memory. Mangrove's
 XMemAllocatePhysicalPages is such a section, holding the title's physical
 memory (Grand Theft Auto VI: a 4.2 GB temp file, `lsof`), and DirectStorage
 decompresses textures into it. In GTA's loading and first world minute on

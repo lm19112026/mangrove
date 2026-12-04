@@ -1,7 +1,7 @@
 //! `cargo xtask bench-compare <dir>`: compares the A and B runs of
 //! `tools/macos/bench-ab.sh`.
 //!
-//! Reads `<dir>/A<n>.json` and `<dir>/B<n>.json` (`VICTORY_BENCH_OUT`
+//! Reads `<dir>/A<n>.json` and `<dir>/B<n>.json` (`MANGROVE_BENCH_OUT`
 //! reports), prints each run's median frame time, each side's median, the
 //! difference B - A and a bootstrap 95 % interval of it. An interval that
 //! holds 0 means the runs cannot tell A from B.
@@ -184,7 +184,7 @@ pub fn run(dir: &Path, expected_frames: Option<u64>) -> Result<()> {
     if let Some((da, db)) = scenes_apart(&a, &b) {
         println!(
             "warning: A and B measured different scenes ({da:.0} against {db:.0} draws/frame, more than {:.0} % \
-             apart), so B - A is partly the scene: a longer --warmup, or VICTORY_BENCH_WARM_DRAWS, measures the \
+             apart), so B - A is partly the scene: a longer --warmup, or MANGROVE_BENCH_WARM_DRAWS, measures the \
              settled scene on both sides",
             SCENE_DRAWS_APART * 100.0
         );

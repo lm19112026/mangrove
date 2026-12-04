@@ -1,8 +1,8 @@
 {
- "what": "Unattended VIctory benchmarks of Grand Theft Auto VI (Series X profile) on one Mac, 28 and 29 November 2026",
+ "what": "Unattended Mangrove benchmarks of Grand Theft Auto VI (Series X profile) on one Mac, 28 and 29 November 2026",
  "mac": "MacBook Pro (Mac17,12), Apple M5 Pro (18 cores), 64 GB, macOS 27.3 (26C5047e), CrossOver 26.3 Wine built by setup.sh, D3DMetal 4.0 beta 3",
  "build": "main 2738044, release build",
- "method": "VICTORY_KEYS='10-300/5:Enter' passes the title screen and menus; VICTORY_INPUT_REPLAY=tools/macos/bench/stand-still.json keeps the character still in the prologue cell; VICTORY_BENCH_WARMUP world frames (warmup_frames_asked) are skipped, VICTORY_BENCH_EXIT_FRAMES (frames_asked) measured, then a clean exit. Shader caches were warm. Every run set VICTORY_FAULT_TRACKING=1, VICTORY_PATCH_MASKED=all, VICTORY_NO_HANG_WATCHDOG=1, VICTORY_SILENT_AUDIO=1, WINEMSYNC=1 and VICTORY_ASYNC_SUBMIT=1 (wide-store lists for all four images in the cache); 'switches' lists what a run set beyond or instead of that. 'bench' is the report the run wrote; 'world_reports_settled' are medians of the log's frame-rate report lines with at least 4,700 draws a frame (the settled scene). Runs within a round alternated, so a round's runs saw the same conditions; rounds C2 and D ran while the Spotify renderer took 110-125 % of a core, which slowed every run 13-40 %.",
+ "method": "MANGROVE_KEYS='10-300/5:Enter' passes the title screen and menus; MANGROVE_INPUT_REPLAY=tools/macos/bench/stand-still.json keeps the character still in the prologue cell; MANGROVE_BENCH_WARMUP world frames (warmup_frames_asked) are skipped, MANGROVE_BENCH_EXIT_FRAMES (frames_asked) measured, then a clean exit. Shader caches were warm. Every run set MANGROVE_FAULT_TRACKING=1, MANGROVE_PATCH_MASKED=all, MANGROVE_NO_HANG_WATCHDOG=1, MANGROVE_SILENT_AUDIO=1, WINEMSYNC=1 and MANGROVE_ASYNC_SUBMIT=1 (wide-store lists for all four images in the cache); 'switches' lists what a run set beyond or instead of that. 'bench' is the report the run wrote; 'world_reports_settled' are medians of the log's frame-rate report lines with at least 4,700 draws a frame (the settled scene). Runs within a round alternated, so a round's runs saw the same conditions; rounds C2 and D ran while the Spotify renderer took 110-125 % of a core, which slowed every run 13-40 %.",
  "runs": [
   {
    "label": "base1",
@@ -57,9 +57,9 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_QUICK_SYNC": "1",
-    "VICTORY_DISJOINT_SPANS": "1",
-    "VICTORY_CENSUS_FAST": "1"
+    "MANGROVE_QUICK_SYNC": "1",
+    "MANGROVE_DISJOINT_SPANS": "1",
+    "MANGROVE_CENSUS_FAST": "1"
    },
    "world_reports_settled": {
     "frame_ms": 286.4,
@@ -155,9 +155,9 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_QUICK_SYNC": "1",
-    "VICTORY_DISJOINT_SPANS": "1",
-    "VICTORY_CENSUS_FAST": "1"
+    "MANGROVE_QUICK_SYNC": "1",
+    "MANGROVE_DISJOINT_SPANS": "1",
+    "MANGROVE_CENSUS_FAST": "1"
    },
    "world_reports_settled": {
     "frame_ms": 284.1,
@@ -206,9 +206,9 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_QUICK_SYNC": "1",
-    "VICTORY_DISJOINT_SPANS": "1",
-    "VICTORY_CENSUS_FAST": "1"
+    "MANGROVE_QUICK_SYNC": "1",
+    "MANGROVE_DISJOINT_SPANS": "1",
+    "MANGROVE_CENSUS_FAST": "1"
    },
    "world_reports_settled": {
     "frame_ms": 274.9,
@@ -257,10 +257,10 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_QUICK_SYNC": "1",
-    "VICTORY_DISJOINT_SPANS": "1",
-    "VICTORY_CENSUS_FAST": "1",
-    "VICTORY_SLOT_ONCE": "1"
+    "MANGROVE_QUICK_SYNC": "1",
+    "MANGROVE_DISJOINT_SPANS": "1",
+    "MANGROVE_CENSUS_FAST": "1",
+    "MANGROVE_SLOT_ONCE": "1"
    },
    "world_reports_settled": {
     "frame_ms": 278.7,
@@ -309,11 +309,11 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_QUICK_SYNC": "1",
-    "VICTORY_DISJOINT_SPANS": "1",
-    "VICTORY_CENSUS_FAST": "1",
-    "VICTORY_SYNC_EARLY": "1",
-    "VICTORY_PREP_AHEAD": "1"
+    "MANGROVE_QUICK_SYNC": "1",
+    "MANGROVE_DISJOINT_SPANS": "1",
+    "MANGROVE_CENSUS_FAST": "1",
+    "MANGROVE_SYNC_EARLY": "1",
+    "MANGROVE_PREP_AHEAD": "1"
    },
    "world_reports_settled": {
     "frame_ms": 266.6,
@@ -362,9 +362,9 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_QUICK_SYNC": "1",
-    "VICTORY_DISJOINT_SPANS": "1",
-    "VICTORY_CENSUS_FAST": "1"
+    "MANGROVE_QUICK_SYNC": "1",
+    "MANGROVE_DISJOINT_SPANS": "1",
+    "MANGROVE_CENSUS_FAST": "1"
    },
    "world_reports_settled": {
     "frame_ms": 265.4,
@@ -413,10 +413,10 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_QUICK_SYNC": "1",
-    "VICTORY_DISJOINT_SPANS": "1",
-    "VICTORY_CENSUS_FAST": "1",
-    "VICTORY_SLOT_ONCE": "1"
+    "MANGROVE_QUICK_SYNC": "1",
+    "MANGROVE_DISJOINT_SPANS": "1",
+    "MANGROVE_CENSUS_FAST": "1",
+    "MANGROVE_SLOT_ONCE": "1"
    },
    "world_reports_settled": {
     "frame_ms": 269.2,
@@ -465,11 +465,11 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_QUICK_SYNC": "1",
-    "VICTORY_DISJOINT_SPANS": "1",
-    "VICTORY_CENSUS_FAST": "1",
-    "VICTORY_SYNC_EARLY": "1",
-    "VICTORY_PREP_AHEAD": "1"
+    "MANGROVE_QUICK_SYNC": "1",
+    "MANGROVE_DISJOINT_SPANS": "1",
+    "MANGROVE_CENSUS_FAST": "1",
+    "MANGROVE_SYNC_EARLY": "1",
+    "MANGROVE_PREP_AHEAD": "1"
    },
    "world_reports_settled": {
     "frame_ms": 273.4,
@@ -518,9 +518,9 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_QUICK_SYNC": "1",
-    "VICTORY_DISJOINT_SPANS": "1",
-    "VICTORY_CENSUS_FAST": "1"
+    "MANGROVE_QUICK_SYNC": "1",
+    "MANGROVE_DISJOINT_SPANS": "1",
+    "MANGROVE_CENSUS_FAST": "1"
    },
    "world_reports_settled": {
     "frame_ms": 265.2,
@@ -569,11 +569,11 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_QUICK_SYNC": "1",
-    "VICTORY_DISJOINT_SPANS": "1",
-    "VICTORY_CENSUS_FAST": "1",
-    "VICTORY_HEAP_WALK_CACHE": "1",
-    "VICTORY_STALE_LEFT": "1"
+    "MANGROVE_QUICK_SYNC": "1",
+    "MANGROVE_DISJOINT_SPANS": "1",
+    "MANGROVE_CENSUS_FAST": "1",
+    "MANGROVE_HEAP_WALK_CACHE": "1",
+    "MANGROVE_STALE_LEFT": "1"
    },
    "world_reports_settled": {
     "frame_ms": 292.0,
@@ -622,11 +622,11 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_QUICK_SYNC": "1",
-    "VICTORY_DISJOINT_SPANS": "1",
-    "VICTORY_CENSUS_FAST": "1",
-    "VICTORY_SYNC_EARLY": "1",
-    "VICTORY_PREP_AHEAD": "ranges"
+    "MANGROVE_QUICK_SYNC": "1",
+    "MANGROVE_DISJOINT_SPANS": "1",
+    "MANGROVE_CENSUS_FAST": "1",
+    "MANGROVE_SYNC_EARLY": "1",
+    "MANGROVE_PREP_AHEAD": "ranges"
    },
    "world_reports_settled": {
     "frame_ms": 280.1,
@@ -675,11 +675,11 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_QUICK_SYNC": "1",
-    "VICTORY_DISJOINT_SPANS": "1",
-    "VICTORY_CENSUS_FAST": "1",
+    "MANGROVE_QUICK_SYNC": "1",
+    "MANGROVE_DISJOINT_SPANS": "1",
+    "MANGROVE_CENSUS_FAST": "1",
     "WINEMSYNC": "0",
-    "VICTORY_ASYNC_SUBMIT": "0"
+    "MANGROVE_ASYNC_SUBMIT": "0"
    },
    "world_reports_settled": {
     "frame_ms": 285.1,
@@ -728,9 +728,9 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_QUICK_SYNC": "1",
-    "VICTORY_DISJOINT_SPANS": "1",
-    "VICTORY_CENSUS_FAST": "1"
+    "MANGROVE_QUICK_SYNC": "1",
+    "MANGROVE_DISJOINT_SPANS": "1",
+    "MANGROVE_CENSUS_FAST": "1"
    },
    "world_reports_settled": {
     "frame_ms": 308.7,
@@ -779,11 +779,11 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_QUICK_SYNC": "1",
-    "VICTORY_DISJOINT_SPANS": "1",
-    "VICTORY_CENSUS_FAST": "1",
-    "VICTORY_HEAP_WALK_CACHE": "1",
-    "VICTORY_STALE_LEFT": "1"
+    "MANGROVE_QUICK_SYNC": "1",
+    "MANGROVE_DISJOINT_SPANS": "1",
+    "MANGROVE_CENSUS_FAST": "1",
+    "MANGROVE_HEAP_WALK_CACHE": "1",
+    "MANGROVE_STALE_LEFT": "1"
    },
    "world_reports_settled": {
     "frame_ms": 425.6,
@@ -832,11 +832,11 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_QUICK_SYNC": "1",
-    "VICTORY_DISJOINT_SPANS": "1",
-    "VICTORY_CENSUS_FAST": "1",
-    "VICTORY_SYNC_EARLY": "1",
-    "VICTORY_PREP_AHEAD": "ranges"
+    "MANGROVE_QUICK_SYNC": "1",
+    "MANGROVE_DISJOINT_SPANS": "1",
+    "MANGROVE_CENSUS_FAST": "1",
+    "MANGROVE_SYNC_EARLY": "1",
+    "MANGROVE_PREP_AHEAD": "ranges"
    },
    "world_reports_settled": {
     "frame_ms": 353.9,
@@ -885,11 +885,11 @@
    "warmup_frames_asked": 450,
    "frames_asked": 250,
    "switches": {
-    "VICTORY_QUICK_SYNC": "1",
-    "VICTORY_DISJOINT_SPANS": "1",
-    "VICTORY_CENSUS_FAST": "1",
+    "MANGROVE_QUICK_SYNC": "1",
+    "MANGROVE_DISJOINT_SPANS": "1",
+    "MANGROVE_CENSUS_FAST": "1",
     "WINEMSYNC": "0",
-    "VICTORY_ASYNC_SUBMIT": "0"
+    "MANGROVE_ASYNC_SUBMIT": "0"
    },
    "world_reports_settled": {
     "frame_ms": 400.9,
@@ -938,9 +938,9 @@
    "warmup_frames_asked": 300,
    "frames_asked": 150,
    "switches": {
-    "VICTORY_QUICK_SYNC": "1",
-    "VICTORY_DISJOINT_SPANS": "1",
-    "VICTORY_CENSUS_FAST": "1"
+    "MANGROVE_QUICK_SYNC": "1",
+    "MANGROVE_DISJOINT_SPANS": "1",
+    "MANGROVE_CENSUS_FAST": "1"
    },
    "world_reports_settled": {
     "frame_ms": 388.0,
@@ -989,10 +989,10 @@
    "warmup_frames_asked": 300,
    "frames_asked": 150,
    "switches": {
-    "VICTORY_QUICK_SYNC": "1",
-    "VICTORY_DISJOINT_SPANS": "1",
-    "VICTORY_CENSUS_FAST": "1",
-    "VICTORY_MAPDATA_BUDGET": "40"
+    "MANGROVE_QUICK_SYNC": "1",
+    "MANGROVE_DISJOINT_SPANS": "1",
+    "MANGROVE_CENSUS_FAST": "1",
+    "MANGROVE_MAPDATA_BUDGET": "40"
    },
    "note": "sampled for 15 s with /usr/bin/sample while measuring",
    "world_reports_settled": {
@@ -1043,7 +1043,7 @@
    "frames_asked": 200,
    "switches": {
     "WINEMSYNC": "0",
-    "VICTORY_ASYNC_SUBMIT": "0"
+    "MANGROVE_ASYNC_SUBMIT": "0"
    },
    "world_reports_settled": {
     "frame_ms": 452.2,
@@ -1093,7 +1093,7 @@
    "frames_asked": 200,
    "switches": {
     "WINEMSYNC": "0",
-    "VICTORY_ASYNC_SUBMIT": "0"
+    "MANGROVE_ASYNC_SUBMIT": "0"
    },
    "world_reports_settled": {
     "frame_ms": 449.5,
@@ -1143,7 +1143,7 @@
    "frames_asked": 200,
    "switches": {
     "WINEMSYNC": "0",
-    "VICTORY_ASYNC_SUBMIT": "0"
+    "MANGROVE_ASYNC_SUBMIT": "0"
    },
    "world_reports_settled": {
     "frame_ms": 481.1,
@@ -1192,7 +1192,7 @@
    "warmup_frames_asked": 120,
    "frames_asked": 200,
    "switches": {
-    "VICTORY_RAY_SKIP": "activate"
+    "MANGROVE_RAY_SKIP": "activate"
    },
    "world_reports_settled": {
     "frame_ms": 465.8,
@@ -1241,7 +1241,7 @@
    "warmup_frames_asked": 120,
    "frames_asked": 200,
    "switches": {
-    "VICTORY_RAY_SKIP": "activate"
+    "MANGROVE_RAY_SKIP": "activate"
    },
    "world_reports_settled": {
     "frame_ms": 346.1,
@@ -1290,7 +1290,7 @@
    "warmup_frames_asked": 120,
    "frames_asked": 200,
    "switches": {
-    "VICTORY_RAY_SKIP": "activate"
+    "MANGROVE_RAY_SKIP": "activate"
    },
    "world_reports_settled": {
     "frame_ms": 302.8,
@@ -1480,7 +1480,7 @@
    "warmup_frames_asked": 120,
    "frames_asked": 200,
    "switches": {
-    "VICTORY_RAY_SKIP": "activate"
+    "MANGROVE_RAY_SKIP": "activate"
    },
    "world_reports_settled": {
     "frame_ms": 330.2,
@@ -1529,7 +1529,7 @@
    "warmup_frames_asked": 120,
    "frames_asked": 200,
    "switches": {
-    "VICTORY_RAY_SKIP": "activate"
+    "MANGROVE_RAY_SKIP": "activate"
    },
    "world_reports_settled": {
     "frame_ms": 410.2,
@@ -1578,7 +1578,7 @@
    "warmup_frames_asked": 120,
    "frames_asked": 200,
    "switches": {
-    "VICTORY_RAY_SKIP": "activate"
+    "MANGROVE_RAY_SKIP": "activate"
    },
    "world_reports_settled": {
     "frame_ms": 364.3,
@@ -1815,8 +1815,8 @@
    "warmup_frames_asked": 120,
    "frames_asked": 200,
    "switches": {
-    "VICTORY_SYNC_EARLY": "1",
-    "VICTORY_PREP_AHEAD": "1"
+    "MANGROVE_SYNC_EARLY": "1",
+    "MANGROVE_PREP_AHEAD": "1"
    },
    "world_reports_settled": {
     "frame_ms": 526.7,
@@ -1865,8 +1865,8 @@
    "warmup_frames_asked": 120,
    "frames_asked": 200,
    "switches": {
-    "VICTORY_SYNC_EARLY": "1",
-    "VICTORY_PREP_AHEAD": "1"
+    "MANGROVE_SYNC_EARLY": "1",
+    "MANGROVE_PREP_AHEAD": "1"
    },
    "world_reports_settled": {
     "frame_ms": 423.0,
@@ -1915,8 +1915,8 @@
    "warmup_frames_asked": 120,
    "frames_asked": 200,
    "switches": {
-    "VICTORY_SYNC_EARLY": "1",
-    "VICTORY_PREP_AHEAD": "1"
+    "MANGROVE_SYNC_EARLY": "1",
+    "MANGROVE_PREP_AHEAD": "1"
    },
    "world_reports_settled": {
     "frame_ms": 341.2,
@@ -1965,8 +1965,8 @@
    "warmup_frames_asked": 120,
    "frames_asked": 200,
    "switches": {
-    "VICTORY_SYNC_EARLY": "1",
-    "VICTORY_PREP_AHEAD": "1"
+    "MANGROVE_SYNC_EARLY": "1",
+    "MANGROVE_PREP_AHEAD": "1"
    },
    "world_reports_settled": {
     "frame_ms": 370.1,

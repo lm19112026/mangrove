@@ -1,18 +1,18 @@
 #!/bin/sh
 # Where the threads of a running game spend their time, from macOS's sampler:
-#   sample <pid of victory.exe> 15 -file profile.txt
+#   sample <pid of mangrove.exe> 15 -file profile.txt
 #   tools/perf/sample-report.sh profile.txt [thread name or id ...]
-# EXE= names victory.exe (default: this checkout's release build).
+# EXE= names mangrove.exe (default: this checkout's release build).
 cd "$(dirname "$0")/../.." || exit 1
-EXE="${EXE:-$PWD/target/x86_64-pc-windows-gnullvm/release/victory.exe}" \
+EXE="${EXE:-$PWD/target/x86_64-pc-windows-gnullvm/release/mangrove.exe}" \
 SYMBOLIZER="${SYMBOLIZER:-$(command -v llvm-symbolizer || echo /opt/homebrew/opt/llvm/bin/llvm-symbolizer)}" \
-exec python3 - "$@" <<'VICTORY_PERF_PY'
-"""Per thread of a `sample` call graph: how much of it waits, runs VIctory's
+exec python3 - "$@" <<'MANGROVE_PERF_PY'
+"""Per thread of a `sample` call graph: how much of it waits, runs Mangrove's
 code, runs other code (the title's, Wine's), or is inside a Wine system call;
-then the functions of VIctory's code it runs most (self time).
+then the functions of Mangrove's code it runs most (self time).
 
 What `sample` can and cannot see of a Rosetta process (docs/m5-pro.md):
-- frames in victory.exe (loaded at its preferred base, 0x140000000) are
+- frames in mangrove.exe (loaded at its preferred base, 0x140000000) are
   named here with llvm-symbolizer from its line tables;
 - translated code has no x86 frame of its own ("Rosetta JIT"): its samples
   belong to the nearest x86 frame above it, the function running;
@@ -32,7 +32,7 @@ EXE, SYMBOLIZER = os.environ["EXE"], os.environ["SYMBOLIZER"]
 
 
 def ours(addr):
-    """Whether `addr` is in victory.exe (a range would test None by iterating it)."""
+    """Whether `addr` is in mangrove.exe (a range would test None by iterating it)."""
     return addr is not None and 0x140000000 <= addr < 0x150000000
 
 THREAD = re.compile(r"^ {4}(\d+) (Thread_\d+.*)$")
@@ -121,7 +121,7 @@ for name, total, nodes in threads:
         else:
             at = near
             if ours(at):
-                kinds["VIctory's code"] += own
+                kinds["Mangrove's code"] += own
                 by_fn[names.get(at, hex(at))] += own
             else:
                 kinds["other code (title, Wine, system)"] += own
@@ -133,4 +133,4 @@ for name, total, nodes in threads:
         print(f"  {100 * n / total:5.1f} %  {kind}")
     for fn, n in by_fn.most_common(12):
         print(f"      {100 * n / total:5.1f} %  {fn[:140]}")
-VICTORY_PERF_PY
+MANGROVE_PERF_PY

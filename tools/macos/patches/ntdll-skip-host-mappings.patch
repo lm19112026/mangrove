@@ -3,7 +3,7 @@ ntdll: on macOS, skip host mappings when looking for free address space.
 try_map_free_area tries a candidate address, and when something is already
 mapped there it moves on by one allocation granule (64 KiB). On macOS,
 memory the host maps outside Wine, such as Metal's, looks free to Wine, so
-the search stepped through it one granule at a time. In VIctory-macOS #50
+the search stepped through it one granule at a time. In #50
 (M3 Max, macOS 27.2.1, D3DMetal 4.0 beta 3, the Series S profile) every
 thread the title created spent about 2.5 s there, with virtual_mutex held,
 and every page fault and memory query of the other threads waited for it:
@@ -21,7 +21,7 @@ tools/macos/build-crossover-wine.sh.
              step == 0)
              break;
 +#ifdef __APPLE__
-+        /* victory-macos: memory the host mapped outside Wine (Metal's, for
++        /* mangrove-macos: memory the host mapped outside Wine (Metal's, for
 +         * one) looks free to Wine, which stepped through it one granule at a
 +         * time: about 100,000 failed maps, 2.5 s under virtual_mutex, for
 +         * each thread stack (#50). Skip past the mapping that is in the way. */

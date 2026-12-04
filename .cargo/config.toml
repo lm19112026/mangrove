@@ -5,7 +5,7 @@ xtask = "run --quiet --package xtask --"
 [target.x86_64-pc-windows-gnullvm]
 linker = "tools/macos/gnullvm-cc.sh"
 
-# C for the gnullvm target (mimalloc in `victory-alloc`, blake3's assembly):
+# C for the gnullvm target (mimalloc in `mangrove-alloc`, blake3's assembly):
 # the same clang, sysroot and runtime as the linker. mimalloc puts its
 # thread-exit and process hooks in `.CRT$XL*` TLS-callback sections with
 # `#pragma const_seg`, which clang honours only with MS extensions; without

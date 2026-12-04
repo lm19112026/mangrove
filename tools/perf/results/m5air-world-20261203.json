@@ -1,8 +1,8 @@
 {
  "what": "Benchmarks of Grand Theft Auto VI in the prologue cell on a fanless MacBook Air, 2 and 3 December 2026; findings in docs/m5-air.md",
- "mac": "MacBook Air (Mac17,3), Apple M5 (10 cores), 16 GB, macOS 27.0 (26A428), with the CrossOver Wine, D3DMetal, winemetal and victorymsc that VICTORY_WINEMETAL=1 ./setup.sh builds",
+ "mac": "MacBook Air (Mac17,3), Apple M5 (10 cores), 16 GB, macOS 27.0 (26A428), with the CrossOver Wine, D3DMetal, winemetal and mangrovemsc that MANGROVE_WINEMETAL=1 ./setup.sh builds",
  "build": "per run",
- "method": "As in m5air-world-20261129.json: VICTORY_KEYS='2-150/1:Enter', VICTORY_INPUT_REPLAY=tools/macos/bench/stand-still.json, VICTORY_BENCH_WARMUP=900, a guard that stops the game below 5 % free system memory (it never fired). Every run set VICTORY_SET=m5air-16gb unless 'switches' says otherwise; 'switches' lists what a run set beyond or instead of that. Runs within a round followed each other with 90-120 s between them. world_reports_settled are medians of the last 24 frame-rate lines with at least 90 % of the run's average draws.",
+ "method": "As in m5air-world-20261129.json: MANGROVE_KEYS='2-150/1:Enter', MANGROVE_INPUT_REPLAY=tools/macos/bench/stand-still.json, MANGROVE_BENCH_WARMUP=900, a guard that stops the game below 5 % free system memory (it never fired). Every run set MANGROVE_SET=m5air-16gb unless 'switches' says otherwise; 'switches' lists what a run set beyond or instead of that. Runs within a round followed each other with 90-120 s between them. world_reports_settled are medians of the last 24 frame-rate lines with at least 90 % of the run's average draws.",
  "runs": [
   {
    "label": "pr1083-A1",
@@ -257,8 +257,8 @@
    "warmup_frames_asked": 900,
    "frames_asked": 150,
    "switches": {
-    "VICTORY_SYNC_EARLY": "1",
-    "VICTORY_PREP_AHEAD": "ranges"
+    "MANGROVE_SYNC_EARLY": "1",
+    "MANGROVE_PREP_AHEAD": "ranges"
    },
    "world_reports_settled": {
     "frame_ms": 338.2,
@@ -304,13 +304,13 @@
   },
   {
    "label": "metal",
-   "round": "J: VIctory's own D3D12 on Metal",
+   "round": "J: Mangrove's own D3D12 on Metal",
    "build": "main 3130dc0",
    "console": "series-x",
    "warmup_frames_asked": 900,
    "frames_asked": 120,
    "switches": {
-    "VICTORY_HOST": "metal"
+    "MANGROVE_HOST": "metal"
    },
    "world_reports_settled": {
     "frame_ms": 242.8,
@@ -361,7 +361,7 @@
    "warmup_frames_asked": 900,
    "frames_asked": 120,
    "switches": {
-    "VICTORY_HOST": "metal"
+    "MANGROVE_HOST": "metal"
    },
    "world_reports_settled": {
     "frame_ms": 255.9,
@@ -412,9 +412,9 @@
    "warmup_frames_asked": 900,
    "frames_asked": 120,
    "switches": {
-    "VICTORY_HOST": "metal",
-    "VICTORY_D3D12_ENCODER_ORDER": "d3d12",
-    "VICTORY_D3D12_COPY_ENCODERS": "merge"
+    "MANGROVE_HOST": "metal",
+    "MANGROVE_D3D12_ENCODER_ORDER": "d3d12",
+    "MANGROVE_D3D12_COPY_ENCODERS": "merge"
    },
    "world_reports_settled": {
     "frame_ms": 265.4,
@@ -465,8 +465,8 @@
    "warmup_frames_asked": 900,
    "frames_asked": 120,
    "switches": {
-    "VICTORY_SET": "m1max instead of m5air-16gb",
-    "VICTORY_UPSCALER": "6"
+    "MANGROVE_SET": "m1max instead of m5air-16gb",
+    "MANGROVE_UPSCALER": "6"
    },
    "world_reports_settled": {
     "frame_ms": 234.7,
@@ -517,8 +517,8 @@
    "warmup_frames_asked": 900,
    "frames_asked": 120,
    "switches": {
-    "VICTORY_SET": "fps30 instead of m5air-16gb",
-    "VICTORY_UPSCALER": "6"
+    "MANGROVE_SET": "fps30 instead of m5air-16gb",
+    "MANGROVE_UPSCALER": "6"
    },
    "world_reports_settled": {
     "frame_ms": 272.7,
@@ -570,9 +570,9 @@
    "warmup_frames_asked": 900,
    "frames_asked": null,
    "switches": {
-    "VICTORY_SET": "fps30 instead of m5air-16gb",
-    "VICTORY_UPSCALER": "6",
-    "VICTORY_DIRECT_MEMORY": "force"
+    "MANGROVE_SET": "fps30 instead of m5air-16gb",
+    "MANGROVE_UPSCALER": "6",
+    "MANGROVE_DIRECT_MEMORY": "force"
    },
    "note": "No bench report: free memory 85 % -> 7 % within about 50 s, then 10 kIOGPUCommandBufferCallbackErrorOutOfMemory and 'the host queue stopped running work', still in the menus."
   }

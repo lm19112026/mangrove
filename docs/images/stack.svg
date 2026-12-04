@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="560" viewBox="0 0 900 560" role="img" aria-label="The layers between the game and the Mac: the game's own code, VIctory, Wine, D3DMetal and Rosetta 2, then Metal and the Apple Silicon GPU and CPU">
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="560" viewBox="0 0 900 560" role="img" aria-label="The layers between the game and the Mac: the game's own code, Mangrove, Wine, D3DMetal and Rosetta 2, then Metal and the Apple Silicon GPU and CPU">
   <style>
     .t { font-family: -apple-system, Segoe UI, Helvetica, Arial, sans-serif; fill: #ffffff; }
     .s { font-family: -apple-system, Segoe UI, Helvetica, Arial, sans-serif; fill: #e6e4f5; font-size: 15px; }
@@ -9,7 +9,7 @@
   <text class="t h" x="64" y="64">The game (your own copy)</text>
   <text class="s" x="64" y="90">The Xbox Series build's x86-64 code runs unchanged</text>
   <rect x="40" y="130" width="820" height="100" rx="14" fill="#7d3c98"/>
-  <text class="t h" x="64" y="164">VIctory</text>
+  <text class="t h" x="64" y="164">Mangrove</text>
   <text class="s" x="64" y="190">Loads the game and stands in for the console: memory, files, input, audio,</text>
   <text class="s" x="64" y="212">and Direct3D 12.X turned into desktop Direct3D 12, with shaders recompiled</text>
   <rect x="40" y="250" width="400" height="110" rx="14" fill="#2e6f9e"/>
