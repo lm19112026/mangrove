@@ -8,7 +8,7 @@ an alert from elsewhere) checks addr without the lock: it could see NULL
 between the two stores, return, and reuse its stack while the waker still
 unlinked through the entry. RtlWakeAddressAll also read the entry's tid
 after clearing addr. The queue is then damaged: a later wake faults in
-RtlWakeAddressSingle or never finishes its walk (VIctory-xmem saw both),
+RtlWakeAddressSingle or never finishes its walk (the xmem fork saw both),
 or a waiter falls out of the queue and is never woken. Win32 SRW locks
 and condition variables, WaitOnAddress, and Rust std's Mutex, Condvar and
 thread parking all wait here.
@@ -20,7 +20,7 @@ that sees NULL is already out of the queue.
 This is Wine commit 81e52628b ("ntdll: Make sure entry is removed from
 queue if unlocked entry.addr precheck in RtlWaitOnAddress() suggests so.",
 Paul Gofman, October 2026), unchanged but for line offsets: CrossOver
-26.3.0's Wine 11.0 has the old order. VIctory-xmem #266 (TreXito) traced
+26.3.0's Wine 11.0 has the old order. The xmem fork #266 (TreXito) traced
 their random crashes and freezes to it, and its stress tool
 (tools/wake-race.c) stood still within seconds on Wine without the fix.
 

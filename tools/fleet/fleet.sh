@@ -2,7 +2,7 @@
 # Mac test fleet worker (see docs/fleet.md; agents read docs/fleet-join.md).
 # Takes a test-matrix task from this repository's issues, runs the native
 # and Wine test suites at the task's commit, and posts the counts. Only the
-# checked result JSON is posted. Logs stay in ~/Library/Caches/victory-fleet.
+# checked result JSON is posted. Logs stay in ~/Library/Caches/mangrove-fleet.
 # shellcheck disable=SC2016 # literal backticks, jq and GraphQL in single quotes
 set -euo pipefail
 # shellcheck source=tools/fleet/lib.sh
@@ -10,11 +10,11 @@ set -euo pipefail
 
 ROOT="$(cd "$FLEET_DIR/../.." && pwd)"
 REPO="${FLEET_REPO:-$(conf .repo)}"
-CACHE="$HOME/Library/Caches/victory-fleet"
+CACHE="$HOME/Library/Caches/mangrove-fleet"
 WORK="$CACHE/work"
 LEGAL="$ROOT/docs/fleet-legal.md"
 # One persistent build folder for every task: setup.sh builds Wine and
-# VIctory inside the checkout's target/, so each worktree's target/ is a
+# Mangrove inside the checkout's target/, so each worktree's target/ is a
 # symlink to this, and nothing is rebuilt from scratch between tasks.
 TARGET="$CACHE/target"
 WINE_BIN="$TARGET/wine-cx/bin/wine"

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Run the standard-library Python probe below; all fixtures are synthetic.
-exec python3 - "$@" <<'VICTORY_PERF_PY'
+exec python3 - "$@" <<'MANGROVE_PERF_PY'
 """Compare memory overlap queries (9,001 extents and 512 queries per batch) on macOS.
 Prints raw thread-CPU samples.
 No game assets or GPU runtime are used. Requires git, Python 3 and rustc.
@@ -14,8 +14,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-SOURCE = 'crates/victory-formats/src/extents.rs'
-HELPER = 'fn extents(giant:bool)->u64 {let mut e=Extents::default();for i in 0..9000{e.flushed(i,i*131072,i*131072+65536);}if giant{e.flushed(9000,0,std::env::var("VICTORY_EXTENT_MIB").ok().and_then(|s|s.parse::<usize>().ok()).unwrap_or(256)*1024*1024);}let _=e.overlapping(0,1).count();let mut sum=0u64;for i in 0..512 {let k=(i*419)%9000;let a=k*131072+4096;for key in e.overlapping(a,a+4096){sum=sum.wrapping_add(key as u64);}}sum} pub fn probe()->u64{extents(true)} pub fn control()->u64{extents(false)}'
+SOURCE = 'crates/mangrove-formats/src/extents.rs'
+HELPER = 'fn extents(giant:bool)->u64 {let mut e=Extents::default();for i in 0..9000{e.flushed(i,i*131072,i*131072+65536);}if giant{e.flushed(9000,0,std::env::var("MANGROVE_EXTENT_MIB").ok().and_then(|s|s.parse::<usize>().ok()).unwrap_or(256)*1024*1024);}let _=e.overlapping(0,1).count();let mut sum=0u64;for i in 0..512 {let k=(i*419)%9000;let a=k*131072+4096;for key in e.overlapping(a,a+4096){sum=sum.wrapping_add(key as u64);}}sum} pub fn probe()->u64{extents(true)} pub fn control()->u64{extents(false)}'
 CONTROL = True
 CLOCK = r"""#[repr(C)] struct Ts { sec: std::ffi::c_long, ns: std::ffi::c_long }
 unsafe extern "C" { fn clock_gettime(c: u32, t: *mut Ts) -> i32; }
@@ -34,17 +34,17 @@ def main():
         if ref == "working":
             return (root / path).read_bytes()
         return subprocess.check_output(["git", "show", f"{ref}:{path}"], cwd=root)
-    with tempfile.TemporaryDirectory(prefix="victory-perf-") as directory:
+    with tempfile.TemporaryDirectory(prefix="mangrove-perf-") as directory:
         temp = Path(directory)
         for kind, ref in [("base", args.baseline), ("patch", args.patch)]:
             source = read(ref, SOURCE).decode()
             if SOURCE.endswith("xma.rs"):
                 table = temp / f"{kind}-tables.rs"
-                table.write_bytes(read(ref, "crates/victory-formats/src/xma/tables.rs"))
+                table.write_bytes(read(ref, "crates/mangrove-formats/src/xma/tables.rs"))
                 source = source.replace("mod tables;", f'#[path="{table}"] mod tables;')
             if SOURCE.endswith("bcpack.rs"):
                 table = temp / f"{kind}-tables.bin"
-                table.write_bytes(read(ref, "crates/victory-formats/src/bcpack-tables.bin"))
+                table.write_bytes(read(ref, "crates/mangrove-formats/src/bcpack-tables.bin"))
                 source = source.replace('include_bytes!("bcpack-tables.bin")', f'include_bytes!("{table}")')
             (temp / f"{kind}.rs").write_text(source + "\n" + HELPER)
         cases = '[ ("probe",base::probe as fn()->u64,patch::probe as fn()->u64) ]'
@@ -68,4 +68,4 @@ def main():
 if __name__ == "__main__":
     main()
 
-VICTORY_PERF_PY
+MANGROVE_PERF_PY

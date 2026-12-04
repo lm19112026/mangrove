@@ -1,0 +1,14 @@
+[package]
+name = "mangrove-metal"
+description = "Metal for Mangrove's Windows code under Wine, through DXMT's winemetal (#221)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Memory"] }
+
+[lints]
+workspace = true

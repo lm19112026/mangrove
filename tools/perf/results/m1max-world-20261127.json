@@ -1,13 +1,13 @@
 {
- "what": "Unattended VIctory benchmarks of Grand Theft Auto VI (Series X profile) on one Mac, 27 November 2026",
+ "what": "Unattended Mangrove benchmarks of Grand Theft Auto VI (Series X profile) on one Mac, 27 November 2026",
  "mac": "MacBook Pro (MacBookPro18,2), Apple M1 Max, 64 GB, macOS 26.6.2, High Power Mode",
- "method": "VICTORY_KEYS='2-150/1:Enter' passes the title screen and menus; VICTORY_INPUT_REPLAY holds every stick at 0 so the character stands still in the same scene; VICTORY_BENCH_WARMUP=60 world frames, then VICTORY_BENCH_EXIT_FRAMES=240 measured, then a clean exit. Every run set VICTORY_FAULT_TRACKING=1, VICTORY_PATCH_MASKED=all, VICTORY_ASYNC_SUBMIT=1, VICTORY_STEP_OVER=pool, VICTORY_RAY_TRACING=0, VICTORY_AMBIENT=1, WINEMSYNC=1; 'switches' lists only what a run set beyond that. 'bench' is the report the run wrote; 'world_reports' are medians of the frame-rate lines in its log. A build's first run translates its shaders cold (labels ending in -cold), so compare warm runs. Single runs vary 15% or more with the scene: compare draws too, or ms per draw.",
+ "method": "MANGROVE_KEYS='2-150/1:Enter' passes the title screen and menus; MANGROVE_INPUT_REPLAY holds every stick at 0 so the character stands still in the same scene; MANGROVE_BENCH_WARMUP=60 world frames, then MANGROVE_BENCH_EXIT_FRAMES=240 measured, then a clean exit. Every run set MANGROVE_FAULT_TRACKING=1, MANGROVE_PATCH_MASKED=all, MANGROVE_ASYNC_SUBMIT=1, MANGROVE_STEP_OVER=pool, MANGROVE_RAY_TRACING=0, MANGROVE_AMBIENT=1, WINEMSYNC=1; 'switches' lists only what a run set beyond that. 'bench' is the report the run wrote; 'world_reports' are medians of the frame-rate lines in its log. A build's first run translates its shaders cold (labels ending in -cold), so compare warm runs. Single runs vary 15% or more with the scene: compare draws too, or ms per draw.",
  "runs": [
   {
    "label": "b-avx",
    "started": "2026-11-27 10:39:51",
    "console": "series-x",
-   "exe": "victory-main.exe",
+   "exe": "mangrove-main.exe",
    "build": "main d1609d9 + 7 M1 Max commits + WIP (m1max/branch-on-main-1127): the best build at 08:40",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
@@ -51,7 +51,7 @@
    "label": "b-base1",
    "started": "2026-11-27 08:54:32",
    "console": "series-x",
-   "exe": "victory-main.exe",
+   "exe": "mangrove-main.exe",
    "build": "main d1609d9 + 7 M1 Max commits + WIP (m1max/branch-on-main-1127): the best build at 08:40",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
@@ -95,7 +95,7 @@
    "label": "b-base2",
    "started": "2026-11-27 09:03:30",
    "console": "series-x",
-   "exe": "victory-main.exe",
+   "exe": "mangrove-main.exe",
    "build": "main d1609d9 + 7 M1 Max commits + WIP (m1max/branch-on-main-1127): the best build at 08:40",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
@@ -139,7 +139,7 @@
    "label": "b-base3",
    "started": "2026-11-27 10:44:22",
    "console": "series-x",
-   "exe": "victory-main.exe",
+   "exe": "mangrove-main.exe",
    "build": "main d1609d9 + 7 M1 Max commits + WIP (m1max/branch-on-main-1127): the best build at 08:40",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
@@ -183,7 +183,7 @@
    "label": "b-d3dm4-1",
    "started": "2026-11-27 09:34:36",
    "console": "series-x",
-   "exe": "victory-main.exe",
+   "exe": "mangrove-main.exe",
    "build": "main d1609d9 + 7 M1 Max commits + WIP (m1max/branch-on-main-1127): the best build at 08:40",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
@@ -227,7 +227,7 @@
    "label": "b-d3dm4-2",
    "started": "2026-11-27 09:41:29",
    "console": "series-x",
-   "exe": "victory-main.exe",
+   "exe": "mangrove-main.exe",
    "build": "main d1609d9 + 7 M1 Max commits + WIP (m1max/branch-on-main-1127): the best build at 08:40",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
@@ -271,11 +271,11 @@
    "label": "b-dedupe",
    "started": "2026-11-27 08:59:11",
    "console": "series-x",
-   "exe": "victory-main.exe",
+   "exe": "mangrove-main.exe",
    "build": "main d1609d9 + 7 M1 Max commits + WIP (m1max/branch-on-main-1127): the best build at 08:40",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
-    "VICTORY_BARRIER_DEDUPE": "1",
+    "MANGROVE_BARRIER_DEDUPE": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -316,11 +316,11 @@
    "label": "b-gputiming",
    "started": "2026-11-27 09:13:38",
    "console": "series-x",
-   "exe": "victory-diag.exe",
-   "build": "victory-main.exe with --features diagnostics",
+   "exe": "mangrove-diag.exe",
+   "build": "mangrove-main.exe with --features diagnostics",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
-    "VICTORY_GPU_TIMING": "1",
+    "MANGROVE_GPU_TIMING": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": null,
@@ -354,11 +354,11 @@
    "label": "b-join256",
    "started": "2026-11-27 09:27:14",
    "console": "series-x",
-   "exe": "victory-main.exe",
+   "exe": "mangrove-main.exe",
    "build": "main d1609d9 + 7 M1 Max commits + WIP (m1max/branch-on-main-1127): the best build at 08:40",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
-    "VICTORY_JOIN_LISTS": "256",
+    "MANGROVE_JOIN_LISTS": "256",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -399,11 +399,11 @@
    "label": "b-locks0",
    "started": "2026-11-27 10:00:05",
    "console": "series-x",
-   "exe": "victory-main.exe",
+   "exe": "mangrove-main.exe",
    "build": "main d1609d9 + 7 M1 Max commits + WIP (m1max/branch-on-main-1127): the best build at 08:40",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
-    "VICTORY_ATOMIC_LOCKS": "0",
+    "MANGROVE_ATOMIC_LOCKS": "0",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -444,11 +444,11 @@
    "label": "b-loop4k",
    "started": "2026-11-27 10:27:02",
    "console": "series-x",
-   "exe": "victory-main.exe",
+   "exe": "mangrove-main.exe",
    "build": "main d1609d9 + 7 M1 Max commits + WIP (m1max/branch-on-main-1127): the best build at 08:40",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
-    "VICTORY_SHADER_LOOP_LIMIT": "4096",
+    "MANGROVE_SHADER_LOOP_LIMIT": "4096",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -489,8 +489,8 @@
    "label": "b-rounds16",
    "started": "2026-11-27 11:00:57",
    "console": "series-x",
-   "exe": "victory-rounds16.exe",
-   "build": "victory-main.exe with ATOMIC_LOCK_ROUNDS 16 (was 4)",
+   "exe": "mangrove-rounds16.exe",
+   "build": "mangrove-main.exe with ATOMIC_LOCK_ROUNDS 16 (was 4)",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
     "WINEMSYNC": "1"
@@ -533,8 +533,8 @@
    "label": "b-rounds16b",
    "started": "2026-11-27 11:07:16",
    "console": "series-x",
-   "exe": "victory-rounds16.exe",
-   "build": "victory-main.exe with ATOMIC_LOCK_ROUNDS 16 (was 4)",
+   "exe": "mangrove-rounds16.exe",
+   "build": "mangrove-main.exe with ATOMIC_LOCK_ROUNDS 16 (was 4)",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
     "WINEMSYNC": "1"
@@ -577,7 +577,7 @@
    "label": "b-sample",
    "started": "2026-11-27 09:16:51",
    "console": "series-x",
-   "exe": "victory-main.exe",
+   "exe": "mangrove-main.exe",
    "build": "main d1609d9 + 7 M1 Max commits + WIP (m1max/branch-on-main-1127): the best build at 08:40",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
@@ -621,11 +621,11 @@
    "label": "b-scale05",
    "started": "2026-11-27 09:07:59",
    "console": "series-x",
-   "exe": "victory-main.exe",
+   "exe": "mangrove-main.exe",
    "build": "main d1609d9 + 7 M1 Max commits + WIP (m1max/branch-on-main-1127): the best build at 08:40",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
-    "VICTORY_RENDER_SCALE": "0.5",
+    "MANGROVE_RENDER_SCALE": "0.5",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -666,11 +666,11 @@
    "label": "b-staleleft",
    "started": "2026-11-27 11:16:56",
    "console": "series-x",
-   "exe": "victory-main.exe",
+   "exe": "mangrove-main.exe",
    "build": "main d1609d9 + 7 M1 Max commits + WIP (m1max/branch-on-main-1127): the best build at 08:40",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
-    "VICTORY_STALE_LEFT": "1",
+    "MANGROVE_STALE_LEFT": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -711,11 +711,11 @@
    "label": "b-umax",
    "started": "2026-11-27 09:20:53",
    "console": "series-x",
-   "exe": "victory-main.exe",
+   "exe": "mangrove-main.exe",
    "build": "main d1609d9 + 7 M1 Max commits + WIP (m1max/branch-on-main-1127): the best build at 08:40",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
-    "VICTORY_ATOMIC_UMAX": "1",
+    "MANGROVE_ATOMIC_UMAX": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -756,11 +756,11 @@
    "label": "b-vis-locks1",
    "started": "2026-11-27 10:05:38",
    "console": "series-x",
-   "exe": "victory-diag.exe",
-   "build": "victory-main.exe with --features diagnostics",
+   "exe": "mangrove-diag.exe",
+   "build": "mangrove-main.exe with --features diagnostics",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
-    "VICTORY_CAPTURE_WORLD": "2000,2100,2200,2300,2400,2500,2600,2700,2800",
+    "MANGROVE_CAPTURE_WORLD": "2000,2100,2200,2300,2400,2500,2600,2700,2800",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -801,12 +801,12 @@
    "label": "b-vis0",
    "started": "2026-11-27 10:12:45",
    "console": "series-x",
-   "exe": "victory-diag.exe",
-   "build": "victory-main.exe with --features diagnostics",
+   "exe": "mangrove-diag.exe",
+   "build": "mangrove-main.exe with --features diagnostics",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
-    "VICTORY_CAPTURE_FRAMES": "1700,1750,1800,1850",
-    "VICTORY_ATOMIC_LOCKS": "0",
+    "MANGROVE_CAPTURE_FRAMES": "1700,1750,1800,1850",
+    "MANGROVE_ATOMIC_LOCKS": "0",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -847,11 +847,11 @@
    "label": "b-vis1",
    "started": "2026-11-27 10:09:20",
    "console": "series-x",
-   "exe": "victory-diag.exe",
-   "build": "victory-main.exe with --features diagnostics",
+   "exe": "mangrove-diag.exe",
+   "build": "mangrove-main.exe with --features diagnostics",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
-    "VICTORY_CAPTURE_FRAMES": "1700,1750,1800,1850",
+    "MANGROVE_CAPTURE_FRAMES": "1700,1750,1800,1850",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -892,12 +892,12 @@
    "label": "c-vis0",
    "started": "2026-11-27 10:21:42",
    "console": "series-x",
-   "exe": "victory-diag.exe",
-   "build": "victory-main.exe with --features diagnostics",
+   "exe": "mangrove-diag.exe",
+   "build": "mangrove-main.exe with --features diagnostics",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
-    "VICTORY_CAPTURE_FRAMES": "1950,2000,2050,2100,2150",
-    "VICTORY_ATOMIC_LOCKS": "0",
+    "MANGROVE_CAPTURE_FRAMES": "1950,2000,2050,2100,2150",
+    "MANGROVE_ATOMIC_LOCKS": "0",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -938,11 +938,11 @@
    "label": "c-vis1",
    "started": "2026-11-27 10:16:40",
    "console": "series-x",
-   "exe": "victory-diag.exe",
-   "build": "victory-main.exe with --features diagnostics",
+   "exe": "mangrove-diag.exe",
+   "build": "mangrove-main.exe with --features diagnostics",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
-    "VICTORY_CAPTURE_FRAMES": "1950,2000,2050,2100,2150",
+    "MANGROVE_CAPTURE_FRAMES": "1950,2000,2050,2100,2150",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -983,11 +983,11 @@
    "label": "d-loop4k",
    "started": "2026-11-27 10:31:35",
    "console": "series-x",
-   "exe": "victory-diag.exe",
-   "build": "victory-main.exe with --features diagnostics",
+   "exe": "mangrove-diag.exe",
+   "build": "mangrove-main.exe with --features diagnostics",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
-    "VICTORY_SHADER_LOOP_LIMIT": "4096",
+    "MANGROVE_SHADER_LOOP_LIMIT": "4096",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -1028,11 +1028,11 @@
    "label": "d4-base",
    "started": "2026-11-27 12:13:33",
    "console": "series-x",
-   "exe": "victory-m3.exe",
-   "build": "+ VICTORY_TITLE_SYNC, VICTORY_GPU_SPLIT, #584 merged (60663b7)",
+   "exe": "mangrove-m3.exe",
+   "build": "+ MANGROVE_TITLE_SYNC, MANGROVE_GPU_SPLIT, #584 merged (60663b7)",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_CAPTURE_WORLD": "250",
+    "MANGROVE_CAPTURE_WORLD": "250",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -1073,13 +1073,13 @@
    "label": "d4-cold",
    "started": "2026-11-27 12:07:19",
    "console": "series-x",
-   "exe": "victory-m3.exe",
-   "build": "+ VICTORY_TITLE_SYNC, VICTORY_GPU_SPLIT, #584 merged (60663b7)",
+   "exe": "mangrove-m3.exe",
+   "build": "+ MANGROVE_TITLE_SYNC, MANGROVE_GPU_SPLIT, #584 merged (60663b7)",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_CLAMP_SYNC": "1",
-    "VICTORY_PREP_AHEAD": "1",
-    "VICTORY_TITLE_SYNC": "1",
+    "MANGROVE_CLAMP_SYNC": "1",
+    "MANGROVE_PREP_AHEAD": "1",
+    "MANGROVE_TITLE_SYNC": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -1120,12 +1120,12 @@
    "label": "d4-split",
    "started": "2026-11-27 12:58:09",
    "console": "series-x",
-   "exe": "victory-m3-diag.exe",
-   "build": "victory-m3.exe with --features diagnostics",
+   "exe": "mangrove-m3-diag.exe",
+   "build": "mangrove-m3.exe with --features diagnostics",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_GPU_TIMING": "1",
-    "VICTORY_GPU_SPLIT": "1",
+    "MANGROVE_GPU_TIMING": "1",
+    "MANGROVE_GPU_SPLIT": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -1166,13 +1166,13 @@
    "label": "d4-sync",
    "started": "2026-11-27 12:18:17",
    "console": "series-x",
-   "exe": "victory-m3.exe",
-   "build": "+ VICTORY_TITLE_SYNC, VICTORY_GPU_SPLIT, #584 merged (60663b7)",
+   "exe": "mangrove-m3.exe",
+   "build": "+ MANGROVE_TITLE_SYNC, MANGROVE_GPU_SPLIT, #584 merged (60663b7)",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_CLAMP_SYNC": "1",
-    "VICTORY_CAPTURE_WORLD": "250",
-    "VICTORY_TITLE_SYNC": "1",
+    "MANGROVE_CLAMP_SYNC": "1",
+    "MANGROVE_CAPTURE_WORLD": "250",
+    "MANGROVE_TITLE_SYNC": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -1213,14 +1213,14 @@
    "label": "e-base",
    "started": "2026-11-27 19:38:29",
    "console": "series-x",
-   "exe": "victory-m10.exe",
-   "build": "+ VICTORY_EARLY_SYNC (3bf2233)",
+   "exe": "mangrove-m10.exe",
+   "build": "+ MANGROVE_EARLY_SYNC (3bf2233)",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
-    "VICTORY_BENCH_WARM_DRAWS": "3500",
-    "VICTORY_NAME_PROGRAMS": "1",
-    "VICTORY_ATOMIC_RACY": "1",
+    "MANGROVE_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
+    "MANGROVE_BENCH_WARM_DRAWS": "3500",
+    "MANGROVE_NAME_PROGRAMS": "1",
+    "MANGROVE_ATOMIC_RACY": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -1261,14 +1261,14 @@
    "label": "e-base2",
    "started": "2026-11-27 19:49:54",
    "console": "series-x",
-   "exe": "victory-m10.exe",
-   "build": "+ VICTORY_EARLY_SYNC (3bf2233)",
+   "exe": "mangrove-m10.exe",
+   "build": "+ MANGROVE_EARLY_SYNC (3bf2233)",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
-    "VICTORY_BENCH_WARM_DRAWS": "3500",
-    "VICTORY_NAME_PROGRAMS": "1",
-    "VICTORY_ATOMIC_RACY": "1",
+    "MANGROVE_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
+    "MANGROVE_BENCH_WARM_DRAWS": "3500",
+    "MANGROVE_NAME_PROGRAMS": "1",
+    "MANGROVE_ATOMIC_RACY": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -1309,15 +1309,15 @@
    "label": "e-sync",
    "started": "2026-11-27 19:32:46",
    "console": "series-x",
-   "exe": "victory-m10.exe",
-   "build": "+ VICTORY_EARLY_SYNC (3bf2233)",
+   "exe": "mangrove-m10.exe",
+   "build": "+ MANGROVE_EARLY_SYNC (3bf2233)",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_EARLY_SYNC": "1",
-    "VICTORY_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
-    "VICTORY_BENCH_WARM_DRAWS": "3500",
-    "VICTORY_NAME_PROGRAMS": "1",
-    "VICTORY_ATOMIC_RACY": "1",
+    "MANGROVE_EARLY_SYNC": "1",
+    "MANGROVE_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
+    "MANGROVE_BENCH_WARM_DRAWS": "3500",
+    "MANGROVE_NAME_PROGRAMS": "1",
+    "MANGROVE_ATOMIC_RACY": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -1358,15 +1358,15 @@
    "label": "e-sync2",
    "started": "2026-11-27 19:44:08",
    "console": "series-x",
-   "exe": "victory-m10.exe",
-   "build": "+ VICTORY_EARLY_SYNC (3bf2233)",
+   "exe": "mangrove-m10.exe",
+   "build": "+ MANGROVE_EARLY_SYNC (3bf2233)",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_EARLY_SYNC": "1",
-    "VICTORY_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
-    "VICTORY_BENCH_WARM_DRAWS": "3500",
-    "VICTORY_NAME_PROGRAMS": "1",
-    "VICTORY_ATOMIC_RACY": "1",
+    "MANGROVE_EARLY_SYNC": "1",
+    "MANGROVE_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
+    "MANGROVE_BENCH_WARM_DRAWS": "3500",
+    "MANGROVE_NAME_PROGRAMS": "1",
+    "MANGROVE_ATOMIC_RACY": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -1407,11 +1407,11 @@
    "label": "f-frames1",
    "started": "2026-11-27 10:53:46",
    "console": "series-x",
-   "exe": "victory-frames.exe",
-   "build": "victory-main.exe + per-frame bench log (VICTORY_BENCH_FRAMES)",
+   "exe": "mangrove-frames.exe",
+   "build": "mangrove-main.exe + per-frame bench log (MANGROVE_BENCH_FRAMES)",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
-    "VICTORY_BENCH_FRAMES": "C:\\VIctory\\bench\\frames-f1.txt",
+    "MANGROVE_BENCH_FRAMES": "C:\\Mangrove\\bench\\frames-f1.txt",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -1452,12 +1452,12 @@
    "label": "k-cold",
    "started": "2026-11-27 13:23:14",
    "console": "series-x",
-   "exe": "victory-m6.exe",
-   "build": "+ 2^20 lock words, VICTORY_DUMP_PROGRAMS",
+   "exe": "mangrove-m6.exe",
+   "build": "+ 2^20 lock words, MANGROVE_DUMP_PROGRAMS",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_RAY_SKIP": "1",
-    "VICTORY_LINK_MESH_OUTPUTS": "all",
+    "MANGROVE_RAY_SKIP": "1",
+    "MANGROVE_LINK_MESH_OUTPUTS": "all",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -1498,11 +1498,11 @@
    "label": "k-disp",
    "started": "2026-11-27 11:50:15",
    "console": "series-x",
-   "exe": "victory-kinds.exe",
-   "build": "+ title commands by kind, VICTORY_SKIP_KINDS (84895b2)",
+   "exe": "mangrove-kinds.exe",
+   "build": "+ title commands by kind, MANGROVE_SKIP_KINDS (84895b2)",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
-    "VICTORY_SKIP_KINDS": "dispatch,idispatch",
+    "MANGROVE_SKIP_KINDS": "dispatch,idispatch",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -1543,14 +1543,14 @@
    "label": "k-link",
    "started": "2026-11-27 13:28:16",
    "console": "series-x",
-   "exe": "victory-m6.exe",
-   "build": "+ 2^20 lock words, VICTORY_DUMP_PROGRAMS",
+   "exe": "mangrove-m6.exe",
+   "build": "+ 2^20 lock words, MANGROVE_DUMP_PROGRAMS",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_RAY_SKIP": "1",
-    "VICTORY_LINK_MESH_OUTPUTS": "all",
-    "VICTORY_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
-    "VICTORY_NAME_PROGRAMS": "1",
+    "MANGROVE_RAY_SKIP": "1",
+    "MANGROVE_LINK_MESH_OUTPUTS": "all",
+    "MANGROVE_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
+    "MANGROVE_NAME_PROGRAMS": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -1591,11 +1591,11 @@
    "label": "k-mesh",
    "started": "2026-11-27 11:41:39",
    "console": "series-x",
-   "exe": "victory-kinds.exe",
-   "build": "+ title commands by kind, VICTORY_SKIP_KINDS (84895b2)",
+   "exe": "mangrove-kinds.exe",
+   "build": "+ title commands by kind, MANGROVE_SKIP_KINDS (84895b2)",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
-    "VICTORY_SKIP_KINDS": "mesh,imesh",
+    "MANGROVE_SKIP_KINDS": "mesh,imesh",
     "WINEMSYNC": "1"
    },
    "world_reports": null,
@@ -1629,11 +1629,11 @@
    "label": "k-vert",
    "started": "2026-11-27 11:45:40",
    "console": "series-x",
-   "exe": "victory-kinds.exe",
-   "build": "+ title commands by kind, VICTORY_SKIP_KINDS (84895b2)",
+   "exe": "mangrove-kinds.exe",
+   "build": "+ title commands by kind, MANGROVE_SKIP_KINDS (84895b2)",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
-    "VICTORY_SKIP_KINDS": "draw,indexed,idraw,iindexed",
+    "MANGROVE_SKIP_KINDS": "draw,indexed,idraw,iindexed",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -1674,12 +1674,12 @@
    "label": "l-cold",
    "started": "2026-11-27 13:32:50",
    "console": "series-x",
-   "exe": "victory-m6.exe",
-   "build": "+ 2^20 lock words, VICTORY_DUMP_PROGRAMS",
+   "exe": "mangrove-m6.exe",
+   "build": "+ 2^20 lock words, MANGROVE_DUMP_PROGRAMS",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
-    "VICTORY_NAME_PROGRAMS": "1",
+    "MANGROVE_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
+    "MANGROVE_NAME_PROGRAMS": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -1720,13 +1720,13 @@
    "label": "l-locks",
    "started": "2026-11-27 13:38:27",
    "console": "series-x",
-   "exe": "victory-m6.exe",
-   "build": "+ 2^20 lock words, VICTORY_DUMP_PROGRAMS",
+   "exe": "mangrove-m6.exe",
+   "build": "+ 2^20 lock words, MANGROVE_DUMP_PROGRAMS",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
-    "VICTORY_BENCH_WARM_DRAWS": "3500",
-    "VICTORY_NAME_PROGRAMS": "1",
+    "MANGROVE_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
+    "MANGROVE_BENCH_WARM_DRAWS": "3500",
+    "MANGROVE_NAME_PROGRAMS": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -1767,12 +1767,12 @@
    "label": "n-cold",
    "started": "2026-11-27 11:54:01",
    "console": "series-x",
-   "exe": "victory-m1.exe",
+   "exe": "mangrove-m1.exe",
    "build": "+ lock early-out for covered 64-bit min/max, #587, #588 merged",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
-    "VICTORY_CLAMP_SYNC": "1",
-    "VICTORY_CAPTURE_WORLD": "400",
+    "MANGROVE_CLAMP_SYNC": "1",
+    "MANGROVE_CAPTURE_WORLD": "400",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -1813,12 +1813,12 @@
    "label": "n-skip",
    "started": "2026-11-27 13:18:26",
    "console": "series-x",
-   "exe": "victory-m5.exe",
-   "build": "+ VICTORY_NAME_PROGRAMS",
+   "exe": "mangrove-m5.exe",
+   "build": "+ MANGROVE_NAME_PROGRAMS",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_RAY_SKIP": "1",
-    "VICTORY_NAME_PROGRAMS": "1",
+    "MANGROVE_RAY_SKIP": "1",
+    "MANGROVE_NAME_PROGRAMS": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -1859,12 +1859,12 @@
    "label": "n-sync",
    "started": "2026-11-27 12:01:21",
    "console": "series-x",
-   "exe": "victory-m1.exe",
+   "exe": "mangrove-m1.exe",
    "build": "+ lock early-out for covered 64-bit min/max, #587, #588 merged",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
-    "VICTORY_CLAMP_SYNC": "1",
-    "VICTORY_CAPTURE_WORLD": "250",
+    "MANGROVE_CLAMP_SYNC": "1",
+    "MANGROVE_CAPTURE_WORLD": "250",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -1905,14 +1905,14 @@
    "label": "p-sync",
    "started": "2026-11-27 14:42:15",
    "console": "series-x",
-   "exe": "victory-m9.exe",
-   "build": "+ heap sync on four workers, VICTORY_SYNC_THREADS (a90f5e6): the best build at 14:45",
+   "exe": "mangrove-m9.exe",
+   "build": "+ heap sync on four workers, MANGROVE_SYNC_THREADS (a90f5e6): the best build at 14:45",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
-    "VICTORY_BENCH_WARM_DRAWS": "3500",
-    "VICTORY_NAME_PROGRAMS": "1",
-    "VICTORY_ATOMIC_RACY": "1",
+    "MANGROVE_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
+    "MANGROVE_BENCH_WARM_DRAWS": "3500",
+    "MANGROVE_NAME_PROGRAMS": "1",
+    "MANGROVE_ATOMIC_RACY": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -1953,14 +1953,14 @@
    "label": "p-sync2",
    "started": "2026-11-27 14:47:42",
    "console": "series-x",
-   "exe": "victory-m9.exe",
-   "build": "+ heap sync on four workers, VICTORY_SYNC_THREADS (a90f5e6): the best build at 14:45",
+   "exe": "mangrove-m9.exe",
+   "build": "+ heap sync on four workers, MANGROVE_SYNC_THREADS (a90f5e6): the best build at 14:45",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
-    "VICTORY_BENCH_WARM_DRAWS": "3500",
-    "VICTORY_NAME_PROGRAMS": "1",
-    "VICTORY_ATOMIC_RACY": "1",
+    "MANGROVE_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
+    "MANGROVE_BENCH_WARM_DRAWS": "3500",
+    "MANGROVE_NAME_PROGRAMS": "1",
+    "MANGROVE_ATOMIC_RACY": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -2001,11 +2001,11 @@
    "label": "r-cold",
    "started": "2026-11-27 12:46:17",
    "console": "series-x",
-   "exe": "victory-m4.exe",
-   "build": "+ VICTORY_ROV_ATOMICS (reverted after: no gain)",
+   "exe": "mangrove-m4.exe",
+   "build": "+ MANGROVE_ROV_ATOMICS (reverted after: no gain)",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_ROV_ATOMICS": "1",
+    "MANGROVE_ROV_ATOMICS": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -2046,8 +2046,8 @@
    "label": "s-low",
    "started": "2026-11-27 12:51:56",
    "console": "series-x",
-   "exe": "victory-m3.exe",
-   "build": "+ VICTORY_TITLE_SYNC, VICTORY_GPU_SPLIT, #584 merged (60663b7)",
+   "exe": "mangrove-m3.exe",
+   "build": "+ MANGROVE_TITLE_SYNC, MANGROVE_GPU_SPLIT, #584 merged (60663b7)",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
     "WINEMSYNC": "1"
@@ -2090,11 +2090,11 @@
    "label": "s-ss2",
    "started": "2026-11-27 13:13:38",
    "console": "series-s",
-   "exe": "victory-m3.exe",
-   "build": "+ VICTORY_TITLE_SYNC, VICTORY_GPU_SPLIT, #584 merged (60663b7)",
+   "exe": "mangrove-m3.exe",
+   "build": "+ MANGROVE_TITLE_SYNC, MANGROVE_GPU_SPLIT, #584 merged (60663b7)",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_UPSCALER": "6",
+    "MANGROVE_UPSCALER": "6",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -2135,7 +2135,7 @@
    "label": "soak-walk",
    "started": "2026-11-27 09:52:00",
    "console": "series-x",
-   "exe": "victory-main.exe",
+   "exe": "mangrove-main.exe",
    "build": "main d1609d9 + 7 M1 Max commits + WIP (m1max/branch-on-main-1127): the best build at 08:40",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
@@ -2179,14 +2179,14 @@
    "label": "u-cold",
    "started": "2026-11-27 13:43:03",
    "console": "series-x",
-   "exe": "victory-m6.exe",
-   "build": "+ 2^20 lock words, VICTORY_DUMP_PROGRAMS",
+   "exe": "mangrove-m6.exe",
+   "build": "+ 2^20 lock words, MANGROVE_DUMP_PROGRAMS",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
-    "VICTORY_BENCH_WARM_DRAWS": "3500",
-    "VICTORY_NAME_PROGRAMS": "1",
-    "VICTORY_ATOMIC_UMAX": "1",
+    "MANGROVE_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
+    "MANGROVE_BENCH_WARM_DRAWS": "3500",
+    "MANGROVE_NAME_PROGRAMS": "1",
+    "MANGROVE_ATOMIC_UMAX": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -2227,14 +2227,14 @@
    "label": "u-umax",
    "started": "2026-11-27 13:48:13",
    "console": "series-x",
-   "exe": "victory-m6.exe",
-   "build": "+ 2^20 lock words, VICTORY_DUMP_PROGRAMS",
+   "exe": "mangrove-m6.exe",
+   "build": "+ 2^20 lock words, MANGROVE_DUMP_PROGRAMS",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
-    "VICTORY_BENCH_WARM_DRAWS": "3500",
-    "VICTORY_NAME_PROGRAMS": "1",
-    "VICTORY_ATOMIC_UMAX": "1",
+    "MANGROVE_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
+    "MANGROVE_BENCH_WARM_DRAWS": "3500",
+    "MANGROVE_NAME_PROGRAMS": "1",
+    "MANGROVE_ATOMIC_UMAX": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -2275,15 +2275,15 @@
    "label": "v-all3",
    "started": "2026-11-27 14:15:57",
    "console": "series-x",
-   "exe": "victory-m7-diag.exe",
-   "build": "victory-m7.exe with --features diagnostics",
+   "exe": "mangrove-m7-diag.exe",
+   "build": "mangrove-m7.exe with --features diagnostics",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
-    "VICTORY_LEAVE_OUT": "CS_DepthProcessingHBO,CS_SpatialFilter_Std,CS_VisHair",
-    "VICTORY_BENCH_WARM_DRAWS": "3500",
-    "VICTORY_CAPTURE_WORLD": "200,260",
-    "VICTORY_NAME_PROGRAMS": "1",
+    "MANGROVE_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
+    "MANGROVE_LEAVE_OUT": "CS_DepthProcessingHBO,CS_SpatialFilter_Std,CS_VisHair",
+    "MANGROVE_BENCH_WARM_DRAWS": "3500",
+    "MANGROVE_CAPTURE_WORLD": "200,260",
+    "MANGROVE_NAME_PROGRAMS": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -2324,14 +2324,14 @@
    "label": "v-none",
    "started": "2026-11-27 14:19:57",
    "console": "series-x",
-   "exe": "victory-m7-diag.exe",
-   "build": "victory-m7.exe with --features diagnostics",
+   "exe": "mangrove-m7-diag.exe",
+   "build": "mangrove-m7.exe with --features diagnostics",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
-    "VICTORY_BENCH_WARM_DRAWS": "3500",
-    "VICTORY_CAPTURE_WORLD": "200,260",
-    "VICTORY_NAME_PROGRAMS": "1",
+    "MANGROVE_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
+    "MANGROVE_BENCH_WARM_DRAWS": "3500",
+    "MANGROVE_CAPTURE_WORLD": "200,260",
+    "MANGROVE_NAME_PROGRAMS": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -2372,15 +2372,15 @@
    "label": "v-racy",
    "started": "2026-11-27 14:37:27",
    "console": "series-x",
-   "exe": "victory-m8-diag.exe",
-   "build": "victory-m8.exe with --features diagnostics",
+   "exe": "mangrove-m8-diag.exe",
+   "build": "mangrove-m8.exe with --features diagnostics",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
-    "VICTORY_BENCH_WARM_DRAWS": "3500",
-    "VICTORY_CAPTURE_WORLD": "200,260",
-    "VICTORY_NAME_PROGRAMS": "1",
-    "VICTORY_ATOMIC_RACY": "1",
+    "MANGROVE_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
+    "MANGROVE_BENCH_WARM_DRAWS": "3500",
+    "MANGROVE_CAPTURE_WORLD": "200,260",
+    "MANGROVE_NAME_PROGRAMS": "1",
+    "MANGROVE_ATOMIC_RACY": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -2421,8 +2421,8 @@
    "label": "x-base",
    "started": "2026-11-27 11:36:31",
    "console": "series-x",
-   "exe": "victory-base.exe",
-   "build": "victory-main.exe's source as one commit (25fe8e3)",
+   "exe": "mangrove-base.exe",
+   "build": "mangrove-main.exe's source as one commit (25fe8e3)",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 3.0",
    "switches": {
     "WINEMSYNC": "1"
@@ -2465,14 +2465,14 @@
    "label": "x-filt",
    "started": "2026-11-27 13:59:06",
    "console": "series-x",
-   "exe": "victory-m7.exe",
-   "build": "+ VICTORY_LEAVE_OUT, VICTORY_TRACE_DISPATCH, VICTORY_BENCH_WARM_DRAWS",
+   "exe": "mangrove-m7.exe",
+   "build": "+ MANGROVE_LEAVE_OUT, MANGROVE_TRACE_DISPATCH, MANGROVE_BENCH_WARM_DRAWS",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
-    "VICTORY_LEAVE_OUT": "CS_SpatialFilter_Std",
-    "VICTORY_BENCH_WARM_DRAWS": "3500",
-    "VICTORY_NAME_PROGRAMS": "1",
+    "MANGROVE_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
+    "MANGROVE_LEAVE_OUT": "CS_SpatialFilter_Std",
+    "MANGROVE_BENCH_WARM_DRAWS": "3500",
+    "MANGROVE_NAME_PROGRAMS": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -2513,14 +2513,14 @@
    "label": "x-hair",
    "started": "2026-11-27 14:04:31",
    "console": "series-x",
-   "exe": "victory-m7.exe",
-   "build": "+ VICTORY_LEAVE_OUT, VICTORY_TRACE_DISPATCH, VICTORY_BENCH_WARM_DRAWS",
+   "exe": "mangrove-m7.exe",
+   "build": "+ MANGROVE_LEAVE_OUT, MANGROVE_TRACE_DISPATCH, MANGROVE_BENCH_WARM_DRAWS",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
-    "VICTORY_LEAVE_OUT": "CS_VisHair",
-    "VICTORY_BENCH_WARM_DRAWS": "3500",
-    "VICTORY_NAME_PROGRAMS": "1",
+    "MANGROVE_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
+    "MANGROVE_LEAVE_OUT": "CS_VisHair",
+    "MANGROVE_BENCH_WARM_DRAWS": "3500",
+    "MANGROVE_NAME_PROGRAMS": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -2561,15 +2561,15 @@
    "label": "x-hbo",
    "started": "2026-11-27 13:53:27",
    "console": "series-x",
-   "exe": "victory-m7.exe",
-   "build": "+ VICTORY_LEAVE_OUT, VICTORY_TRACE_DISPATCH, VICTORY_BENCH_WARM_DRAWS",
+   "exe": "mangrove-m7.exe",
+   "build": "+ MANGROVE_LEAVE_OUT, MANGROVE_TRACE_DISPATCH, MANGROVE_BENCH_WARM_DRAWS",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
-    "VICTORY_LEAVE_OUT": "CS_DepthProcessingHBO",
-    "VICTORY_BENCH_WARM_DRAWS": "3500",
-    "VICTORY_NAME_PROGRAMS": "1",
-    "VICTORY_TRACE_DISPATCH": "2f03a2df10503cef,b6df66af105d8b2d,63381c3250b287fa",
+    "MANGROVE_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
+    "MANGROVE_LEAVE_OUT": "CS_DepthProcessingHBO",
+    "MANGROVE_BENCH_WARM_DRAWS": "3500",
+    "MANGROVE_NAME_PROGRAMS": "1",
+    "MANGROVE_TRACE_DISPATCH": "2f03a2df10503cef,b6df66af105d8b2d,63381c3250b287fa",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -2610,13 +2610,13 @@
    "label": "x-none",
    "started": "2026-11-27 14:09:35",
    "console": "series-x",
-   "exe": "victory-m7.exe",
-   "build": "+ VICTORY_LEAVE_OUT, VICTORY_TRACE_DISPATCH, VICTORY_BENCH_WARM_DRAWS",
+   "exe": "mangrove-m7.exe",
+   "build": "+ MANGROVE_LEAVE_OUT, MANGROVE_TRACE_DISPATCH, MANGROVE_BENCH_WARM_DRAWS",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
-    "VICTORY_BENCH_WARM_DRAWS": "3500",
-    "VICTORY_NAME_PROGRAMS": "1",
+    "MANGROVE_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
+    "MANGROVE_BENCH_WARM_DRAWS": "3500",
+    "MANGROVE_NAME_PROGRAMS": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -2657,14 +2657,14 @@
    "label": "y-cold",
    "started": "2026-11-27 14:25:16",
    "console": "series-x",
-   "exe": "victory-m8.exe",
-   "build": "+ VICTORY_ATOMIC_RACY (0893a65)",
+   "exe": "mangrove-m8.exe",
+   "build": "+ MANGROVE_ATOMIC_RACY (0893a65)",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
-    "VICTORY_BENCH_WARM_DRAWS": "3500",
-    "VICTORY_NAME_PROGRAMS": "1",
-    "VICTORY_ATOMIC_RACY": "1",
+    "MANGROVE_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
+    "MANGROVE_BENCH_WARM_DRAWS": "3500",
+    "MANGROVE_NAME_PROGRAMS": "1",
+    "MANGROVE_ATOMIC_RACY": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {
@@ -2705,14 +2705,14 @@
    "label": "y-racy",
    "started": "2026-11-27 14:31:41",
    "console": "series-x",
-   "exe": "victory-m8.exe",
-   "build": "+ VICTORY_ATOMIC_RACY (0893a65)",
+   "exe": "mangrove-m8.exe",
+   "build": "+ MANGROVE_ATOMIC_RACY (0893a65)",
    "wine_and_d3dmetal": "CrossOver 26.3 + view-tree wineserver, D3DMetal 4.0 beta 3",
    "switches": {
-    "VICTORY_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
-    "VICTORY_BENCH_WARM_DRAWS": "3500",
-    "VICTORY_NAME_PROGRAMS": "1",
-    "VICTORY_ATOMIC_RACY": "1",
+    "MANGROVE_DUMP_PROGRAMS": "b6df66af105d8b2d,2f03a2df10503cef,63381c3250b287fa,db875f50a166bd91,6016f52cd61f30f6",
+    "MANGROVE_BENCH_WARM_DRAWS": "3500",
+    "MANGROVE_NAME_PROGRAMS": "1",
+    "MANGROVE_ATOMIC_RACY": "1",
     "WINEMSYNC": "1"
    },
    "world_reports": {

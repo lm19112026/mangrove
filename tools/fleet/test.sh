@@ -32,7 +32,7 @@ eq() { # NAME EXPECTED ACTUAL
 }
 
 SHA=0123456789abcdef0123456789abcdef01234567
-REPO=example/VIctory-macOS
+REPO=example/mangrove
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -105,9 +105,9 @@ eq "result" result "$(parse_command "/result")"
 good=$(jq -cn --arg c "$SHA" '{schema: 1, kind: "test-matrix", upstream_commit: $c, hw_model: "Mac15,12",
     chip: "Apple M3 Pro", macos: "15.4.1", gptk: "3.0", setup: "ok",
     native: {passed: 300, failed: 0, ignored: 2}, wine: {passed: 340, failed: 1, ignored: 0},
-    failures: [{test: "wine/victory_gpu::tests::depth16", sig: "0123456789ab", topic: "gpu"}],
+    failures: [{test: "wine/mangrove_gpu::tests::depth16", sig: "0123456789ab", topic: "gpu"}],
     timings: {setup: 61, native: 42, wine: 130},
-    binaries: [{suite: "native", name: "victory_gpu", seconds: 1.25}, {suite: "wine", name: "victory_gpu", seconds: 20.5}]}')
+    binaries: [{suite: "native", name: "mangrove_gpu", seconds: 1.25}, {suite: "wine", name: "mangrove_gpu", seconds: 20.5}]}')
 comment=$(printf '/result\n```json\n%s\n```\n' "$good")
 eq "result block extracts" "$good" "$(result_json "$comment")"
 no "result with text before the block" result_json "$(printf '/result\nhello\n```json\n{}\n```')"
@@ -122,8 +122,8 @@ no "missing field" bad 'del(.gptk)'
 no "free text in hw_model" bad '.hw_model = "Mac15,12 see my link"'
 no "free text in chip" bad '.chip = "Apple M3 Pro https://x"'
 no "free text in macos" bad '.macos = "15.4 beta (lol)"'
-no "free text in a test name" bad '.failures[0].test = "wine/victory_gpu::a b"'
-no "test name without a suite" bad '.failures[0].test = "victory_gpu::x"'
+no "free text in a test name" bad '.failures[0].test = "wine/mangrove_gpu::a b"'
+no "test name without a suite" bad '.failures[0].test = "mangrove_gpu::x"'
 no "test name without a binary" bad '.failures[0].test = "wine/x"'
 no "too many failures" bad '.failures = [range(101) | {test: "wine/b::t\(.)", sig: "0123456789ab", topic: "gpu"}]'
 no "signature with text" bad '.failures[0].sig = "see my link"'
@@ -133,7 +133,7 @@ no "timings with text" bad '.timings.native = "slow"'
 no "timings with an extra field" bad '.timings.note = 1'
 no "seconds with too many decimals" bad '.binaries[0].seconds = 1.234'
 ok "seconds as cargo prints them" bad '.binaries = [{suite: "native", name: "census", seconds: 0.28},
-    {suite: "native", name: "victory_formats", seconds: 4.89}, {suite: "wine", name: "victory", seconds: 0.07}]'
+    {suite: "native", name: "mangrove_formats", seconds: 4.89}, {suite: "wine", name: "mangrove", seconds: 0.07}]'
 ok "every time to two decimals" bad '.binaries = [range(80) | {suite: "native", name: "b\(.)", seconds: ("0.\(. + 10)" | tonumber)}]'
 # Includes task #98's rejected values and valid hundredths near the bounds.
 for seconds in 0.55 0.07 0.28 0 0.01 0.29 1.13 1.14 9.49 14.23 25.15 99999.99 100000; do
@@ -186,9 +186,9 @@ mk_report() { # NFAILURES NBINARIES -> pretty-printed result JSON, as cmd_run bu
         {schema: 1, kind: "test-matrix", upstream_commit: $c, hw_model: "Mac15,12",
          chip: "Apple M3 Pro", macos: "15.4.1", gptk: "3.0", setup: "ok",
          native: {passed: 300, failed: 40, ignored: 2}, wine: {passed: 340, failed: 50, ignored: 0},
-         failures: [range($nf) | {test: "native/victory_gpu::tests::t\(.)", sig: "0123456789ab", topic: "gpu"}],
+         failures: [range($nf) | {test: "native/mangrove_gpu::tests::t\(.)", sig: "0123456789ab", topic: "gpu"}],
          timings: {setup: 61, native: 42, wine: 130},
-         binaries: [range($nb) | {suite: "native", name: "victory_gpu_\(.)", seconds: 12.5}]}'
+         binaries: [range($nb) | {suite: "native", name: "mangrove_gpu_\(.)", seconds: 12.5}]}'
 }
 eq "a small result is only compacted" "$(jq -c . <<< "$good")" "$(shrink_result "$good")"
 # 55 failures + 26 binaries: pretty over 8000 bytes, compact under it.
@@ -219,7 +219,7 @@ s100=$(shrink_result "$r100")
 ok "100-failure report trimmed to the limit" test "$(byte_len "$s100")" -le "$RESULT_MAX_BYTES"
 ok "trimmed 100-failure report validates" validate_result "$s100" "$SHA" m3
 ok "failures trimmed from the tail" test "$(jq '.failures | length' <<< "$s100")" -lt 100
-eq "first failure kept" "native/victory_gpu::tests::t0" "$(jq -r '.failures[0].test' <<< "$s100")"
+eq "first failure kept" "native/mangrove_gpu::tests::t0" "$(jq -r '.failures[0].test' <<< "$s100")"
 
 # --- the limit is in bytes, not characters: multi-byte UTF-8 at the boundary
 # (the test runs in a UTF-8 locale, where ${#var} would undercount).
@@ -252,7 +252,7 @@ no "an 8001-byte result with nothing left to trim fails" shrink_result "$p8001"
 # Trimming with a multi-byte pad stops at the byte limit and keeps the pad.
 pad_fail() { # NFAILURES PAD -> result-shaped JSON with a pad field
     jq -cn --arg p "$2" --argjson n "$1" '{failures: [range($n) |
-        {test: "native/victory_gpu::tests::t\(.)", sig: "0123456789ab", topic: "gpu"}],
+        {test: "native/mangrove_gpu::tests::t\(.)", sig: "0123456789ab", topic: "gpu"}],
         binaries: [], pad: $p}'
 }
 pf=$(pad_fail 30 "$(printf 'é%.0s' $(seq 1 3500))")   # 7000-byte pad plus 30 failures
@@ -277,7 +277,7 @@ eq "words containing short tokens" "" "$(verdict "the dumpster fire of the rpfoo
 
 # --- cargo output
 cat > "$tmp/native.log" << 'EOF'
-     Running unittests src/lib.rs (target/debug/deps/victory_gpu-0f1e2d3c4b5a6978)
+     Running unittests src/lib.rs (target/debug/deps/mangrove_gpu-0f1e2d3c4b5a6978)
 
 running 3 tests
 test tests::one ... ok
@@ -288,7 +288,7 @@ failures:
 
 ---- tests::two stdout ----
 
-thread 'tests::two' panicked at /Users/someone/src/VIctory-macOS/crates/victory-gpu/src/x.rs:12:5:
+thread 'tests::two' panicked at /Users/someone/src/mangrove/crates/mangrove-gpu/src/x.rs:12:5:
 assertion `left == right` failed: texture at 0x7ff3a0 not uploaded
   left: 3
  right: 4
@@ -316,7 +316,7 @@ failures:
 
 test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.00s
 
-   Doc-tests victory_core
+   Doc-tests mangrove_core
 
 running 0 tests
 
@@ -325,19 +325,19 @@ EOF
 eq "counts are summed" "2 2 1" "$(parse_counts "$tmp/native.log")"
 eq "counts json" '{"passed":2,"failed":2,"ignored":1}' "$(counts_json "$tmp/native.log")"
 parsed=$(parse_cargo "$tmp/native.log")
-eq "binaries and times" "victory_gpu 0.52|load_probe 12.00|doc_victory_core 0.00" "$(grep '^B' <<< "$parsed" | cut -f 2,3 | tr '\t' ' ' | paste -sd '|' -)"
-eq "failure text is normalised" 'victory_gpu::tests::two' "$(grep '^F' <<< "$parsed" | head -n 1 | cut -f 2)"
-ok "paths, numbers and addresses are removed" grep -q "panicked at crates/victory-gpu/src/x.rs:#:#: assertion \`left == right\` failed: texture at 0x# not uploaded left: # right: #" <<< "$parsed"
+eq "binaries and times" "mangrove_gpu 0.52|load_probe 12.00|doc_mangrove_core 0.00" "$(grep '^B' <<< "$parsed" | cut -f 2,3 | tr '\t' ' ' | paste -sd '|' -)"
+eq "failure text is normalised" 'mangrove_gpu::tests::two' "$(grep '^F' <<< "$parsed" | head -n 1 | cut -f 2)"
+ok "paths, numbers and addresses are removed" grep -q "panicked at crates/mangrove-gpu/src/x.rs:#:#: assertion \`left == right\` failed: texture at 0x# not uploaded left: # right: #" <<< "$parsed"
 no "notes are dropped" grep -q 'RUST_BACKTRACE' <<< "$parsed"
 failures=$(failures_json "$parsed" native)
 eq "test names with spaces are skipped" 1 "$(jq length <<< "$failures")"
-eq "failure entry" "native/victory_gpu::tests::two gpu" "$(jq -r '.[0] | "\(.test) \(.topic)"' <<< "$failures")"
+eq "failure entry" "native/mangrove_gpu::tests::two gpu" "$(jq -r '.[0] | "\(.test) \(.topic)"' <<< "$failures")"
 ok "signature is 12 hex" grep -Eq '^[0-9a-f]{12}$' <<< "$(jq -r '.[0].sig' <<< "$failures")"
 sed 's/0x7ff3a0/0x1234/; s/left: 3/left: 9/; s|/Users/someone/src|/home/runner/work|' "$tmp/native.log" > "$tmp/other-mac.log"
 eq "same failure on another Mac gives the same signature" "$(jq -r '.[0].sig' <<< "$failures")" \
     "$(failures_json "$(parse_cargo "$tmp/other-mac.log")" native | jq -r '.[0].sig')"
 cat > "$tmp/english-os.log" << 'EOF'
-      Running unittests src/lib.rs (target/debug/deps/victory_loader-0f1e2d3c4b5a6978)
+      Running unittests src/lib.rs (target/debug/deps/mangrove_loader-0f1e2d3c4b5a6978)
 running 1 test
 test publish::tests::concurrent_publishers_do_not_share_a_staging_file ... FAILED
 failures:
@@ -349,13 +349,13 @@ sed 's/Access is denied\./Accès refusé./' "$tmp/english-os.log" > "$tmp/french
 english_sig=$(failures_json "$(parse_cargo "$tmp/english-os.log")" wine | jq -r '.[0].sig')
 french_sig=$(failures_json "$(parse_cargo "$tmp/french-os.log")" wine | jq -r '.[0].sig')
 eq "localized OS error text gives the same signature" "$english_sig" "$french_sig"
-eq "binaries json" '[{"suite":"wine","name":"victory_gpu","seconds":0.52},{"suite":"wine","name":"load_probe","seconds":12},{"suite":"wine","name":"doc_victory_core","seconds":0}]' "$(binaries_json "$parsed" wine)"
+eq "binaries json" '[{"suite":"wine","name":"mangrove_gpu","seconds":0.52},{"suite":"wine","name":"load_probe","seconds":12},{"suite":"wine","name":"doc_mangrove_core","seconds":0}]' "$(binaries_json "$parsed" wine)"
 for checkout in '/Users/worker/Project (copy)' '/Users/worker/Project (nested (copy))'; do
     sed "s|target/|$checkout/target/|g" "$tmp/native.log" > "$tmp/parenthesized.log"
     eq "Cargo parsing preserves binary names under $checkout" "$parsed" "$(parse_cargo "$tmp/parenthesized.log")"
 done
 cat > "$tmp/child.log" << 'EOF'
-     Running unittests src/lib.rs (target/x86_64-pc-windows-gnullvm/debug/deps/victory_hle-0f1e.exe)
+     Running unittests src/lib.rs (target/x86_64-pc-windows-gnullvm/debug/deps/mangrove_hle-0f1e.exe)
 
 running 2 tests
 
@@ -369,27 +369,27 @@ test host::tests::other ... ok
 
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.13s
 EOF
-eq "a child's result line does not stand for its binary" "victory_hle 8.13" \
+eq "a child's result line does not stand for its binary" "mangrove_hle 8.13" \
     "$(parse_cargo "$tmp/child.log" | grep '^B' | cut -f 2,3 | tr '\t' ' ' | paste -sd '|' -)"
-eq "signature lines keep the text locally" "native/victory_gpu::tests::two" "$(signature_lines "$parsed" native | head -n 1 | cut -f 2)"
-eq "topic: timeout wins" timeout "$(failure_topic "victory_gpu::x" "timed out after #s")"
-eq "topic: crate" shader "$(failure_topic "victory_shader::t" "assertion failed")"
-eq "topic: metal" d3dmetal "$(failure_topic "victory_gpu::t" "Metal returned #")"
+eq "signature lines keep the text locally" "native/mangrove_gpu::tests::two" "$(signature_lines "$parsed" native | head -n 1 | cut -f 2)"
+eq "topic: timeout wins" timeout "$(failure_topic "mangrove_gpu::x" "timed out after #s")"
+eq "topic: crate" shader "$(failure_topic "mangrove_shader::t" "assertion failed")"
+eq "topic: metal" d3dmetal "$(failure_topic "mangrove_gpu::t" "Metal returned #")"
 eq "topic: unknown" other "$(failure_topic "fidelityfx::t" "assertion failed")"
 full=$(jq -c --argjson f "$failures" --argjson b "$(binaries_json "$parsed" native)" '.failures = $f | .binaries = $b' <<< "$good")
 ok "a parsed run makes a valid result" validate_result "$full" "$SHA" m3
 
 # --- findings
-fbody=$(finding_body 0123456789ab native/victory_gpu::tests::two gpu "$REPO")
-eq "finding round-trips" "0123456789ab native/victory_gpu::tests::two gpu" "$(parse_finding "$fbody")"
-eq "performance finding round-trips" "0123456789ab wine/victory_gpu performance" "$(parse_finding "$(finding_body 0123456789ab wine/victory_gpu performance "$REPO")")"
+fbody=$(finding_body 0123456789ab native/mangrove_gpu::tests::two gpu "$REPO")
+eq "finding round-trips" "0123456789ab native/mangrove_gpu::tests::two gpu" "$(parse_finding "$fbody")"
+eq "performance finding round-trips" "0123456789ab wine/mangrove_gpu performance" "$(parse_finding "$(finding_body 0123456789ab wine/mangrove_gpu performance "$REPO")")"
 eq "finding body passes moderation" "" "$(moderate "$fbody")"
 no "finding with unknown topic" parse_finding "$(finding_body 0123456789ab native/a::b rumours "$REPO")"
 no "a task is not a finding" parse_finding "$body"
 ok "bots are trusted authors" is_trusted_author "github-actions[bot]"
 no "strangers are not trusted" is_trusted_author "mallory"
 slower=$(jq -c '.binaries[1].seconds = 40' <<< "$good")
-eq "slowdown found" "wine/victory_gpu	20.5	40" "$(slowdowns "$good" "$slower")"
+eq "slowdown found" "wine/mangrove_gpu	20.5	40" "$(slowdowns "$good" "$slower")"
 eq "small slowdowns ignored" "" "$(slowdowns "$good" "$(jq -c '.binaries[0].seconds = 3' <<< "$good")")"
 
 printf 'error: could not compile\n' > "$tmp/broken.log"
@@ -436,7 +436,7 @@ trimmed=$(jq -c '.wine.failed = 3' <<< "$clean")
 ok "a complete failure list is complete" failures_complete "$good"
 no "a trimmed failure list is incomplete" failures_complete "$trimmed"
 verify_reply() {
-    GITHUB_REPOSITORY=example/VIctory-macOS bash -c '
+    GITHUB_REPOSITORY=example/mangrove bash -c '
         set -euo pipefail
         eval "$(sed "/^case \"\${1:-}\"/,\$d" "$0")"
         api() { jq -n --arg body "$FINDING_BODY" "{user:{login:\"github-actions[bot]\"}, body:\$body}"; }
@@ -444,14 +444,14 @@ verify_reply() {
         record_verification "$1" 99 42
     ' "$FLEET_DIR/queue.sh" "$1"
 }
-FINDING_BODY=$(printf '<!-- fleet-finding\nsig: 0123456789ab\ntest: wine/victory_gpu::tests::depth16\ntopic: gpu\n-->\n')
+FINDING_BODY=$(printf '<!-- fleet-finding\nsig: 0123456789ab\ntest: wine/mangrove_gpu::tests::depth16\ntopic: gpu\n-->\n')
 export FINDING_BODY
 eq "record_verification posts Verified on a complete clean report" "42:Verified in #99: not seen at \`0123456789ab\` on Apple M3 Pro, macOS 15.4.1." "$(verify_reply "$clean")"
 eq "record_verification stays silent on a trimmed report" "" "$(verify_reply "$trimmed")"
 # A result from a task opened before the finding was closed tested a commit
 # from before the close, so it must not reopen the finding (#321).
 upsert_closed() { # TASK_CREATED
-    GITHUB_REPOSITORY=example/VIctory-macOS bash -c '
+    GITHUB_REPOSITORY=example/mangrove bash -c '
         set -euo pipefail
         eval "$(sed "/^case \"\${1:-}\"/,\$d" "$0")"
         api() { echo "api $*" >&2; }
@@ -459,14 +459,14 @@ upsert_closed() { # TASK_CREATED
         add_label() { echo "label $1:$2" >&2; }
         load_findings() { FINDINGS=$(jq -nc --arg b "$FINDING_BODY" "[{number: 42, state: \"closed\", closed_at: \"2026-11-26T15:40:29Z\", assignees: [], body: \$b}]"); }
         load_findings
-        upsert_finding 0123456789ab wine/victory_gpu::tests::depth16 gpu "Seen in #99." "$1"
+        upsert_finding 0123456789ab wine/mangrove_gpu::tests::depth16 gpu "Seen in #99." "$1"
     ' "$FLEET_DIR/queue.sh" "$1" 2>&1
 }
 eq "a result from a task opened before the close does not reopen the finding" \
     "42:Seen in #99. Not reopened: this run's task was opened before the finding was closed." \
     "$(upsert_closed 2026-11-26T15:09:29Z)"
 eq "a result from a task opened after the close reopens the finding" \
-    "api -X PATCH repos/example/VIctory-macOS/issues/42 -f state=open -f state_reason=reopened
+    "api -X PATCH repos/example/mangrove/issues/42 -f state=open -f state_reason=reopened
 label 42:fleet:open
 label 42:fleet:regressed
 42:Seen again after this was closed, so it has been reopened as a regression. Seen in #99." \
@@ -483,15 +483,15 @@ r3=$(jq -c '. + {n: 3, closed: "2026-11-22T10:00:00Z", chip: "Apple M2", setup: 
 report=$(printf '%s\n%s\n%s\n' "$r1" "$r2" "$r3" | report_markdown)
 ok "report counts results" grep -q '^3 accepted results across 1 commits' <<< "$report"
 ok "report coverage" grep -q '3 of 5: m1, m2, m3 | 2 of 3' <<< "$report"
-ok "report chip-specific failure" grep -q 'victory_gpu::tests::depth16` (gpu, sig `0123456789ab`): fails on m3; passes on m1' <<< "$report"
+ok "report chip-specific failure" grep -q 'mangrove_gpu::tests::depth16` (gpu, sig `0123456789ab`): fails on m3; passes on m1' <<< "$report"
 r2_trimmed=$(jq -c '. + {n: 2, closed: "2026-11-21T10:00:00Z", chip: "Apple M1", hw_model: "MacBookAir10,1", failures: [], wine: {passed: 243, failed: 100, ignored: 0}}' <<< "$good")
 report_trimmed=$(printf '%s\n%s\n' "$r1" "$r2_trimmed" | report_markdown)
 no "report does not claim pass on a chip with a trimmed failure list" grep -q 'passes on m1' <<< "$report_trimmed"
 ok "report lists every result" grep -q '^| #3 |' <<< "$report"
 ok "report workers" grep -q '^| @alice | 1 | m3 | 0.1 | 2026-11-20 |' <<< "$report"
-ok "report slowest binaries" grep -q 'm3 (`0123456789ab`): wine/victory_gpu 20.5 s' <<< "$report"
-r4=$(jq -c '. + {n: 4, closed: "2026-11-23T10:00:00Z", upstream_commit: "fedcba9876543210fedcba9876543210fedcba98", binaries: [{suite: "wine", name: "victory_gpu", seconds: 40}]}' <<< "$good")
-ok "report slowdowns" grep -q 'm3: wine/victory_gpu 20.5 s at `0123456789ab` -> 40 s at `fedcba987654`' <<< "$(printf '%s\n%s\n' "$r1" "$r4" | report_markdown)"
+ok "report slowest binaries" grep -q 'm3 (`0123456789ab`): wine/mangrove_gpu 20.5 s' <<< "$report"
+r4=$(jq -c '. + {n: 4, closed: "2026-11-23T10:00:00Z", upstream_commit: "fedcba9876543210fedcba9876543210fedcba98", binaries: [{suite: "wine", name: "mangrove_gpu", seconds: 40}]}' <<< "$good")
+ok "report slowdowns" grep -q 'm3: wine/mangrove_gpu 20.5 s at `0123456789ab` -> 40 s at `fedcba987654`' <<< "$(printf '%s\n%s\n' "$r1" "$r4" | report_markdown)"
 eq "empty report" "None found." "$(: | report_markdown | sed -n '/^## Tests/{n;n;p;}')"
 
 # --- worker EXIT cleanup (stub all network, checkout and build operations)
@@ -533,7 +533,7 @@ cargo() {
     if [ "$mode" = oversized ]; then
         # 120 failures with long names: the result is over the byte limit even
         # compact, so cmd_run must trim it while keeping signatures.tsv whole.
-        echo '     Running unittests src/lib.rs (target/debug/deps/victory_gpu-0f1e2d3c4b5a6978)'
+        echo '     Running unittests src/lib.rs (target/debug/deps/mangrove_gpu-0f1e2d3c4b5a6978)'
         echo 'running 120 tests'
         for i in $(seq 1 120); do echo "test tests::oversized_padding_t$i ... FAILED"; done
         echo 'failures:'
@@ -662,7 +662,7 @@ case_dir=$1
 scenario=$2
 set -- help
 . "$0" > /dev/null
-REPO=example/VIctory-macOS
+REPO=example/mangrove
 accepted() { return 0; }
 me() { [ "$scenario" != identity-fails ] && echo worker; }
 sleep() { :; }
@@ -710,7 +710,7 @@ claim_case() {
     if [ "$1" = identity-fails ]; then
         no "claim $1 never posts" test -e "$dir/posts"
     else
-        eq "claim $1 posts once" 'issue comment 1 -R example/VIctory-macOS --body /claim' "$(cat "$dir/posts")"
+        eq "claim $1 posts once" 'issue comment 1 -R example/mangrove --body /claim' "$(cat "$dir/posts")"
     fi
     if [ "$1" = post-fails ] || [ "$1" = identity-fails ]; then
         no "claim $1 never reports a successful post" grep -q 'claim posted' "$dir/output"

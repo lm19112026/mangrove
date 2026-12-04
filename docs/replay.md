@@ -1,33 +1,33 @@
 # Recording a frame and running it again
 
-VIctory can write down one frame of the D3D12 work its host layer sends
+Mangrove can write down one frame of the D3D12 work its host layer sends
 (with the memory that work reads) in a run of a title, and run that frame
 again without the title, in seconds, as often as asked: to see what the
 frame costs the GPU, and to try changes on it (a shader left out, shaders
 translated again, the submissions sent another way). Code:
-`crates/victory-gpu/src/replay`, after the Windows fork's tool of the same
-name (avatarmanz/VIctory-7900XTX).
+`crates/mangrove-gpu/src/replay`, after the Windows fork's tool of the same
+name (avatarmanz's 7900XTX fork).
 
 ## Recording
 
-Off unless `VICTORY_RECORD` is set: then nothing is hooked, nothing is
+Off unless `MANGROVE_RECORD` is set: then nothing is hooked, nothing is
 read but that variable, once, when the host device is made.
 
 | variable | meaning |
 |---|---|
-| `VICTORY_RECORD=<folder>` | on; the capture goes to `<folder>\capture-<n>` (outside any source tree: a capture holds the title's data). The title's shader containers go to `<folder>\containers`, for `--retranslate` |
-| `VICTORY_RECORD_AT=w<n>` | the frame `n` presents after the world's first frame (the first that ran 500 draws on the host), as `VICTORY_CAPTURE_WORLD` counts them |
-| `VICTORY_RECORD_AT=f<n>` or `<seconds>` | the frame of present `n`, or the first one that many seconds after the host device was made |
+| `MANGROVE_RECORD=<folder>` | on; the capture goes to `<folder>\capture-<n>` (outside any source tree: a capture holds the title's data). The title's shader containers go to `<folder>\containers`, for `--retranslate` |
+| `MANGROVE_RECORD_AT=w<n>` | the frame `n` presents after the world's first frame (the first that ran 500 draws on the host), as `MANGROVE_CAPTURE_WORLD` counts them |
+| `MANGROVE_RECORD_AT=f<n>` or `<seconds>` | the frame of present `n`, or the first one that many seconds after the host device was made |
 | file `<folder>\go` | when it appears, the next frame but three is captured (looked for every 16 presents, whatever else is set) |
-| `VICTORY_RECORD_FRAMES=<n>` | frames to capture (1) |
-| `VICTORY_RECORD_ALWAYS=0` | record lists only from eight frames before the frame asked for, not from the start of the run: for a long session with the recorder waiting for its file, where the work of writing every call down all the time is not wanted. Then a list the title recorded before that and submits in the captured frame is missing (the notes say so) |
+| `MANGROVE_RECORD_FRAMES=<n>` | frames to capture (1) |
+| `MANGROVE_RECORD_ALWAYS=0` | record lists only from eight frames before the frame asked for, not from the start of the run: for a long session with the recorder waiting for its file, where the work of writing every call down all the time is not wanted. Then a list the title recorded before that and submits in the captured frame is missing (the notes say so) |
 
 With a launcher that takes `VAR=value` arguments, on a Mac (the paths as
 the title's process sees them):
 
-    'VICTORY_RECORD=Z:\Users\me\captures\cell' VICTORY_RECORD_AT=w70
+    'MANGROVE_RECORD=Z:\Users\me\captures\cell' MANGROVE_RECORD_AT=w70
 
-Pick a frame that is not one of `VICTORY_CAPTURE_WORLD`'s, nor one of the
+Pick a frame that is not one of `MANGROVE_CAPTURE_WORLD`'s, nor one of the
 two before such a frame: those frames run diagnostics of their own, which
 a capture of them would hold.
 
@@ -94,10 +94,10 @@ none.
 
 ## Running it
 
-    victory replay <folder> [--loops 5] [--timing detailed] [experiments]
+    mangrove replay <folder> [--loops 5] [--timing detailed] [experiments]
 
 On a Mac: `tools/macos/replay.sh <folder> ...`, which runs it under Wine in
-a prefix of its own. `<folder>` is the one given as `VICTORY_RECORD` (its
+a prefix of its own. `<folder>` is the one given as `MANGROVE_RECORD` (its
 last capture) or a capture. Do not run it while a title runs: they share the
 GPU, and the numbers are of both.
 
@@ -138,7 +138,7 @@ times are the wall clock's:
 
 Pipelines are named as the runtime logs them (`[mesh 0123456789abcdef,
 pixel ...]`: the stages and the first 8 bytes of the BLAKE3 of the title's
-containers; our own passes `victory: <name>`), with the first 8 bytes of
+containers; our own passes `mangrove: <name>`), with the first 8 bytes of
 the BLAKE3 of their DXIL.
 
 ### Experiments
@@ -153,12 +153,12 @@ the BLAKE3 of their DXIL.
 | `--no-waits` | all submissions sent at once, one wait at the end; copies on the GPU stand for what the CPU wrote between them |
 | `--one-submit` | one `ExecuteCommandLists` for the whole frame |
 | `--shaders <folder>` | takes shaders from the folder where it has them: `<hash>.dxil` by the hash the runtime names the title's shader by, or `<hash>@<the pipeline's other hashes>.dxil` for a translation made for one pipeline alone; with `--compare --shaders-b <folder>` a second set, turn by turn with the first |
-| `--retranslate <folder>` | only writes that folder: the capture's shaders translated again by this build with the `VICTORY_*` switches of this run, as the runtime would give them to each pipeline (`--threads <n>` at a time; no GPU is used) |
+| `--retranslate <folder>` | only writes that folder: the capture's shaders translated again by this build with the `MANGROVE_*` switches of this run, as the runtime would give them to each pipeline (`--threads <n>` at a time; no GPU is used) |
 | `--timing detailed` | times commands (above); `--top <n>` pipelines and pieces are listed |
-| `--wait-lists` | each list sent alone and waited for (as `VICTORY_GPU_TIMING` does in a run): the heaviest lists, with what they do |
+| `--wait-lists` | each list sent alone and waited for (as `MANGROVE_GPU_TIMING` does in a run): the heaviest lists, with what they do |
 | `--leave-out <n>` | after the detailed report, for its `n` costliest pipelines: the frame with and without what runs each, turn by turn. What leaving one out saves is what it costs in the frame. A pass whose results later work reads (arguments for later calls, masks, depth) cannot be measured this way: without it the later work does something else, often much more, and the saving comes out negative. |
-| `--skip-clamps` | leaves out the host layer's argument clamps (the passes, what binds them, their barriers); the calls they served read the same arguments, kept from a first run in which every clamp wrote to a place of its own in a buffer of the replayer's. The picture stays the same, so with `--compare` the difference is what the clamps cost. Batches of hoisted clamps (`VICTORY_BATCH_CLAMPS`) stay: record with `VICTORY_BATCH_CLAMPS=0` to leave out every clamp |
-| `--batch-clamps` | replaces each run of hoisted clamps recorded one by one with batches, as `VICTORY_BATCH_CLAMPS` records them: one dispatch walking the run's clamps in order, the same results |
+| `--skip-clamps` | leaves out the host layer's argument clamps (the passes, what binds them, their barriers); the calls they served read the same arguments, kept from a first run in which every clamp wrote to a place of its own in a buffer of the replayer's. The picture stays the same, so with `--compare` the difference is what the clamps cost. Batches of hoisted clamps (`MANGROVE_BATCH_CLAMPS`) stay: record with `MANGROVE_BATCH_CLAMPS=0` to leave out every clamp |
+| `--batch-clamps` | replaces each run of hoisted clamps recorded one by one with batches, as `MANGROVE_BATCH_CLAMPS` records them: one dispatch walking the run's clamps in order, the same results |
 | `--hoist-clamps` | moves the host layer's clamps that it recorded in place, just before the indirect draws they serve, to the start of their lists (where nothing before them in the list may write), each writing to a place of its own in a buffer of the replayer's: what the frame would cost had the host layer hoisted them. The picture stays the same |
 | `--peek <id>[:<offset>[:<words>]]` | after the run, prints the words of a buffer the CPU maps (by its id in `--listing`) as the last loop left it: indirect arguments, counters (repeatable). What the recorder set before a later submission is what the recorded run had there |
 | `--no-buffer-barriers`, `--no-barriers` | leaves out the barriers of buffers, or all. No valid D3D12, and no measure of what barriers cost: D3DMetal runs it, but needs them, and the picture is another |
@@ -167,7 +167,7 @@ the BLAKE3 of their DXIL.
 | `--one-group` | every dispatch is of one thread group: what dispatches cost whatever they compute |
 | `--also "<switches>"` | after this run, another of the same capture, loaded once, with these switches (repeatable): `--also "--pace 5" --also "--compare --skip-clamps"` |
 | `--names <file>` | names for the title's shaders in the reports: lines `<hash> <name>` |
-| `--summary` | only a summary of the capture, read without a GPU, on any host (`cargo run -p victory -- replay <folder> --summary`): resources, what each submission does, which pipelines run how often and into what, the host layer's own passes |
+| `--summary` | only a summary of the capture, read without a GPU, on any host (`cargo run -p mangrove -- replay <folder> --summary`): resources, what each submission does, which pipelines run how often and into what, the host layer's own passes |
 | `--no-restore` | leaves what a loop changed, and makes no copies to restore from |
 | `--listing 3..7` | only writes the frame's resources and those lists' commands (no GPU needed, any host) |
 | `--image <file>` | where the picture goes |
@@ -252,7 +252,7 @@ next to a title or a large build on a 48 GB machine.
   runs (it is kept by the name of the executable): pipelines the title
   compiled load at once, and a replay's new ones are added to it.
 
-Tests: `tools/macos/test-wine.sh -p victory-gpu --test replay` (a made-up
+Tests: `tools/macos/test-wine.sh -p mangrove-gpu --test replay` (a made-up
 frame through the host layer, recorded and replayed in every way: the same
 picture, buffers and textures of every format; two of its draws read
 arguments the host layer clamps, one in the list before; the frame cut after

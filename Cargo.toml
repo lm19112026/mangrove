@@ -13,17 +13,17 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
-victory-core = { path = "crates/victory-core" }
-victory-pe = { path = "crates/victory-pe" }
-victory-loader = { path = "crates/victory-loader" }
-victory-hle = { path = "crates/victory-hle" }
-victory-gpu = { path = "crates/victory-gpu" }
-victory-shader = { path = "crates/victory-shader" }
-victory-formats = { path = "crates/victory-formats" }
-victory-pipeline = { path = "crates/victory-pipeline" }
-victory-game = { path = "crates/victory-game" }
-victory-metal = { path = "crates/victory-metal" }
-victory-alloc = { path = "crates/victory-alloc" }
+mangrove-core = { path = "crates/mangrove-core" }
+mangrove-pe = { path = "crates/mangrove-pe" }
+mangrove-loader = { path = "crates/mangrove-loader" }
+mangrove-hle = { path = "crates/mangrove-hle" }
+mangrove-gpu = { path = "crates/mangrove-gpu" }
+mangrove-shader = { path = "crates/mangrove-shader" }
+mangrove-formats = { path = "crates/mangrove-formats" }
+mangrove-pipeline = { path = "crates/mangrove-pipeline" }
+mangrove-game = { path = "crates/mangrove-game" }
+mangrove-metal = { path = "crates/mangrove-metal" }
+mangrove-alloc = { path = "crates/mangrove-alloc" }
 
 # External crates
 same-file = "1.0.6"
@@ -46,7 +46,7 @@ memmap2 = "=0.9.11"
 walkdir = "2.5.1"
 tempfile = "3.27.0"
 rayon = "1.12"
-# The global allocator of our Windows binaries (`victory-alloc`).
+# The global allocator of our Windows binaries (`mangrove-alloc`).
 mimalloc = { version = "0.1.52", default-features = false }
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
@@ -67,17 +67,17 @@ opt-level = 2
 # The GPU and shader crates' native tests run CPU reference renders and
 # translations that take tens of seconds unoptimised (#631, #750); level 1
 # brings them to about a second and keeps debug builds quick to compile.
-[profile.dev.package.victory-gpu]
+[profile.dev.package.mangrove-gpu]
 opt-level = 1
 
-[profile.dev.package.victory-shader]
+[profile.dev.package.mangrove-shader]
 opt-level = 1
 
 [profile.release]
 debug = "line-tables-only"
 
 # The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p victory --features diagnostics`),
+# feature (`cargo build --profile diag -p mangrove --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"

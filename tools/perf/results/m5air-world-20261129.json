@@ -2,7 +2,7 @@
  "what": "Benchmarks of Grand Theft Auto VI (Series X profile unless a run says otherwise) in the prologue cell on one fanless MacBook Air, 29 November 2026, on two builds of main; findings in docs/m5-air.md",
  "mac": "MacBook Air (Mac17,3), Apple M5 (10 cores), 16 GB, macOS 27.0 (26A428), with the CrossOver Wine that setup.sh builds and its D3DMetal",
  "build": "main e5867d3, release build; round E on main 7da0ce0",
- "method": "VICTORY_KEYS='2-150/1:Enter' passes the title screen and menus; VICTORY_INPUT_REPLAY=tools/macos/bench/stand-still.json keeps the character still; VICTORY_BENCH_WARMUP=900 world frames reach the playable cell after the opening cutscene (450 still measured the cutscene here), then VICTORY_BENCH_EXIT_FRAMES (frames_asked) are measured. Shader caches were warm and wide-store lists made. Every run set VICTORY_SET=16gb, VICTORY_OUTPUT=1280x720, VICTORY_PATCH_MASKED=all,1e09b31,1e09b37,1e09b3d, WINEMSYNC=1, VICTORY_ASYNC_SUBMIT=1, VICTORY_AMBIENT=1, VICTORY_STEP_OVER=pool, VICTORY_QUICK_SYNC=1, VICTORY_DISJOINT_SPANS=1 and VICTORY_CENSUS_FAST=1 with --console series-x; Round E also ran a memory guard that would stop the game below 5 % free system memory; it never fired. 'switches' lists what a run set beyond or instead of that. world_reports_settled are medians of the last 24 frame-rate lines (5 s each) with at least 90 % of the run's average draws, and of the flight and phase reports that follow them. The Mac warmed over the day: compare runs only within a round.",
+ "method": "MANGROVE_KEYS='2-150/1:Enter' passes the title screen and menus; MANGROVE_INPUT_REPLAY=tools/macos/bench/stand-still.json keeps the character still; MANGROVE_BENCH_WARMUP=900 world frames reach the playable cell after the opening cutscene (450 still measured the cutscene here), then MANGROVE_BENCH_EXIT_FRAMES (frames_asked) are measured. Shader caches were warm and wide-store lists made. Every run set MANGROVE_SET=16gb, MANGROVE_OUTPUT=1280x720, MANGROVE_PATCH_MASKED=all,1e09b31,1e09b37,1e09b3d, WINEMSYNC=1, MANGROVE_ASYNC_SUBMIT=1, MANGROVE_AMBIENT=1, MANGROVE_STEP_OVER=pool, MANGROVE_QUICK_SYNC=1, MANGROVE_DISJOINT_SPANS=1 and MANGROVE_CENSUS_FAST=1 with --console series-x; Round E also ran a memory guard that would stop the game below 5 % free system memory; it never fired. 'switches' lists what a run set beyond or instead of that. world_reports_settled are medians of the last 24 frame-rate lines (5 s each) with at least 90 % of the run's average draws, and of the flight and phase reports that follow them. The Mac warmed over the day: compare runs only within a round.",
  "runs": [
   {
    "label": "base",
@@ -61,7 +61,7 @@
    "warmup_frames_asked": 900,
    "frames_asked": null,
    "switches": {
-    "VICTORY_NO_DRAWS": "1"
+    "MANGROVE_NO_DRAWS": "1"
    },
    "world_reports_settled": {
     "frame_ms": 56.2,
@@ -90,7 +90,7 @@
    "warmup_frames_asked": 900,
    "frames_asked": 180,
    "switches": {
-    "VICTORY_RENDER_SCALE": "0.5"
+    "MANGROVE_RENDER_SCALE": "0.5"
    },
    "world_reports_settled": {
     "frame_ms": 391.6,
@@ -143,7 +143,7 @@
    "frames_asked": 180,
    "switches": {
     "console": "series-s",
-    "VICTORY_UPSCALER": "6"
+    "MANGROVE_UPSCALER": "6"
    },
    "world_reports_settled": {
     "frame_ms": 365.9,
@@ -195,8 +195,8 @@
    "warmup_frames_asked": 900,
    "frames_asked": 500,
    "switches": {
-    "VICTORY_DIAGNOSTICS": "1 (diagnostics build)",
-    "VICTORY_GPU_TIMING_CUTS": "sweep"
+    "MANGROVE_DIAGNOSTICS": "1 (diagnostics build)",
+    "MANGROVE_GPU_TIMING_CUTS": "sweep"
    },
    "world_reports_settled": {
     "frame_ms": 588.5,
@@ -244,7 +244,7 @@
    "warmup_frames_asked": 900,
    "frames_asked": 300,
    "switches": {
-    "VICTORY_SKIP_PIPELINES": "b20a06b7ec93f938,6016f52cd61f30f6,724849bc5c233d84,b354dadf022cb415"
+    "MANGROVE_SKIP_PIPELINES": "b20a06b7ec93f938,6016f52cd61f30f6,724849bc5c233d84,b354dadf022cb415"
    },
    "world_reports_settled": {
     "frame_ms": 394.6,
@@ -264,7 +264,7 @@
     "refreshes_ms": 23.9,
     "reports": 24
    },
-   "note": "VICTORY_SKIP_PIPELINES only works in a diagnostics build, so nothing was left out here; the run measures heat drift (about an hour after base).",
+   "note": "MANGROVE_SKIP_PIPELINES only works in a diagnostics build, so nothing was left out here; the run measures heat drift (about an hour after base).",
    "bench": {
     "world_frames": 300,
     "warmup_frames": 903,
@@ -347,7 +347,7 @@
    "warmup_frames_asked": 900,
    "frames_asked": 180,
    "switches": {
-    "VICTORY_LEAVE_OUT": "CascadeShadows_Ped"
+    "MANGROVE_LEAVE_OUT": "CascadeShadows_Ped"
    },
    "world_reports_settled": {
     "frame_ms": 378.0,
@@ -399,7 +399,7 @@
    "warmup_frames_asked": 900,
    "frames_asked": 180,
    "switches": {
-    "VICTORY_LEAVE_OUT": "CascadeShadows_Ped"
+    "MANGROVE_LEAVE_OUT": "CascadeShadows_Ped"
    },
    "world_reports_settled": {
     "frame_ms": 389.6,
@@ -552,9 +552,9 @@
    "frames_asked": 120,
    "switches": {
     "console": "series-s",
-    "VICTORY_UPSCALER": "6",
-    "VICTORY_RENDER_SCALE": "0.5",
-    "VICTORY_LEAVE_OUT": "CascadeShadows,HairStrand,VisHair"
+    "MANGROVE_UPSCALER": "6",
+    "MANGROVE_RENDER_SCALE": "0.5",
+    "MANGROVE_LEAVE_OUT": "CascadeShadows,HairStrand,VisHair"
    },
    "world_reports_settled": {
     "frame_ms": 325.0,
@@ -606,7 +606,7 @@
    "warmup_frames_asked": 900,
    "frames_asked": 120,
    "switches": {
-    "VICTORY_ASYNC_COMPUTE": "1"
+    "MANGROVE_ASYNC_COMPUTE": "1"
    },
    "world_reports_settled": {
     "frame_ms": 366.9,
@@ -658,9 +658,9 @@
    "warmup_frames_asked": 900,
    "frames_asked": 120,
    "switches": {
-    "VICTORY_QUICK_SYNC": "unset",
-    "VICTORY_DISJOINT_SPANS": "unset",
-    "VICTORY_CENSUS_FAST": "unset"
+    "MANGROVE_QUICK_SYNC": "unset",
+    "MANGROVE_DISJOINT_SPANS": "unset",
+    "MANGROVE_CENSUS_FAST": "unset"
    },
    "world_reports_settled": {
     "frame_ms": 372.4,
@@ -712,7 +712,7 @@
    "warmup_frames_asked": 900,
    "frames_asked": 120,
    "switches": {
-    "VICTORY_SET": "m5pro (the 16gb set without VICTORY_RAM_LOW, VICTORY_RAM_FREE, VICTORY_EVICT_HEAP_UAV and VICTORY_SPILL_SHADERS)"
+    "MANGROVE_SET": "m5pro (the 16gb set without MANGROVE_RAM_LOW, MANGROVE_RAM_FREE, MANGROVE_EVICT_HEAP_UAV and MANGROVE_SPILL_SHADERS)"
    },
    "world_reports_settled": {
     "frame_ms": 315.4,
@@ -814,7 +814,7 @@
    "warmup_frames_asked": 900,
    "frames_asked": 120,
    "switches": {
-    "VICTORY_SET": "m5pro (the 16gb set without VICTORY_RAM_LOW, VICTORY_RAM_FREE, VICTORY_EVICT_HEAP_UAV and VICTORY_SPILL_SHADERS)"
+    "MANGROVE_SET": "m5pro (the 16gb set without MANGROVE_RAM_LOW, MANGROVE_RAM_FREE, MANGROVE_EVICT_HEAP_UAV and MANGROVE_SPILL_SHADERS)"
    },
    "world_reports_settled": {
     "frame_ms": 347.6,
@@ -918,8 +918,8 @@
    "warmup_frames_asked": 900,
    "frames_asked": 120,
    "switches": {
-    "VICTORY_ALIAS_LOOSE": "1",
-    "VICTORY_PHYSICAL_TILES": "1"
+    "MANGROVE_ALIAS_LOOSE": "1",
+    "MANGROVE_PHYSICAL_TILES": "1"
    },
    "note": "No bench report: about 70 s in, still in the menus, 3 Metal kIOGPUCommandBufferCallbackErrorOutOfMemory completion errors, then 'the host queue stopped running work, and a new queue does not run it either'."
   },
@@ -931,8 +931,8 @@
    "warmup_frames_asked": 900,
    "frames_asked": 120,
    "switches": {
-    "VICTORY_ALIAS_LOOSE": "1",
-    "VICTORY_PHYSICAL_TILES": "1"
+    "MANGROVE_ALIAS_LOOSE": "1",
+    "MANGROVE_PHYSICAL_TILES": "1"
    },
    "note": "No bench report: about 36 s in, while loading, unhandled exception 0xc0000005 at ucrtbase.dll+0x171eb (read 0x0), called from the title's code."
   },
@@ -944,7 +944,7 @@
    "warmup_frames_asked": 900,
    "frames_asked": 120,
    "switches": {
-    "VICTORY_PHYSICAL_TILES": "1"
+    "MANGROVE_PHYSICAL_TILES": "1"
    },
    "note": "No bench report: about 70 s in, at about 2,500 draws a frame, 13 Metal kIOGPUCommandBufferCallbackErrorOutOfMemory completion errors, then the run ended."
   },
@@ -956,7 +956,7 @@
    "warmup_frames_asked": 900,
    "frames_asked": 120,
    "switches": {
-    "VICTORY_ALIAS_LOOSE": "1"
+    "MANGROVE_ALIAS_LOOSE": "1"
    },
    "world_reports_settled": {
     "frame_ms": 366.4,

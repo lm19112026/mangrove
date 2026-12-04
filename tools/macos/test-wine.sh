@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds VIctory for Windows (gnullvm) on macOS and runs its tests under Wine.
+# Builds Mangrove for Windows (gnullvm) on macOS and runs its tests under Wine.
 # Usage: tools/macos/test-wine.sh [cargo test arguments]
 # WINE names the wine binary. Cargo splits the runner on spaces, so the
 # runner is a wrapper script in a temporary folder without spaces.
@@ -9,7 +9,7 @@ cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 # Homebrew's rustup is keg-only, so another cargo, such as Homebrew's rust,
 # can come first on PATH. That one has no gnullvm standard library, and the
-# first build below fails. victory.sh puts rustup first in the same way.
+# first build below fails. mangrove.sh puts rustup first in the same way.
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 # Unset, WINE is this checkout's own Wine (setup.sh builds it into
 # target/wine-cx), else the one behind the space-free link in the cache
@@ -18,7 +18,7 @@ export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 # setup last, a fleet task's too, so this checkout's own comes first.
 if [ -z "${WINE:-}" ]; then
     wine_base="$ROOT"
-    for wine in "$ROOT/target/wine-cx/bin/wine" "$HOME/Library/Caches/victory-macos/target/wine-cx/bin/wine"; do
+    for wine in "$ROOT/target/wine-cx/bin/wine" "$HOME/Library/Caches/mangrove-macos/target/wine-cx/bin/wine"; do
         [ -x "$wine" ] && { WINE="$wine"; break; }
     done
 fi
@@ -32,7 +32,7 @@ TARGET=x86_64-pc-windows-gnullvm
 mkdir -p target/macos
 # A wrapper rather than a symlink: some Wine builds find their loader next
 # to the path they were started from.
-RUNNER_DIR="$(mktemp -d /tmp/victory-wine.XXXXXX)"
+RUNNER_DIR="$(mktemp -d /tmp/mangrove-wine.XXXXXX)"
 LINK="$RUNNER_DIR/wine"
 trap 'rm -f "$LINK" && rmdir "$RUNNER_DIR" || true' EXIT
 export WINE
@@ -46,6 +46,6 @@ export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d${WINEDLLOVERRIDES:+;$WINE
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUNNER="$LINK"
 cargo build --quiet --manifest-path tests/fixtures/hle-probe/Cargo.toml \
     --target-dir target/fixtures --target "$TARGET"
-VICTORY_HLE_PROBE="Z:$(printf '%s' "$ROOT" | tr / '\\')\\target\\fixtures\\$TARGET\\debug\\hle_probe.dll"
-export VICTORY_HLE_PROBE
+MANGROVE_HLE_PROBE="Z:$(printf '%s' "$ROOT" | tr / '\\')\\target\\fixtures\\$TARGET\\debug\\hle_probe.dll"
+export MANGROVE_HLE_PROBE
 cargo test --target "$TARGET" "$@"

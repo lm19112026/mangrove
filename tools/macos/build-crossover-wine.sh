@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Builds CodeWeavers' CrossOver Wine (GPL source, published by CodeWeavers)
 # for x86_64 under Rosetta and installs it into target/wine-cx. D3DMetal is
-# made for this Wine, and its memory APIs are new enough for VIctory.
+# made for this Wine, and its memory APIs are new enough for Mangrove.
 #
 # DEPS names an x86_64 prefix with FreeType, GnuTLS and SDL2, as
 # tools/macos/build-deps.sh builds it.
@@ -14,7 +14,7 @@
 # so neither a previous release nor an old patch can stay in the cache.
 set -eu
 VERSION="${CROSSOVER_VERSION:-26.3.0}"
-JOBS="${VICTORY_JOBS:-$(sysctl -n hw.ncpu)}"
+JOBS="${MANGROVE_JOBS:-$(sysctl -n hw.ncpu)}"
 ROOT="${0:A:h:h:h}"
 PATCHES=("${0:A:h}"/patches/*.patch(N))
 # Keep the release readable so the partial install can check it separately.
@@ -34,7 +34,7 @@ DEPS_REAL="${DEPS:?set DEPS to an x86_64 prefix with FreeType, GnuTLS and SDL2}"
 # native-build-tools.sh keeps its wrappers behind it), so a build folder
 # reached through it could belong to another checkout and this script's
 # rm -rf must not go through it.
-ALIAS="$HOME/Library/Caches/victory-macos"
+ALIAS="$HOME/Library/Caches/mangrove-macos"
 mkdir -p "$ALIAS" "$ROOT/target"
 ln -sfn "$ROOT/target" "$ALIAS/target"
 BUILD="$(printf '%s' "$ROOT" | shasum -a 256 | cut -c1-12)"
@@ -99,7 +99,7 @@ SRC="$WORK/sources/wine"
 # The stamp lives inside the source tree. When the release or patches
 # change, fetch and verify the selected tarball before dropping the source
 # and build folders. A stale build is also dropped if its source is gone.
-SRC_STAMP="$SRC/.victory-patches"
+SRC_STAMP="$SRC/.mangrove-patches"
 if [[ -d $SRC && -f $SRC_STAMP && "$(< "$SRC_STAMP")" == "$build_stamp" ]]; then
   :
 else
@@ -116,8 +116,8 @@ fi
 # Vulkan. A fallback name lets it compile, and loading it then fails
 # cleanly at run time. D3DMetal does not use Vulkan.
 VK="$SRC/dlls/win32u/vulkan.c"
-if ! grep -q 'victory-macos fallback' "$VK"; then
-  printf '%s\n' '/* victory-macos fallback */' '#ifndef SONAME_LIBVULKAN' '#define SONAME_LIBVULKAN "libvulkan.1.dylib"' '#endif' | cat - "$VK" > "$VK.new"
+if ! grep -q 'mangrove-macos fallback' "$VK"; then
+  printf '%s\n' '/* mangrove-macos fallback */' '#ifndef SONAME_LIBVULKAN' '#define SONAME_LIBVULKAN "libvulkan.1.dylib"' '#endif' | cat - "$VK" > "$VK.new"
   mv "$VK.new" "$VK"
 fi
 
@@ -133,9 +133,9 @@ patch_paths() { grep -h '^+++ ' "$@" /dev/null | awk '{sub(/^b\//, "", $2); prin
 # ntdll, and the installed release matches. The paths of the applied
 # patches are recorded next to the install stamp.
 installed=0
-PATCH_PATHS="$PREFIX/.victory-patch-paths"
-if [[ -x $PREFIX/bin/wine && -f $PREFIX/.victory-patches && -f $PATCH_PATHS ]]; then
-  if [[ "$(< "$PREFIX/.victory-patches")" != "$VERSION:"* ]]; then
+PATCH_PATHS="$PREFIX/.mangrove-patch-paths"
+if [[ -x $PREFIX/bin/wine && -f $PREFIX/.mangrove-patches && -f $PATCH_PATHS ]]; then
+  if [[ "$(< "$PREFIX/.mangrove-patches")" != "$VERSION:"* ]]; then
     echo "the installed CrossOver release changed or was not recorded: reinstalling Wine fully"
   else
     outside=($( { patch_paths "${PATCHES[@]}"; cat "$PATCH_PATHS"; } | grep -v -e '^server/' -e '^dlls/ntdll/' -e '^$' | sort -u || true))
@@ -190,7 +190,7 @@ fi
 if (( installed )); then
   echo "rebuilding the server, ntdll and HID bus of the installed CrossOver Wine"
   x86 make -j"$JOBS" server/wineserver dlls/ntdll/ntdll.so dlls/ntdll/x86_64-windows/ntdll.dll dlls/winebus.sys/winebus.so > make.log 2>&1 || { grep -E 'error:|\*\*\*' make.log | grep -v Wno-error | head -5; exit 1; }
-  rm -f "$PREFIX/.victory-patches" "$PATCH_PATHS"
+  rm -f "$PREFIX/.mangrove-patches" "$PATCH_PATHS"
   install -m 755 server/wineserver "$PREFIX/bin/wineserver"
   install -m 755 dlls/ntdll/ntdll.so "$PREFIX/lib/wine/x86_64-unix/ntdll.so"
   install -m 644 dlls/ntdll/x86_64-windows/ntdll.dll "$PREFIX/lib/wine/x86_64-windows/ntdll.dll"
@@ -204,7 +204,7 @@ else
   # Mark the prefix incomplete before modifying it, and invalidate any
   # D3DMetal overlay so setup.sh reapplies it after make install overwrites
   # Wine's own DLLs.
-  rm -f "$PREFIX/.victory-patches" "$PATCH_PATHS"
+  rm -f "$PREFIX/.mangrove-patches" "$PATCH_PATHS"
   rm -rf "$PREFIX/lib/external/D3DMetal.framework"
   x86 make install > install.log 2>&1
   # A full reinstall can run over an existing prefix, whose libraries must
@@ -214,5 +214,5 @@ else
   done
 fi
 patch_paths "${PATCHES[@]}" > "$PATCH_PATHS"
-print -r -- "$build_stamp" > "$PREFIX/.victory-patches"
+print -r -- "$build_stamp" > "$PREFIX/.mangrove-patches"
 echo "installed in $PREFIX"

@@ -1,0 +1,49 @@
+[package]
+name = "mangrove-d3d12"
+description = "D3D12 on Metal for Mangrove under Wine (#221): the slice of D3D12 Mangrove uses, as d3d12.dll, through winemetal and mangrovemsc."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# Not `d3d12`: a `d3d12.dll` beside test executables and `mangrove.exe` would
+# be loaded in place of the system's on Windows. `tools/macos/mangrove.sh` and
+# `tools/macos/test-metal.sh` copy it under that name where it is wanted.
+name = "mangrove_d3d12"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mangrove-alloc = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+mangrove-metal.workspace = true
+tracing.workspace = true
+windows-core.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# The tests compile their compute shaders as Mangrove compiles its passes.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D_Fxc"] }
+
+[features]
+default = ["mimalloc"]
+# mimalloc in place of the Windows heap (`mangrove-alloc`; `MANGROVE_ALLOC=system`
+# goes back to the heap at run time, `--no-default-features` builds without it).
+mimalloc = ["dep:mangrove-alloc"]
+
+[lints]
+workspace = true

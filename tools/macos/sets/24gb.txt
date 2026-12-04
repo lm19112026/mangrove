@@ -4,26 +4,26 @@
 # given up earlier than on a 16 GB Mac. Loose windows are already small on
 # these Macs, so they are not set here.
 #
-# Use it with VICTORY_SET=24gb tools/macos/victory.sh run ... A variable
+# Use it with MANGROVE_SET=24gb tools/macos/mangrove.sh run ... A variable
 # already set in the environment wins over its line here. One NAME=value a
 # line; lines starting with # are skipped.
 
 # Store rewriting and fault tracking, which world runs on main need (README).
-VICTORY_PATCH_MASKED=all
-VICTORY_FAULT_TRACKING=1
+MANGROVE_PATCH_MASKED=all
+MANGROVE_FAULT_TRACKING=1
 # World loads outlast the title's hang watchdog (#135).
-VICTORY_NO_HANG_WATCHDOG=1
+MANGROVE_NO_HANG_WATCHDOG=1
 # The instance lists' pool trap at +0x5149aec, hit after seven and a half
 # minutes in the world (#454).
-VICTORY_STEP_OVER=pool
+MANGROVE_STEP_OVER=pool
 # Zero-copy title buffers ended a run at 18.2 GB wired and 9 % free.
-VICTORY_ALIAS_BUFFERS=0
+MANGROVE_ALIAS_BUFFERS=0
 # Give host textures up below 20 % free memory, until 26 % is free: macOS
 # was already compressing about 800 MB a second at 14 % free.
-VICTORY_RAM_LOW=0.20
-VICTORY_RAM_FREE=0.26
-VICTORY_EVICT_HEAP_UAV=1
-VICTORY_SPILL_SHADERS=1
+MANGROVE_RAM_LOW=0.20
+MANGROVE_RAM_FREE=0.26
+MANGROVE_EVICT_HEAP_UAV=1
+MANGROVE_SPILL_SHADERS=1
 
 # Heap sync and submission as the m5pro set has them, measured on a 24 GB
 # M5 Pro too (main 5d564a9, release build, standing in the prologue cell,
@@ -31,19 +31,19 @@ VICTORY_SPILL_SHADERS=1
 # without (10th percentile 257 against 280). Heap sync went from 42.7 to
 # 37.9 ms a frame and list steps from 33.2 to 26.7.
 WINEMSYNC=1
-VICTORY_ASYNC_SUBMIT=1
-VICTORY_QUICK_SYNC=1
-VICTORY_DISJOINT_SPANS=1
-VICTORY_CENSUS_FAST=1
+MANGROVE_ASYNC_SUBMIT=1
+MANGROVE_QUICK_SYNC=1
+MANGROVE_DISJOINT_SPANS=1
+MANGROVE_CENSUS_FAST=1
 
 # The rest of the m5pro set's lines, measured on a 24 GB M4 Pro
 # (docs/m4-pro.md: Series S, standing in the prologue cell, three runs a side
 # alternated): a median of 154 ms a frame with these against 179 ms without
-# on VIctory's own D3D12 (main 6e5ea76), and 162 against 225 ms on D3DMetal
+# on Mangrove's own D3D12 (main 6e5ea76), and 162 against 225 ms on D3DMetal
 # (main 3e9ce50). Preparing went from 55 to 42 ms a frame, at about 400 MB
-# more RAM. Without VICTORY_HEAP_WALK_CACHE the frame took 162 ms against 154.
-VICTORY_HEAP_WALK_CACHE=1
-VICTORY_SLOT_STRIPES=1
-VICTORY_SLOT_GROUP=1
-VICTORY_LIST_FAST=1
-VICTORY_TABLE_MEMO=1
+# more RAM. Without MANGROVE_HEAP_WALK_CACHE the frame took 162 ms against 154.
+MANGROVE_HEAP_WALK_CACHE=1
+MANGROVE_SLOT_STRIPES=1
+MANGROVE_SLOT_GROUP=1
+MANGROVE_LIST_FAST=1
+MANGROVE_TABLE_MEMO=1

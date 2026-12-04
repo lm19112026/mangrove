@@ -1,5 +1,5 @@
 //! `cargo xtask wide-stores <image>`: lists the title's 256-bit vector stores
-//! for `VICTORY_PATCH_WIDE` (`victory-loader/src/wide.rs`).
+//! for `MANGROVE_PATCH_WIDE` (`mangrove-loader/src/wide.rs`).
 //!
 //! Rosetta 2 stops ("unexpectedly need to EmulateForward on a synchronous
 //! exception") when a 32-byte store begins in writable memory and faults in
@@ -9,8 +9,8 @@
 //! 128-bit halves. This finds the stores with `llvm-objdump` and prints the
 //! list; nothing of the title is in it but offsets and lengths.
 //!
-//! The image is the mapped copy VIctory writes to its cache
-//! (`<cache_dir>/images/victory-image-<hash>.dll`), whose bytes are the
+//! The image is the mapped copy Mangrove writes to its cache
+//! (`<cache_dir>/images/mangrove-image-<hash>.dll`), whose bytes are the
 //! title's.
 //!
 //! A store of 5 bytes or more becomes a 5-byte jump in place. A 4-byte store
@@ -102,7 +102,7 @@ fn is_masked(text: &str) -> bool {
     text.starts_with("vmaskmov") || text.starts_with("vpmaskmov")
 }
 
-/// What cannot be moved out of place (or is patched by `VICTORY_PATCH_MASKED`).
+/// What cannot be moved out of place (or is patched by `MANGROVE_PATCH_MASKED`).
 fn is_fixed(text: &str) -> bool {
     const PREFIXES: [&str; 19] = [
         "vextract",
@@ -165,8 +165,8 @@ pub(crate) fn run(image: &Path) -> Result<()> {
 /// `cargo xtask wide-stores --cache <cache dir>`: the list of every image in
 /// `<cache dir>/images` (the executable's and each title DLL's) that has
 /// none yet, into `<cache dir>/wide/<the image's 16 hex digits>.txt`, where
-/// VIctory looks for them when fault tracking runs under Rosetta
-/// (`victory_loader::wide::list_for`). An image with no 256-bit store gets
+/// Mangrove looks for them when fault tracking runs under Rosetta
+/// (`mangrove_loader::wide::list_for`). An image with no 256-bit store gets
 /// an empty list, so it is not looked at again.
 pub(crate) fn run_cache(cache: &Path, again: bool) -> Result<()> {
     let images = cache.join("images");
@@ -177,14 +177,14 @@ pub(crate) fn run_cache(cache: &Path, again: bool) -> Result<()> {
         .filter_map(|e| {
             let path = e.ok()?.path();
             let name = path.file_name()?.to_str()?;
-            let hash = name.strip_prefix("victory-image-")?.strip_suffix(".dll")?;
+            let hash = name.strip_prefix("mangrove-image-")?.strip_suffix(".dll")?;
             Some((hash.to_owned(), path))
         })
         .collect();
     names.sort();
     anyhow::ensure!(
         !names.is_empty(),
-        "no victory-image-*.dll in {}",
+        "no mangrove-image-*.dll in {}",
         images.display()
     );
     for (hash, image) in names {

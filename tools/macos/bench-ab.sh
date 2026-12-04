@@ -1,15 +1,15 @@
 #!/bin/sh
 # A/B benchmark of two switch sets at one spot of the world, interleaved
 # (A B A B ...) so drift (heat, caches, background work) hits both alike.
-# Each run is a full game start through tools/macos/victory.sh in benchmark
-# mode: VICTORY_BENCH_WARMUP world frames are skipped, VICTORY_BENCH_EXIT_FRAMES
+# Each run is a full game start through tools/macos/mangrove.sh in benchmark
+# mode: MANGROVE_BENCH_WARMUP world frames are skipped, MANGROVE_BENCH_EXIT_FRAMES
 # frames are measured, then the game exits and writes a JSON report. Input
-# comes from VICTORY_INPUT_REPLAY (by world frame), so every run does the
-# same; VICTORY_KEYS still steers the menus into the world. One unmeasured
-# run first warms the shader caches (with a VICTORY_PREWARM set, prewarmed).
+# comes from MANGROVE_INPUT_REPLAY (by world frame), so every run does the
+# same; MANGROVE_KEYS still steers the menus into the world. One unmeasured
+# run first warms the shader caches (with a MANGROVE_PREWARM set, prewarmed).
 #
 #   tools/macos/bench-ab.sh --exe <game executable> \
-#       --a "VICTORY_TWIN_UAV_READS=0" --b "VICTORY_TWIN_UAV_READS=1" \
+#       --a "MANGROVE_TWIN_UAV_READS=0" --b "MANGROVE_TWIN_UAV_READS=1" \
 #       [--runs 4] [--frames 300] [--warmup 450] [--replay <jsonl>] [--out <dir>] \
 #       [--console series-x|series-s]
 # --out needs a new or empty directory, so reports from two runs cannot mix.
@@ -34,9 +34,9 @@ caller_path() {
 # 292 to 298 ms over the settled scene (docs/macos.md).
 exe="" console="" a="" b="" runs=4 frames=300 warmup=450
 replay="$root/tools/macos/bench/stand-still.json"
-# The game refuses to write VICTORY_BENCH_OUT inside the repository
-# (victory_gpu::bench::ensure_outside_repo), so the reports go to the cache.
-out="$HOME/Library/Caches/victory-bench/$(date +%Y%m%d-%H%M%S)"
+# The game refuses to write MANGROVE_BENCH_OUT inside the repository
+# (mangrove_gpu::bench::ensure_outside_repo), so the reports go to the cache.
+out="$HOME/Library/Caches/mangrove-bench/$(date +%Y%m%d-%H%M%S)"
 while [ $# -gt 0 ]; do
     case "$1" in
         --exe) exe="$2"; shift 2 ;;
@@ -99,11 +99,11 @@ run() {
     echo "== run $1 ($2)"
     # shellcheck disable=SC2086 # the set is words on purpose
     env $2 \
-        VICTORY_BENCH_OUT="$report" \
-        VICTORY_BENCH_EXIT_FRAMES="$frames" \
-        VICTORY_BENCH_WARMUP="$warmup" \
-        VICTORY_INPUT_REPLAY="$replay" \
-        tools/macos/victory.sh run ${console:+--console "$console"} --execute "$exe" > "$out/$1.log" 2>&1 || true
+        MANGROVE_BENCH_OUT="$report" \
+        MANGROVE_BENCH_EXIT_FRAMES="$frames" \
+        MANGROVE_BENCH_WARMUP="$warmup" \
+        MANGROVE_INPUT_REPLAY="$replay" \
+        tools/macos/mangrove.sh run ${console:+--console "$console"} --execute "$exe" > "$out/$1.log" 2>&1 || true
     [ -f "$report" ] || echo "   no report: see $out/$1.log" >&2
 }
 

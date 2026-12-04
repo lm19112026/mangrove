@@ -29,15 +29,15 @@ enum Cmd {
     },
     /// Point git at .githooks/ so every commit runs the policy check.
     InstallHooks,
-    /// List the title's 256-bit stores for `VICTORY_PATCH_WIDE` (macOS):
+    /// List the title's 256-bit stores for `MANGROVE_PATCH_WIDE` (macOS):
     /// `cargo xtask wide-stores <cached title image> > wide-sites.txt`, or
     /// `cargo xtask wide-stores --cache <cache dir>` for every cached image
-    /// at once, into `<cache dir>/wide`, where VIctory finds them.
+    /// at once, into `<cache dir>/wide`, where Mangrove finds them.
     WideStores {
-        /// The mapped title image in VIctory's cache (`images/victory-image-<hash>.dll`).
+        /// The mapped title image in Mangrove's cache (`images/mangrove-image-<hash>.dll`).
         #[arg(required_unless_present = "cache", conflicts_with = "cache")]
         image: Option<PathBuf>,
-        /// VIctory's cache folder (as a Mac path): lists every image in its
+        /// Mangrove's cache folder (as a Mac path): lists every image in its
         /// `images` folder that has none in its `wide` folder yet.
         #[arg(long)]
         cache: Option<PathBuf>,

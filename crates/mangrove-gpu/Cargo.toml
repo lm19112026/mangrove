@@ -1,0 +1,64 @@
+[package]
+name = "mangrove-gpu"
+description = "D3D12.X command streams and GPU memory, translated onto host D3D12."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+blake3.workspace = true
+sha2.workspace = true
+miniz_oxide.workspace = true
+smallvec = { version = "1.16", features = ["const_new", "union"] }
+tracing.workspace = true
+anyhow.workspace = true
+mangrove-formats.workspace = true
+mangrove-shader = { workspace = true, features = ["host"] }
+mangrove-metal.workspace = true
+mangrove-alloc = { workspace = true, optional = true }
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+tempfile.workspace = true
+# Itself, with what its own tests of the frame recorder need
+# (`tests/replay.rs` runs a made-up frame through the host layer).
+mangrove-gpu = { path = ".", features = ["replay-testing"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+mangrove-game.workspace = true
+# The title's descriptor record writers as patched, for the store hooks'
+# exactness tests (`descriptor::stores`).
+mangrove-loader.workspace = true
+
+[features]
+# Debugging switches (frame capture, the host debug layer, per-draw data).
+diagnostics = []
+# A made-up frame run through the host layer, for the tests of the frame
+# recorder (`replay::testing`). Not in any build of the runtime.
+replay-testing = []
+# mimalloc (`mangrove-alloc`) behind the diagnostics' `CountingAlloc`, and as
+# the global allocator of this crate's own test binaries.
+mimalloc = ["dep:mangrove-alloc"]
+
+[lints]
+workspace = true
+
+[target.'cfg(windows)'.dependencies]
+rayon.workspace = true
+mangrove-metal.workspace = true
+mangrove-pipeline.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }

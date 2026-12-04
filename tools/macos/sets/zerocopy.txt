@@ -2,35 +2,35 @@
 # no gain (510 to 540 ms a frame against 512 to 585 ms), with more time
 # copying, so it is not a recommendation. It is the m1max set plus every switch
 # that keeps the game's memory and the GPU's in one place, as Ahmet
-# Dedeler's mac-newbase branch does with VICTORY_ALIAS, _POOL and _TILES.
+# Dedeler's mac-newbase branch does with MANGROVE_ALIAS, _POOL and _TILES.
 # That branch spends 32 ms a frame preparing against our 140 ms on the same
 # M1 Max, with no copy-back (#771). Run it with --console series-s, and
-# please post settled frame times (VICTORY_BENCH_WARMUP=400) against
-# VICTORY_SET=m1max on #771, with memory use. One tester saw
-# VICTORY_PHYSICAL_TILES with VICTORY_PLACED_TWIN fill a 32 GB Mac (#662),
+# please post settled frame times (MANGROVE_BENCH_WARMUP=400) against
+# MANGROVE_SET=m1max on #771, with memory use. One tester saw
+# MANGROVE_PHYSICAL_TILES with MANGROVE_PLACED_TWIN fill a 32 GB Mac (#662),
 # so this set leaves PLACED_TWIN out. Watch memory on Macs with 32 GB or less.
 #
-# Use it with VICTORY_SET=zerocopy tools/macos/victory.sh run ... A variable
+# Use it with MANGROVE_SET=zerocopy tools/macos/mangrove.sh run ... A variable
 # already set in the environment wins over its line here. One NAME=value a
 # line; lines starting with # are skipped.
 
 # The m1max set (see m1max.txt for why each one is there).
-VICTORY_PATCH_MASKED=all
-VICTORY_FAULT_TRACKING=1
-VICTORY_NO_HANG_WATCHDOG=1
+MANGROVE_PATCH_MASKED=all
+MANGROVE_FAULT_TRACKING=1
+MANGROVE_NO_HANG_WATCHDOG=1
 WINEMSYNC=1
-VICTORY_ASYNC_SUBMIT=1
-VICTORY_STEP_OVER=pool
-VICTORY_AMBIENT=1
-VICTORY_QUICK_SYNC=1
-VICTORY_DISJOINT_SPANS=1
-VICTORY_CENSUS_FAST=1
+MANGROVE_ASYNC_SUBMIT=1
+MANGROVE_STEP_OVER=pool
+MANGROVE_AMBIENT=1
+MANGROVE_QUICK_SYNC=1
+MANGROVE_DISJOINT_SPANS=1
+MANGROVE_CENSUS_FAST=1
 # Zero copy. Title buffers are already aliased by default under Rosetta and
 # D3DMetal on Macs with 20 GB or more, so this set leaves that to the default.
 # Title memory outside any buffer is aliased too, not copied (#669).
-VICTORY_ALIAS_LOOSE=1
+MANGROVE_ALIAS_LOOSE=1
 # The game's physical pages become GPU heaps, and buffers over them are
 # read in place through tiles (#653). Ahmet's _POOL and _TILES do the same.
-VICTORY_PHYSICAL_TILES=1
-# The game's own upscaler on Series S, as Ahmet's VICTORY_OWN_UPSCALER.
-VICTORY_UPSCALER=6
+MANGROVE_PHYSICAL_TILES=1
+# The game's own upscaler on Series S, as Ahmet's MANGROVE_OWN_UPSCALER.
+MANGROVE_UPSCALER=6

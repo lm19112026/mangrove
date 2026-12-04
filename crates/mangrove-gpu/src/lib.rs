@@ -1,0 +1,301 @@
+//! D3D12.X on host D3D12.
+//!
+//! D3D12.X records commands from code inlined into the title, which writes
+//! packets into the command list while its put pointer is below a limit and
+//! calls the list's method otherwise. Our lists keep the limits at zero, so
+//! every command arrives here as a call, to be run on host D3D12. The
+//! title's GPU addresses are CPU addresses (console memory is unified).
+//!
+//! [`device`] is the device object titles create, [`dxgi`] its adapter side,
+//! [`resource`] heaps and resources, [`fence`] fences, [`queue`] command
+//! queues, [`list`] command allocators and lists, [`descriptor`]
+//! descriptor heaps, [`root`] root signatures, [`query`] query heaps,
+//! [`signature`] command signatures, [`pipeline`] pipeline states,
+//! [`frame`] frame pacing, [`object`] what all console graphics objects
+//! share, [`console`] which console model the title sees, `external` host
+//! libraries recording into title lists. Planned:
+//! `present` (swap chain).
+
+#[cfg(windows)]
+mod alias;
+pub mod bench;
+#[cfg(windows)]
+mod back_split;
+mod refresh_split;
+mod mem_census;
+#[cfg(windows)]
+mod backend;
+#[cfg(windows)]
+mod ambient;
+#[cfg(windows)]
+mod ambient_estimate;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod ambient_estimate_set;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod ambient_set;
+mod batch;
+#[cfg(windows)]
+mod bindless;
+#[cfg(windows)]
+mod slot_group;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod slot_set;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod slot_table;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod capture;
+// Plain std, so its tests run everywhere.
+#[cfg(any(all(windows, feature = "diagnostics"), test))]
+mod capture_after;
+#[cfg(any(windows, test))]
+mod caption;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod census_fast;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod census_maps;
+#[cfg(windows)]
+mod composite;
+#[cfg(windows)]
+mod compute;
+pub mod console;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod copystat;
+pub mod descriptor;
+pub mod device;
+#[cfg(windows)]
+mod draw;
+pub mod dxgi;
+#[cfg(windows)]
+pub mod external;
+pub mod fence;
+pub mod frame;
+#[cfg(windows)]
+mod framegen;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod fresh;
+// The word table and counts are plain std, so their tests run everywhere.
+#[cfg(any(windows, test))]
+mod guard_fast;
+#[cfg(windows)]
+mod heap_worker;
+#[cfg(any(windows, test))]
+mod heap_fit;
+mod hang;
+#[cfg(any(windows, test))]
+mod hdr_probe;
+mod hold;
+#[cfg(windows)]
+mod host;
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) mod metal;
+#[cfg(windows)]
+mod indirect;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod land_why;
+pub mod list;
+#[cfg(all(windows, test))]
+mod list_bench;
+#[cfg(windows)]
+mod list_copies;
+#[cfg(windows)]
+mod mac_pressure;
+#[cfg(windows)]
+mod memory;
+pub mod object;
+pub mod pipeline;
+// The title's descriptor record writers mark their slots
+// (`MANGROVE_DESCRIPTOR_STORES`, off by default).
+#[cfg(windows)]
+pub mod port_descriptors;
+pub mod pipeline_filter;
+#[cfg(windows)]
+mod placement;
+#[cfg(windows)]
+mod primitive;
+pub mod query;
+pub mod queue;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod ranges;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod ray_skip;
+// Plain std, so its tests run everywhere.
+mod read_mostly;
+#[cfg(any(windows, test))]
+mod recent;
+// Records mode (`MANGROVE_RECORDS=1`, off by default).
+#[cfg(windows)]
+mod records;
+// The capture format is plain std: read, and tested, everywhere.
+pub mod replay;
+pub mod resource;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod refresh_kinds;
+#[cfg(any(windows, test))]
+mod rewritten;
+pub mod root;
+#[cfg(windows)]
+mod sampler;
+#[cfg(windows)]
+pub mod shader_cache;
+#[cfg(windows)]
+mod shadow;
+#[cfg(any(windows, test))]
+mod slow_frames;
+#[cfg(windows)]
+mod tiled;
+#[cfg(windows)]
+mod direct;
+pub mod signature;
+mod switch;
+// `MANGROVE_SYNC_PARALLEL=<n>`: a heap sync's slots made on several threads.
+#[cfg(windows)]
+mod sync_parallel;
+#[cfg(windows)]
+mod tdr;
+#[cfg(any(windows, test))]
+mod texback;
+#[cfg(windows)]
+mod texture;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod timing_cuts;
+// Counting only (MANGROVE_TITLE_SPLIT=1); its hooks are in Windows-only code.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod title_split;
+// Which kinds of core our busy threads run on, from the Mac's kernel, and
+// the submit worker raised onto the fastest (`MANGROVE_CORES`).
+pub mod cores;
+// The Mac's kernel asked from inside the process: its cores by perf level
+// and each thread's time on them (`MANGROVE_CORES`).
+pub mod darwin;
+#[cfg(windows)]
+mod census;
+// `MANGROVE_PREP_OVERLAP=1`: the next preparation's heap sync beside the rest
+// of this one, and the gate that keeps heap syncs one at a time.
+#[cfg(windows)]
+mod prep_overlap;
+#[cfg(windows)]
+mod twin;
+#[cfg(windows)]
+mod watch;
+#[cfg(windows)]
+mod widened;
+// Whether the host opens heaps over process memory (ignored by default).
+#[cfg(all(windows, test))]
+mod inplace_probe;
+// Which `footprint` rows hold D3DMetal's memory (ignored by default).
+#[cfg(all(windows, test))]
+mod footprint_probe;
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use copystat::CountingAlloc;
+
+/// With the `mimalloc` feature this crate's own test binaries allocate as
+/// `mangrove.exe` does.
+#[cfg(all(windows, test, feature = "mimalloc"))]
+#[global_allocator]
+static TEST_ALLOC: mangrove_alloc::Alloc = mangrove_alloc::Alloc;
+#[cfg(windows)]
+pub use alias::{Unaliased, alias_region, enabled as alias_buffers, note_unaliased, unalias_region};
+#[cfg(windows)]
+pub use alias::{PhysicalHeap, Tile, physical_heap, physical_tiles};
+#[cfg(windows)]
+pub use direct::{
+    back as direct_back, decommitting as direct_decommitting, foreign as direct_foreign,
+    not_direct as direct_refused, released as direct_released, span as direct_span,
+};
+#[cfg(windows)]
+pub use tiled::{on_physical_tiles, physical_retiled};
+
+/// Whether direct title memory is on (`MANGROVE_DIRECT_MEMORY=1`, `crate::direct`).
+#[cfg(windows)]
+pub fn direct_memory() -> bool {
+    direct::enabled()
+}
+#[cfg(windows)]
+pub use host::{MeshSupport, host_mesh_support, on_failure};
+#[cfg(windows)]
+pub use shadow::on_physical_runs;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use shadow::{PhysicalCopyExtent, on_physical_copy_extents};
+#[cfg(windows)]
+pub use watch::{
+    Writing as KernelWrite, fault_tracking, rosetta, stores_need_patching, title_memory_aliased,
+    title_memory_remapped, title_memory_unmapping, writing as kernel_will_write,
+};
+
+/// [`shader_cache::under_wine`], asked once: it looks `wine_get_version` up
+/// in ntdll, which takes Wine's loader lock, and draws ask it per descriptor,
+/// barrier and heap write. Not in `shader_cache`, whose bytes key the
+/// translation caches.
+#[cfg(windows)]
+pub(crate) fn under_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(shader_cache::under_wine)
+}
+
+/// A whole file, read without asking for its size or other metadata.
+/// `std::fs::read` and `read_to_end` call `File::metadata()`, which Wine
+/// answers with `NtQueryVolumeInformationFile`: an ioctl to its mount
+/// manager whose completion runs as a system APC inside Wine's virtual
+/// memory lock. Under Rosetta a thread was paused there by SIGUSR1 with
+/// the lock held, and every other thread then waited on it for good (#50).
+/// The shader cache read files this way on the pipeline workers.
+pub fn read_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut out = Vec::new();
+    let mut chunk = vec![0u8; 1 << 16];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => return Ok(out),
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use mangrove_pipeline::make_dir;
+
+/// Tests: a GPU test that cannot run here (no compiler for its shader, no
+/// such host) says so loudly, counted, and fails instead with
+/// `MANGROVE_TEST_NO_SKIP=1`: a skipped test must not read as one that ran.
+#[cfg(test)]
+pub(crate) fn skipped_gpu_test(why: &str) {
+    static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let test = std::thread::current().name().unwrap_or("?").to_string();
+    eprintln!("SKIPPED GPU TEST #{n} {test}: {why}");
+    if std::env::var("MANGROVE_TEST_NO_SKIP").is_ok_and(|v| v == "1") {
+        panic!("{test} skipped ({why}) with MANGROVE_TEST_NO_SKIP=1");
+    }
+}
+
+#[cfg(test)]
+mod read_file_tests {
+    #[test]
+    fn whole_files_come_back_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        for len in [0usize, 1, 65_535, 65_536, 65_537, 300_000] {
+            let path = dir.path().join(format!("f{len}"));
+            let data: Vec<u8> = (0..len).map(|i| (i * 7) as u8).collect();
+            std::fs::write(&path, &data).unwrap();
+            assert_eq!(super::read_file(&path).unwrap(), data, "{len} bytes");
+        }
+        assert!(super::read_file(&dir.path().join("missing")).is_err());
+    }
+}

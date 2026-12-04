@@ -1,6 +1,6 @@
 #!/bin/sh
 # Run the standard-library Python probe below; all fixtures are synthetic.
-exec python3 - "$@" <<'VICTORY_PERF_PY'
+exec python3 - "$@" <<'MANGROVE_PERF_PY'
 """Compare BCPack initialization (64 complete table parses per batch) on macOS.
 Prints raw thread-CPU samples.
 No game assets or GPU runtime are used. Requires git, Python 3 and rustc.
@@ -14,7 +14,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-SOURCE = 'crates/victory-formats/src/bcpack.rs'
+SOURCE = 'crates/mangrove-formats/src/bcpack.rs'
 HELPER = 'pub fn probe() -> u64 {let mut out=0u64;for _ in 0..64 {let t=std::hint::black_box(Tables::builtin().unwrap());out+=u64::from(t.bucket[127][255]);}out}'
 CONTROL = False
 CLOCK = r"""#[repr(C)] struct Ts { sec: std::ffi::c_long, ns: std::ffi::c_long }
@@ -34,17 +34,17 @@ def main():
         if ref == "working":
             return (root / path).read_bytes()
         return subprocess.check_output(["git", "show", f"{ref}:{path}"], cwd=root)
-    with tempfile.TemporaryDirectory(prefix="victory-perf-") as directory:
+    with tempfile.TemporaryDirectory(prefix="mangrove-perf-") as directory:
         temp = Path(directory)
         for kind, ref in [("base", args.baseline), ("patch", args.patch)]:
             source = read(ref, SOURCE).decode()
             if SOURCE.endswith("xma.rs"):
                 table = temp / f"{kind}-tables.rs"
-                table.write_bytes(read(ref, "crates/victory-formats/src/xma/tables.rs"))
+                table.write_bytes(read(ref, "crates/mangrove-formats/src/xma/tables.rs"))
                 source = source.replace("mod tables;", f'#[path="{table}"] mod tables;')
             if SOURCE.endswith("bcpack.rs"):
                 table = temp / f"{kind}-tables.bin"
-                table.write_bytes(read(ref, "crates/victory-formats/src/bcpack-tables.bin"))
+                table.write_bytes(read(ref, "crates/mangrove-formats/src/bcpack-tables.bin"))
                 source = source.replace('include_bytes!("bcpack-tables.bin")', f'include_bytes!("{table}")')
             (temp / f"{kind}.rs").write_text(source + "\n" + HELPER)
         cases = '[ ("probe",base::probe as fn()->u64,patch::probe as fn()->u64) ]'
@@ -68,4 +68,4 @@ def main():
 if __name__ == "__main__":
     main()
 
-VICTORY_PERF_PY
+MANGROVE_PERF_PY

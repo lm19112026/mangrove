@@ -1,0 +1,17 @@
+[package]
+name = "mangrove-alloc"
+description = "The global allocator of Mangrove's Windows binaries under Wine: mimalloc, or the Windows heap with MANGROVE_ALLOC=system."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# mimalloc's C is built by `cc` with the C compiler `.cargo/config.toml`
+# names for the target (`tools/macos/gnullvm-cc.sh` on the Mac).
+[target.'cfg(windows)'.dependencies]
+mimalloc.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_Environment"] }
+
+[lints]
+workspace = true
