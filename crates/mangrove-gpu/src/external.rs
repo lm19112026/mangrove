@@ -335,8 +335,20 @@ pub fn take_latest_framegen_snapshot() -> Option<FrameGenSnapshot> {
 /// Counters of frames presented by FrameGen: `[interpolated, real]`.
 static FG_PRESENTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// In-between pictures FrameGen presented since the start (the window
+/// caption's pictures a second, `crate::caption`).
+static FG_GENERATED: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn note_framegen_presented(interpolated: bool) {
     FG_PRESENTED[usize::from(!interpolated)].fetch_add(1, Ordering::Relaxed);
+    if interpolated {
+        FG_GENERATED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// In-between pictures FrameGen presented since the start.
+pub(crate) fn framegen_generated() -> u64 {
+    FG_GENERATED.load(Ordering::Relaxed)
 }
 
 pub(crate) fn take_framegen_presented() -> (u64, u64) {

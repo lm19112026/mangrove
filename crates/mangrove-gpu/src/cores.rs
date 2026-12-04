@@ -30,12 +30,15 @@
 //! - `MANGROVE_CORES=auto` (or `1`): the same line, and the threads of the
 //!   submit worker's chain ([`CHAIN`]) run at `THREAD_PRIORITY_HIGHEST`,
 //!   as many as the Mac has cores of its fastest level ([`Plan`]). Here the
-//!   chain is `mangrove-submit`. The level is read from the kernel
-//!   (`hw.perflevel0.physicalcpu`), else from `MANGROVE_HW_CORES_*`.
+//!   chain is `mangrove-submit`, and with `MANGROVE_SYNC_PARALLEL=<n>` the
+//!   `n - 1` heap-sync part threads that help it (`mangrove-sync-par`). The
+//!   level is read from the kernel (`hw.perflevel0.physicalcpu`), else from
+//!   `MANGROVE_HW_CORES_*`.
 //! - `MANGROVE_HOST_QOS=1` (ignored with `MANGROVE_CORES=auto`): every thread
 //!   of ours that a frame waits for at `THREAD_PRIORITY_HIGHEST`, the plan
 //!   or not: `mangrove-submit`, `mangrove-flight`, the translation pool
-//!   (`mangrove-translate-*`, `MANGROVE_DEFER_RECORD`) and mangrove-d3d12's
+//!   (`mangrove-translate-*`, `MANGROVE_DEFER_RECORD`), the heap-sync part
+//!   threads (`mangrove-sync-par`, `MANGROVE_SYNC_PARALLEL`) and mangrove-d3d12's
 //!   completion thread. The pipeline workers stay below normal, and the
 //!   title's threads, its presenting thread too, as the title set them.
 //!   `MANGROVE_HOST_QOS=critical`: `mangrove-submit` at
@@ -57,6 +60,9 @@ pub enum Role {
     /// `mangrove-translate-*`: translates the title's lists
     /// (`MANGROVE_DEFER_RECORD`).
     Translate,
+    /// `mangrove-sync-par *`: make parts of the submit worker's heap syncs
+    /// beside it (`MANGROVE_SYNC_PARALLEL`).
+    SyncPart,
 }
 
 impl Role {
@@ -65,6 +71,7 @@ impl Role {
             Role::Submit => "mangrove-submit",
             Role::Flight => "mangrove-flight",
             Role::Translate => "mangrove-translate",
+            Role::SyncPart => "mangrove-sync-par",
         }
     }
 
@@ -80,6 +87,19 @@ impl Role {
 /// The submit worker's chain, in the order a frame waits for it, with each
 /// role's threads.
 pub const CHAIN: [(Role, u32); 1] = [(Role::Submit, 1)];
+
+/// [`CHAIN`] with the switches of this run: with `MANGROVE_SYNC_PARALLEL=<n>`
+/// the `n - 1` threads that make parts of the worker's heap syncs, raised
+/// with it or left as started together.
+pub fn chain() -> Vec<(Role, u32)> {
+    #[cfg(windows)]
+    let parts = crate::sync_parallel::threads().saturating_sub(1);
+    #[cfg(not(windows))]
+    let parts = 0;
+    let mut chain = CHAIN.to_vec();
+    chain.push((Role::SyncPart, parts));
+    chain
+}
 
 const THREAD_PRIORITY_HIGHEST: i32 = 2;
 const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
@@ -296,7 +316,7 @@ pub fn plan() -> Option<&'static Plan> {
             );
             return None;
         };
-        let plan = Plan::of(layout, &CHAIN);
+        let plan = Plan::of(layout, &chain());
         tracing::info!(
             "the chain's threads placed from the Mac's cores (MANGROVE_CORES): {}",
             plan.text()
@@ -620,7 +640,7 @@ mod tests {
         assert_eq!(parse_qos(Some("1")), Some(Qos::Highest));
         assert_eq!(parse_qos(Some("critical")), Some(Qos::Critical));
         assert_eq!(parse_qos(Some("15")), Some(Qos::Critical));
-        for role in [Role::Submit, Role::Flight, Role::Translate] {
+        for role in [Role::Submit, Role::Flight, Role::Translate, Role::SyncPart] {
             assert_eq!(role.raised_to(Qos::Highest), THREAD_PRIORITY_HIGHEST);
         }
         assert_eq!(
@@ -671,6 +691,25 @@ mod tests {
         );
         let p = Plan::of(&small, &CHAIN);
         assert_eq!(p.raised, [(Role::Submit, 1)]);
+    }
+
+    /// `MANGROVE_SYNC_PARALLEL`'s part threads are raised with the worker
+    /// while they fit the fastest cores beside it, else left as started
+    /// together (four parts on an M5 Max: raised; eight: three plus the
+    /// worker would fit, seven do not).
+    #[test]
+    fn the_plan_raises_the_heap_sync_parts_that_fit_whole() {
+        let m5max = layout(&[("Super", 6), ("Performance", 12)]);
+        let four = Plan::of(&m5max, &[(Role::Submit, 1), (Role::SyncPart, 3)]);
+        assert_eq!(four.raised, [(Role::Submit, 1), (Role::SyncPart, 3)]);
+        assert!(four.text().contains("mangrove-submit, mangrove-sync-par x3"));
+        let eight = Plan::of(&m5max, &[(Role::Submit, 1), (Role::SyncPart, 7)]);
+        assert_eq!(eight.raised, [(Role::Submit, 1)]);
+        assert_eq!(eight.left, [(Role::SyncPart, 7)]);
+        assert!(!eight.raises(Role::SyncPart));
+        // Off: no part threads, the chain as before.
+        let off = Plan::of(&m5max, &[(Role::Submit, 1), (Role::SyncPart, 0)]);
+        assert_eq!(off, Plan::of(&m5max, &CHAIN));
     }
 
     #[test]

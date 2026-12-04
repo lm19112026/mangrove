@@ -49,6 +49,24 @@ MANGROVE_LIST_FAST=1
 # with MANGROVE_TWIN_UAV_READS=1 and MANGROVE_TWIN_CLEAR_SKIP=1, which left
 # no copy out in the cell and are not here.
 MANGROVE_TABLE_MEMO=1
+# The ambient stand-in for the probe light the title fills by tracing rays
+# (docs/macos.md, "An ambient light in place of ray-traced indirect light"),
+# as the m1max, m5air-16gb, zerocopy and fps30 sets have it. Main holds the
+# ray-tracing structure builder back unless MANGROVE_BVH_BUILDER=1, and the
+# screen probes' ray activation is left out with it (MANGROVE_RAY_SKIP), so
+# the probes' resolve (CS_ScreenProbes_TemporalResolve) leaves next to
+# nothing: on an M5 Max in December everything the sun did not reach was
+# black (a backlit boat, skin in shade), with black blocks of 16x16 pixels
+# around characters and along foliage, the shape of the probes' tiles.
+# BareMetalVI turns its stand-in on by default while the builder is off.
+MANGROVE_AMBIENT=1
+# The sun-shadow min/max program (CS_ComputeMinMax, 07f451a14b13fecb) asks
+# its writable image's size for level 0: Mangrove's own D3D12 on Metal, as
+# D3DMetal, answers the undefined level DXC writes with 0, the program then
+# writes one flat value, and sun shadows came out lit or shadowed in whole
+# 16x16 tiles along every shadow's border (docs/macos.md). The list, not 1:
+# level 0 in every program gave speckles on skin on D3DMetal.
+MANGROVE_UAV_SIZE_LEVEL0=07f451a14b13fecb
 # Measured and left out: MANGROVE_GPU_WRITES_GUARDED=1 with
 # MANGROVE_INPLACE_MARKED_WIDENED=1 (#921, #922): +1.2 %, the interval
 # holding 0; MANGROVE_PREP_AHEAD=ranges with MANGROVE_SYNC_EARLY=1: +0.5 %;

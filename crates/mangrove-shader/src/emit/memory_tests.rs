@@ -166,6 +166,7 @@ fn typed_store_program(soffset: u8) -> Result<HostShader, crate::ShaderError> {
         root_srv_bytes: lowered.root_srv_bytes,
         memory: lowered.memory,
         memory_writes: lowered.memory_writes,
+        memory_stores: lowered.memory_stores,
         view_addresses: lowered.view_addresses,
         heap: lowered.heap,
         heap_writes: lowered.heap_writes,
@@ -339,6 +340,7 @@ fn program_at(far: Option<u32>) -> HostShader {
     })
     .expect("lower");
     assert!(l.memory && l.memory_writes && l.view_addresses);
+    assert!(l.memory_stores, "it stores and does atomics at a pointer");
     assert!(l.root_uavs.is_empty(), "the root UAV is read as title memory");
     let distinct_rows: std::collections::BTreeSet<u32> =
         l.user_data.iter().map(|u| u.index / 4).collect();
@@ -364,6 +366,7 @@ fn program_at(far: Option<u32>) -> HostShader {
         root_srv_bytes: l.root_srv_bytes,
         memory: l.memory,
         memory_writes: l.memory_writes,
+        memory_stores: l.memory_stores,
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
@@ -593,6 +596,9 @@ fn four_dwords_at_a_pointer() -> HostShader {
     })
     .expect("lower");
     assert!(l.memory);
+    // It writes a view through its table, not title memory: the bitmap
+    // takes the pages it missed only.
+    assert!(!l.memory_stores, "it only reads at the pointer");
     let shader = HostShader {
         stage: HwStage::Cs,
         dxil: l.dxil,
@@ -605,6 +611,7 @@ fn four_dwords_at_a_pointer() -> HostShader {
         root_srv_bytes: l.root_srv_bytes,
         memory: l.memory,
         memory_writes: l.memory_writes,
+        memory_stores: l.memory_stores,
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
@@ -902,6 +909,7 @@ fn root_views_read_their_copy_and_zeros_past_it() {
         root_srv_bytes: l.root_srv_bytes,
         memory: l.memory,
         memory_writes: l.memory_writes,
+        memory_stores: l.memory_stores,
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
@@ -1054,6 +1062,7 @@ fn writes_through_views_mark_their_pages() {
         root_srv_bytes: l.root_srv_bytes,
         memory: l.memory,
         memory_writes: l.memory_writes,
+        memory_stores: l.memory_stores,
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
@@ -1322,6 +1331,7 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
         root_srv_bytes: l.root_srv_bytes,
         memory: l.memory,
         memory_writes: l.memory_writes,
+        memory_stores: l.memory_stores,
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
@@ -1445,6 +1455,7 @@ fn straddling_writes_across_256mib_and_4gib_boundaries_mark_exact_pages() {
         root_srv_bytes: l.root_srv_bytes,
         memory: l.memory,
         memory_writes: l.memory_writes,
+        memory_stores: l.memory_stores,
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
@@ -1655,6 +1666,7 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
         root_srv_bytes: vs_lowered.root_srv_bytes,
         memory: vs_lowered.memory,
         memory_writes: vs_lowered.memory_writes,
+        memory_stores: vs_lowered.memory_stores,
         view_addresses: vs_lowered.view_addresses,
         heap: vs_lowered.heap,
         heap_writes: vs_lowered.heap_writes,
@@ -1741,6 +1753,7 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
         root_srv_bytes: ps_lowered.root_srv_bytes,
         memory: ps_lowered.memory,
         memory_writes: ps_lowered.memory_writes,
+        memory_stores: ps_lowered.memory_stores,
         view_addresses: ps_lowered.view_addresses,
         heap: ps_lowered.heap,
         heap_writes: ps_lowered.heap_writes,
@@ -2245,6 +2258,7 @@ fn lower_test_cs(native: &NativeProgram, view_marks: bool) -> (lower::Lowered, H
         root_srv_bytes: l.root_srv_bytes.clone(),
         memory: l.memory,
         memory_writes: l.memory_writes,
+        memory_stores: l.memory_stores,
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
@@ -2720,6 +2734,7 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
         root_srv_bytes: vs_lowered.root_srv_bytes,
         memory: vs_lowered.memory,
         memory_writes: vs_lowered.memory_writes,
+        memory_stores: vs_lowered.memory_stores,
         view_addresses: vs_lowered.view_addresses,
         heap: vs_lowered.heap,
         heap_writes: vs_lowered.heap_writes,
@@ -2838,6 +2853,7 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
         root_srv_bytes: ps_lowered.root_srv_bytes,
         memory: ps_lowered.memory,
         memory_writes: ps_lowered.memory_writes,
+        memory_stores: ps_lowered.memory_stores,
         view_addresses: ps_lowered.view_addresses,
         heap: ps_lowered.heap,
         heap_writes: ps_lowered.heap_writes,

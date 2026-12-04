@@ -117,6 +117,14 @@ pub(super) fn copy(dst: &mut [u8], src: *const u8) {
     copy_with_fallback(dst, src, use_direct);
 }
 
+/// `dst.len()` bytes from `src` read in place, a fault on the source caught
+/// (false then, `dst` partly written): records mode's reads of the title's
+/// view records (`crate::host::read_into_direct`). False where the handler
+/// could not be installed.
+pub(crate) fn read_in_place(dst: &mut [u8], src: *const u8) -> bool {
+    installed() && guarded_copy(dst, src)
+}
+
 fn copy_with_fallback(dst: &mut [u8], src: *const u8, use_direct: bool) {
     if !use_direct || !try_copy(dst, src) {
         // On a fault the mapped read replaces the whole destination, including

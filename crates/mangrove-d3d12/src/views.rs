@@ -18,6 +18,8 @@ pub(crate) fn write(at: usize, entry: DescriptorEntry, resource: Handle) {
     }
     // SAFETY: a CPU descriptor handle the caller got from one of our heaps.
     let put = || unsafe { (at as *mut DescriptorEntry).write_unaligned(entry) };
+    // `MANGROVE_D3D12_NAMED_BARRIERS`: shaders may reach it through a heap.
+    note_viewed(resource);
     match slot_of(at) {
         Some((slots, i)) => {
             slots.written(i, 1, put);

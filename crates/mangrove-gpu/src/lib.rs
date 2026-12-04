@@ -87,6 +87,8 @@ mod guard_fast;
 mod heap_worker;
 #[cfg(any(windows, test))]
 mod heap_fit;
+mod hang;
+pub use hang::add_reporter as add_hang_reporter;
 #[cfg(any(windows, test))]
 mod hdr_probe;
 mod hold;
@@ -132,6 +134,9 @@ mod ray_skip;
 mod read_mostly;
 #[cfg(any(windows, test))]
 mod recent;
+// Records mode (`MANGROVE_RECORDS=1`, off by default).
+#[cfg(windows)]
+mod records;
 // The capture format is plain std: read, and tested, everywhere.
 pub mod replay;
 pub mod resource;
@@ -155,6 +160,9 @@ mod tiled;
 mod direct;
 pub mod signature;
 mod switch;
+// `MANGROVE_SYNC_PARALLEL=<n>`: a heap sync's slots made on several threads.
+#[cfg(windows)]
+mod sync_parallel;
 #[cfg(windows)]
 mod tdr;
 #[cfg(any(windows, test))]
@@ -175,6 +183,10 @@ pub mod cores;
 pub mod darwin;
 #[cfg(windows)]
 mod census;
+// `MANGROVE_PREP_OVERLAP=1`: the next preparation's heap sync beside the rest
+// of this one, and the gate that keeps heap syncs one at a time.
+#[cfg(windows)]
+mod prep_overlap;
 #[cfg(windows)]
 mod twin;
 #[cfg(windows)]
@@ -259,6 +271,20 @@ pub fn read_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 
 #[cfg(windows)]
 pub use mangrove_pipeline::make_dir;
+
+/// Tests: a GPU test that cannot run here (no compiler for its shader, no
+/// such host) says so loudly, counted, and fails instead with
+/// `MANGROVE_TEST_NO_SKIP=1`: a skipped test must not read as one that ran.
+#[cfg(test)]
+pub(crate) fn skipped_gpu_test(why: &str) {
+    static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let test = std::thread::current().name().unwrap_or("?").to_string();
+    eprintln!("SKIPPED GPU TEST #{n} {test}: {why}");
+    if std::env::var("MANGROVE_TEST_NO_SKIP").is_ok_and(|v| v == "1") {
+        panic!("{test} skipped ({why}) with MANGROVE_TEST_NO_SKIP=1");
+    }
+}
 
 #[cfg(test)]
 mod read_file_tests {

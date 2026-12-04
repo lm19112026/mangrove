@@ -444,6 +444,9 @@ pub(crate) struct Stage {
     /// written-pages bitmap (`crate::memory`), if it reads or writes there.
     pub(crate) memory: Option<u32>,
     pub(crate) memory_dirty: Option<u32>,
+    /// Whether it stores into title memory through the page table
+    /// (`HostShader::memory_stores`); without one it only reads there.
+    pub(crate) memory_stores: bool,
     /// Our root parameter of the heap's view addresses (`crate::memory`).
     pub(crate) view_addresses: Option<u32>,
 }
@@ -666,6 +669,7 @@ impl HostPipeline {
                 root_uavs: Vec::new(),
                 memory: None,
                 memory_dirty: None,
+                memory_stores: t.memory_stores,
                 view_addresses: None,
             };
             let dwords = t.user_data_dwords();

@@ -161,15 +161,60 @@ fn set_dirty(bit: Option<u32>, dirty: bool) {
     }
 }
 
-/// Whether the tracker with bit `bit` holds no changed page (see
-/// [`Tracked::clean`]).
-pub(crate) fn clean_bit(bit: Option<u32>) -> bool {
-    bit.is_some_and(|bit| DIRTY[bit as usize / 64].load(Ordering::Acquire) & 1 << (bit % 64) == 0)
+/// A bit per tracker, set while a list holds a write its landing makes into
+/// the tracker's memory on the CPU ([`landing_writes`]): the tracker counts
+/// as changed meanwhile, whatever its pages say, as [`DIRTY`]'s bit would.
+static LANDING: [AtomicU64; DIRTY_WORDS] = [const { AtomicU64::new(0) }; DIRTY_WORDS];
+
+/// How many holds each set bit of [`LANDING`] has.
+static LANDING_HOLDS: Mutex<std::collections::BTreeMap<u32, u32>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// The tracker with bit `bit` counts as changed while it is held (`on`, once
+/// per hold) for a write a landing makes into its memory on the CPU (a
+/// bottom-of-pipe write, a texture read back into a buffer:
+/// `MANGROVE_BOTTOM_OF_PIPE_KNOWN`, `MANGROVE_READ_BACK_KNOWN`), and as its
+/// pages say once every hold let go (`!on`). A preparation behind the
+/// flight making that write passes no such copy by unasked (a refresh ask,
+/// a heap's or page table's scan), so the copy is asked wherever it is
+/// reached and the refresh lands the flight first where it meets the
+/// write; the write itself marks its page changed when it lands.
+pub(crate) fn landing_writes(bit: u32, on: bool) {
+    let Some(word) = LANDING.get(bit as usize / 64) else {
+        return;
+    };
+    let mask = 1u64 << (bit % 64);
+    let mut holds = LANDING_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    if on {
+        let n = holds.entry(bit).or_insert(0);
+        *n += 1;
+        if *n == 1 {
+            word.fetch_or(mask, Ordering::Release);
+        }
+    } else if let Some(n) = holds.get_mut(&bit) {
+        *n -= 1;
+        if *n == 0 {
+            holds.remove(&bit);
+            word.fetch_and(!mask, Ordering::Release);
+        }
+    }
 }
 
-/// One 64-tracker word of [`DIRTY`], for callers scanning many trackers at once.
+/// Whether the tracker with bit `bit` holds no changed page (see
+/// [`Tracked::clean`]) and no landing holds a write into its memory
+/// ([`landing_writes`]).
+pub(crate) fn clean_bit(bit: Option<u32>) -> bool {
+    bit.is_some_and(|bit| {
+        let (word, mask) = (bit as usize / 64, 1u64 << (bit % 64));
+        (DIRTY[word].load(Ordering::Acquire) | LANDING[word].load(Ordering::Acquire)) & mask == 0
+    })
+}
+
+/// One 64-tracker word of [`DIRTY`], for callers scanning many trackers at
+/// once: with the trackers held for a landing's write ([`LANDING`]).
 pub(crate) fn dirty_word(word: usize) -> u64 {
     DIRTY.get(word).map_or(0, |w| w.load(Ordering::Acquire))
+        | LANDING.get(word).map_or(0, |w| w.load(Ordering::Acquire))
 }
 
 impl Drop for Changed {
@@ -623,6 +668,10 @@ impl Held {
     /// Waits on `cv`, clearing [`HOLDING`] and hold-time accounting while
     /// [`GUARDS`] is released.
     fn wait(&mut self, cv: &'static Condvar) {
+        static HANG: crate::hang::Label = crate::hang::Label(
+            "a wait for title-memory guards in progress (watch: pages being guarded or opened)",
+        );
+        let _waits = crate::hang::within(&HANG);
         self.drain_opened_under_lock();
         self.record_hold_segment();
         let guard = self.guard.take().expect("held until dropped");
@@ -733,28 +782,98 @@ fn aliases(g: &Guards, pages: &[usize]) -> Vec<(usize, usize)> {
 ///
 /// Only the pages of the range that are such memory are tracked; the rest is
 /// never guarded and is copied whole at each use, as memory with no tracker.
+/// (Textures' staging tracks with [`track_texture`].)
+#[cfg(test)]
 pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
-    track_as(start, len, views, false, false)
+    track_as(start, len, views, false, false, false)
+}
+
+/// [`track`] for a texture's staging (`crate::texture`): with
+/// [`direct_textures_tracked`], title memory read in place (direct title
+/// memory, `crate::direct`, which the runtime commits unwatched) counts as
+/// the runtime's too, and its pages are guarded like a watched pool's.
+pub(crate) fn track_texture(start: usize, len: usize) -> Option<Tracked> {
+    track_as(start, len, true, false, false, direct_textures_tracked())
 }
 
 /// [`track`] for a shader-visible descriptor heap (named so by
 /// [`others_over`]).
 pub(crate) fn track_heap(start: usize, len: usize, views: bool) -> Option<Tracked> {
-    track_as(start, len, views, false, true)
+    track_as(start, len, views, false, true, false)
 }
 
 /// [`track`] for a host buffer copy: what shaders write lands in it, so a
 /// [`retake`] of its memory marks it.
 pub(crate) fn track_copy(start: usize, len: usize, views: bool) -> Option<Tracked> {
-    track_as(start, len, views, true, false)
+    track_as(start, len, views, true, false, false)
 }
 
-fn track_as(start: usize, len: usize, views: bool, copy: bool, heap: bool) -> Option<Tracked> {
+/// `MANGROVE_DIRECT_TEXTURES_TRACKED=1` (off by default; with fault
+/// tracking): a texture over title memory read in place (`crate::direct`'s
+/// spans, which `XMemVirtualAlloc` commits without a write watch) is
+/// tracked by guards on its pages, as one in a watched pool is, instead of
+/// being left untracked. Untracked, its whole memory is read and compared
+/// with a kept copy of it at every host submission that may sample it
+/// (`crate::texture`'s compared refresh): Grand Theft Auto VI's world
+/// compared 320-480 MB a frame so with direct title memory on (the frame
+/// line's "textures ... MB"), against 6-30 MB on the line whose in-place
+/// memory was guarded. Shaders' writes there reach the trackers as for any
+/// in-place memory (the view-write marks and declared ranges at the
+/// landing, `notify_written`); the kernel's and our own writes open the
+/// guards first (`writing`), as for watched memory. Only textures' trackers
+/// take it: heaps and host copies keep their memory as before.
+pub(crate) fn direct_textures_tracked() -> bool {
+    #[cfg(test)]
+    if let Some(on) = DIRECT_TEXTURES_TRACKED_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = fault_tracking() && crate::switch::on("MANGROVE_DIRECT_TEXTURES_TRACKED");
+        if on {
+            tracing::info!(
+                "textures over title memory read in place are tracked by guards on their pages (MANGROVE_DIRECT_TEXTURES_TRACKED=1)"
+            );
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`direct_textures_tracked`] for the test on this thread (`None`: as
+    /// the environment says).
+    pub(crate) static DIRECT_TEXTURES_TRACKED_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether `[first, first + n)` (pages) lies in title memory read in place
+/// that [`direct_textures_tracked`] has textures' trackers guard: the take's
+/// filter keeps such pages as it keeps a watched pool's. Only those
+/// trackers hold such pages ([`runtime_pages`] gives them no other), so the
+/// filter keeps no page it refused before for any other tracker.
+/// Reservations for physical pages that direct title memory mirrors are
+/// left to the rules for views and placeholders, as before.
+fn guards_in_place(first: usize, n: usize) -> bool {
+    let (at, len) = (first * PAGE, n * PAGE);
+    direct_textures_tracked()
+        && crate::shadow::in_place_covers(at as u64, (at + len) as u64)
+        && !crate::direct::reserved_over(at, len)
+}
+
+fn track_as(
+    start: usize,
+    len: usize,
+    views: bool,
+    copy: bool,
+    heap: bool,
+    in_place: bool,
+) -> Option<Tracked> {
     if len == 0 || !fault_tracking() {
         return None;
     }
     let end = start + len;
-    let pages = runtime_pages(start, end, views);
+    let pages = runtime_pages(start, end, views, in_place);
     if pages.is_empty() {
         return None;
     }
@@ -827,17 +946,23 @@ fn write_watched_range(at: usize, len: usize) -> bool {
 /// guard handler waited for the guard lock, whose holder waited for the heap
 /// lock (the crate's tests hung).
 ///
+/// With `in_place` ([`track_texture`]), whole pages of title memory read in
+/// place ([`guards_in_place`]) are the runtime's too: plain committed memory
+/// to `VirtualQuery`, but the runtime's pools all the same.
+///
 /// shortcut: memory free or reserved when the range is tracked counts as the
 /// runtime's; another allocator committing it before the first take would
 /// have it guarded.
-fn runtime_pages(start: usize, end: usize, views: bool) -> Vec<usize> {
+fn runtime_pages(start: usize, end: usize, views: bool, in_place: bool) -> Vec<usize> {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // One pool holds it all (the common case; asking `VirtualQuery` costs
     // milliseconds in the runtime's big pools).
-    if write_watched_range(start & !(4096 - 1), end - (start & !(4096 - 1))) {
+    if write_watched_range(start & !(4096 - 1), end - (start & !(4096 - 1)))
+        || in_place && guards_in_place(first, last - first)
+    {
         return (first..last).collect();
     }
     let (mut runtime, mut other) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
@@ -850,9 +975,11 @@ fn runtime_pages(start: usize, end: usize, views: bool) -> Vec<usize> {
             break;
         }
         let next = (info.BaseAddress as usize + info.RegionSize).max(at + 1).min(end);
+        let (p, q) = (at / PAGE, next.div_ceil(PAGE));
         let ours = write_watched_range(at, next - at)
+            || in_place && guards_in_place(p, q - p)
             || views && info.Type != MEM_IMAGE && !(info.State == MEM_COMMIT && info.Type == MEM_PRIVATE);
-        (if ours { &mut runtime } else { &mut other }).extend(at / PAGE..next.div_ceil(PAGE));
+        (if ours { &mut runtime } else { &mut other }).extend(p..q);
         at = next;
     }
     runtime.difference(&other).copied().collect()
@@ -1605,10 +1732,16 @@ fn protect_with_aliases(
 
         let filter_t = time_in_refresh(Part::Filter);
         let empty = BTreeSet::new();
+        // Title memory read in place that textures' trackers hold
+        // (`MANGROVE_DIRECT_TEXTURES_TRACKED`) is guarded as a watched
+        // pool's: plain committed memory to `query_runtime_region`, which
+        // refusing it left those trackers never clean.
         let (filtered, ends) = filter_runtime_pages(
             &candidates,
             &empty,
-            |first, count| write_watched_range(first * PAGE, count * PAGE),
+            |first, count| {
+                write_watched_range(first * PAGE, count * PAGE) || guards_in_place(first, count)
+            },
             query_runtime_region,
         );
         drop(filter_t);
@@ -1940,9 +2073,14 @@ fn changed(g: &mut Held, first: usize, last: usize, save: bool, why: Open) -> bo
 /// trackers armed for a page they had taken keep its bytes.
 fn mark_changed(g: &mut Guards, first: usize, last: usize, save: bool) {
     // `MANGROVE_DESCRIPTOR_STORES`: the adopted view heap, watched by no
-    // tracker, has its slots there marked.
+    // tracker, has its slots there marked (by a title store's fault: not
+    // with `MANGROVE_STORE_MARKS_ONLY`, `port_descriptors::marks_only`).
     #[cfg(windows)]
-    crate::port_descriptors::pages_changed(first.saturating_mul(PAGE), last.saturating_mul(PAGE));
+    crate::port_descriptors::pages_changed(
+        first.saturating_mul(PAGE),
+        last.saturating_mul(PAGE),
+        STORE_FAULT.with(std::cell::Cell::get),
+    );
     for (&page, holders) in g.holders.range(first..last) {
         for c in holders {
             let first_write = {
@@ -2059,6 +2197,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// around its unmappings and the title's frees, and a tracker taking the
 /// pages meanwhile leaves them changed, as during a kernel write.
 pub fn title_memory_unmapping(at: usize, len: usize) -> Writing {
+    // Texture readbacks into the memory are dropped while it is still
+    // mapped, with or without the guards (`crate::texback::unmapping`).
+    crate::texback::unmapping(at, len);
     if !fault_tracking() || at == 0 {
         return Writing { first: 0, last: 0 };
     }
@@ -2157,7 +2298,7 @@ pub(crate) fn notify_written_runs(runs: &[(usize, usize)]) {
     #[cfg(windows)]
     if crate::port_descriptors::any() {
         for &(at, len) in runs {
-            crate::port_descriptors::pages_changed(at, at.saturating_add(len));
+            crate::port_descriptors::pages_changed(at, at.saturating_add(len), false);
         }
     }
     let mut g = guards();
@@ -2500,9 +2641,22 @@ pub(crate) fn alias_links(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
 /// elsewhere: what writes there and does not fault must tell it before it
 /// reads them. (A host copy's tracker is told when the copy is written.)
 pub(crate) fn tracked_by_others(at: usize, len: usize) -> bool {
+    tracked_by(at, len, |c| !c.3)
+}
+
+/// [`tracked_by_others`] of descriptor heaps' trackers alone (named so by
+/// [`track_heap`]), a texture's staging left out
+/// (`MANGROVE_MAP_OVER_TEXTURES`, `crate::queue::direct_only`).
+pub(crate) fn tracked_by_heaps(at: usize, len: usize) -> bool {
+    tracked_by(at, len, |c| !c.3 && c.7)
+}
+
+/// Whether a tracker `which` picks holds a page of `[at, at + len)` or a
+/// page showing the same memory elsewhere.
+fn tracked_by(at: usize, len: usize, which: impl Fn(&Changed) -> bool) -> bool {
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     let g = guards();
-    let other = |p: &usize| g.holders.get(p).is_some_and(|h| h.iter().any(|c| !c.3));
+    let other = |p: &usize| g.holders.get(p).is_some_and(|h| h.iter().any(|c| which(c)));
     (first..last).any(|p| other(&p))
         || g.alias_of
             .range(first..last)
@@ -2543,11 +2697,34 @@ pub(crate) fn others_over(at: usize, len: usize) -> Vec<(usize, usize, bool, boo
     found
 }
 
+thread_local! {
+    /// Whether this thread is in a title store's fault ([`handle_write_fault`]).
+    static STORE_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`STORE_FAULT`] set for as long as it lives, as it was after.
+struct StoreFault(bool);
+
+impl StoreFault {
+    fn begin() -> Self {
+        Self(STORE_FAULT.with(|s| s.replace(true)))
+    }
+}
+
+impl Drop for StoreFault {
+    fn drop(&mut self) {
+        STORE_FAULT.with(|s| s.set(self.0));
+    }
+}
+
 /// Handles a write access violation at `at`. Returns `true` when execution
 /// should resume (`EXCEPTION_CONTINUE_EXECUTION`), `false` when the fault does
 /// not belong to our guards (`EXCEPTION_CONTINUE_SEARCH`).
 fn handle_write_fault(at: usize) -> bool {
     let _title_split = crate::title_split::fault(at);
+    // `MANGROVE_STORE_MARKS_ONLY`: what this fault marks changed is a title
+    // store's ([`mark_changed`]).
+    let _store = StoreFault::begin();
     let page = at / PAGE;
     #[cfg(feature = "diagnostics")]
     let _timed = Timed(std::time::Instant::now(), crate::copystat::C::HandlerUs);
@@ -2968,6 +3145,30 @@ pub(crate) mod tests {
         assert!(!b.clean() && !clean_bit(b.bit()));
         assert!(!clean_bit(None), "no bit: never clean");
         drop(b);
+        free(p);
+    }
+
+    /// A tracker held for a landing's write (`landing_writes`) is not clean
+    /// while any hold is left, whatever its pages say, its word shows it to
+    /// scans, and a take finding nothing changes neither.
+    #[test]
+    fn a_tracker_held_for_a_landing_is_not_clean_until_every_hold_let_go() {
+        let p = pool(1);
+        let t = track(p, PAGE, true).expect("pool memory is tracked");
+        assert_eq!(t.take(p, p + PAGE).len(), 1);
+        let bit = t.bit().expect("a bit");
+        let word = |b: u32| dirty_word(b as usize / 64) & 1 << (b % 64) != 0;
+        assert!(t.clean() && !word(bit));
+        landing_writes(bit, true);
+        landing_writes(bit, true);
+        assert!(!t.clean() && !clean_bit(Some(bit)) && word(bit), "held");
+        assert!(t.take(p, p + PAGE).is_empty(), "no page changed");
+        assert!(!t.clean(), "still held after a take");
+        landing_writes(bit, false);
+        assert!(!t.clean(), "one hold left");
+        landing_writes(bit, false);
+        assert!(t.clean() && !word(bit), "as its pages say");
+        drop(t);
         free(p);
     }
 

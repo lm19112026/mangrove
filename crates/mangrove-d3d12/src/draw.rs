@@ -258,9 +258,25 @@ pub(crate) fn recycle(gpu: &Gpu, chunks: Vec<Chunk>) {
 
 /// An open render pass.
 pub(crate) struct Pass {
+    /// Its encoder; 0 while it is put off (`actions`), until the pass ends
+    /// or a draw needs it (`submit::Batch::pass_encoder`).
     pub encoder: Handle,
-    colors: Vec<views::Target>,
-    depth: Option<views::Target>,
+    /// Its description while its encoder is put off, or (counted) until
+    /// it ends.
+    pub info: Option<Box<RenderPassInfo>>,
+    /// Its encoder put off was made before its end (a draw needed it).
+    pub early: bool,
+    /// The command of the lists (`actions::Cursor`) that last wrote it: its
+    /// last draw, or where it opened.
+    pub last: (usize, usize),
+    /// A draw in it tests or writes stencil (`actions`, counted).
+    pub stencil_used: bool,
+    /// Its depth is our scratch depth (`scratch_depth`).
+    pub scratch: bool,
+    /// It only clears (`clear`, `clear_now`).
+    pub clear_only: bool,
+    pub(crate) colors: Vec<views::Target>,
+    pub(crate) depth: Option<views::Target>,
     width: u32,
     height: u32,
     /// Its label, where GPU work is labelled (`debug`).
@@ -458,12 +474,54 @@ fn open(
     depth: Option<views::Target>,
     clear: Option<&Clear>,
     area: Option<(u32, u32)>,
+    scratch: bool,
 ) -> bool {
     let (mut info, width, height) = pass_info(colors, depth, clear, area);
-    let Some(encoder) = batch.render(&mut info) else {
-        eprintln!("mangrove-d3d12: Metal refused a render pass");
-        return false;
+    // `MANGROVE_D3D12_CLEARS_AHEAD`: the clears kept of this pass's
+    // attachments become their load actions; the others are passes of
+    // their own first (this pass's draws may read what they clear).
+    if !batch.pending_clears.is_empty() {
+        let kept = std::mem::take(&mut batch.pending_clears);
+        let mut folded = Vec::new();
+        for (t, c) in kept {
+            if clear.is_none()
+                && area.is_none()
+                && folds(&t, colors, depth.as_ref(), (width, height))
+            {
+                folded.push((t, c));
+            } else {
+                clear_now(gpu, batch, &t, c);
+            }
+        }
+        for (t, c) in &folded {
+            fold_clear(&mut info, colors, depth.as_ref(), t, c);
+            submit::add_kept(submit::S::ClearsFolded, 1);
+        }
+    }
+    // Attachments the title discarded whole since anything else could
+    // write them (`discards`).
+    if !batch.discarded.is_empty() {
+        take_discards(batch, &mut info, colors, depth.as_ref(), (width, height));
+    }
+    actions::opened(&info, colors, depth.as_ref(), clear.is_some());
+    // A draw pass's encoder put off to its end, where its store actions
+    // are known (`actions`): only where its draws are kept for it until
+    // then.
+    let later =
+        clear.is_none() && actions::on() && batch.batching_encoders() && debug::msc(gpu).is_none();
+    let encoder = if later {
+        if !batch.render_later(&info) {
+            return false;
+        }
+        0
+    } else {
+        let Some(encoder) = batch.render(&mut info) else {
+            eprintln!("mangrove-d3d12: Metal refused a render pass");
+            return false;
+        };
+        encoder
     };
+    batch.note_pass(colors, depth, clear.is_some());
     let label = debug::msc(gpu).map(|m| {
         let target = |t: &views::Target| {
             format!(
@@ -493,6 +551,12 @@ fn open(
     };
     batch.open = Open::Render(Pass {
         encoder,
+        info: (later || actions::counting()).then(|| Box::new(info)),
+        early: false,
+        last: batch.cursor.here(),
+        stencil_used: false,
+        scratch,
+        clear_only: clear.is_some(),
         colors: colors.to_vec(),
         depth,
         width,
@@ -506,7 +570,275 @@ fn open(
     true
 }
 
+/// `MANGROVE_D3D12_DISCARDS=1` (off by default): an attachment the title
+/// discarded whole (`DiscardResource`) is not loaded by the next render
+/// pass that has it attached at its size (`MTLLoadActionDontCare`), where
+/// nothing else came between that could write it: no compute or blit
+/// encoder, no barrier (`Batch::discarded`), and no draw into it in a pass
+/// open across the discard. D3D12 leaves a discarded resource's contents
+/// undefined until they are written; a tile-based GPU otherwise loads every
+/// touched tile of it.
+pub(crate) fn discards() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MANGROVE_D3D12_DISCARDS").is_ok_and(|v| v == "1"))
+}
+
+/// The pass over `colors` and `depth` of `size` in `info`: its attachments
+/// discarded whole and not cleared are not loaded (where [`discards`]),
+/// and leave [`Batch::discarded`].
+fn take_discards(
+    batch: &mut Batch,
+    info: &mut RenderPassInfo,
+    colors: &[views::Target],
+    depth: Option<&views::Target>,
+    size: (u32, u32),
+) {
+    let whole = |t: &views::Target| (t.width, t.height) == size && t.count <= 1 && t.level == 0;
+    let mut take = |texture: Handle, t: &views::Target| -> bool {
+        let base = textures::base_of(texture);
+        let Some(i) = batch.discarded.iter().position(|&d| d == base) else {
+            return false;
+        };
+        if !whole(t) {
+            return false;
+        }
+        batch.discarded.swap_remove(i);
+        submit::add(submit::S::DiscardLoads, 1);
+        discards()
+    };
+    for (i, t) in colors.iter().enumerate().take(8) {
+        if info.colors[i].load_action == rm::LOAD && take(t.texture, t) {
+            info.colors[i].load_action = rm::LOAD_DONT_CARE;
+        }
+    }
+    if let Some(t) = depth {
+        let stencil = info.stencil.texture != 0;
+        let loads = info.depth.load_action == rm::LOAD
+            && (!stencil || info.stencil.load_action == rm::LOAD);
+        if loads && take(t.texture, t) {
+            info.depth.load_action = rm::LOAD_DONT_CARE;
+            if stencil {
+                info.stencil.load_action = rm::LOAD_DONT_CARE;
+            }
+        }
+    }
+}
+
+/// `MANGROVE_D3D12_CLEARS_AHEAD=1` (off by default): a clear of a whole
+/// target is not made a render pass of its own at once but kept
+/// ([`Batch::pending_clears`]) and taken by the next render pass that has
+/// the target as an attachment, as that attachment's load action: the same
+/// texels, without the clear pass's store and the draw pass's load of them
+/// (a tile-based GPU stores and loads whole attachments per pass; Grand
+/// Theft Auto VI clears 34 targets a frame). Anything else that could read
+/// the target comes behind the clear as before: a kept clear is made a
+/// pass of its own before any compute or blit encoder, before a render
+/// pass that does not take it (other targets, another size, a view over
+/// several slices), before recorded Metal work and at the batch's end; and
+/// no encoder stays open across a clear, so no draw of an open pass runs
+/// between a clear and its pass. `2` also makes the kept clears that become
+/// passes share them ([`flush_clears`]).
+pub(crate) fn clears_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("MANGROVE_D3D12_CLEARS_AHEAD").is_ok_and(|v| v == "1" || v == "2")
+    })
+}
+
+/// Whether a pass over `colors` and `depth` of `size` takes a kept clear of
+/// `t` as a load action: `t` is one of its attachments, viewed as one
+/// slice, and the pass is as large as it.
+fn folds(
+    t: &views::Target,
+    colors: &[views::Target],
+    depth: Option<&views::Target>,
+    size: (u32, u32),
+) -> bool {
+    (t.width, t.height) == size
+        && colors.iter().chain(depth).all(|a| a.count <= 1)
+        && colors.iter().take(8).chain(depth).any(|a| same_view(a, t))
+}
+
+/// The same texels of the same texture.
+fn same_view(a: &views::Target, b: &views::Target) -> bool {
+    a.texture == b.texture && a.level == b.level && a.slice == b.slice && a.format == b.format
+}
+
+/// Makes a kept clear `c` of `t` the load action of `t`'s attachment in
+/// `info`, the pass over `colors` and `depth` ([`folds`]).
+fn fold_clear(
+    info: &mut RenderPassInfo,
+    colors: &[views::Target],
+    depth: Option<&views::Target>,
+    t: &views::Target,
+    c: &Clear,
+) {
+    match c {
+        Clear::Color(color) => {
+            for (i, a) in colors.iter().enumerate().take(8) {
+                if same_view(a, t) {
+                    info.colors[i].load_action = rm::LOAD_CLEAR;
+                    let [r, g, b, alpha] = clear_value(u32::from(a.format), *color);
+                    info.colors[i].clear_color = rm::ClearColor { r, g, b, a: alpha };
+                }
+            }
+        }
+        Clear::Depth(d, s) => {
+            if depth.is_some_and(|a| same_view(a, t)) {
+                if let Some(d) = d {
+                    info.depth.load_action = rm::LOAD_CLEAR;
+                    info.depth.clear_depth = *d;
+                }
+                if let Some(s) = s
+                    && u32::from(t.format) == formats::DEPTH32_STENCIL8
+                {
+                    info.stencil.load_action = rm::LOAD_CLEAR;
+                    info.stencil.clear_stencil = *s;
+                }
+            }
+        }
+    }
+}
+
+/// Keeps a clear `to` of `t` for the next pass: over one of the same
+/// texels kept before, it takes its place (a depth clear only for the
+/// planes it clears).
+fn keep_clear(kept: &mut Kept, t: views::Target, to: Clear) {
+    for (k, c) in kept.iter_mut() {
+        if !same_view(k, &t) {
+            continue;
+        }
+        match (c, to) {
+            (Clear::Color(c), Clear::Color(to)) => *c = to,
+            (Clear::Depth(d, s), Clear::Depth(to_d, to_s)) => {
+                *d = to_d.or(*d);
+                *s = to_s.or(*s);
+            }
+            _ => continue,
+        }
+        return;
+    }
+    kept.push((t, to));
+}
+
+/// The clears kept become passes of their own, in the order they came;
+/// with `MANGROVE_D3D12_CLEARS_AHEAD=2`, those of targets of one size and
+/// sample count share a pass (up to eight colour targets and one depth, no
+/// texture twice): each its attachment's load action, as a pass that takes
+/// them would. They clear different textures, in any order alike.
+pub(crate) fn flush_clears(batch: &mut Batch) {
+    let gpu = batch.gpu;
+    let mut kept = std::mem::take(&mut batch.pending_clears);
+    if clears_merged() {
+        while !kept.is_empty() {
+            let (group, rest) = merge_clears(kept);
+            kept = rest;
+            if let [(t, c)] = group[..] {
+                clear_now(gpu, batch, &t, c);
+                continue;
+            }
+            submit::add_kept(submit::S::ClearsMerged, group.len() as u64);
+            let colors: Vec<views::Target> = group
+                .iter()
+                .filter(|(_, c)| matches!(c, Clear::Color(_)))
+                .map(|(t, _)| *t)
+                .collect();
+            let depth = group
+                .iter()
+                .find(|(_, c)| matches!(c, Clear::Depth(..)))
+                .map(|(t, _)| *t);
+            // The pass takes every one as its attachment's load action.
+            batch.pending_clears = group;
+            if open(gpu, batch, &colors, depth, None, None, false) {
+                // It only clears: it stores what it cleared
+                // (`MANGROVE_D3D12_DISCARD_STORES`), whatever read the
+                // targets settled it.
+                if let Open::Render(p) = &mut batch.open {
+                    p.clear_only = true;
+                }
+                batch.end();
+            }
+            // Any it did not take (none: they are its attachments, at its
+            // size) as passes of their own.
+            for (t, c) in std::mem::take(&mut batch.pending_clears) {
+                clear_now(gpu, batch, &t, c);
+            }
+        }
+        return;
+    }
+    for (t, c) in kept {
+        clear_now(gpu, batch, &t, c);
+    }
+}
+
+/// Clears kept for the next pass, in order ([`Batch::pending_clears`]).
+type Kept = Vec<(views::Target, Clear)>;
+
+/// Of `kept`, the clears that share a pass with the first
+/// ([`flush_clears`]): of targets of its size and sample count, one slice
+/// each, up to eight colour targets and one depth, no texture twice; and
+/// the rest, in their order.
+fn merge_clears(kept: Kept) -> (Kept, Kept) {
+    let Some(&(first, _)) = kept.first() else {
+        return (Vec::new(), Vec::new());
+    };
+    let key = (first.width, first.height, first.samples);
+    let (mut colors, mut depth) = (0, false);
+    let mut textures: Vec<Handle> = Vec::new();
+    let (mut group, mut rest) = (Vec::new(), Vec::new());
+    for (t, c) in kept {
+        let fits =
+            (t.width, t.height, t.samples) == key && t.count <= 1 && !textures.contains(&t.texture);
+        let taken = fits
+            && match c {
+                Clear::Color(_) if colors < 8 => {
+                    colors += 1;
+                    true
+                }
+                Clear::Depth(..) if !depth => {
+                    depth = true;
+                    true
+                }
+                _ => false,
+            };
+        if taken {
+            textures.push(t.texture);
+            group.push((t, c));
+        } else {
+            rest.push((t, c));
+        }
+    }
+    (group, rest)
+}
+
+/// `MANGROVE_D3D12_CLEARS_AHEAD=2`: [`clears_ahead`], and the kept clears
+/// made passes share them ([`flush_clears`]).
+fn clears_merged() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MANGROVE_D3D12_CLEARS_AHEAD").is_ok_and(|v| v == "2"))
+}
+
+/// A kept clear of one target as a pass of its own.
+fn clear_now(gpu: &Gpu, batch: &mut Batch, t: &views::Target, c: Clear) {
+    let opened = match c {
+        Clear::Color(_) => open(
+            gpu,
+            batch,
+            std::slice::from_ref(t),
+            None,
+            Some(&c),
+            None,
+            false,
+        ),
+        Clear::Depth(..) => open(gpu, batch, &[], Some(*t), Some(&c), None, false),
+    };
+    if opened {
+        batch.end();
+    }
+}
+
 /// What a clear-only pass clears its targets to.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Clear {
     Color([f32; 4]),
     Depth(Option<f32>, Option<u8>),
@@ -527,6 +859,21 @@ pub(crate) fn clear(
         .map(|t| t.count)
         .max()
         .unwrap_or(1);
+    if clears_ahead() {
+        // One target, one slice: kept for the next pass, with nothing open
+        // that could draw between the clear and that pass.
+        let one = match (colors, depth.as_ref()) {
+            ([t], None) | ([], Some(t)) if t.count <= 1 => Some(*t),
+            _ => None,
+        };
+        if let Some(t) = one {
+            batch.end();
+            keep_clear(&mut batch.pending_clears, t, to);
+            return;
+        }
+        // Not kept: behind those that are.
+        flush_clears(batch);
+    }
     for k in 0..count.max(1) {
         let one = |t: &views::Target| views::Target {
             slice: t.slice + k.min(t.count.saturating_sub(1)),
@@ -541,6 +888,7 @@ pub(crate) fn clear(
             depth.as_ref().map(one),
             Some(&to),
             None,
+            false,
         ) {
             batch.end();
         }
@@ -738,7 +1086,33 @@ pub(crate) fn draw(
     let area = (gfx.colors.is_empty() && depth.is_none()).then(|| attachmentless_area(gfx));
     let same = matches!(&batch.open, Open::Render(o)
         if o.colors == gfx.colors && o.depth == depth && area.is_none_or(|a| (o.width, o.height) == a));
-    if !same && !open(gpu, batch, &gfx.colors, depth, None, area) {
+    let scratch = gfx.depth.is_none() && depth.is_some();
+    if !same && !open(gpu, batch, &gfx.colors, depth, None, area, scratch) {
+        return;
+    }
+    actions::drew(batch, g.stencil);
+    // A discard of what the pass draws into is spent (`discards`), also
+    // where the pass was open before the discard: a later pass on it loads
+    // what this draw wrote.
+    if !batch.discarded.is_empty()
+        && let Open::Render(p) = &batch.open
+    {
+        let drawn: Vec<Handle> = p
+            .colors
+            .iter()
+            .chain(p.depth.as_ref())
+            .map(|t| textures::base_of(t.texture))
+            .collect();
+        batch.discarded.retain(|d| !drawn.contains(d));
+    }
+    // A draw not kept for the pass's end needs its encoder now (`actions`).
+    if matches!(&batch.open, Open::Render(p) if p.encoder == 0)
+        && !(submit::batched()
+            && debug::msc(gpu).is_none()
+            && g.geometry.is_none()
+            && matches!(&batch.open, Open::Render(p) if p.bound.on))
+        && batch.pass_encoder(false) == 0
+    {
         return;
     }
     if indirect.is_some() && g.geometry.is_some() && groups.is_none() {
@@ -1340,7 +1714,8 @@ pub(crate) fn draw(
             }
         }
         Out::Cmds(_) if batching => {
-            if pending.len() >= submit::BATCHED {
+            // Kept whole while the encoder is put off (`actions`).
+            if pending.len() >= submit::BATCHED && pass.encoder != 0 {
                 flush(gpu, pass.encoder, pending);
             }
         }
@@ -1489,7 +1864,8 @@ pub(crate) fn draw_indirect_rest(
             }
             indirect::Op::Dispatch => unreachable!(),
         }
-        if pending.len() >= submit::BATCHED {
+        // Kept whole while the encoder is put off (`actions`).
+        if pending.len() >= submit::BATCHED && pass.encoder != 0 {
             flush(gpu, pass.encoder, pending);
         }
     }
@@ -1870,5 +2246,107 @@ mod tests {
         let (info, _, _) = pass_info(&[], Some(layers), None, None);
         assert_eq!(info.render_target_array_length, 4);
         assert_eq!((info.depth.texture, info.depth.slice), (0x3000, 2));
+    }
+}
+
+#[cfg(test)]
+mod clears_ahead_tests {
+    use super::*;
+
+    fn target(texture: Handle, slice: u16, count: u16, size: u32) -> views::Target {
+        views::Target {
+            texture,
+            slice,
+            count,
+            width: size,
+            height: size,
+            format: 70,
+            samples: 1,
+            ..Default::default()
+        }
+    }
+
+    /// A later clear of the same texels takes the earlier one's place, a
+    /// depth clear only for the planes it clears; other targets keep theirs,
+    /// in order.
+    #[test]
+    fn a_kept_clear_is_replaced_by_a_later_one_of_the_same_texels() {
+        let (a, b) = (target(1, 0, 1, 8), target(2, 0, 1, 8));
+        let mut kept = Vec::new();
+        keep_clear(&mut kept, a, Clear::Color([1.0; 4]));
+        keep_clear(&mut kept, b, Clear::Depth(Some(1.0), None));
+        keep_clear(&mut kept, a, Clear::Color([2.0; 4]));
+        keep_clear(&mut kept, b, Clear::Depth(None, Some(7)));
+        keep_clear(&mut kept, target(1, 1, 1, 8), Clear::Color([3.0; 4]));
+        assert_eq!(
+            kept,
+            [
+                (a, Clear::Color([2.0; 4])),
+                (b, Clear::Depth(Some(1.0), Some(7))),
+                (target(1, 1, 1, 8), Clear::Color([3.0; 4])),
+            ]
+        );
+    }
+
+    /// A pass takes a kept clear only of one of its attachments, of its
+    /// size, with every attachment a single slice.
+    #[test]
+    fn a_pass_takes_only_clears_of_its_own_attachments_at_its_size() {
+        let (a, d) = (target(1, 0, 1, 8), target(2, 0, 1, 8));
+        assert!(folds(&a, &[a], Some(&d), (8, 8)));
+        assert!(folds(&d, &[a], Some(&d), (8, 8)));
+        assert!(
+            !folds(&target(3, 0, 1, 8), &[a], Some(&d), (8, 8)),
+            "another texture"
+        );
+        assert!(
+            !folds(&target(1, 1, 1, 8), &[a], Some(&d), (8, 8)),
+            "another slice"
+        );
+        assert!(!folds(&a, &[a], Some(&d), (4, 4)), "a smaller pass");
+        assert!(
+            !folds(&a, &[a], Some(&target(2, 0, 4, 8)), (8, 8)),
+            "a layered pass"
+        );
+    }
+
+    /// The clear becomes its attachment's load action and nothing else's.
+    #[test]
+    fn a_folded_clear_is_its_attachments_load_action() {
+        let (a, b, d) = (target(1, 0, 1, 8), target(4, 0, 1, 8), target(2, 0, 1, 8));
+        let (mut info, _, _) = pass_info(&[a, b], Some(d), None, None);
+        fold_clear(&mut info, &[a, b], Some(&d), &b, &Clear::Color([0.5; 4]));
+        fold_clear(
+            &mut info,
+            &[a, b],
+            Some(&d),
+            &d,
+            &Clear::Depth(Some(0.25), Some(3)),
+        );
+        assert_eq!(info.colors[0].load_action, rm::LOAD);
+        assert_eq!(info.colors[1].load_action, rm::LOAD_CLEAR);
+        assert_eq!(info.depth.load_action, rm::LOAD_CLEAR);
+        assert_eq!(info.depth.clear_depth, 0.25);
+        assert_eq!(info.colors[1].store_action, rm::STORE);
+    }
+
+    /// `MANGROVE_D3D12_CLEARS_AHEAD=2`: the clears that share a pass with the
+    /// first are of its size and samples, one slice each, at most eight
+    /// colour targets and one depth, no texture twice; the rest keep their
+    /// order.
+    #[test]
+    fn kept_clears_of_one_size_share_a_pass() {
+        let color = Clear::Color([1.0; 4]);
+        let depth = Clear::Depth(Some(1.0), None);
+        let mut kept: Kept = (1..=9).map(|i| (target(i, 0, 1, 8), color)).collect();
+        kept.insert(1, (target(20, 0, 1, 4), color));
+        kept.insert(2, (target(21, 0, 1, 8), depth));
+        kept.insert(3, (target(22, 0, 1, 8), depth));
+        kept.insert(4, (target(1, 1, 1, 8), color));
+        kept.insert(5, (target(23, 0, 2, 8), color));
+        let (group, rest) = merge_clears(kept);
+        let textures = |k: &Kept| k.iter().map(|(t, _)| t.texture).collect::<Vec<_>>();
+        assert_eq!(textures(&group), [1, 21, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(textures(&rest), [20, 22, 1, 23, 9]);
     }
 }

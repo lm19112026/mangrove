@@ -40,6 +40,14 @@
 //! before it; the MTL4 queue's wait for `after` keeps the mapping behind
 //! that work however long it lasts.
 //!
+//! With a second Metal queue (`lanes`, `MANGROVE_ASYNC_QUEUE=1`) a mapping
+//! is ordered against both, whichever queue asked for it: it goes on the
+//! first's command buffer as above, behind a marker the second sets once
+//! its work so far is done, and the second's later work waits for the
+//! tiles event to reach `signal`. Waited for on the CPU
+//! (`MANGROVE_D3D12_TILES_CPU_WAIT`), every command buffer committed so far,
+//! on either queue, is done first.
+//!
 //! `D3D12_TILE_MAPPING_FLAG_NO_HAZARD` (the caller vouches that no work
 //! submitted before reads or writes the tiles it maps: pages that showed
 //! nothing until then) leaves out step 1, so the mapping overlaps the work
@@ -108,6 +116,12 @@ pub(crate) trait Api: Send + Sync {
     ) -> Result<(), String>;
     /// The value our `queue`'s tiles event has reached.
     fn reached(&self, queue: Handle) -> u64;
+    /// Our `queue`'s tiles event (`id<MTLSharedEvent>`), for another queue
+    /// of ours to wait for (`lanes`); `None` where there is none.
+    fn event(&self, queue: Handle) -> Option<Handle> {
+        let _ = queue;
+        None
+    }
     /// Waits on the CPU, `timeout_ms` at most, until our `queue`'s tiles
     /// event has reached `value`: whether it has.
     fn wait_cpu(&self, queue: Handle, value: u64, timeout_ms: u64) -> bool;
@@ -189,6 +203,13 @@ impl Api for Metal {
     fn reached(&self, queue: Handle) -> u64 {
         // SAFETY: our live queue.
         unsafe { self.0.tiles_event(queue) }.map_or(0, |(_, value)| value)
+    }
+    fn event(&self, queue: Handle) -> Option<Handle> {
+        // SAFETY: our live queue.
+        unsafe { self.0.tiles_event(queue) }
+            .ok()
+            .map(|(event, _)| event)
+            .filter(|&e| e != 0)
     }
     fn wait_cpu(&self, queue: Handle, value: u64, timeout_ms: u64) -> bool {
         // Kicked while late, where this mangrovemsc can ([`kicks`]).
@@ -889,8 +910,8 @@ const CPU_WAIT_MS: u64 = 60_000;
 /// timeout (`kIOGPUCommandBufferCallbackErrorTimeout` after 5 s) and holds
 /// our queue's place on the GPU meanwhile. With 2 no command buffer of
 /// ours ever waits for the tiles event, and none signals it. Work held
-/// back uncommitted (`MangroveExecuteHeld`) is not waited for: with 2 a
-/// mapping does not stay behind it.
+/// back uncommitted (`MangroveExecuteHeld`) is before it too: such a
+/// mapping waits for the hold's release first (`submit::wait_for_release`).
 fn cpu_wait() -> u8 {
     #[cfg(test)]
     if let Some(mode) = tests::TEST_CPU_WAIT.with(std::cell::Cell::get) {
@@ -995,8 +1016,10 @@ fn mapped(
     if on_cpu {
         let mut behind = std::time::Duration::ZERO;
         if !no_hazard {
-            // Behind everything before it: done before the pages change.
+            // Behind everything before it, what is held too
+            // (`MangroveExecuteHeld`): done before the pages change.
             let started = std::time::Instant::now();
+            submit::wait_for_release();
             submit::wait_idle();
             behind = started.elapsed();
         }
@@ -1036,11 +1059,29 @@ fn mapped(
             Err(why) => failed = Some(why),
         }
     }
+    // With a second lane (`lanes`), the mapping is in the order of both:
+    // behind the other lane's work so far (a marker it sets once that is
+    // done, waited for here before `after`), and the other lane's later work
+    // behind the mapping (it waits for the tiles event to reach `signal`).
+    let others = if !on_cpu && !no_hazard && crate::lanes::active() {
+        crate::lanes::mark_others(gpu, 0)
+    } else {
+        Vec::new()
+    };
     if !on_cpu {
         batch.metal(Some(label), |cmdbuf, fence| {
             traced = cmdbuf;
             // Behind everything before it, then the event set to `after`.
             if !no_hazard {
+                if let Some(events) = gpu.wm.events.as_ref() {
+                    for m in &others {
+                        // SAFETY: a winemetal call on our open command
+                        // buffer, no encoder open; the lane's live event.
+                        unsafe {
+                            (events.MTLCommandBuffer_encodeWaitForEvent)(cmdbuf, m.event, m.value)
+                        };
+                    }
+                }
                 fence_encoder(gpu, cmdbuf, fence);
                 if let Err(why) = api.signal(cmdbuf, after) {
                     failed = Some(why);
@@ -1069,6 +1110,14 @@ fn mapped(
     }
     if !mapped {
         return;
+    }
+    // The other lane's later work behind the mapping (`lanes`); waited for
+    // on the CPU, it was made before anything after it is committed.
+    if !on_cpu
+        && crate::lanes::active()
+        && let Some(event) = api.event(gpu.queue)
+    {
+        crate::lanes::others_wait(gpu, 0, event, signal);
     }
     let number = MAPPINGS[0].fetch_add(1, Ordering::Relaxed) + 1;
     MAPPINGS[1].fetch_add(changed.len() as u64, Ordering::Relaxed);
@@ -1116,6 +1165,46 @@ fn mapped(
     drop(batch);
 }
 
+/// A Metal queue of ours that maps nothing itself (the second lane's,
+/// `lanes`) reads the zero tiles that holes are mapped onto as well, so it
+/// needs their residency set too: mangrovemsc adds that set to a queue at its
+/// first mapping that unmaps anything. So one page of a sparse buffer of
+/// this call's own is unmapped on `queue` once, waited for on the CPU.
+pub(crate) fn prime_zeros(gpu: &'static Gpu, queue: Handle) {
+    if !super::on() {
+        return;
+    }
+    let Some(api) = api() else { return };
+    let sparse = match api.buffer_create(gpu, TILE) {
+        Ok(s) => s,
+        Err(why) => {
+            eprintln!(
+                "mangrove-d3d12: no sparse buffer to give the second Metal queue the zero tiles ({why})"
+            );
+            return;
+        }
+    };
+    let signal = VALUES.fetch_add(2, Ordering::Relaxed) + 2;
+    let unmap = [Unmap {
+        buffer_page: 0,
+        count: 1,
+    }];
+    match api.map(queue, sparse.buffer, &[], &unmap, 0, signal) {
+        Ok(()) => {
+            if !api.wait_cpu(queue, signal, 10_000) {
+                eprintln!(
+                    "mangrove-d3d12: the second Metal queue's first unmapping not done in 10 s"
+                );
+            }
+        }
+        Err(why) => eprintln!(
+            "mangrove-d3d12: the zero tiles not resident on the second Metal queue ({why})"
+        ),
+    }
+    // A mapping in flight keeps the buffer until it is done.
+    api.buffer_release(gpu, &sparse);
+}
+
 /// Whether `ID3D12CommandQueue::Wait` puts an event boundary on the GPU
 /// (`MANGROVE_D3D12_WAIT_BOUNDARY=1`, off by default; [`boundary`]).
 pub(crate) fn wait_boundary() -> bool {
@@ -1145,12 +1234,13 @@ static LAST_BOUNDARY: AtomicU64 = AtomicU64::new(0);
 /// reader is behind an event the writer signals or the CPU waited for the
 /// writer between them. This is the event, with nobody waiting on the CPU.
 /// False if it could not be put in.
-pub(crate) fn boundary(queue: usize) -> bool {
+pub(crate) fn boundary(queue: usize, lane: usize) -> bool {
     let (Some(gpu), Some(api)) = (gpu(), api()) else {
         return false;
     };
     let _one = debug::serial();
-    let mut batch = submit::Batch::new(gpu, queue, 0);
+    // On the waiting queue's lane (`lanes`): its own tiles event.
+    let mut batch = submit::Batch::on_lane(gpu, queue, 0, lane);
     let value = VALUES.fetch_add(2, Ordering::Relaxed) + 1;
     let mut ok = true;
     static LABEL: OnceLock<Arc<str>> = OnceLock::new();
@@ -1160,7 +1250,8 @@ pub(crate) fn boundary(queue: usize) -> bool {
         ok = api.signal(cmdbuf, value).is_ok() && api.wait(cmdbuf, value).is_ok();
         fence_encoder(gpu, cmdbuf, fence);
     });
-    if ok {
+    // Only the first lane's tiles event is the mappings' (`mapped`).
+    if ok && lane == 0 {
         LAST_BOUNDARY.fetch_max(value, Ordering::AcqRel);
     }
     drop(batch);

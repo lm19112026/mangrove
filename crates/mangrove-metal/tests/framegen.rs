@@ -760,3 +760,230 @@ fn metalfx_interpolates_the_scene_too() {
         }
     }
 }
+
+/// The title jitters its projection each frame for a temporal upscaler
+/// (FidelityFX's convention: the sample at pixel centre c is of the scene at
+/// c - jitter); MetalFX's spatial scaler does not know it, so every picture
+/// moves by up to half a render pixel (1.5 output pixels at 3x). A scene of
+/// step edges, still and then moving 0.4 render pixels a frame, rendered at
+/// 320x180 with FidelityFX's Halton jitter and upscaled 3x by the spatial
+/// scaler, with and without the colour resampled at an unjittered grid
+/// first (`encode_unjitter`, `MANGROVE_METALFX_UNJITTER=1`): where its edges
+/// come out (subpixel, from the 50 % crossings), how far each frame is from
+/// where they should be (the wobble, as a standard deviation), and the share
+/// of pixels changing by more than 12/255 from frame to frame while it
+/// stands still.
+#[test]
+fn the_jitter_is_undone_ahead_of_the_spatial_scaler() {
+    use mangrove_metal::fx::{MetalFx, SpatialScalerInfo};
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(g) = gpu() else { return };
+    let Some(fx) = MetalFx::get() else {
+        eprintln!("winemetal has no MetalFX: skipped");
+        return;
+    };
+    let (render, out) = ([320u32, 180], [960u32, 540]);
+    let scale = out[0] as f32 / render[0] as f32;
+    let halton = |mut i: u32, b: u32| {
+        let (mut f, mut r) = (1.0_f32, 0.0_f32);
+        while i > 0 {
+            f /= b as f32;
+            r += f * (i % b) as f32;
+            i /= b;
+        }
+        r
+    };
+    const FRAMES: u32 = 16;
+    // The scene, in output pixels: dark left of x0 and above y0, light
+    // right and below, with a soft step (a few output pixels wide) so that
+    // a 3x upscale has an edge to place.
+    let scene = |x: f32, y: f32, shift: f32| -> f32 {
+        let step = |d: f32| (0.5 + d / 4.0).clamp(0.0, 1.0);
+        let (x0, y0) = (400.0 + shift, 260.0);
+        0.15 + 0.7 * step(x - x0).max(step(y - y0) * 0.5)
+    };
+    let info = SpatialScalerInfo {
+        color_format: format::RGBA16_FLOAT,
+        output_format: format::RGBA8_UNORM,
+        input_width: render[0],
+        input_height: render[1],
+        output_width: out[0],
+        output_height: out[1],
+    };
+    // SAFETY: a winemetal call; `info` outlives it.
+    let scaler = Owned(unsafe { (fx.MTLDevice_newSpatialScaler)(g.device, &info) });
+    assert_ne!(scaler.0, 0, "a spatial scaler");
+    let rw = texture_usage::SHADER_READ | texture_usage::SHADER_WRITE;
+    let staged = framegen::new_texture(g.wm, g.device, format::RGBA16_FLOAT, render, rw).unwrap();
+    let target = framegen::new_texture(
+        g.wm,
+        g.device,
+        format::RGBA8_UNORM,
+        out,
+        texture_usage::SHADER_READ | texture_usage::RENDER_TARGET,
+    )
+    .unwrap();
+    // Frame `n` (moving `speed` render pixels a frame), upscaled with or
+    // without undoing the jitter: the output's red channel.
+    let frame = |n: u32, speed: f32, unjitter: bool, jittered: bool| -> Vec<f32> {
+        let i = n % 8 + 1;
+        let jitter = if jittered {
+            [halton(i, 2) - 0.5, halton(i, 3) - 0.5]
+        } else {
+            [0.0; 2]
+        };
+        let shift = speed * n as f32 * scale;
+        let mut texels = Vec::with_capacity((render[0] * render[1] * 8) as usize);
+        for y in 0..render[1] {
+            for x in 0..render[0] {
+                let v = scene(
+                    (x as f32 + 0.5 - jitter[0]) * scale,
+                    (y as f32 + 0.5 - jitter[1]) * scale,
+                    shift,
+                );
+                for c in [v, v, v, 1.0] {
+                    texels.extend_from_slice(&half(c).to_le_bytes());
+                }
+            }
+        }
+        let color = g.upload(
+            format::RGBA16_FLOAT,
+            render,
+            8,
+            &texels,
+            texture_usage::SHADER_READ,
+        );
+        g.run(|cmdbuf| {
+            // SAFETY: live textures of the sizes the scaler was made for.
+            unsafe {
+                let input = if unjitter {
+                    framegen::encode_unjitter(
+                        g.wm, g.kernels, cmdbuf, 0, color.0, staged.0, render, render, jitter,
+                    );
+                    staged.0
+                } else {
+                    color.0
+                };
+                (fx.MTLCommandBuffer_encodeSpatialScale)(cmdbuf, scaler.0, input, target.0, 0);
+            }
+        });
+        g.read(target.0, out)
+            .iter()
+            .map(|p| f32::from(p[0]) / 255.0)
+            .collect()
+    };
+    // The vertical edge's place on the rows above y0, and the horizontal
+    // edge's on the columns left of x0: the 50 % crossings, averaged.
+    let edges = |p: &[f32]| -> (f32, f32) {
+        let at = |x: u32, y: u32| p[(y * out[0] + x) as usize];
+        let crossing = |values: &mut dyn Iterator<Item = (u32, f32)>, mid: f32| {
+            let mut last = None;
+            for (i, v) in values {
+                if let Some((j, u)) = last
+                    && u < mid
+                    && v >= mid
+                {
+                    return j as f32 + (mid - u) / (v - u) + 0.5;
+                }
+                last = Some((i, v));
+            }
+            f32::NAN
+        };
+        let rows: Vec<f32> = (100..220)
+            .step_by(10)
+            .map(|y| crossing(&mut (300..520).map(|x| (x, at(x, y))), 0.5))
+            .collect();
+        let cols: Vec<f32> = (100..300)
+            .step_by(10)
+            .map(|x| crossing(&mut (180..340).map(|y| (y, at(x, y))), 0.325))
+            .collect();
+        (
+            rows.iter().sum::<f32>() / rows.len() as f32,
+            cols.iter().sum::<f32>() / cols.len() as f32,
+        )
+    };
+    let std = |v: &[f32]| {
+        let m = v.iter().sum::<f32>() / v.len() as f32;
+        (v.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / v.len() as f32).sqrt()
+    };
+    for speed in [0.0_f32, 0.4] {
+        let mut lines = Vec::new();
+        // Rendered without jitter (what the upscale of a moving edge does by
+        // itself), with it as it is, and with it undone.
+        let mut wobbles = [0.0_f32; 3];
+        for (k, (unjitter, jittered)) in [(false, false), (false, true), (true, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let pictures: Vec<Vec<f32>> = (0..FRAMES)
+                .map(|n| frame(n, speed, unjitter, jittered))
+                .collect();
+            // Against the same frames rendered without jitter and upscaled
+            // as they are: the mean difference (what resampling costs).
+            let off = (0..FRAMES)
+                .map(|n| {
+                    let reference = frame(n, speed, false, false);
+                    pictures[n as usize]
+                        .iter()
+                        .zip(&reference)
+                        .map(|(a, b)| (a - b).abs())
+                        .sum::<f32>()
+                        / reference.len() as f32
+                })
+                .sum::<f32>()
+                / FRAMES as f32;
+            let (xs, ys): (Vec<f32>, Vec<f32>) = pictures
+                .iter()
+                .enumerate()
+                .map(|(n, p)| {
+                    let (x, y) = edges(p);
+                    (x - speed * n as f32 * scale, y)
+                })
+                .unzip();
+            let changing = pictures
+                .windows(2)
+                .map(|w| {
+                    w[0].iter()
+                        .zip(&w[1])
+                        .filter(|(a, b)| (*a - *b).abs() > 12.0 / 255.0)
+                        .count() as f32
+                        / w[0].len() as f32
+                })
+                .sum::<f32>()
+                / (FRAMES - 1) as f32;
+            wobbles[k] = std(&xs).hypot(std(&ys));
+            lines.push(format!(
+                "{}: wobble {:.3} output px (x {:.3}, y {:.3}), mean difference from the unjittered render's upscale {:.4}{}",
+                match (unjitter, jittered) {
+                    (_, false) => "no jitter rendered",
+                    (false, true) => "as it is",
+                    (true, true) => "unjittered",
+                },
+                wobbles[k],
+                std(&xs),
+                std(&ys),
+                off,
+                if speed == 0.0 {
+                    format!(
+                        ", {:.1} % of pixels change > 12/255 a frame",
+                        changing * 100.0
+                    )
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        eprintln!(
+            "spatial 320x180 -> 960x540, the scene moving {speed} render px a frame: {}",
+            lines.join("; ")
+        );
+        assert!(
+            wobbles[1] > 0.3,
+            "the jitter did not show, so the test shows nothing: {wobbles:?}"
+        );
+        assert!(
+            wobbles[2] < wobbles[1] / 3.0 && wobbles[2] < wobbles[0] + 0.25,
+            "the jitter was not undone: {wobbles:?}"
+        );
+    }
+}

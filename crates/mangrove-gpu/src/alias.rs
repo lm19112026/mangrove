@@ -874,7 +874,7 @@ pub fn unalias_region(base: usize) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -1028,7 +1028,12 @@ mod tests {
         out
     }
 
-    fn gpu_write(device: &ID3D12Device, dst: &ID3D12Resource, offset: u64, bytes: &[u8]) {
+    pub(crate) fn gpu_write(
+        device: &ID3D12Device,
+        dst: &ID3D12Resource,
+        offset: u64,
+        bytes: &[u8],
+    ) {
         let up = committed(
             device,
             D3D12_HEAP_TYPE_UPLOAD,

@@ -20,6 +20,8 @@ use windows_sys::core::{PCSTR, PCWSTR, w};
 
 use crate::{HleModule, hle_export};
 
+mod idle_cursor;
+
 /// A suspend routine (`quiesced`) or a constrained-change routine
 /// (`constrained`): both take a flag and the title's context.
 type Routine = extern "system" fn(flag: u8, context: *mut c_void);
@@ -449,6 +451,7 @@ fn make_stand_in(
                 wm::SendMessageW(window, wm::WM_SETICON, kind as usize, icon as isize);
             }
         }
+        idle_cursor::watch(window);
         window
     }
 }
@@ -462,6 +465,10 @@ extern "system" fn stand_in_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // A cursor resting over the picture hides (`MANGROVE_HIDE_IDLE_CURSOR`).
+    if let Some(result) = idle_cursor::message(hwnd, message, wparam, lparam) {
+        return result;
+    }
     match message {
         // A user close (close button, Alt+F4, window or taskbar menu).
         wm::WM_CLOSE => {

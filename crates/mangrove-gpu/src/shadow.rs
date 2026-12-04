@@ -295,6 +295,24 @@ fn writeback_merge_matches_bytewise_oracle() {
     }
 }
 
+/// A list's hold on a host copy its landing writes on the CPU
+/// ([`Shadow::hold_for_landing`]): the copy and its tracker's bit, let go
+/// when dropped (the list reset).
+pub(crate) struct LandingHold(Arc<Shadow>, u32);
+
+impl LandingHold {
+    /// Whether it holds `copy`.
+    pub(crate) fn holds(&self, copy: &Arc<Shadow>) -> bool {
+        Arc::ptr_eq(&self.0, copy)
+    }
+}
+
+impl Drop for LandingHold {
+    fn drop(&mut self) {
+        crate::watch::landing_writes(self.1, false);
+    }
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
@@ -1446,6 +1464,15 @@ impl Shadow {
         self.tracked.as_ref().and_then(crate::watch::Tracked::bit)
     }
 
+    /// The copy held as written for a write a landing makes into its memory
+    /// on the CPU (`crate::watch::landing_writes`) until what comes back is
+    /// dropped; none for memory that is not tracked, which is never clean.
+    pub(crate) fn hold_for_landing(self: &Arc<Self>) -> Option<LandingHold> {
+        let bit = self.dirty_bit()?;
+        crate::watch::landing_writes(bit, true);
+        Some(LandingHold(self.clone(), bit))
+    }
+
     /// At submission: copies what changed of `[address, address + len)`
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied. The host copies a range
@@ -2015,12 +2042,20 @@ static MARKS: Mutex<Marks> = Mutex::new(Marks {
     owners: BTreeMap::new(),
 });
 
+/// The copies owning write-mark bits, as weak references taken under the
+/// marks' lock and handed out after it is let go: a copy upgraded from one
+/// whose last other reference goes meanwhile is dropped by the caller, and
+/// its drop takes the marks' lock again (`Shadow::drop`), which is not
+/// reentrant.
+fn owner_refs() -> Vec<std::sync::Weak<Shadow>> {
+    marks().owners.values().cloned().collect()
+}
+
 /// The host copies that own write-mark bits: what shaders writing through
 /// views can reach at all (the `MANGROVE_PREP_AHEAD` probe).
 pub(crate) fn mark_owners() -> std::collections::HashSet<usize> {
-    marks()
-        .owners
-        .values()
+    owner_refs()
+        .iter()
         .filter_map(std::sync::Weak::upgrade)
         .map(|s| Arc::as_ptr(&s) as usize)
         .collect()
@@ -2031,9 +2066,9 @@ pub(crate) fn mark_owners() -> std::collections::HashSet<usize> {
 /// flight marking its writes is in the air.
 pub(crate) fn mark_owner_extents() -> Vec<(usize, usize, usize, bool)> {
     let mut seen = std::collections::HashSet::new();
-    marks()
-        .owners
-        .values()
+    // As in `mark_owners`: upgraded after the lock is let go.
+    owner_refs()
+        .iter()
         .filter_map(std::sync::Weak::upgrade)
         .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
         .map(|s| {
@@ -2400,6 +2435,18 @@ pub(crate) fn forget_read(slot: u32) {
     READS.lock().unwrap_or_else(|e| e.into_inner()).1.push(slot);
 }
 
+/// Whether a slot was left null since the read marks were last taken
+/// ([`forget_read`]; its mark is cleared at the next [`take_reads_for`]).
+/// `MANGROVE_MARKS_BEHIND` launches no marking flight behind one in the air
+/// then: the take after both would clear the later one's read of it too,
+/// which the take at the earlier one's landing leaves to its own. Not
+/// while no bitmap was made: no shader marks a read then, and no take
+/// clears anything.
+pub(crate) fn forgets_pending() -> bool {
+    (existing_bitmap(false).is_some() || existing_bitmap(true).is_some())
+        && !READS.lock().unwrap_or_else(|e| e.into_inner()).1.is_empty()
+}
+
 /// Batched [`forget_read`] under one hold of the read-marks lock.
 pub(crate) fn forget_reads(slots: &[u32]) {
     if slots.is_empty() {
@@ -2483,10 +2530,132 @@ pub(crate) fn mark_written_for_test(copy: &Shadow, address: u64) -> bool {
     true
 }
 
+/// The owners of the mark bits `ns`, each with its first bit and the bits
+/// of `ns` it owns (a run per owner as `ns` comes): weak references taken
+/// under the marks' lock, upgraded after it is let go. Whatever the caller
+/// does with the copies then (`memory::drop_withheld`, which after a missed
+/// submission reaches `watch::retake` and so `forget_range` and `LOOSE`,
+/// and the copies' drops) happens outside it: a thread making a loose
+/// window holds `LOOSE` and asks for the marks' lock (`loose` ->
+/// `Shadow::new`), and a copy's last drop takes it again (`Shadow::drop`),
+/// which is not reentrant. Under it, the submission worker and a title
+/// thread waited for each other for good.
+fn owner_runs(ns: &[u32]) -> Vec<(Arc<Shadow>, u32, Vec<u32>)> {
+    type Run = (u32, std::sync::Weak<Shadow>, Vec<u32>);
+    let runs: Vec<Run> = {
+        let m = marks();
+        let mut runs: Vec<Run> = Vec::new();
+        // The bits of the run being filled: its owner's first bit up to the
+        // next owner's.
+        let mut bounds: Option<std::ops::Range<u32>> = None;
+        for &n in ns {
+            if bounds.as_ref().is_some_and(|b| b.contains(&n))
+                && let Some(run) = runs.last_mut()
+            {
+                run.2.push(n);
+                continue;
+            }
+            bounds = None;
+            let Some((&base, weak)) = m.owners.range(..=n).next_back() else {
+                continue;
+            };
+            let next = m
+                .owners
+                .range(n.saturating_add(1)..)
+                .next()
+                .map_or(u32::MAX, |(&k, _)| k);
+            bounds = Some(base..next);
+            runs.push((base, weak.clone(), vec![n]));
+        }
+        runs
+    };
+    runs.into_iter()
+        .filter_map(|(base, weak, ns)| Some((weak.upgrade()?, base, ns)))
+        .collect()
+}
+
+/// The title pages of `copy`, whose mark bits start at `base`, that the
+/// bits `ns` name (bits past its pages name none).
+fn copy_pages(copy: &Shadow, base: u32, ns: Vec<u32>) -> impl Iterator<Item = usize> + use<> {
+    let (count, first) = (pages(copy.start, copy.len), copy.start >> 16);
+    ns.into_iter()
+        .filter(move |&n| n - base < count)
+        .map(move |n| ((first + u64::from(n - base)) << 16) as usize)
+}
+
 #[cfg(test)]
 pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_withheld: bool) {
     copy_back_marks_for(withheld, memory_withheld, true);
 }
+
+/// `MANGROVE_MARKS_BEHIND`: a landing with a marking flight launched after
+/// it still in the air reads the view-write bits without taking them (the
+/// GPU may be setting the later flight's bits in the same words) and tells
+/// the trackers of the pages set of memory read in place with no widened
+/// views, the only memory the flights then in the air mark (no bytes move
+/// for those). A host copy's page is left to the landing that takes the
+/// bits ([`copy_back_marks_for`]), which tells every page again and counts
+/// each mark once. What a peek tells is a superset of what its flight
+/// wrote: its own bits, all set once the GPU was done with it, and what
+/// the later flight marked so far. Returns the pages told.
+pub(crate) fn peek_marks() -> Vec<usize> {
+    let words64 = (mangrove_shader::emit::VIEW_WRITE_BITS / 64) as usize;
+    let used64 = (marks().end as usize).div_ceil(64).min(words64);
+    let mut set = Vec::new();
+    for b in [false, true].into_iter().filter_map(existing_bitmap) {
+        // SAFETY: the mapped bitmap (8-byte aligned), read only: the GPU may
+        // set bits meanwhile, which the take sees.
+        let bits = unsafe { std::slice::from_raw_parts(b.data as *const u64, used64) };
+        for (w, &word) in bits.iter().enumerate() {
+            if word != 0 {
+                // A bit set while this reads it is seen by the take.
+                push_set_bits64(word, w as u32 * 64, &mut set);
+            }
+        }
+    }
+    if set.is_empty() {
+        return Vec::new();
+    }
+    set.sort_unstable();
+    set.dedup();
+    let mut by_copy: Vec<(Arc<Shadow>, Vec<usize>)> = Vec::new();
+    {
+        let m = marks();
+        for n in set {
+            let Some((&base, copy)) = m.owners.range(..=n).next_back() else {
+                continue;
+            };
+            let Some(copy) = copy.upgrade() else {
+                continue;
+            };
+            let k = n - base;
+            if k >= pages(copy.start, copy.len) || !copy.aliased || copy.has_widened() {
+                continue;
+            }
+            let page = (((copy.start >> 16) + u64::from(k)) << 16) as usize;
+            match by_copy.last_mut() {
+                Some((last, list)) if Arc::ptr_eq(last, &copy) => list.push(page),
+                _ => by_copy.push((copy, vec![page])),
+            }
+        }
+    }
+    let mut runs = Vec::new();
+    let mut told = Vec::new();
+    for (copy, list) in &by_copy {
+        copy.collect_aliased_marked_runs(list, &mut runs);
+        told.extend_from_slice(list);
+    }
+    if !runs.is_empty() {
+        let _own = crate::watch::own_write(crate::watch::Own::CopyBack);
+        crate::watch::notify_written_runs(&runs);
+    }
+    told
+}
+
+/// Tests: the pages every take of the view-write marks found marked
+/// ([`copy_back_marks_for`]), in order.
+#[cfg(test)]
+pub(crate) static TAKEN_MARKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 pub(crate) fn copy_back_marks_for(
     withheld: &[(Arc<Shadow>, usize, usize)],
@@ -2539,20 +2708,13 @@ pub(crate) fn copy_back_marks_for(
     }
     #[cfg(feature = "diagnostics")]
     let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::MarkedUs);
-    let page_of = |m: &Marks, n: u32| {
-        let (&base, copy) = m.owners.range(..=n).next_back()?;
-        let copy = copy.upgrade()?;
-        let k = n - base;
-        (k < pages(copy.start, copy.len)).then(|| {
-            let page = (((copy.start >> 16) + u64::from(k)) << 16) as usize;
-            (copy, page)
-        })
-    };
-    // Held back: dropped from the copies (`crate::memory::drop_withheld`).
+    // Held back: dropped from the copies (`crate::memory::drop_withheld`),
+    // after the marks' lock is let go (`owner_runs`).
     if !held.is_empty() {
-        let m = marks();
-        for (_, page) in held.into_iter().filter_map(|n| page_of(&m, n)) {
-            crate::memory::drop_withheld(page, PAGE);
+        for (copy, base, ns) in owner_runs(&held) {
+            for page in copy_pages(&copy, base, ns) {
+                crate::memory::drop_withheld(page, PAGE);
+            }
         }
     }
     if marked.is_empty() {
@@ -2563,39 +2725,24 @@ pub(crate) fn copy_back_marks_for(
         marked.dedup();
     }
     // Group strictly-ascending mark bits by owner with a single `BTreeMap`
-    // lookup and `Weak::upgrade` per shadow copy instead of per page, splitting
+    // lookup and `Weak::upgrade` per shadow copy instead of per page
+    // ([`owner_runs`], outside the marks' lock), splitting
     // non-aliased copies from aliased ones so non-aliased write-backs can run
     // in parallel without being serialized by an enclosing aliased heap and
     // aliased notifications coalesce into one `watch::GUARDS` batch.
     let mut shadow_by_copy: Vec<(Arc<Shadow>, Vec<usize>)> = Vec::new();
     let mut aliased_by_copy: Vec<(Arc<Shadow>, Vec<usize>)> = Vec::new();
-    {
-        let m = marks();
-        let mut cursor: Option<(u32, u32, Arc<Shadow>, u64)> = None;
-        for &n in &marked {
-            let resolved = match &cursor {
-                Some((base, end_bit, copy, start_page)) if n >= *base && n < *end_bit => {
-                    Some((copy, (*start_page + u64::from(n - *base)) as usize * PAGE))
-                }
-                _ => {
-                    cursor = m.owners.range(..=n).next_back().and_then(|(&base, weak)| {
-                        let copy = weak.upgrade()?;
-                        let count = pages(copy.start, copy.len);
-                        let start_page = copy.start >> 16;
-                        (n - base < count).then(|| (base, base + count, copy, start_page))
-                    });
-                    cursor
-                        .as_ref()
-                        .map(|(base, _, copy, start_page)| (copy, (*start_page + u64::from(n - *base)) as usize * PAGE))
-                }
-            };
-            let Some((copy, page)) = resolved else {
-                continue;
-            };
+    for (copy, base, ns) in owner_runs(&marked) {
+        for page in copy_pages(&copy, base, ns) {
             crate::host::probe_marked(page, PAGE);
+            #[cfg(test)]
+            TAKEN_MARKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(page);
             if withheld
                 .iter()
-                .any(|(c, a, len)| Arc::ptr_eq(c, copy) && *a < page + PAGE && page < a + len)
+                .any(|(c, a, len)| Arc::ptr_eq(c, &copy) && *a < page + PAGE && page < a + len)
             {
                 continue;
             }
@@ -2605,7 +2752,7 @@ pub(crate) fn copy_back_marks_for(
                 &mut shadow_by_copy
             };
             match target.last_mut() {
-                Some((last, list)) if Arc::ptr_eq(last, copy) => list.push(page),
+                Some((last, list)) if Arc::ptr_eq(last, &copy) => list.push(page),
                 _ => target.push((copy.clone(), vec![page])),
             }
         }
@@ -2815,6 +2962,27 @@ pub(crate) fn find_aliased_covering(start: u64, end: u64) -> Option<Arc<Shadow>>
     }
     let map = ALIASED.read().unwrap_or_else(|e| e.into_inner());
     find_covering_in_map(&map, ALIASED_SPAN.load(Ordering::Relaxed), start, end).cloned()
+}
+
+/// Whether title memory read in place ([`ALIASED`]) holds every byte of
+/// `[start, end)`, in one buffer or in several side by side (direct title
+/// memory registers a span's parts window by window, `crate::direct`):
+/// what `crate::watch` guards for textures' trackers
+/// (`MANGROVE_DIRECT_TEXTURES_TRACKED`). The regions do not overlap, so the
+/// one holding an address is the last starting at or below it.
+pub(crate) fn in_place_covers(start: u64, end: u64) -> bool {
+    if end <= start || ALIASED_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let map = ALIASED.read().unwrap_or_else(|e| e.into_inner());
+    let mut at = start;
+    while at < end {
+        match map.range(..=at).next_back() {
+            Some((&s, sh)) if s.saturating_add(sh.len) > at => at = s.saturating_add(sh.len),
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Sorted, disjoint `(start, end, gpu)` tuples for every live zero-copy
@@ -6588,6 +6756,54 @@ void main(uint3 id : SV_DispatchThreadID) {
         copy_back_marks_for(&[], false, true);
         // SAFETY: committed pool page.
         assert_eq!(unsafe { (p_mem as *const u32).read_volatile() }, 0xCCCC_DDDD);
+    }
+
+    /// `copy_back_marks` drops the pages it held back
+    /// (`memory::drop_withheld`, which after a missed submission reaches
+    /// `forget_range` and so `LOOSE`) with the marks' lock let go: a title
+    /// thread holding `LOOSE` while it makes a loose window asks for the
+    /// marks (`Shadow::new`), and the two waited for each other for good.
+    #[test]
+    fn withheld_pages_are_dropped_outside_the_marks_lock() {
+        let Some(host) = host() else { return };
+        let p = crate::watch::tests::pool(1);
+        let (buf, data) = host.shared_buffer(PAGE as u64).expect("a buffer");
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buf.GetGPUVirtualAddress() };
+        let copy = Shadow::new(buf, data, gpu, p as u64, PAGE as u64);
+        let (bit, _) = copy.mark_entry(p as u64).expect("a mark bit");
+        let bm = bitmap(true).expect("the memory bitmap");
+        // SAFETY: a mapped bitmap word inside `VIEW_WRITE_BITS`.
+        unsafe { *(bm.data as *mut u32).add(bit as usize / 32) |= 1 << (bit % 32) };
+        // A missed submission (`memory::drop_withheld` retakes at once), the
+        // frame not noted: later tests do not withhold.
+        let missed = crate::memory::set_submission_missed(true);
+        let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let worker = std::thread::spawn(|| {
+            let _keep = KeepGuard::enable();
+            copy_back_marks(&[], true);
+        });
+        // The worker gets to `forget_range` and waits there for `LOOSE`;
+        // the marks' lock must be free meanwhile.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let began = std::time::Instant::now();
+        let free = loop {
+            if !matches!(MARKS.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+                break true;
+            }
+            if began.elapsed() > std::time::Duration::from_secs(2) {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        drop(loose);
+        worker.join().expect("the worker ends");
+        crate::memory::set_submission_missed(missed);
+        assert!(
+            free,
+            "the marks' lock was held while a withheld page waited for LOOSE"
+        );
+        drop(copy);
     }
 
     /// When an aliased copy and an overlapping non-aliased shadow both mark

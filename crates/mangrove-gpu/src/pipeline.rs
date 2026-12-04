@@ -1651,6 +1651,31 @@ mod schedule;
 mod placed_uav_tests;
 #[cfg(all(test, windows))]
 mod thread_dispatch_tests;
+
+/// Tests elsewhere (`crate::descriptor`'s records tests): a title compute
+/// pipeline of the console container `container`, and whether its program
+/// reads its views by record. Released as the title releases it.
+#[cfg(all(test, windows))]
+pub(crate) fn test_compute(container: &[u8]) -> (This, bool) {
+    let compute = shader("compute", container);
+    let records = crate::records::program(&compute.translated().expect("translates").host);
+    let mut pipeline = std::ptr::null();
+    assert_eq!(
+        hand_out(vec![compute], None, &[], &PIPELINE_IIDS[0], &mut pipeline),
+        crate::object::S_OK
+    );
+    // Made before the first dispatch: a draw waits for a pipeline only
+    // within its frame's budget, and a test's frame never ends.
+    let started = std::time::Instant::now();
+    while host_pipeline(pipeline).is_none() {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "the host pipeline was not made"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    (pipeline, records)
+}
 #[cfg(all(test, windows))]
 mod prewarm_cache_test;
 

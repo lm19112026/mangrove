@@ -52,6 +52,27 @@ pub(super) fn sync_marked(batch_slots: usize) {
         return;
     }
     let step = u64::from(increment(super::VIEWS_KIND).unwrap_or(32));
+    // Records mode (`crate::records`): the round is told of the marked
+    // slots; the title slots themselves are made no more (programs read the
+    // records in place), unless they are checked.
+    if crate::records::on() {
+        let made = crate::records::title_slots_made();
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        if heaps.iter().any(|&(s, _, h)| (s, h) == (start, at)) {
+            let telling = std::time::Instant::now();
+            for &(first, n) in &runs {
+                if !made {
+                    sync_stat(SyncStat::Slots, u64::from(n));
+                }
+                crate::records::tell(at, start, count, first, n);
+            }
+            sync_stat(SyncStat::CheckUs, telling.elapsed().as_micros() as u64);
+        }
+        drop(heaps);
+        if !made {
+            return;
+        }
+    }
     let batched = batch_slots > 0;
     let mut gathered: Vec<(u32, [u32; 3])> = Vec::new();
     let mut buf = BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
@@ -196,7 +217,7 @@ fn by_page(start: u64, step: u64, count: u32, runs: &[(u32, u32)]) -> Vec<(u64, 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::*;
     use super::by_page;
     use crate::object::{S_OK, slot};
@@ -237,9 +258,13 @@ mod tests {
 
     /// What a test writes into both heaps alike.
     #[repr(C)]
-    struct Extended(HeapDesc, Placement);
+    pub(in crate::descriptor) struct Extended(HeapDesc, Placement);
 
-    fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
+    pub(in crate::descriptor) fn create(
+        desc: HeapDesc,
+        placement: Placement,
+        out: &mut This,
+    ) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
     }
@@ -281,17 +306,20 @@ mod tests {
     /// first record store's window, the 128-byte copy's window, a `memcpy`
     /// call's window; hooked by `mangrove_loader::descriptor_sites::apply`
     /// to mark in `port_descriptors`'s cells, or as they are.
-    struct Writers {
-        store: Store,
-        copy_128: Copy128,
-        copy: CopyFn,
+    pub(in crate::descriptor) struct Writers {
+        pub(in crate::descriptor) store: Store,
+        pub(in crate::descriptor) copy_128: Copy128,
+        pub(in crate::descriptor) copy: CopyFn,
     }
 
-    type Store = unsafe extern "system" fn(u64, *mut u8, *const u8, *mut u8) -> u64;
-    type Copy128 = unsafe extern "system" fn(*mut u8, *const u8, u64) -> u64;
-    type CopyFn = unsafe extern "system" fn(*mut u8, *const u8, usize) -> *mut u8;
+    pub(in crate::descriptor) type Store =
+        unsafe extern "system" fn(u64, *mut u8, *const u8, *mut u8) -> u64;
+    pub(in crate::descriptor) type Copy128 =
+        unsafe extern "system" fn(*mut u8, *const u8, u64) -> u64;
+    pub(in crate::descriptor) type CopyFn =
+        unsafe extern "system" fn(*mut u8, *const u8, usize) -> *mut u8;
 
-    fn writers(hooked: bool) -> Writers {
+    pub(in crate::descriptor) fn writers(hooked: bool) -> Writers {
         use mangrove_loader::descriptor_sites::{COPY_128, CallSite, Hooked, SITES, Site, apply};
         let place = executable(0x10000);
         let site = SITES[0];
@@ -554,6 +582,120 @@ mod tests {
         drop(owners);
         assert!(!crate::port_descriptors::any(), "let go of with its heap");
         crate::watch::tests::free(tracked_at);
+        crate::watch::tests::free(told_at);
+        crate::watch::tests::free(buffer);
+    }
+
+    /// `MANGROVE_PREP_OVERLAP` (`crate::prep_overlap`): the adopted heap's
+    /// marks taken by syncs on another thread, as `mangrove-prep-next` makes
+    /// them while the title writes; each sync of the worker's after the
+    /// writes finds every slot made from the last record written to it.
+    #[test]
+    fn marked_slots_synced_ahead_are_made_from_their_last_records() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _one = crate::port_descriptors::tests::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if crate::host::host().is_none() {
+            eprintln!("skipped: no host GPU");
+            return;
+        }
+        let _serial = crate::prep_overlap::test_serial();
+        let _gate = crate::prep_overlap::test_gate();
+        let _going = crate::prep_overlap::test_keep_going();
+        const COUNT: u32 = 4096; // two 64 KiB pages of slots
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: COUNT,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let bytes = COUNT as usize * 32;
+        let told_at = crate::watch::tests::pool(bytes / crate::watch::PAGE);
+        let mut told = std::ptr::null();
+        {
+            let _on = crate::port_descriptors::tests::ModeFor::on();
+            assert_eq!(
+                create(
+                    desc,
+                    Placement {
+                        address: told_at as u64,
+                        size: bytes as u64
+                    },
+                    &mut told
+                ),
+                S_OK
+            );
+        }
+        let owned = Owned(told);
+        assert!(heap(told).told.is_some(), "adopted");
+        let Some(host) = heap(told).host() else {
+            panic!("host heap");
+        };
+        // Records of ours: constant views over a buffer, made elsewhere.
+        let buffer = crate::watch::tests::pool(1);
+        let mut records = vec![[0u8; 32]; 64];
+        for (k, r) in records.iter_mut().enumerate() {
+            let address = buffer as u64 + 256 * k as u64;
+            create_cbv(
+                std::ptr::null(),
+                &[address as u32, (address >> 32) as u32, 256, 0],
+                r.as_mut_ptr() as u64,
+            );
+        }
+        records.push([0; 32]);
+        let key = |rec: &[u8; 32]| {
+            let word = |i: usize| {
+                u64::from(u32::from_le_bytes(
+                    rec[4 * i..4 * i + 4].try_into().unwrap(),
+                ))
+            };
+            word(2) << 32 | word(1)
+        };
+        let done = AtomicBool::new(false);
+        let mut seed = 0x9e37_79b9_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        let ahead = std::thread::scope(|s| {
+            let ahead = s.spawn(|| {
+                let mut n = 0u64;
+                while !done.load(Ordering::Acquire) {
+                    n += u64::from(crate::prep_overlap::sync_once());
+                    std::thread::yield_now();
+                }
+                n
+            });
+            for round in 0..200 {
+                let mut last = std::collections::HashMap::new();
+                for _ in 0..1 + next() % 64 {
+                    let i = (next() % COUNT as usize) as u32;
+                    let rec = &records[next() % records.len()];
+                    let at = told_at + i as usize * 32;
+                    // SAFETY: slot `i` of the adopted heap's memory, ours
+                    // (not guarded: the copies mark what they wrote).
+                    unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr(), at as *mut u8, 32) };
+                    crate::port_descriptors::copied(at, 32);
+                    last.insert(i, key(rec));
+                }
+                sync_heaps();
+                for (&i, &k) in &last {
+                    assert_eq!(
+                        host.made_key(i),
+                        Some(k),
+                        "round {round}: slot {i} made from its last record"
+                    );
+                }
+            }
+            done.store(true, Ordering::Release);
+            ahead.join().unwrap()
+        });
+        assert!(ahead > 0, "syncs ran ahead");
+        drop(owned);
+        assert!(!crate::port_descriptors::any(), "let go of with its heap");
         crate::watch::tests::free(told_at);
         crate::watch::tests::free(buffer);
     }

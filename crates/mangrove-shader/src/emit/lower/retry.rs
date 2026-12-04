@@ -1,7 +1,18 @@
-//! The lowering's entry: a program in the per-lane form, and a 64-thread
+//! The lowering's entry: a program in the per-lane form, and a group of one
 //! console wave64 on a 32-lane host that form refuses at a cross-half gate
 //! again with whole-wave control flow (#435). Where that refuses too, its
 //! refusal names the per-lane one alongside.
+//!
+//! A group of one console wave is 33 to 64 threads ([`one_console_wave`]):
+//! two host waves, the upper one holding those of the console's lanes 32 to
+//! 63 the group has, so a group barrier waits for this console wave's two
+//! halves and nothing else. The console starts the lanes past the group's
+//! size outside EXEC, and the host has no thread for them, so the upper
+//! half's ballots have no bit for them either. Grand Theft Auto VI's
+//! `CS_ShadowTileBalanceRTCost` (8x6 threads, between the sun-shadow tiles'
+//! classification and their lists) reads first lanes in loops no per-lane
+//! meet reaches (a register-index waterfall, a descriptor's size read in a
+//! waterfall); refused, its dispatches were dropped every frame.
 //!
 //! A resource waterfall (`resource::Waterfall`) translates in whole-wave
 //! halves as in the per-lane form: its first-lane reads and compares are
@@ -85,7 +96,7 @@ fn lower_limited_as_structured(
     if !literal_halves
         || !parts.host_wave32
         || !parts.native.wave64
-        || !matches!(&parts.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+        || !one_console_wave(&parts.native.io)
         || !matches!(
             &original,
             Err(ShaderError::Unsupported {
@@ -137,8 +148,17 @@ fn interned(text: String) -> &'static str {
     s
 }
 
-/// The whole-wave translation of a 64-thread wave64 compute program on a
-/// 32-lane host, tried when the per-lane halves translation refuses it.
+/// Whether a compute program's group is one console wave64 in two host
+/// waves of 32 lanes: 33 to 64 threads (module notes). A group of 32 or
+/// fewer is one host wave, and one of several console waves takes its
+/// branches per console wave, where a group barrier waits for all of them.
+pub(crate) fn one_console_wave(io: &StageIo) -> bool {
+    matches!(io, StageIo::Cs(cs) if (33..=64).contains(&cs.threads.iter().product::<u32>()))
+}
+
+/// The whole-wave translation of a wave64 compute program whose group is
+/// one console wave ([`one_console_wave`]) on a 32-lane host, tried when the
+/// per-lane halves translation refuses it.
 pub(crate) fn lower_literal(
     parts: &Parts,
     keep: Option<&KeptOutputs>,

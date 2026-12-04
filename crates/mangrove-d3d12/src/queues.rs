@@ -98,3 +98,134 @@ pub(crate) fn report(per: f64) -> String {
         n(&BUFFERS[0])
     )
 }
+
+/// With a second lane (`lanes`, `MANGROVE_ASYNC_QUEUE=1`): each lane's GPU
+/// time (its command buffers' spans, overlaps within a lane counted once)
+/// and the time both lanes ran at once, in nanoseconds; since the last
+/// line ([`lanes_report`]) and since the start ([`lane_totals`]).
+struct Lanes {
+    /// Per lane, the spans seen lately, disjoint and in order.
+    spans: [std::collections::VecDeque<(u64, u64)>; 2],
+    busy: [u64; 2],
+    both: u64,
+    total_busy: [u64; 2],
+    total_both: u64,
+}
+
+static LANES: std::sync::Mutex<Lanes> = std::sync::Mutex::new(Lanes {
+    spans: [
+        std::collections::VecDeque::new(),
+        std::collections::VecDeque::new(),
+    ],
+    busy: [0; 2],
+    both: 0,
+    total_busy: [0; 2],
+    total_both: 0,
+});
+
+/// Spans kept per lane: enough to cover the command buffers in flight.
+const KEPT: usize = 512;
+
+/// The parts of `[s, e)` that `spans` (disjoint, in order) do not cover.
+fn uncovered(spans: &std::collections::VecDeque<(u64, u64)>, s: u64, e: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut at = s;
+    for &(a, b) in spans {
+        if b <= at {
+            continue;
+        }
+        if a >= e {
+            break;
+        }
+        if a > at {
+            out.push((at, a.min(e)));
+        }
+        at = at.max(b);
+        if at >= e {
+            break;
+        }
+    }
+    if at < e {
+        out.push((at, e));
+    }
+    out
+}
+
+/// How much of `[s, e)` `spans` cover.
+fn covered(spans: &std::collections::VecDeque<(u64, u64)>, s: u64, e: u64) -> u64 {
+    spans
+        .iter()
+        .map(|&(a, b)| b.min(e).saturating_sub(a.max(s)))
+        .sum()
+}
+
+/// A command buffer of lane `lane` ran from `start` to `end` (GPU, ns).
+pub(crate) fn lane_ran(lane: u8, start: u64, end: u64) {
+    if end <= start || !crate::lanes::active() {
+        return;
+    }
+    let lane = usize::from(lane.min(1));
+    let mut l = LANES.lock().unwrap_or_else(|e| e.into_inner());
+    let new = uncovered(&l.spans[lane], start, end);
+    for &(s, e) in &new {
+        let both = covered(&l.spans[1 - lane], s, e);
+        l.busy[lane] += e - s;
+        l.total_busy[lane] += e - s;
+        l.both += both;
+        l.total_both += both;
+    }
+    let spans = &mut l.spans[lane];
+    for (s, e) in new {
+        let at = spans.partition_point(|&(a, _)| a < s);
+        spans.insert(at, (s, e));
+    }
+    // Neighbours that touch become one.
+    let mut merged: std::collections::VecDeque<(u64, u64)> =
+        std::collections::VecDeque::with_capacity(spans.len());
+    for &(a, b) in spans.iter() {
+        match merged.back_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push_back((a, b)),
+        }
+    }
+    while merged.len() > KEPT {
+        merged.pop_front();
+    }
+    *spans = merged;
+}
+
+/// Since the start: each lane's GPU nanoseconds and those both ran at once
+/// (tests).
+pub fn lane_totals() -> ([u64; 2], u64) {
+    let l = LANES.lock().unwrap_or_else(|e| e.into_inner());
+    (l.total_busy, l.total_both)
+}
+
+/// [`lane_totals`] for mangrove-gpu's tests through the DLL: the first Metal
+/// queue's GPU nanoseconds since the start (`which` 0), the second's (1),
+/// and those both ran at once (2).
+#[unsafe(no_mangle)]
+pub extern "system" fn MangroveLaneTotals(which: u32) -> u64 {
+    let (busy, both) = lane_totals();
+    match which {
+        0 => busy[0],
+        1 => busy[1],
+        _ => both,
+    }
+}
+
+/// The lanes' part of the line, per `per`: each lane's GPU ms and the ms
+/// both were busy.
+pub(crate) fn lanes_report(per: f64) -> String {
+    if !crate::lanes::active() {
+        return String::new();
+    }
+    let mut l = LANES.lock().unwrap_or_else(|e| e.into_inner());
+    let (busy, both) = (std::mem::take(&mut l.busy), std::mem::take(&mut l.both));
+    format!(
+        "; GPU ms of the first Metal queue {:.2}, of the second {:.2}, both at once {:.2}",
+        busy[0] as f64 / per / 1e6,
+        busy[1] as f64 / per / 1e6,
+        both as f64 / per / 1e6
+    )
+}

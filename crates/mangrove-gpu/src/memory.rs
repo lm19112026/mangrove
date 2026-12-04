@@ -379,6 +379,13 @@ const MISS_NEVER: u64 = u64::MAX;
 /// read or wrote memory with no copy (completions run one at a time).
 static SUBMISSION_MISSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Sets whether the submission being completed missed memory, without
+/// noting the frame as [`note_submission`] does (tests); the value before.
+#[cfg(test)]
+pub(crate) fn set_submission_missed(missed: bool) -> bool {
+    SUBMISSION_MISSED.swap(missed, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A submission's lists ran: whether one using title memory read or wrote
 /// memory with no copy.
 pub(crate) fn note_submission(missed: bool) {
@@ -588,6 +595,33 @@ impl Shared {
     }
 }
 
+/// `MANGROVE_RECORDS_WHY=1`: the copy each page table names for the page of
+/// title `address` as its last rewrite left it (`None`: no copy there, or
+/// above the table's reach); one per table.
+#[cfg(windows)]
+pub(crate) fn owners_at(address: u64) -> Vec<Option<Arc<Shadow>>> {
+    let (lo, hi) = (address as u32, (address >> 32) as u32);
+    shared()
+        .iter()
+        .map(|(_, s)| {
+            if hi >= 256 {
+                return None;
+            }
+            // SAFETY: a level-1 dword of the table's mapping (4096 of them).
+            let block = unsafe {
+                ((s.data as *const u32).add((hi << 4 | lo >> 28) as usize)).read_volatile()
+            } as usize;
+            let k = s
+                .layout
+                .owner
+                .get(block * BLOCK + (lo >> 16 & 0xFFF) as usize)
+                .copied()
+                .flatten()?;
+            s.layout.copies.get(k).cloned()
+        })
+        .collect()
+}
+
 /// The copies the page table of view heap `key` names: what programs using
 /// title memory with that heap bound may write, at addresses they compute
 /// (`crate::host::flight` arms them for a flight).
@@ -617,19 +651,37 @@ fn layout(key: usize) -> Arc<Layout> {
 /// At submission, for a list using title memory with view heap `key`
 /// bound: the heap's page table names every host copy there is, each
 /// brought up to date (`add` takes a copy's range, once per submission
-/// until a step writes title memory).
-pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize)) {
+/// until a step writes title memory). False, with nothing done, where the
+/// table is to be rewritten and `keep` says the tables are not to be
+/// (programs of a flight this preparation is behind read them): the caller
+/// lands it first and asks again.
+#[must_use]
+pub(crate) fn prepare(
+    key: usize,
+    keep: bool,
+    mut add: impl FnMut(&Arc<Shadow>, usize, usize),
+) -> bool {
+    let mut refused = false;
     let layout = with_heap(key, |heap| {
         let mut shared = shared();
         let host = std::ptr::from_ref(heap) as usize;
         let (_, s) = shared.iter_mut().find(|(k, s)| *k == key && s.host == host)?;
         let now = crate::shadow::generation();
         if s.generation != now {
+            // The GPU reads it while that flight runs, and its landing
+            // looks its bits up in the layout it ran with.
+            if keep {
+                refused = true;
+                return None;
+            }
             s.rewrite(heap, now);
         }
         Some(s.layout.clone())
     })
     .flatten();
+    if refused {
+        return false;
+    }
     // Copies the title has not written since they took it are passed by
     // without touching them (the table names every copy, ~4,700 in the world).
     for l in layout.iter() {
@@ -645,6 +697,7 @@ pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize
             }
         }
     }
+    true
 }
 
 /// Number of 32-bit bitmap words covering block 0 (missing 256 MiB regions)
@@ -784,7 +837,7 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         );
         missed
     });
-    list.defer_after(move || {
+    list.defer_copy_back(move || {
         // A miss in an earlier binding can short-circuit this check on the
         // next execution. Only consume an all-zero result from this run.
         if scan_state.swap(SCAN_UNKNOWN, std::sync::atomic::Ordering::AcqRel) == SCAN_ALL_ZERO {

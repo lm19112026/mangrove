@@ -14,6 +14,15 @@
 //! - **Paced presents** ([`MangrovePresentPace`], Mangrove's frame
 //!   generation): each drawable is shown, synced to the display, no sooner
 //!   than a given time after the one before it, whatever the interval.
+//! - **The encoder lock** (`submit::lock`): a present holds it from before
+//!   it asks the layer for a drawable until its command buffer is done, so
+//!   no other thread submits while a present blocks. With
+//!   `MANGROVE_D3D12_PRESENT_UNLOCKED=1` ([`unlocked`]) it asks for the
+//!   drawable before it takes the lock and gives the lock back once its
+//!   command buffer is committed, before it waits for it.
+//! - **Paced from GPU completion** (`MANGROVE_PRESENT_PACING=gpu`, off by
+//!   default, `pacing`): presents the interval shows at once are shown no
+//!   sooner than the period at which the GPU finished the presents before.
 //! - **Frame latency**: a swap chain made with the waitable flag hands out a
 //!   semaphore that each finished present releases.
 //! - **Colour space**: `SetColorSpace1` sets the layer's (sRGB, BT.2020,
@@ -42,6 +51,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::{CreateSemaphoreW, GetCurrentProcess, ReleaseSemaphore};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+mod pacing;
+use pacing::Pacing;
 
 #[implement(IDXGISwapChain4)]
 pub struct SwapChain {
@@ -74,6 +86,8 @@ struct State {
     /// Seconds a drawable stays at least before the next one is shown
     /// ([`MangrovePresentPace`]); 0 for none.
     pace: f64,
+    /// `MANGROVE_PRESENT_PACING`, as it was when the swap chain was made.
+    pacing: Pacing,
 }
 
 /// The last presented drawable's pixels, once armed.
@@ -97,6 +111,10 @@ pub struct PresentedFrame {
     pub present: u32,
     /// 1 when every pixel's colour is zero.
     pub black: u32,
+    /// How long the drawable was asked to wait after the one before was
+    /// shown (`presentDrawable:afterMinimumDuration:`), in microseconds; 0
+    /// for a plain present.
+    pub min_duration_us: u32,
 }
 
 /// How a back buffer of `format` reaches the layer: the layer's pixel
@@ -231,6 +249,7 @@ pub(crate) fn create(
             dump,
             offscreen: None,
             pace: 0.0,
+            pacing: Pacing::from_env(),
         }),
     };
     {
@@ -259,6 +278,32 @@ fn headless() -> bool {
         let on = std::env::var("MANGROVE_METAL_PRESENT").is_ok_and(|v| v == "headless");
         if on {
             eprintln!("mangrove-d3d12: MANGROVE_METAL_PRESENT=headless: presents show nothing");
+        }
+        on
+    })
+}
+
+/// `MANGROVE_D3D12_PRESENT_UNLOCKED=1`: a present asks the layer for its
+/// drawable before it takes the encoder lock, and gives the lock back once
+/// its command buffer is committed, before it waits for that buffer. Off,
+/// a present holds the lock from before it asks for the drawable until its
+/// command buffer is done, and every other thread's `ExecuteCommandLists`
+/// (the submit worker's next frame too) waits for as long as the layer has
+/// no drawable free.
+///
+/// The present's copy still waits for the encoder fence, so it runs behind
+/// the work committed before it, and updates it, so the work committed
+/// after it runs behind it, as before, when that work could only be
+/// committed once the present was done.
+fn unlocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MANGROVE_D3D12_PRESENT_UNLOCKED").is_ok_and(|v| v == "1");
+        if on {
+            eprintln!(
+                "mangrove-d3d12: presents ask for their drawable before the encoder lock and wait for their \
+                 command buffer after it (MANGROVE_D3D12_PRESENT_UNLOCKED=1)"
+            );
         }
         on
     })
@@ -410,14 +455,47 @@ impl SwapChain {
         } else {
             0
         };
+        // How long the drawable waits after the one before was shown, in
+        // seconds: frame generation's pace, a sync interval over 1, or the
+        // period of the GPU's completions (`MANGROVE_PRESENT_PACING=gpu`) for
+        // a present the interval shows at once; 0 for a plain present.
+        let gpu_timed = s.pace <= 0.0 && interval <= 1;
+        let min_duration = if s.pace > 0.0 {
+            s.pace
+        } else if interval > 1 {
+            f64::from(interval) / 60.0
+        } else {
+            s.pacing.period().unwrap_or(0.0)
+        };
+        // The GPU's end of the present's command buffer (host nanoseconds),
+        // and how long its drawable took to come.
+        let mut end = 0;
+        let drawable_wait;
+        let started = std::time::Instant::now();
+        let unlocked = unlocked();
+        // SAFETY: a winemetal call; the pool is released below, after the
+        // work is done.
+        let pool = unsafe { (wm.NSAutoreleasePool_alloc_init)() };
+        // Unlocked, the drawable is asked for before the encoder lock: the
+        // layer hands one out only once one is free.
+        let early = (unlocked && self.layer != 0).then(|| {
+            // SAFETY: our layer; the drawable is autoreleased into `pool`.
+            let drawable = unsafe { (present.MetalLayer_nextDrawable)(self.layer) };
+            submit::add_since(submit::S::PresentDrawableUs, started);
+            (drawable, started.elapsed())
+        });
         // Behind the work submitted before: its encoders wait for the fence
         // that work updates, committed in order (`submit`).
-        let started = std::time::Instant::now();
-        let _order = submit::lock();
-        let _holding = submit::Holding::begin(format!(
+        let locking = std::time::Instant::now();
+        let mut order = Some(submit::lock());
+        submit::add_since(submit::S::PresentLockUs, locking);
+        let mut holding = Some(submit::Holding::begin(format!(
             "a present of swap chain {:#x}",
             std::ptr::from_ref(self) as usize
-        ));
+        )));
+        // Behind what is held too (`MangroveExecuteHeld`): committed at once,
+        // the present would run before it.
+        submit::wait_for_release();
         let fence = submit::fence(gpu);
         let wait = |kind: u16, next: *const CmdBase| CmdFence {
             base: CmdBase {
@@ -426,17 +504,34 @@ impl SwapChain {
             },
             fence,
         };
+        // Unlocked, the work committed after the present goes behind its
+        // copy all the same: the copy's encoder updates the fence too.
+        let update = |kind: u16| CmdFence {
+            base: CmdBase::new(kind),
+            fence,
+        };
         // SAFETY: winemetal calls on our objects. The command buffer, the
         // drawable, its texture and the encoders come back autoreleased:
         // this thread's pool holds them until the work is done. Commands
         // live on this stack until `encodeCommands` returns.
         let shown = unsafe {
-            let pool = (wm.NSAutoreleasePool_alloc_init)();
-            submit::phase(submit::Phase::NextDrawable);
-            let drawable = if self.layer != 0 {
-                (present.MetalLayer_nextDrawable)(self.layer)
-            } else {
-                0
+            let drawable = match early {
+                Some((drawable, waited)) => {
+                    drawable_wait = waited;
+                    drawable
+                }
+                None if self.layer != 0 => {
+                    submit::phase(submit::Phase::NextDrawable);
+                    let asking = std::time::Instant::now();
+                    let drawable = (present.MetalLayer_nextDrawable)(self.layer);
+                    drawable_wait = asking.elapsed();
+                    submit::add_since(submit::S::PresentDrawableUs, asking);
+                    drawable
+                }
+                None => {
+                    drawable_wait = std::time::Duration::ZERO;
+                    0
+                }
             };
             submit::phase(submit::Phase::Encoding);
             let target = if drawable != 0 {
@@ -448,7 +543,7 @@ impl SwapChain {
                 let cmdbuf = (wm.MTLCommandQueue_commandBuffer)(gpu.queue);
                 match convert {
                     None => {
-                        let copy = CmdCopyTextureToTexture {
+                        let mut copy = CmdCopyTextureToTexture {
                             base: CmdBase::new(blit::COPY_TEXTURE_TO_TEXTURE),
                             src: source,
                             src_slice: 0,
@@ -460,6 +555,10 @@ impl SwapChain {
                             dst_level: 0,
                             dst_origin: Origin::default(),
                         };
+                        let last = update(blit::UPDATE_FENCE);
+                        if unlocked && fence != 0 {
+                            copy.base.next.ptr = (&raw const last.base).cast();
+                        }
                         let first = wait(blit::WAIT_FOR_FENCE, &raw const copy.base);
                         let head = if fence == 0 { &copy.base } else { &first.base };
                         let encoder = (wm.MTLCommandBuffer_blitCommandEncoder)(cmdbuf);
@@ -471,10 +570,14 @@ impl SwapChain {
                             (wm.NSObject_release)(pool);
                             return DXGI_ERROR_INVALID_CALL;
                         };
-                        let dispatch = CmdDispatchThreads {
+                        let last = update(compute::UPDATE_FENCE);
+                        let mut dispatch = CmdDispatchThreads {
                             base: CmdBase::new(COMPUTE_DISPATCH_THREADS),
                             size,
                         };
+                        if unlocked && fence != 0 {
+                            dispatch.base.next.ptr = (&raw const last.base).cast();
+                        }
                         let mut dst = CmdSetTexture {
                             base: CmdBase::new(COMPUTE_SET_TEXTURE),
                             texture: target,
@@ -527,34 +630,57 @@ impl SwapChain {
                 }
                 if drawable == 0 {
                     // Headless: nothing to show.
-                } else if s.pace > 0.0 {
-                    (present.MTLCommandBuffer_presentDrawableAfterMinimumDuration)(
-                        cmdbuf, drawable, s.pace,
-                    );
-                } else if interval > 1 {
+                } else if min_duration > 0.0 {
                     (present.MTLCommandBuffer_presentDrawableAfterMinimumDuration)(
                         cmdbuf,
                         drawable,
-                        f64::from(interval) / 60.0,
+                        min_duration,
                     );
                 } else {
                     (present.MTLCommandBuffer_presentDrawable)(cmdbuf, drawable);
                 }
                 (wm.MTLCommandBuffer_commit)(cmdbuf);
-                submit::phase(submit::Phase::PresentWait);
+                if unlocked {
+                    // Committed in its order: what is submitted next goes
+                    // behind it without waiting for it here.
+                    drop(holding.take());
+                    drop(order.take());
+                } else {
+                    submit::phase(submit::Phase::PresentWait);
+                }
                 (wm.MTLCommandBuffer_waitUntilCompleted)(cmdbuf);
                 let status = (wm.MTLCommandBuffer_status)(cmdbuf);
-                if status != mangrove_metal::CommandBufferStatus::Completed {
+                if status == mangrove_metal::CommandBufferStatus::Completed {
+                    end = (wm.MTLCommandBuffer_property)(
+                        cmdbuf,
+                        mangrove_metal::property::GPU_END_TIME,
+                    );
+                } else {
                     eprintln!("mangrove-d3d12: a present ended {status:?}");
                 }
             }
             (wm.NSObject_release)(pool);
             target != 0
         };
-        drop(_holding);
-        drop(_order);
+        drop(holding);
+        drop(order);
         residency::drain(gpu);
         submit::add(submit::S::PresentUs, started.elapsed().as_micros() as u64);
+        let shown_drawable = shown && self.layer != 0;
+        if shown_drawable && gpu_timed && min_duration > 0.0 {
+            submit::add(submit::S::PacedPresents, 1);
+            submit::add(submit::S::PacedUs, (min_duration * 1e6) as u64);
+        }
+        // A present the interval shows at once is a sample of the GPU's
+        // cadence, unless its drawable was late (`pacing`).
+        if let Pacing::Gpu(cadence) = &mut s.pacing
+            && shown_drawable
+            && gpu_timed
+            && end != 0
+            && drawable_wait < pacing::DRAWABLE_WAIT
+        {
+            cadence.record(u64::from(n), end as f64 / 1e9);
+        }
         if shown && copy_out {
             let presents = n;
             let dump = s.dump.clone();
@@ -568,6 +694,11 @@ impl SwapChain {
                     bytes_per_row: w * bpp,
                     present: presents,
                     black: u32::from(black(pixels, layer_format)),
+                    min_duration_us: if self.layer != 0 {
+                        (min_duration * 1e6).round() as u32
+                    } else {
+                        0
+                    },
                 };
                 if let Some(dir) = dump {
                     write_bmp(&dir, &r.frame, pixels);
@@ -595,6 +726,7 @@ impl SwapChain {
         submit::add(submit::S::Presents, 1);
         submit::report();
         repeat::frame();
+        actions::log_frame();
         submit::log_command_buffers();
         s.index = (s.index + 1) % s.desc.BufferCount;
         if !self.waitable.is_invalid() {

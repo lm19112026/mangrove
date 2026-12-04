@@ -38,6 +38,7 @@ pub(crate) mod publish;
 pub mod resolution;
 pub mod resolve;
 pub mod target_pool;
+pub mod title_spin;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
 // Plain std, so its tests run everywhere.

@@ -376,10 +376,11 @@ fn a_heap_lives_while_a_buffer_is_placed_in_it() {
         let ours = heap_of(&h).expect("a heap of tiles");
         (ours.metal, ours.gpu)
     };
+    // Releases from now on: Metal hands a released heap's handle out again,
+    // so a heap of an earlier test may have had this one's.
+    let since = RELEASED.lock().unwrap().len();
     let released = || {
-        RELEASED
-            .lock()
-            .unwrap()
+        RELEASED.lock().unwrap()[since..]
             .iter()
             .filter(|&&m| m == metal)
             .count()

@@ -43,9 +43,12 @@ use crate::host::{HostList, host};
 use crate::object::This;
 use windows::core::Interface;
 
+mod bytes;
 #[cfg(target_arch = "x86_64")]
-mod direct_read;
+pub(crate) mod direct_read;
 mod span_hash;
+
+pub(crate) use bytes::log as log_bytes;
 
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -72,6 +75,10 @@ pub(crate) struct Staging {
     /// The memory's pages changed since detiled (none: not the runtime's
     /// memory, compared instead).
     tracked: Option<crate::watch::Tracked>,
+    /// Untracked, over title memory read in place (direct title memory):
+    /// counted apart by `MANGROVE_TEXTURE_BYTES` ([`bytes`]); false unless
+    /// that switch is on.
+    in_place: bool,
     /// True once real readable title memory has been uploaded at least once.
     uploaded_once: std::sync::atomic::AtomicBool,
     /// Forces a refresh on the next pass even when a tracker reports clean
@@ -1315,6 +1322,7 @@ impl Staging {
                     crate::host::copy_tracked_texture(dst, src);
                 },
             );
+            bytes::tracked_read(bytes);
             #[cfg(feature = "diagnostics")]
             if reading.is_some() {
                 drop(reading);
@@ -1427,6 +1435,7 @@ impl Staging {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+        bytes::compared(size, self.in_place, !runs.is_empty());
         if runs.is_empty() {
             return (size, None);
         }
@@ -1565,6 +1574,10 @@ impl Staging {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
                 return None;
             }
+            let rows_done = band
+                .as_ref()
+                .map_or(rows, |r| r.end.saturating_sub(r.start));
+            bytes::staged(pitch as u64 * u64::from(rows_done) * u64::from(f.Depth));
         }
         Some((buffer, at))
     }
@@ -1941,7 +1954,7 @@ pub(crate) fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<St
         );
         return None;
     };
-    if layout.desc.swizzle.xor() {
+    if layout.desc.swizzle.xor() && !(xor_uploads() && layout.addressable()) {
         once!(?desc, "texture contents in an XOR mode not uploaded");
         return None;
     }
@@ -1972,7 +1985,13 @@ pub(crate) fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<St
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     let layout_size = layout.size as usize;
     let spans = spans(&layout, count, u32::from(d.MipLevels));
-    let tracked = crate::watch::track(memory as usize, layout_size, true);
+    let tracked = crate::watch::track_texture(memory as usize, layout_size);
+    // For the byte counts (`MANGROVE_TEXTURE_BYTES`): an untracked texture
+    // whose memory is read in place, which the guards could track.
+    let in_place = tracked.is_none()
+        && bytes::on()
+        && crate::shadow::in_place_covers(memory as u64, memory as u64 + layout_size as u64);
+    bytes::made(tracked.is_some(), in_place);
     // Use the staging lock from `host_writes` to cover a first stage made
     // after host ownership changed, including worker-only publication.
     let snapshot_retired = tracked.is_none()
@@ -1985,6 +2004,7 @@ pub(crate) fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<St
         mips: u32::from(d.MipLevels),
         memory,
         tracked,
+        in_place,
         uploaded_once: std::sync::atomic::AtomicBool::new(false),
         force_refresh: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         checked_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -2000,6 +2020,18 @@ pub(crate) fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<St
 /// Whether tracked writes into a subresource that owns a changed page detile
 /// and upload only the touched rows (`MANGROVE_DIRTY_ROWS=0` falls back to
 /// detiling the whole subresource).
+/// Opt-in (`MANGROVE_TEXTURE_XOR=1`): title textures in the pipe and bank XOR modes (`_X`, `_T`)
+/// are detiled from title memory and uploaded like the others, by the equations of
+/// `mangrove_formats::texture` (`SW_4KB_R_X` and multisampled ones still are not). Off, they are
+/// not uploaded, as before the modes had addresses: their host textures hold only what the host
+/// renders into them. Off by default because the addresses rest on an assumed pipe configuration
+/// and a pipe-bank XOR of 0, and because textures that showed nothing would then show the title's
+/// memory.
+fn xor_uploads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MANGROVE_TEXTURE_XOR").is_some_and(|v| v == "1"))
+}
+
 fn dirty_rows_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| dirty_rows_from_env(std::env::var_os("MANGROVE_DIRTY_ROWS").as_deref()))
@@ -2033,6 +2065,7 @@ pub(crate) mod tests {
     use super::*;
 
     mod compact_upload;
+    mod direct_tracked;
 
     pub(crate) fn untracked_bytes(staging: &Staging) -> Vec<(usize, usize)> {
         let start = staging.memory as usize;

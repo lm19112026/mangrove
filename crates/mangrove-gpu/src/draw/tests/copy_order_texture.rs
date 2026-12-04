@@ -32,6 +32,100 @@ fn title_copy_changes_texture_with_separate_submissions() {
     copy_then_sample(Sequence::SeparateSubmissions, false);
 }
 
+/// With `MANGROVE_GPU_UPLOADS=1` a footprint copied into a texture is read
+/// on the GPU from its buffer's host copy, brought up to date with what the
+/// title wrote after that copy was made, and the texture holds the
+/// footprint's bytes (copied back out to check).
+#[test]
+fn footprint_upload_reads_its_host_copy_on_the_gpu() {
+    let Some(host) = gpu_host() else { return };
+    let _mode = ModeGuard::new(false, false);
+    struct On;
+    impl Drop for On {
+        fn drop(&mut self) {
+            crate::list::GPU_UPLOADS_ON.with(|c| c.set(false));
+        }
+    }
+    crate::list::GPU_UPLOADS_ON.with(|c| c.set(true));
+    let _on = On;
+    const WIDTH: u32 = 4;
+    const HEIGHT: u32 = 4;
+    const FORMAT: u32 = 42; // DXGI_FORMAT_R32_UINT
+    const PITCH: u32 = 256;
+    const SIZE: usize = (PITCH * HEIGHT) as usize;
+    let mut expected = [0x79u8; SIZE];
+    for row in 0..HEIGHT as usize {
+        for x in 0..WIDTH as usize {
+            let at = row * PITCH as usize + x * 4;
+            let texel = 0x5eed_0000_u32 | (row as u32) << 8 | x as u32;
+            expected[at..at + 4].copy_from_slice(&texel.to_le_bytes());
+        }
+    }
+    let footprint = |buffer| {
+        crate::list::CopyLocation::placed(
+            buffer,
+            crate::resource::PlacedFootprint::new(0, FORMAT, WIDTH, HEIGHT, PITCH),
+        )
+    };
+    let copy = |list, dst, src| {
+        type CopyTexture = extern "system" fn(
+            This,
+            *const crate::list::CopyLocation,
+            u32,
+            u32,
+            u32,
+            *const crate::list::CopyLocation,
+            *const [u32; 6],
+        );
+        slot::<CopyTexture>(list, 0x80)(list, &dst, 0, 0, 0, &src, null());
+    };
+    let [upload, output] = [(); 2].map(|()| crate::resource::test_buffer(SIZE as u64));
+    let texture = texture_at_address(
+        title_memory(1 << 16),
+        &texture_words(WIDTH, HEIGHT, FORMAT, 0, 4),
+    );
+    // SAFETY: the fixture owns these live title buffers.
+    unsafe {
+        bytes(upload).cast::<[u8; SIZE]>().write([0x31; SIZE]);
+        bytes(output).cast::<[u8; SIZE]>().write([0x31; SIZE]);
+    }
+    // A host copy of the footprint's bytes, as a shader's view makes one;
+    // the title writes them after.
+    let address = bytes(upload) as u64;
+    let (held, _) =
+        crate::shadow::for_view(address, SIZE as u64, 4).expect("a host copy of the upload buffer");
+    // SAFETY: as above.
+    unsafe { bytes(upload).cast::<[u8; SIZE]>().write(expected) };
+    let before = crate::list::gpu_uploads_read();
+    let work = Commands::new();
+    let loc = crate::list::CopyLocation::whole(texture);
+    copy(work.lists[0], loc, footprint(upload));
+    copy(work.lists[0], footprint(output), loc);
+    work.submit(&[0]);
+    work.drain();
+    let read_on_gpu = crate::list::gpu_uploads_read() - before;
+    // SAFETY: the submission has completed and the buffer is live.
+    let got = unsafe { bytes(output).cast::<[u8; SIZE]>().read() };
+    // SAFETY: plain device status query.
+    unsafe { host.device.GetDeviceRemovedReason() }.expect("texture copies must execute");
+    drop(held);
+    for object in [upload, output, texture] {
+        release_ref(object);
+    }
+    assert!(read_on_gpu >= 1, "the upload was read on the GPU");
+    // The texels of each row (the copy back leaves the rows' padding).
+    let texels = |data: &[u8; SIZE]| -> Vec<u8> {
+        data.chunks(PITCH as usize)
+            .flat_map(|row| row[..4 * WIDTH as usize].to_vec())
+            .collect()
+    };
+    assert_eq!(
+        texels(&got),
+        texels(&expected),
+        "the texture holds the footprint's bytes"
+    );
+}
+
 #[test]
 fn footprint_upload_observes_a_readback_in_the_same_title_list() {
     let Some(host) = gpu_host() else { return };

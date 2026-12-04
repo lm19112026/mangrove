@@ -879,3 +879,318 @@ fn a_stalled_fence_is_reported() {
     // SAFETY: as above.
     unsafe { std::env::remove_var("MANGROVE_D3D12_STALL_SECS") };
 }
+
+/// A kernel that spins `data[1]` rounds, then writes `data[4]` (plus
+/// `x & data[5]`, zero, so the write waits for the loop) to `data[0]`: it
+/// reads the buffer through t0 and writes it through u0.
+const SLOW: &str = "StructuredBuffer<uint> src : register(t0);\n\
+     RWByteAddressBuffer data : register(u0);\n\
+     [numthreads(1, 1, 1)]\n\
+     void main() {\n\
+         uint n = src[1];\n\
+         uint x = src[2];\n\
+         [loop] for (uint i = 0; i < n; i++) { x = x * 1664525u + 1013904223u; }\n\
+         data.Store(12, x);\n\
+         data.Store(0, src[4] + (x & src[5]));\n\
+     }\n";
+
+/// A kernel that copies word 0 of t0 to word 0 of u0.
+const READ: &str = "StructuredBuffer<uint> src : register(t0);\n\
+     RWByteAddressBuffer dst : register(u0);\n\
+     [numthreads(1, 1, 1)]\n\
+     void main() { dst.Store(0, src[0]); }\n";
+
+/// Rounds of [`SLOW`] (about 50 ms on an M5 Max's GPU; `MANGROVE_TEST_SPIN`).
+fn spin_rounds() -> u32 {
+    std::env::var("MANGROVE_TEST_SPIN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4_000_000)
+}
+
+/// Two queues, a graphics (direct) one and a compute one, and what the
+/// tests between them use: a root signature of two root UAVs, the slow
+/// writer and the reader.
+struct Two {
+    k: Kit,
+    graphics: ID3D12CommandQueue,
+    compute: ID3D12CommandQueue,
+    root: ID3D12RootSignature,
+    slow: ID3D12PipelineState,
+    read: ID3D12PipelineState,
+}
+
+fn two() -> Option<Two> {
+    let k = kit()?;
+    let mut srv = root_uav(0);
+    srv.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    let params = [root_uav(0), srv];
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: 0,
+                pStaticSamplers: std::ptr::null(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            },
+        },
+    };
+    // SAFETY: plain D3D12 calls; the description and blob outlive them.
+    let (root, graphics) = unsafe {
+        let mut blob: Option<ID3DBlob> = None;
+        mangrove_d3d12::D3D12SerializeVersionedRootSignature(&desc, &mut blob, std::ptr::null_mut())
+            .ok()
+            .expect("a root signature");
+        let blob = blob.expect("a root signature");
+        let root: ID3D12RootSignature = k
+            .device
+            .CreateRootSignature(
+                0,
+                std::slice::from_raw_parts(
+                    blob.GetBufferPointer().cast::<u8>(),
+                    blob.GetBufferSize(),
+                ),
+            )
+            .expect("a root signature");
+        let graphics: ID3D12CommandQueue = k
+            .device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+            .expect("a queue");
+        (root, graphics)
+    };
+    let slow = pipeline(&k.device, &root, SLOW);
+    let read = pipeline(&k.device, &root, READ);
+    let compute = k.queue();
+    Some(Two {
+        k,
+        graphics,
+        compute,
+        root,
+        slow,
+        read,
+    })
+}
+
+impl Two {
+    /// A closed list of type `kind` that dispatches `pso` once, writing
+    /// `u0` and reading `t0`.
+    fn list(
+        &self,
+        kind: D3D12_COMMAND_LIST_TYPE,
+        pso: &ID3D12PipelineState,
+        u0: &ID3D12Resource,
+        t0: &ID3D12Resource,
+    ) -> ID3D12CommandList {
+        // SAFETY: plain D3D12 calls on objects that outlive them.
+        unsafe {
+            let allocator: ID3D12CommandAllocator = self
+                .k
+                .device
+                .CreateCommandAllocator(kind)
+                .expect("an allocator");
+            let list: ID3D12GraphicsCommandList = self
+                .k
+                .device
+                .CreateCommandList(0, kind, &allocator, None)
+                .expect("a list");
+            list.SetComputeRootSignature(&self.root);
+            list.SetPipelineState(pso);
+            list.SetComputeRootUnorderedAccessView(0, u0.GetGPUVirtualAddress());
+            list.SetComputeRootShaderResourceView(1, t0.GetGPUVirtualAddress());
+            list.Dispatch(1, 1, 1);
+            list.Close().expect("closed");
+            list.cast().expect("a command list")
+        }
+    }
+
+    /// The queue of `kind`'s type and its lists' type.
+    fn queue(&self, compute: bool) -> (&ID3D12CommandQueue, D3D12_COMMAND_LIST_TYPE) {
+        if compute {
+            (&self.compute, D3D12_COMMAND_LIST_TYPE_COMPUTE)
+        } else {
+            (&self.graphics, D3D12_COMMAND_LIST_TYPE_DIRECT)
+        }
+    }
+}
+
+fn async_queue_on() -> bool {
+    std::env::var("MANGROVE_ASYNC_QUEUE").is_ok_and(|v| v == "1")
+}
+
+/// One queue writes slowly (a kernel that spins about 50 ms, then writes a
+/// value of the round) and signals a fence; the other queue waits for it
+/// and reads the value back. The reader gets the round's value every time:
+/// with `MANGROVE_ASYNC_QUEUE=1` the two queues are two Metal queues and
+/// only the fence's wait on the GPU keeps the read behind the write (the
+/// first round's signal is reached on the CPU, the fence's event made by
+/// the wait after it; the later rounds' are signals of the event on the
+/// GPU). Without the wait, the reader runs beside the writer (printed, not
+/// checked: how far it gets is the GPU's).
+fn the_reader_waits_for_the_writer(writer_compute: bool) {
+    let Some(t) = two() else {
+        eprintln!("no Metal device (winemetal not installed): skipped");
+        return;
+    };
+    let (wq, wk) = t.queue(writer_compute);
+    let (rq, rk) = t.queue(!writer_compute);
+    let (fw, fr) = (t.k.fence(), t.k.fence());
+    let data = buffer(&t.k.device, 256);
+    let out = buffer(&t.k.device, 256);
+    let before = mangrove_d3d12::queues::lane_totals();
+    let done = deadline(120, "a reader behind a slow writer");
+    const ROUNDS: u64 = 6;
+    for round in 1..=ROUNDS {
+        let value = 1000 + round as u32;
+        fill(&data, &[0, spin_rounds(), round as u32, 0, value, 0]);
+        fill(&out, &[0]);
+        submit(wq, &[t.list(wk, &t.slow, &data, &data)], &fw, round);
+        // SAFETY: our queue and fence.
+        unsafe { rq.Wait(&fw, round) }.expect("a wait");
+        submit(rq, &[t.list(rk, &t.read, &out, &data)], &fr, round);
+        wait(&fr, round, 30, "the reader");
+        wait(&fw, round, 30, "the writer");
+        assert_eq!(
+            words(&out, 1)[0],
+            value,
+            "round {round}: the reader read before the writer wrote"
+        );
+    }
+    // The same without the wait: the reader is not held.
+    let mut early = 0;
+    for round in ROUNDS + 1..=ROUNDS + 3 {
+        fill(&data, &[0, spin_rounds(), round as u32, 0, 7, 0]);
+        fill(&out, &[0]);
+        submit(wq, &[t.list(wk, &t.slow, &data, &data)], &fw, round);
+        submit(rq, &[t.list(rk, &t.read, &out, &data)], &fr, round);
+        wait(&fr, round, 30, "the reader without a wait");
+        wait(&fw, round, 30, "the writer");
+        early += u32::from(words(&out, 1)[0] != 7);
+    }
+    done.store(true, Ordering::Release);
+    let after = mangrove_d3d12::queues::lane_totals();
+    eprintln!(
+        "reader behind a slow writer ({} writes): without the wait {early} of 3 reads came before the write; \
+         GPU ms on the first Metal queue {:.1}, on the second {:.1}, both at once {:.1}",
+        if writer_compute {
+            "compute"
+        } else {
+            "graphics"
+        },
+        (after.0[0] - before.0[0]) as f64 / 1e6,
+        (after.0[1] - before.0[1]) as f64 / 1e6,
+        (after.1 - before.1) as f64 / 1e6
+    );
+    if async_queue_on() {
+        assert!(
+            after.0[1] > before.0[1],
+            "the compute queue ran on the second Metal queue"
+        );
+    }
+}
+
+/// Compute queue waits for a graphics queue's write behind a fence.
+#[test]
+fn compute_waits_for_a_graphics_write_behind_a_fence() {
+    the_reader_waits_for_the_writer(false);
+}
+
+/// Graphics queue waits for a compute queue's write behind a fence.
+#[test]
+fn graphics_waits_for_a_compute_write_behind_a_fence() {
+    the_reader_waits_for_the_writer(true);
+}
+
+/// Work on a graphics and a compute queue that nothing links: with
+/// `MANGROVE_ASYNC_QUEUE=1` the two run at once on the GPU (the time both
+/// Metal queues were busy, from the command buffers' GPU timestamps, is
+/// most of the shorter one's); without it, all of it runs on one Metal
+/// queue. The wall time of each alone and of both together is printed (on
+/// a loaded machine it says little).
+#[test]
+fn unlinked_queues_run_at_once() {
+    let Some(t) = two() else {
+        eprintln!("no Metal device (winemetal not installed): skipped");
+        return;
+    };
+    let (fg, fc) = (t.k.fence(), t.k.fence());
+    let (dg, dc) = (buffer(&t.k.device, 256), buffer(&t.k.device, 256));
+    let done = deadline(120, "unlinked queues");
+    let mut value = 0u64;
+    let mut run = |graphics: bool, compute: bool| {
+        value += 1;
+        fill(&dg, &[0, spin_rounds(), 1, 0, 11, 0]);
+        fill(&dc, &[0, spin_rounds(), 2, 0, 22, 0]);
+        let started = Instant::now();
+        if graphics {
+            submit(
+                &t.graphics,
+                &[t.list(D3D12_COMMAND_LIST_TYPE_DIRECT, &t.slow, &dg, &dg)],
+                &fg,
+                value,
+            );
+        }
+        if compute {
+            submit(
+                &t.compute,
+                &[t.list(D3D12_COMMAND_LIST_TYPE_COMPUTE, &t.slow, &dc, &dc)],
+                &fc,
+                value,
+            );
+        }
+        if graphics {
+            wait(&fg, value, 30, "graphics");
+        } else {
+            // SAFETY: our fence, signalled from the CPU.
+            unsafe { fg.Signal(value) }.expect("signalled");
+        }
+        if compute {
+            wait(&fc, value, 30, "compute");
+        } else {
+            // SAFETY: as above.
+            unsafe { fc.Signal(value) }.expect("signalled");
+        }
+        started.elapsed()
+    };
+    // Warm (pipelines, residency).
+    run(true, true);
+    let alone_g = run(true, false);
+    let alone_c = run(false, true);
+    let before = mangrove_d3d12::queues::lane_totals();
+    let both = run(true, true);
+    // The completion thread notes the times once it sees them done.
+    std::thread::sleep(Duration::from_millis(50));
+    let after = mangrove_d3d12::queues::lane_totals();
+    done.store(true, Ordering::Release);
+    assert_eq!(words(&dg, 1)[0], 11, "the graphics queue's work ran");
+    assert_eq!(words(&dc, 1)[0], 22, "the compute queue's work ran");
+    let ms = |ns: u64| ns as f64 / 1e6;
+    let busy = [after.0[0] - before.0[0], after.0[1] - before.0[1]];
+    let overlap = after.1 - before.1;
+    eprintln!(
+        "unlinked queues: alone {:.1} ms (graphics) and {:.1} ms (compute), together {:.1} ms on the wall clock; \
+         GPU ms on the first Metal queue {:.1}, on the second {:.1}, both at once {:.1}",
+        alone_g.as_secs_f64() * 1e3,
+        alone_c.as_secs_f64() * 1e3,
+        both.as_secs_f64() * 1e3,
+        ms(busy[0]),
+        ms(busy[1]),
+        ms(overlap)
+    );
+    if async_queue_on() {
+        let shorter = busy[0].min(busy[1]);
+        assert!(shorter > 0, "both Metal queues ran work");
+        assert!(
+            overlap * 2 > shorter,
+            "the two queues ran at once for {:.1} of {:.1} ms",
+            ms(overlap),
+            ms(shorter)
+        );
+    } else {
+        assert_eq!(overlap, 0, "one Metal queue: nothing at once");
+    }
+}

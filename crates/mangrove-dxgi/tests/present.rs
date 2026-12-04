@@ -40,6 +40,7 @@ struct PresentedFrame {
     bytes_per_row: u32,
     present: u32,
     black: u32,
+    min_duration_us: u32,
 }
 
 type Readback =
@@ -610,4 +611,350 @@ fn every_nth_present_is_dumped_as_a_bitmap() {
     // Top-down BGRA: the fourth present was cleared to (1, 0.2, 0, 1).
     assert!(all(&bmp[54..], &[0, 51, 255, 255]), "{:?}", &bmp[54..58]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `mangrove_d3d12::swapchain::MangrovePresentPace`.
+type Pace = unsafe extern "system" fn(*mut c_void, f64) -> HRESULT;
+
+/// D3D12 objects handed to a second thread: they are free-threaded.
+struct Shared<T>(T);
+// SAFETY: as said.
+unsafe impl<T> Send for Shared<T> {}
+
+/// A queue's work waited for through a fence of its own.
+struct Waited {
+    queue: ID3D12CommandQueue,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    fence: ID3D12Fence,
+    value: u64,
+}
+
+impl Waited {
+    fn new(device: &ID3D12Device, queue: Option<ID3D12CommandQueue>) -> Waited {
+        // SAFETY: plain object creation.
+        unsafe {
+            let queue = queue.unwrap_or_else(|| {
+                device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
+                    .expect("a queue")
+            });
+            let allocator: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("an allocator");
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &allocator,
+                    None::<&ID3D12PipelineState>,
+                )
+                .expect("a list");
+            list.Close().expect("closed");
+            let fence: ID3D12Fence = device
+                .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                .expect("a fence");
+            Waited {
+                queue,
+                allocator,
+                list,
+                fence,
+                value: 0,
+            }
+        }
+    }
+
+    /// Records and submits; how long `ExecuteCommandLists` took and how
+    /// long it was from before it until the GPU had run the work.
+    fn run(
+        &mut self,
+        record: impl FnOnce(&ID3D12GraphicsCommandList),
+    ) -> (std::time::Duration, std::time::Duration) {
+        // SAFETY: our list, queue and fence; the last submission was waited for.
+        unsafe {
+            self.allocator.Reset().expect("reset");
+            self.list
+                .Reset(&self.allocator, None::<&ID3D12PipelineState>)
+                .expect("reset");
+            record(&self.list);
+            self.list.Close().expect("closed");
+            self.value += 1;
+            let started = std::time::Instant::now();
+            self.queue
+                .ExecuteCommandLists(&[Some(self.list.cast().expect("a command list"))]);
+            let executed = started.elapsed();
+            self.queue
+                .Signal(&self.fence, self.value)
+                .expect("a signal");
+            while self.fence.GetCompletedValue() < self.value {
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(5),
+                    "the work did not finish"
+                );
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
+            (executed, started.elapsed())
+        }
+    }
+}
+
+/// A present that waits for a drawable holds no submission
+/// (`MANGROVE_D3D12_PRESENT_UNLOCKED=1`): one thread submits work every
+/// 10 ms on the swap chain's queue, as the submit worker does with a
+/// frame's work (`MANGROVE_ASYNC_SUBMIT=1`); a second thread shows two
+/// pictures every 80 ms, each paced 36 ms (`MangrovePresentPace`, as frame
+/// generation paces its pictures), from a queue of its own. The display
+/// rounds each pace up to a refresh, so two take more than the frame, the
+/// layer's drawables run out and a present waits for one.
+///
+/// With the switch, each submission takes about as long as with no
+/// presents at all, and as many fit in the same time. Without it, a
+/// present holds the encoder lock while it waits for its drawable and the
+/// submissions wait with it: the test then only says how long they took.
+#[test]
+fn a_present_waiting_for_its_drawable_holds_no_submission() {
+    use std::time::{Duration, Instant};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(gpu) = gpu() else { return };
+    let unlocked = std::env::var("MANGROVE_D3D12_PRESENT_UNLOCKED").is_ok_and(|v| v == "1");
+    // SAFETY: a plain module query; the export has `Pace`'s signature.
+    let pace = unsafe {
+        let f = GetModuleHandleA(s!("d3d12.dll"))
+            .ok()
+            .and_then(|m| GetProcAddress(m, s!("MangrovePresentPace")))
+            .expect("MangrovePresentPace");
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, Pace>(f)
+    };
+    const FRAME: Duration = Duration::from_millis(80);
+    const PACE: Duration = Duration::from_millis(36);
+    const EVERY: Duration = Duration::from_millis(10);
+    const FRAMES: u32 = 40;
+    let chain = swap_chain(&gpu, 640, 360, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+    // The frame's work: a target of its own cleared a few times.
+    let target: ID3D12Resource = {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1024,
+            Height: 1024,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation.
+        unsafe {
+            gpu.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    None,
+                    &mut r,
+                )
+                .expect("a target");
+        }
+        r.expect("a target")
+    };
+    // SAFETY: our heap and live resources.
+    let (target_rtv, back_rtv) = unsafe {
+        let first = gpu.rtvs.GetCPUDescriptorHandleForHeapStart();
+        let step = gpu
+            .device
+            .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)
+            as usize;
+        let at = |n: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: first.ptr + n * step,
+        };
+        gpu.device.CreateRenderTargetView(&target, None, at(1));
+        (at(1), at(2))
+    };
+    let mut title = Waited::new(&gpu.device, Some(gpu.queue.clone()));
+    // The frame's work for `FRAMES` frames: each submission's times.
+    let work = |title: &mut Waited| -> Vec<(Duration, Duration)> {
+        let start = Instant::now();
+        let mut times = Vec::new();
+        let mut n = 0u32;
+        while start.elapsed() < FRAME * FRAMES {
+            times.push(title.run(|list| {
+                for k in 0..4 {
+                    let c = (n + k) as f32 / 512.0;
+                    // SAFETY: our list and view.
+                    unsafe { list.ClearRenderTargetView(target_rtv, &[c, 0.5, 0.25, 1.0], None) };
+                }
+            }));
+            n += 1;
+            if let Some(left) = (EVERY * n).checked_sub(start.elapsed()) {
+                std::thread::sleep(left);
+            }
+            pump();
+        }
+        times
+    };
+    let stats = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        (v[v.len() / 2], v[v.len() * 95 / 100], v[v.len() - 1])
+    };
+    let ms = |times: &[(Duration, Duration)], which: fn(&(Duration, Duration)) -> Duration| {
+        stats(times.iter().map(|t| which(t).as_secs_f64() * 1e3).collect())
+    };
+    let alone = work(&mut title);
+
+    // The presenting thread: two pictures a frame, each cleared into the
+    // back buffer on a queue of its own and waited for, then presented,
+    // paced; how long each `Present` took.
+    let ours = Shared((gpu.device.clone(), chain.clone()));
+    let presenter = std::thread::spawn(move || {
+        let ours = ours;
+        let (device, chain) = &ours.0;
+        let mut own = Waited::new(device, None);
+        let start = Instant::now();
+        let mut took = Vec::new();
+        for frame in 0..FRAMES {
+            for k in 0..2u32 {
+                // SAFETY: our swap chain, views and the export's contract.
+                unsafe {
+                    let back: ID3D12Resource = chain
+                        .GetBuffer(chain.GetCurrentBackBufferIndex())
+                        .expect("a back buffer");
+                    device.CreateRenderTargetView(&back, None, back_rtv);
+                    own.run(|list| {
+                        list.ResourceBarrier(&[transition(
+                            &back,
+                            D3D12_RESOURCE_STATE_PRESENT,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        )]);
+                        let c = [frame as f32 / FRAMES as f32, k as f32, 0.5, 1.0];
+                        list.ClearRenderTargetView(back_rtv, &c, None);
+                        list.ResourceBarrier(&[transition(
+                            &back,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_PRESENT,
+                        )]);
+                    });
+                    assert_eq!(pace(chain.as_raw(), PACE.as_secs_f64()), S_OK);
+                    let presenting = Instant::now();
+                    chain.Present(0, DXGI_PRESENT(0)).ok().expect("presented");
+                    took.push(presenting.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            if let Some(left) = (FRAME * (frame + 1)).checked_sub(start.elapsed()) {
+                std::thread::sleep(left);
+            }
+        }
+        // SAFETY: our swap chain; back to unpaced presents.
+        assert_eq!(unsafe { pace(chain.as_raw(), 0.0) }, S_OK);
+        took
+    });
+    let beside = work(&mut title);
+    let took = presenter.join().expect("the presenting thread");
+
+    let done = |t: &(Duration, Duration)| t.1;
+    let call = |t: &(Duration, Duration)| t.0;
+    let (a, b) = (ms(&alone, done), ms(&beside, done));
+    let (ca, cb) = (ms(&alone, call), ms(&beside, call));
+    let p = stats(took);
+    eprintln!(
+        "MANGROVE_D3D12_PRESENT_UNLOCKED={}: a submission every {EVERY:?}, ms from ExecuteCommandLists to its work \
+         done (median, 95th percentile, longest): alone {:.2}, {:.2}, {:.2} ({} submissions); beside two presents \
+         paced {PACE:?} every {FRAME:?} {:.2}, {:.2}, {:.2} ({}); in ExecuteCommandLists alone {:.2}, {:.2}, {:.2}, \
+         beside {:.2}, {:.2}, {:.2}; a Present took {:.1}, {:.1}, {:.1}",
+        u8::from(unlocked),
+        a.0,
+        a.1,
+        a.2,
+        alone.len(),
+        b.0,
+        b.1,
+        b.2,
+        beside.len(),
+        ca.0,
+        ca.1,
+        ca.2,
+        cb.0,
+        cb.1,
+        cb.2,
+        p.0,
+        p.1,
+        p.2,
+    );
+    if unlocked {
+        assert!(
+            b.0 <= a.0 + 1.5 && b.1 <= a.1 + 4.0,
+            "the submissions took longer beside the presents: {b:?} against {a:?} alone"
+        );
+        assert!(
+            beside.len() * 100 >= alone.len() * 97,
+            "fewer submissions fitted beside the presents: {} against {}",
+            beside.len(),
+            alone.len()
+        );
+    }
+}
+
+#[test]
+fn gpu_pacing_shows_drawables_the_period_of_gpu_completions_apart() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(gpu) = gpu() else { return };
+    let colors: [([f32; 4], [u8; 4]); 2] = [
+        ([1.0, 0.0, 0.0, 1.0], [0, 0, 255, 255]),
+        ([0.0, 0.0, 1.0, 1.0], [255, 0, 0, 255]),
+    ];
+    // Frames about 40 ms apart, as a title's frames are.
+    let spacing = std::time::Duration::from_millis(40);
+    let run = |chain: &IDXGISwapChain3, frames: usize| -> Vec<u32> {
+        gpu.arm(chain);
+        (0..frames)
+            .map(|n| {
+                let (color, bgra) = colors[n % 2];
+                gpu.clear_and_present(chain, color);
+                let (frame, pixels) = gpu.presented(chain);
+                assert_eq!(frame.present, n as u32 + 1);
+                assert!(
+                    all(&pixels, &bgra),
+                    "frame {n}: {:?} where {bgra:?} was cleared",
+                    &pixels[..4]
+                );
+                std::thread::sleep(spacing);
+                frame.min_duration_us
+            })
+            .collect()
+    };
+    // Without the switch every present is a plain one.
+    let chain = swap_chain(&gpu, 32, 32, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+    let plain = run(&chain, 4);
+    assert_eq!(plain, [0; 4], "unpaced without MANGROVE_PRESENT_PACING");
+    drop(chain);
+
+    // SAFETY: the tests run one at a time (`SERIAL`), and the swap chain
+    // reads the switch as it is made.
+    unsafe { std::env::set_var("MANGROVE_PRESENT_PACING", "gpu") };
+    let chain = swap_chain(&gpu, 32, 32, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("MANGROVE_PRESENT_PACING") };
+    let paced = run(&chain, 8);
+    eprintln!("least durations asked, us: {paced:?}");
+    // Two presents ended give the first period, so the first two are
+    // plain. A present whose drawable came late is left out of the
+    // cadence, and the pacing then starts again from two more.
+    assert_eq!(paced[..2], [0, 0], "no period before two completions");
+    let asked: Vec<u32> = paced.iter().copied().filter(|&us| us != 0).collect();
+    assert!(
+        asked.len() >= 3,
+        "most presents after the second were paced: {paced:?}"
+    );
+    // The period follows the frames' spacing (40 ms and the frame's own
+    // work), within the bounds BareMetalVI gave it (1/240 s to 250 ms).
+    for us in asked {
+        assert!((35_000..=250_000).contains(&us), "{us} us in {paced:?}");
+    }
 }

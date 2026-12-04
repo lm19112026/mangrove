@@ -145,10 +145,14 @@ pub(crate) fn stray_entries(slots: &Slots) -> String {
 /// the GPU restarts is the one that made it restart, even where Metal names
 /// it only a victim.
 pub(crate) fn serial() -> Option<std::sync::MutexGuard<'static, ()>> {
-    static ON: OnceLock<bool> = OnceLock::new();
     static ONE: Mutex<()> = Mutex::new(());
-    ON.get_or_init(|| std::env::var("MANGROVE_D3D12_SERIAL").is_ok_and(|v| v == "1"))
-        .then(|| ONE.lock().unwrap_or_else(|e| e.into_inner()))
+    serial_on().then(|| ONE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Whether one list runs at a time (`MANGROVE_D3D12_SERIAL=1`, [`serial`]).
+pub(crate) fn serial_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MANGROVE_D3D12_SERIAL").is_ok_and(|v| v == "1"))
 }
 
 /// Whether work of `kind` (`dispatch`, `draw`, `indexed`, `mesh`) is left

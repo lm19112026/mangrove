@@ -66,6 +66,80 @@ pub(crate) fn with_clamp_sync<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// `MANGROVE_CLAMP_NAMED_BARRIERS=1` (off by default): a group pass
+/// recorded in a list none of whose shaders so far may have written a
+/// title buffer (no declared write, none at unknown addresses:
+/// `WriteHazard::none`) waits, before it runs, only for the clamps before
+/// it: its barrier is an unordered-access barrier of the budget's buffer,
+/// which they charged, in place of one of every unordered access. That one
+/// stood for "the title's argument passes first"; there are none in such a
+/// list, and what earlier lists wrote is behind the list's start. The
+/// buffers the pass writes (the budget, its output) are reached by no
+/// title shader, so with `MANGROVE_D3D12_NAMED_BARRIERS=1` our D3D12 lets
+/// the title's dispatches around the pass go on beside each other. Not
+/// with narrow clamp sync ([`clamp_sync_enabled`]), whose barriers are
+/// global ones.
+pub(crate) fn named_barriers() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_NAMED.with(std::cell::Cell::get) {
+        return enabled;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MANGROVE_CLAMP_NAMED_BARRIERS"))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_NAMED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: [`named_barriers`] as `enabled` on this thread for `f`.
+#[cfg(test)]
+pub(crate) fn with_named_barriers<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_NAMED.with(|c| c.set(self.0));
+        }
+    }
+    let previous = TEST_NAMED.with(|c| c.replace(Some(enabled)));
+    let _restore = Restore(previous);
+    f()
+}
+
+/// Group passes recorded with a barrier naming the budget's buffer, and
+/// with one of every unordered access ([`named_barriers`]).
+static NAMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The frame line of [`NAMED`] over `frames`, where [`named_barriers`].
+pub(crate) fn log_named(frames: f64) {
+    let [named, everything] = NAMED
+        .each_ref()
+        .map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+    if named_barriers() {
+        tracing::info!(
+            "indirect clamp group passes in the title's lists per frame: {named:.1} behind a barrier \
+             naming the budget's buffer (no shader of the list wrote a title buffer before them), \
+             {everything:.1} behind one of every unordered access (MANGROVE_CLAMP_NAMED_BARRIERS on)"
+        );
+    }
+}
+
+/// An unordered-access barrier of `buffer` alone.
+fn uav_barrier_of(buffer: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed interface pointer, never released
+                // through the barrier (it is in a `ManuallyDrop`).
+                pResource: unsafe { std::mem::transmute_copy(buffer) },
+            }),
+        },
+    }
+}
+
 pub(crate) fn clamp_sync_enabled() -> bool {
     #[cfg(test)]
     if let Some(enabled) = TEST_CLAMP_SYNC.with(|c| c.get()) {
@@ -170,6 +244,46 @@ pub(crate) fn with_clamp_groups<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Whether, with group passes ([`groups_enabled`]), a group pass is seated
+/// at the start of a barrier-free span (`MANGROVE_INDIRECT_SPAN_GATE=1`, off
+/// by default): recorded right after the title's barrier that opens the
+/// span, for the span's executions, rather than where the first of them is
+/// recorded behind a barrier of its own (`HostList::seat_span_gate`). The
+/// title's barrier is then the pass's opening barrier, and the span's draws
+/// are not split around the pass. The span's executions are known only
+/// where a list's calls are written down first and translated at its close
+/// (`MANGROVE_DEFER_RECORD=1`); without that, nothing changes.
+///
+/// After BareMetalVI's barrier-wave gating (BareMetalVI c64b5a80 by
+/// a-sheff, GPL-3.0, their #129): one gate dispatch per barrier-free span,
+/// right after the barrier that opens it, then one buffer barrier.
+pub(crate) fn span_gate_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_SPAN_GATE.with(std::cell::Cell::get) {
+        return enabled;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MANGROVE_INDIRECT_SPAN_GATE"))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SPAN_GATE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_span_gate<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_SPAN_GATE.with(|c| c.set(self.0));
+        }
+    }
+    let previous = TEST_SPAN_GATE.with(|c| c.replace(Some(enabled)));
+    let _restore = Restore(previous);
+    f()
+}
+
 /// Whether a clamp a title list's host list cannot hoist (a shader of the
 /// list may have written its arguments) starts a new host list for the rest
 /// of the title list, whose prelude then takes it and the clamps after it,
@@ -256,6 +370,19 @@ pub(crate) fn take_groups() -> [u64; 8] {
     GROUPS.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
 }
 static GROUPS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Since the last call: group passes seated at the start of a span
+/// ([`span_gate_enabled`]), and the executions clamped in them.
+pub(crate) fn take_seated() -> [u64; 2] {
+    SEATED.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
+}
+static SEATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A group pass was seated at the start of a span (`execution` false), or
+/// an execution was clamped in one (true).
+pub(crate) fn note_seated(execution: bool) {
+    SEATED[usize::from(execution)].fetch_add(1, Ordering::Relaxed);
+}
 
 /// The work a host list's indirect executions may do (vertex instances,
 /// threads), as every clamp shader has it (`BUDGET`): past it, records run
@@ -590,7 +717,8 @@ pub(crate) fn groupable(kind: u32, stride: u32, max: u32, counted: bool) -> bool
 
 /// Records, in `l`, a group pass over the table at host address `table`
 /// into `out` (in state `before`, left readable as arguments), charging the
-/// budget at `budget`, reading the eight `sources` (host addresses of title
+/// budget at `budget` (whose buffer `named` is, where its barrier names
+/// only that: [`named_barriers`]), reading the eight `sources` (host addresses of title
 /// buffers' copies, the first repeated where there are fewer). Replaces the
 /// list's compute root signature and pipeline. False if the pass is not
 /// available. `table` comes from the list's 256-byte-aligned upload scratch.
@@ -603,13 +731,20 @@ pub(crate) fn groupable(kind: u32, stride: u32, max: u32, counted: bool) -> bool
 /// recorded after the pass, which the pass must not overtake. The title's
 /// barriers are global UAV barriers (`crate::list`), which wait for all
 /// shading; so does the legacy one here.
+///
+/// Without `opening`, that barrier is left out: the pass is seated right
+/// after a title barrier that waits for every shader write before it
+/// ([`span_gate_enabled`], `HostList::seat_span_gate`; nothing recorded
+/// between writes what it reads), and reads only records written before
+/// that barrier. The legacy transition of `out` stays.
 pub(crate) fn record_group(
     l: &ID3D12GraphicsCommandList,
     cmd7: Option<&ID3D12GraphicsCommandList7>,
     (out, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
-    budget: u64,
+    (budget, named): (u64, Option<&ID3D12Resource>),
     table: u64,
     sources: &[u64; GROUP_SOURCES],
+    opening: bool,
 ) -> bool {
     let Some(clamp) = group_clamp() else {
         return false;
@@ -618,16 +753,34 @@ pub(crate) fn record_group(
     unsafe {
         // Earlier shader writes (the title's argument passes) first.
         if let Some(cmd7) = cmd7 {
-            global_barrier(
-                cmd7,
-                D3D12_BARRIER_SYNC_ALL_SHADING,
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            );
-            note_barriers(1);
+            if opening {
+                global_barrier(
+                    cmd7,
+                    D3D12_BARRIER_SYNC_ALL_SHADING,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                );
+                note_barriers(1);
+            }
         } else {
-            let mut barriers = vec![uav_barrier()];
+            let mut barriers = Vec::with_capacity(2);
+            if opening {
+                // `MANGROVE_CLAMP_NAMED_BARRIERS=1` (`named`: the budget's
+                // buffer, where no shader of the list wrote a title buffer
+                // before the pass): only the clamps before it, by the budget
+                // they charged.
+                barriers.push(match named {
+                    Some(budget) => {
+                        NAMED[0].fetch_add(1, Ordering::Relaxed);
+                        uav_barrier_of(budget)
+                    }
+                    None => {
+                        NAMED[1].fetch_add(1, Ordering::Relaxed);
+                        uav_barrier()
+                    }
+                });
+            }
             if before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
                 barriers.push(transition(
                     out,
@@ -635,8 +788,10 @@ pub(crate) fn record_group(
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 ));
             }
-            l.ResourceBarrier(&barriers);
-            note_barriers(barriers.len());
+            if !barriers.is_empty() {
+                l.ResourceBarrier(&barriers);
+                note_barriers(barriers.len());
+            }
         }
         dispatch_group(clamp, l, out.GetGPUVirtualAddress(), budget, table, sources);
         GROUPS[0].fetch_add(1, Ordering::Relaxed);
@@ -3179,6 +3334,125 @@ void main() {
         assert_eq!(host.log_messages(), None);
     }
 
+    /// `MANGROVE_CLAMP_NAMED_BARRIERS`: a group pass in a list none of whose
+    /// shaders may have written a title buffer goes behind a barrier naming
+    /// the budget's buffer; one in a list with such a writer before it (at
+    /// unknown addresses, or at declared ones) behind one of every
+    /// unordered access, as every pass does with the switch off. The
+    /// records clamp to the same words each way.
+    #[test]
+    fn a_group_pass_names_the_budget_where_no_shader_of_the_list_wrote() {
+        use super::*;
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        assert!(group_available(), "the group pass compiles");
+        // Two executions: kind 0 of 16 bytes and kind 10 of 12.
+        let cases: [(u32, u32, [u32; 4]); 2] = [(0, 16, [12, 2, 7, 9]), (10, 12, [100, 5, 3, 0])];
+        let (title, title_ptr) = host.shared_buffer(256).unwrap();
+        // SAFETY: our mapped buffer, written before any list runs.
+        unsafe {
+            for (i, (_, _, words)) in cases.iter().enumerate() {
+                for (w, &word) in words.iter().enumerate() {
+                    title_ptr
+                        .cast::<u32>()
+                        .add(16 * i + 4 + w)
+                        .write_volatile(word);
+                }
+            }
+        }
+        // SAFETY: a live buffer.
+        let at = unsafe { title.GetGPUVirtualAddress() };
+        let record = |i: usize| at + 64 * i as u64 + 16;
+        let read = |buffer: &ID3D12Resource, offset: u64, n: usize| -> Vec<u32> {
+            let mut p = std::ptr::null_mut();
+            // SAFETY: a mapped buffer of ours; the lists have run.
+            unsafe {
+                buffer.Map(0, None, Some(&mut p)).unwrap();
+                let base = p.cast::<u8>().add(offset as usize).cast::<u32>();
+                let out = (0..n).map(|i| base.add(i).read_volatile()).collect();
+                buffer.Unmap(0, None);
+                out
+            }
+        };
+        // What the pass writes for each execution, and the list's passes
+        // by the barrier before them: (naming the budget, of everything).
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Writer {
+            None,
+            Unknown,
+            Declared,
+        }
+        let run = |named: bool, writer: Writer| -> (Vec<Vec<u32>>, [u64; 2]) {
+            with_clamp_sync(false, || {
+                with_named_barriers(named, || {
+                    let a = host.new_list().unwrap();
+                    match writer {
+                        Writer::None => {}
+                        Writer::Unknown => a.note_unknown_gpu_write(),
+                        // Of another buffer's bytes: a write all the same.
+                        Writer::Declared => a.note_clamp_write(0x7000_0000, 64),
+                    }
+                    let places: Vec<(ID3D12Resource, u64)> = cases
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (kind, stride, _))| {
+                            assert!(groupable(*kind, *stride, 1, false));
+                            let (seat, _) = a
+                                .clamp_group_seat(
+                                    (&title, record(i)),
+                                    (record(i), u64::from(*stride)),
+                                    Vec::new,
+                                )
+                                .expect("a seat");
+                            a.clamp_group_join(&seat, record(i), (*kind, *stride))
+                                .expect("a place")
+                        })
+                        .collect();
+                    let passes = a.group_passes_named();
+                    a.close();
+                    host.execute(&[&a]);
+                    let words = cases
+                        .iter()
+                        .zip(&places)
+                        .map(|((_, stride, _), (buffer, offset))| {
+                            read(buffer, *offset, *stride as usize / 4)
+                        })
+                        .collect();
+                    (words, passes)
+                })
+            })
+        };
+        let (plain, passes) = run(false, Writer::None);
+        assert_eq!(
+            passes,
+            [0, 1],
+            "off: one pass, behind every unordered access"
+        );
+        assert_eq!(
+            plain[0][..2],
+            [12, 2],
+            "the first record, as the title wrote it: {plain:?}"
+        );
+        let (named, passes) = run(true, Writer::None);
+        assert_eq!(
+            passes,
+            [1, 0],
+            "on, no writer before it: the pass names the budget"
+        );
+        assert_eq!(named, plain, "the same words behind the named barrier");
+        for writer in [Writer::Unknown, Writer::Declared] {
+            let (words, passes) = run(true, writer);
+            assert_eq!(
+                passes,
+                [0, 1],
+                "on, {writer:?} writer before it: behind every unordered access"
+            );
+            assert_eq!(words, plain, "{writer:?}");
+        }
+        assert_eq!(host.log_messages(), None);
+    }
+
     /// The executions the world frame clamps inline come after the compute
     /// passes that write their arguments. In one list: a dispatch writes
     /// every record over stale words, an inline clamp spends half the
@@ -3841,6 +4115,204 @@ void main(uint3 id : SV_DispatchThreadID) {
                 .is_none(),
             "a record outside its buffer is clamped inline"
         );
+        crate::shadow::unregister(at as usize, at);
+        drop(backing);
+        assert_eq!(host.log_messages(), None);
+    }
+
+    /// Group passes seated at the start of a span (`MANGROVE_INDIRECT_SPAN_GATE`,
+    /// `HostList::seat_span_gate`): right after the title's barrier, without
+    /// a barrier of their own. In one list: a dispatch writes four dispatch
+    /// records over stale ones, the title's barrier, a pass seated for the
+    /// span, and the span's executions join it (none records a pass of its
+    /// own) and run what the dispatch wrote; the dispatch writes them again,
+    /// the barrier, another seated pass, and those executions run the second
+    /// write. After a barrier with nothing written since, no pass is seated
+    /// (the open one takes the span's executions), nor for a span without
+    /// executions, nor with the switch off. Twice through the list (reset
+    /// between), and twice more with narrow clamp barriers where the host
+    /// has enhanced barriers.
+    #[test]
+    fn a_pass_seated_at_a_title_barrier_clamps_what_was_written_before_it() {
+        use super::*;
+        use crate::compute::Param;
+        const MARK: &str = r#"
+RWByteAddressBuffer marks : register(u0);
+cbuffer Offset : register(b0) { uint base; };
+[numthreads(1, 1, 1)]
+void main(uint3 g : SV_GroupID) {
+    marks.Store((base + g.x) * 4, 1);
+}
+"#;
+        const PRODUCE: &str = r#"
+RWByteAddressBuffer records : register(u0);
+cbuffer First : register(b0) { uint first; };
+[numthreads(4, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    records.Store3(id.x * 12u, uint3(first + id.x, 1u, 1u));
+}
+"#;
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let constants = |register| Param::Constants { register, count: 1 };
+        let (mark_root, mark_pso) = crate::compute::pipeline(
+            MARK,
+            s!("seated_marks"),
+            0,
+            &[Param::Uav { register: 0 }, constants(0)],
+        )
+        .unwrap();
+        let (produce_root, produce_pso) = crate::compute::pipeline(
+            PRODUCE,
+            s!("seated_produce"),
+            0,
+            &[Param::Uav { register: 0 }, constants(0)],
+        )
+        .unwrap();
+        let argument = D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+            ..Default::default()
+        };
+        let desc = D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride: 12,
+            NumArgumentDescs: 1,
+            pArgumentDescs: &argument,
+            NodeMask: 0,
+        };
+        let mut signature: Option<ID3D12CommandSignature> = None;
+        // SAFETY: plain command signature creation.
+        unsafe {
+            host.device
+                .CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut signature)
+                .unwrap()
+        };
+        let signature = signature.unwrap();
+        let (marks, marks_ptr) = host.shared_buffer(256 * 4).unwrap();
+        let backing = vec![0u8; 4096];
+        let at = backing.as_ptr() as u64;
+        crate::shadow::register(at as usize, at, 4096);
+        let records = crate::shadow::find(at, 48).expect("registered shadow");
+        let list = host.new_list().unwrap();
+        assert!(group_available(), "the group pass compiles");
+        let enhanced = with_clamp_sync(true, || list.narrow_clamp_sync());
+        let rounds = if enhanced { 4 } else { 2 };
+        let ahead = [(at, 48)];
+        for round in 0..rounds {
+            let narrow = round >= 2;
+            with_clamp_sync(narrow, || {
+                with_span_gate(true, || {
+                    with_clamp_groups(true, || {
+                        with_batch_clamps(true, || {
+                            // SAFETY: our mapped buffers, written before the list runs.
+                            unsafe {
+                                std::ptr::write_bytes(marks_ptr, 0, 256 * 4);
+                                let mut p = std::ptr::null_mut();
+                                records.buffer.Map(0, None, Some(&mut p)).unwrap();
+                                let stale = p
+                                    .cast::<u8>()
+                                    .add(records.offset(at) as usize)
+                                    .cast::<[u32; 3]>();
+                                (0..4).for_each(|i| stale.add(i).write_volatile([1, 1, 1]));
+                                records.buffer.Unmap(0, None);
+                            }
+                            // The title's dispatch writing the records, then
+                            // its barrier.
+                            let produce = |first: u32| {
+                                records.gpu_writes(&list, at, 48, false);
+                                // SAFETY: an open list; our pipeline and live buffers.
+                                unsafe {
+                                    let l = &list.list;
+                                    l.SetComputeRootSignature(&produce_root);
+                                    l.SetPipelineState(&produce_pso);
+                                    l.SetComputeRootUnorderedAccessView(0, records.gpu(at));
+                                    l.SetComputeRoot32BitConstants(
+                                        1,
+                                        1,
+                                        (&raw const first).cast(),
+                                        0,
+                                    );
+                                    l.Dispatch(1, 1, 1);
+                                    l.ResourceBarrier(&[uav_barrier()]);
+                                }
+                            };
+                            let mut opened = Vec::new();
+                            let mut execute = |i: u64, base: u32| {
+                                let record = at + 12 * (i % 4);
+                                let (seat, open) = list
+                                    .clamp_group_seat(
+                                        (&records.buffer, records.gpu(record)),
+                                        (record, 12),
+                                        Vec::new,
+                                    )
+                                    .expect("a seat");
+                                opened.push(open);
+                                let (clamped, offset) = list
+                                    .clamp_group_join(&seat, records.gpu(record), (2, 12))
+                                    .unwrap();
+                                // SAFETY: an open list; our pipeline, signature and live buffers.
+                                unsafe {
+                                    let l = &list.list;
+                                    l.SetComputeRootSignature(&mark_root);
+                                    l.SetPipelineState(&mark_pso);
+                                    l.SetComputeRootUnorderedAccessView(
+                                        0,
+                                        marks.GetGPUVirtualAddress(),
+                                    );
+                                    l.SetComputeRoot32BitConstants(
+                                        1,
+                                        1,
+                                        (&raw const base).cast(),
+                                        0,
+                                    );
+                                    l.ExecuteIndirect(&signature, 1, &clamped, offset, None, 0);
+                                }
+                            };
+                            produce(3);
+                            // What draws note before the span's executions.
+                            note_source(&records);
+                            with_span_gate(false, || {
+                                assert!(!list.seat_span_gate(&ahead), "round {round}: off");
+                            });
+                            assert!(list.seat_span_gate(&ahead), "round {round}: seated");
+                            (0..4).for_each(|i| execute(i, 16 * i as u32));
+                            produce(7);
+                            note_source(&records);
+                            assert!(
+                                list.seat_span_gate(&ahead),
+                                "round {round}: the open pass cannot take what was written since"
+                            );
+                            (4..8).for_each(|i| execute(i, 16 * i as u32 + 64));
+                            // SAFETY: an open list.
+                            unsafe { list.list.ResourceBarrier(&[uav_barrier()]) };
+                            assert!(
+                                !list.seat_span_gate(&ahead),
+                                "round {round}: nothing written since the open pass"
+                            );
+                            execute(1, 192);
+                            assert!(!list.seat_span_gate(&[]), "round {round}: no execution");
+                            assert_eq!(opened, [false; 9], "round {round}");
+                            list.close();
+                            host.execute(&[&list]);
+                            let ran = |base: usize| {
+                                (0..16)
+                                    // SAFETY: mapped; the list has run.
+                                    .filter(|&k| unsafe {
+                                        marks_ptr.cast::<u32>().add(base + k).read_volatile()
+                                    } != 0)
+                                    .count()
+                            };
+                            let first: Vec<usize> = (0..4).map(|i| ran(16 * i)).collect();
+                            assert_eq!(first, [3, 4, 5, 6], "round {round}: the first write's");
+                            let second: Vec<usize> = (4..8).map(|i| ran(16 * i + 64)).collect();
+                            assert_eq!(second, [7, 8, 9, 10], "round {round}: the second write's");
+                            assert_eq!(ran(192), 8, "round {round}: in the open pass");
+                            list.reset();
+                        })
+                    })
+                })
+            });
+        }
         crate::shadow::unregister(at as usize, at);
         drop(backing);
         assert_eq!(host.log_messages(), None);

@@ -97,11 +97,37 @@ fn build() -> &'static [u8; 32] {
         // Typed buffer views read and written as raw views
         // (`MANGROVE_TYPED_AS_RAW`): entries of their own, the others' keys
         // unchanged.
-        if mangrove_shader::emit::typed_as_raw() {
+        let k = if mangrove_shader::emit::typed_as_raw() {
             tracing::info!("typed buffer views are made raw views, converted in the shaders (MANGROVE_TYPED_AS_RAW)");
             let mut h = blake3::Hasher::new();
             h.update(&k);
             h.update(b"typed as raw");
+            *h.finalize().as_bytes()
+        } else {
+            k
+        };
+        // 16-bit multiply-adds as native halves (`MANGROVE_SHADER_F16_FMA`):
+        // entries of their own, the others' keys unchanged.
+        let k = if mangrove_shader::emit::f16_fma() {
+            tracing::info!(
+                "v_fma_f16 and v_fmac_f16 run as one native half multiply-add (MANGROVE_SHADER_F16_FMA)"
+            );
+            let mut h = blake3::Hasher::new();
+            h.update(&k);
+            h.update(b"f16 fma");
+            *h.finalize().as_bytes()
+        } else {
+            k
+        };
+        // Views read by their records (`MANGROVE_RECORDS=1`, `emit::records_abi`):
+        // entries of their own, the others' keys unchanged. Both switches
+        // together: the typed-as-raw key keyed again, so each of the four
+        // settings has its own entries.
+        // Records v2 (`MANGROVE_RECORDS=2`) translates otherwise again.
+        if mangrove_shader::emit::records_on() {
+            let mut h = blake3::Hasher::new();
+            h.update(&k);
+            h.update(if mangrove_shader::emit::records_v2() { b"records 2".as_slice() } else { b"records".as_slice() });
             *h.finalize().as_bytes()
         } else {
             k
@@ -256,7 +282,8 @@ fn halves_wide_meet() -> bool {
     *ON.get_or_init(|| crate::switch::on("MANGROVE_HALVES_WIDE_MEET"))
 }
 
-/// Whether 64-thread wave64 shaders keep only the per-lane translation.
+/// Whether wave64 compute shaders whose group is one console wave (33 to 64
+/// threads) keep only the per-lane translation.
 fn literal_halves_disabled() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
     *OFF.get_or_init(|| std::env::var("MANGROVE_LITERAL_HALVES").as_deref() == Ok("0"))
@@ -865,6 +892,7 @@ fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
         root_srv_bytes,
         memory,
         memory_writes,
+        memory_stores,
         view_addresses,
         heap,
         heap_writes,
@@ -925,7 +953,8 @@ fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
             | u32::from(*view_addresses) << 2
             | u32::from(*heap) << 3
             | u32::from(*heap_writes) << 4
-            | u32::from(*view_marks) << 5,
+            | u32::from(*view_marks) << 5
+            | u32::from(*memory_stores) << 6,
     );
     let encode_binding = |out: &mut Vec<u8>, b: BufferBinding| match b {
         BufferBinding::Table {
@@ -1149,6 +1178,7 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         root_srv_bytes,
         memory: memory & 1 != 0,
         memory_writes: memory & 2 != 0,
+        memory_stores: memory & 64 != 0,
         view_addresses: memory & 4 != 0,
         heap: memory & 8 != 0,
         heap_writes: memory & 16 != 0,
@@ -1474,6 +1504,7 @@ mod tests {
             root_srv_bytes: vec![(1, 48), (5, 16384)],
             memory: true,
             memory_writes: true,
+            memory_stores: true,
             view_addresses: true,
             heap: true,
             heap_writes: true,

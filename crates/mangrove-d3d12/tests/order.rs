@@ -1117,3 +1117,159 @@ fn a_meet_of_halves_is_not_starved_by_work_beside_it() {
         );
     }
 }
+
+/// Whether dispatches of one encoder overlap but across a barrier
+/// (`MANGROVE_D3D12_DISPATCH_BARRIERS=d3d12`): only then is a barrier naming
+/// a buffer taken per buffer as the counters say; else a memory barrier
+/// before every dispatch stands for everything before it.
+fn overlap() -> bool {
+    std::env::var("MANGROVE_D3D12_DISPATCH_BARRIERS").is_ok_and(|v| v == "d3d12")
+}
+
+/// An unordered-access barrier of `r` alone.
+fn uav_barrier_of(r: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer the barrier does not release.
+                pResource: unsafe { std::mem::transmute_copy(r) },
+            }),
+        },
+    }
+}
+
+/// A barrier naming the buffer a slow producer writes keeps a reader of it
+/// behind the producer, also with a dispatch on another buffer between the
+/// barrier and the reader (with `MANGROVE_D3D12_NAMED_BARRIERS=1` that one
+/// does not wait, the reader does).
+#[test]
+fn a_barrier_naming_a_buffer_orders_the_dispatches_that_bind_it() {
+    let Some(k) = kit() else { return };
+    let (before, on) = mangrove_d3d12::test_named_barriers();
+    for round in 0..3 {
+        let (x, y, z) = (k.buffer(N, 0), k.buffer(N, 0), k.buffer(N, 0));
+        let list = k.list(|l| {
+            produce(&k, l, &x);
+            barrier(l, &[uav_barrier_of(&x)]);
+            if round > 0 {
+                dispatch(l, &k.tiny, &z, &z, [0, 0, 7, N], 1);
+            }
+            read(&k, l, &y, &x);
+        });
+        k.run(&[list]);
+        produced(&k, &y, &format!("round {round}"));
+    }
+    let (after, _) = mangrove_d3d12::test_named_barriers();
+    if on && overlap() {
+        assert!(
+            after[0] >= before[0] + 3,
+            "the barriers were taken per buffer: {before:?} {after:?}"
+        );
+        assert!(
+            after[2] >= before[2] + 3,
+            "each reader went behind a memory barrier: {before:?} {after:?}"
+        );
+    }
+}
+
+/// Two chains on buffers of their own, each producer and its reader either
+/// side of a barrier naming the chain's buffer, the chains interleaved: each
+/// reader reads what its producer wrote. With
+/// `MANGROVE_D3D12_NAMED_BARRIERS=1` a barrier naming a buffer no dispatch
+/// since the last memory barrier bound stands between nothing (the second
+/// producer runs beside the first).
+#[test]
+fn barriers_naming_other_buffers_leave_dispatches_beside_each_other() {
+    let Some(k) = kit() else { return };
+    let (before, on) = mangrove_d3d12::test_named_barriers();
+    for round in 0..3 {
+        let (a, b, ya, yb) = (
+            k.buffer(N, 0),
+            k.buffer(N, 0),
+            k.buffer(N, 0),
+            k.buffer(N, 0),
+        );
+        let list = k.list(|l| {
+            produce(&k, l, &a);
+            // Of the other chain's buffer: nothing bound it yet.
+            barrier(l, &[uav_barrier_of(&b)]);
+            produce(&k, l, &b);
+            barrier(l, &[uav_barrier_of(&a)]);
+            read(&k, l, &ya, &a);
+            barrier(l, &[uav_barrier_of(&b)]);
+            read(&k, l, &yb, &b);
+        });
+        k.run(&[list]);
+        produced(&k, &ya, &format!("round {round}: the first chain"));
+        produced(&k, &yb, &format!("round {round}: the second chain"));
+    }
+    let (after, _) = mangrove_d3d12::test_named_barriers();
+    if on && overlap() {
+        assert!(
+            after[0] >= before[0] + 9,
+            "the barriers were taken per buffer: {before:?} {after:?}"
+        );
+        assert!(
+            after[1] >= before[1] + 3,
+            "the first of each list stood between nothing: {before:?} {after:?}"
+        );
+        assert!(
+            after[2] >= before[2] + 3,
+            "the first reader went behind a memory barrier: {before:?} {after:?}"
+        );
+    }
+}
+
+/// A barrier naming a buffer a descriptor was written over is one of
+/// everything, as without `MANGROVE_D3D12_NAMED_BARRIERS`: shaders may reach
+/// that buffer through a heap, which names no address at the dispatch. Here
+/// the reader of what the slow producer wrote binds only other buffers by
+/// address and still goes behind it.
+#[test]
+fn a_barrier_naming_a_viewed_buffer_is_one_of_everything() {
+    let Some(k) = kit() else { return };
+    // SAFETY: plain D3D12 calls with descriptions that outlive them.
+    let heap: ID3D12DescriptorHeap = unsafe {
+        k.device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+            .expect("a view heap")
+    };
+    for round in 0..3 {
+        let (x, y, v) = (k.buffer(N, 0), k.buffer(N, 0), k.buffer(N, 0));
+        // SAFETY: a live buffer and a slot of the heap.
+        unsafe {
+            k.device.CreateUnorderedAccessView(
+                &v,
+                None,
+                Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: 0,
+                            NumElements: N,
+                            StructureByteStride: 0,
+                            CounterOffsetInBytes: 0,
+                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        },
+                    },
+                }),
+                heap.GetCPUDescriptorHandleForHeapStart(),
+            );
+        }
+        let list = k.list(|l| {
+            produce(&k, l, &x);
+            barrier(l, &[uav_barrier_of(&v)]);
+            read(&k, l, &y, &x);
+        });
+        k.run(&[list]);
+        produced(&k, &y, &format!("round {round}"));
+    }
+}

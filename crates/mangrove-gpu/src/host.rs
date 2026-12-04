@@ -5,9 +5,13 @@
 //! overlap them with per-submission fences once more than clears run.
 
 mod calls;
+mod clamp_named;
+mod clamp_groups;
 mod descriptors;
 mod flight;
-mod gpu_copies;
+mod known;
+pub(crate) mod gpu_copies;
+mod held;
 mod pipelines;
 #[cfg(test)]
 mod direct_copy_tests;
@@ -19,7 +23,8 @@ pub(crate) mod same_copy;
 #[cfg(test)]
 mod title_copy_tests;
 pub(crate) use flight::{
-    async_submit_enabled, flight1_enabled, probe_marked, wait_until_head_drained,
+    async_submit_enabled, flight_hang_state, flight1_enabled, late_fence_enabled, probe_marked,
+    split, wait_until_head_drained,
 };
 #[cfg(test)]
 pub(crate) use flight::{Gate, ModeGuard};
@@ -138,7 +143,7 @@ impl Drop for Quiet<'_> {
 /// `finish_post_gpu`.
 struct PreparedSubmission {
     lists: Vec<Option<ID3D12CommandList>>,
-    #[cfg(feature = "diagnostics")]
+    /// Where each run's lists start in `lists` (`flight::split`).
     firsts: Vec<usize>,
     native_boundaries: Vec<usize>,
     batch: Batch,
@@ -830,7 +835,11 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 pub(crate) fn host() -> Option<&'static Host> {
     static HOST: OnceLock<Option<Host>> = OnceLock::new();
     HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
+        Ok(host) => {
+            // The loading status in the window's caption, from now on.
+            crate::caption::start(title_window);
+            Some(host)
+        }
         Err(e) => {
             tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
             None
@@ -1318,6 +1327,7 @@ pub(crate) mod tests {
             since: start + Duration::from_secs(seconds),
             frames,
             drawn,
+            generated: 0,
         };
         let mut caption = sample(0, 0, 10);
         let mut report = caption;
@@ -1335,6 +1345,29 @@ pub(crate) mod tests {
         assert!(report.sample(end, period).is_none());
         let following = report.sample(sample(10, 135, 530), period).unwrap();
         assert_eq!((following.frames, following.fps, following.draws), (10.0, 2.0, 2.0));
+        assert_eq!(following.shown_fps, None);
+    }
+
+    #[test]
+    fn the_caption_counts_frame_generation_pictures_while_it_makes_them() {
+        use super::FrameWindow;
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let sample = |seconds, frames, generated| FrameWindow {
+            since: start + Duration::from_secs(seconds),
+            frames,
+            drawn: 0,
+            generated,
+        };
+        let second = Duration::from_secs(1);
+        let mut caption = sample(0, 0, 0);
+        // 13 frames presented and 13 in-between pictures before them.
+        let rates = caption.sample(sample(1, 13, 13), second).unwrap();
+        assert_eq!((rates.fps, rates.shown_fps), (13.0, Some(26.0)));
+        // Frame generation stopped: no figure of its own.
+        let rates = caption.sample(sample(2, 26, 13), second).unwrap();
+        assert_eq!((rates.fps, rates.shown_fps), (13.0, None));
     }
 
     #[test]
@@ -2878,6 +2911,8 @@ struct HoistedClamps {
     group_used: u64,
     /// Group passes recorded since the list was made.
     group_passes: u64,
+    /// Of them behind a barrier naming the budget, and of everything.
+    group_named: [u64; 2],
 }
 
 /// The bytes of one group pass's output: a slot for each of its jobs.
@@ -3024,6 +3059,8 @@ struct ClampGroup {
     /// What commands recorded after the pass wrote: an execution reading
     /// any of it cannot join.
     since: WriteHazard,
+    /// Seated at the start of a span ([`HostList::seat_span_gate`]).
+    seated: bool,
 }
 
 /// A place in a list's clamp group for an indirect execution about to be
@@ -3203,6 +3240,23 @@ struct Deferred {
     /// shaders read title memory with no copy (`crate::memory`); then what
     /// they wrote through views does not go back either.
     missed: Vec<Box<dyn Fn() -> bool + Send>>,
+    /// Of `after`, the page write-backs of programs using title memory
+    /// through a page table ([`HostList::defer_copy_back`]).
+    after_copy_back: usize,
+    /// Of `after`, texture read-backs into title buffers, by the title
+    /// memory `[from, to)` their footprint takes
+    /// ([`HostList::defer_footprint_readback`]).
+    footprint_backs: Vec<(usize, usize)>,
+    /// Its programs using title memory through page tables, as their
+    /// pipelines tell ([`HostList::note_memory_program`]): any told, any of
+    /// them storing there, and whether something else noted an unknown GPU
+    /// write ([`HostList::note_unknown_gpu_write`]).
+    memory_noted: bool,
+    memory_stores: bool,
+    unknown_other: bool,
+    /// Host copies its landing writes on the CPU at known bytes, held as
+    /// written until the list is reset ([`HostList::known_landing_write`]).
+    landing_holds: Vec<crate::shadow::LandingHold>,
 }
 
 struct DeferredReset {
@@ -3283,6 +3337,12 @@ impl Deferred {
             after,
             holds,
             missed,
+            after_copy_back,
+            footprint_backs,
+            memory_noted,
+            memory_stores,
+            unknown_other,
+            landing_holds,
         } = self;
 
         let backs = std::mem::take(texture_backs);
@@ -3316,6 +3376,9 @@ impl Deferred {
         clear_vec(memory_keys, 64);
         clear_vec(after, 64);
         clear_vec(missed, 64);
+        clear_vec(footprint_backs, 64);
+        // Let go: the copies are as their trackers say again.
+        clear_vec(landing_holds, 64);
 
         *budget_zeroed = false;
         *marks = false;
@@ -3327,6 +3390,10 @@ impl Deferred {
         *has_gpu_writes = false;
         *has_footprint_upload = false;
         *has_footprint_readback = false;
+        *after_copy_back = 0;
+        *memory_noted = false;
+        *memory_stores = false;
+        *unknown_other = false;
 
         DeferredReset {
             texture_backs: backs,
@@ -3601,7 +3668,7 @@ impl Host {
     pub(crate) fn execute_sync(&self, runs: &[&HostList], barrier_before: &[bool]) {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = crate::hang::lock(&self.submitted, &flight::HANG_SUBMITTED);
         let _holding = Holding::enter();
         self.finish_flight_locked(&mut submitted, None, None);
 
@@ -3888,6 +3955,9 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         drop(syncing);
         clock.lap(Phase::HeapSync);
+        // `MANGROVE_PREP_OVERLAP=1`: the next preparation's heap sync begins
+        // beside the rest of this one.
+        crate::prep_overlap::kick();
         // Textures heap-indexing shaders may read, and textures read through
         // tables, uploaded first by a list of ours where their title memory
         // changed.
@@ -4087,14 +4157,11 @@ impl Host {
             );
         }
         drop(run_refs);
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = firsts;
         // The hang note is part of the preparing, which it used to follow.
         clock.lap(Phase::Other);
         let prepared = clock.0;
         PreparedSubmission {
             lists,
-            #[cfg(feature = "diagnostics")]
             firsts,
             native_boundaries,
             batch,
@@ -4248,18 +4315,31 @@ impl Host {
         for (_, address, len, _) in &back {
             flight::probe_wrote(*address, *len);
         }
-        crate::shadow::copy_back_marks_for(&withheld, withholding, scan_memory);
+        // `MANGROVE_MARKS_BEHIND`: with a marking flight launched after it in
+        // the air it only peeks, and leaves the bits, the read marks and the
+        // counts below to the last lander.
+        let peek = flight::peeks_marks();
+        if peek {
+            flight::peeked(crate::shadow::peek_marks().len());
+        } else {
+            crate::shadow::copy_back_marks_for(&withheld, withholding, scan_memory);
+        }
         // Texture views left null that shaders read: made for what follows.
-        let read = crate::shadow::take_reads_for(
-            crate::descriptor::max_views_heap_count(),
-            scan_memory,
-        );
+        let read = if peek {
+            Vec::new()
+        } else {
+            crate::shadow::take_reads_for(crate::descriptor::max_views_heap_count(), scan_memory)
+        };
         if !read.is_empty() {
             crate::descriptor::make_read(&read);
         }
         // Lanes that gave up waiting for a 64-bit atomic's lock: their
         // updates may be lost (`mangrove_shader::emit`, "Atomic locks").
-        let gave_up = crate::shadow::take_gave_up();
+        let gave_up = if peek {
+            0
+        } else {
+            crate::shadow::take_gave_up()
+        };
         if gave_up > 0 {
             let before = GAVE_UP.fetch_add(gave_up, Ordering::Relaxed);
             let total = before + gave_up;
@@ -4449,6 +4529,8 @@ impl Host {
     ) {
         use std::sync::atomic::AtomicU64;
         static MISSED: AtomicU64 = AtomicU64::new(0);
+        static HANG: crate::hang::Label = crate::hang::Label("a wait for a host GPU fence");
+        let _waits = crate::hang::within(&HANG);
         let started = std::time::Instant::now();
         let mut next_log_secs = 1u64;
         let mut logged_hang = false;
@@ -4506,10 +4588,16 @@ impl Host {
     pub(super) fn async_queue(&self) -> Option<ID3D12CommandQueue> {
         self.async_queue
             .get_or_init(|| {
+                // A Metal queue of its own (`gpu_copies::async_queue`).
+                let kind = if gpu_copies::async_queue() {
+                    D3D12_COMMAND_LIST_TYPE_COMPUTE
+                } else {
+                    D3D12_COMMAND_LIST_TYPE_DIRECT
+                };
                 // SAFETY: plain D3D12 command queue creation on our live device.
                 let q: windows::core::Result<ID3D12CommandQueue> = unsafe {
                     self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        Type: kind,
                         ..Default::default()
                     })
                 };
@@ -5282,9 +5370,23 @@ impl HostList {
     /// eligible 2D textures (`MANGROVE_TEXTURE_BACK`) are copied into a readback
     /// buffer when the list closes.
     pub(crate) fn texture_written(&self, resource: crate::object::This) {
-        if !crate::texback::wanted(resource) {
-            return;
+        if crate::texback::wanted(resource) {
+            self.register_texture_back(resource);
         }
+    }
+
+    /// A draw or clear writes title render target `resource`: copied back as
+    /// [`Self::texture_written`] copies, and also if it is the phone camera's
+    /// photo target with `MANGROVE_TEXTURE_BACK=...,photo`
+    /// ([`crate::texback::render_target_wanted`]): the title's CPU encodes
+    /// the photo from that texture's title memory.
+    pub(crate) fn render_target_written(&self, resource: crate::object::This) {
+        if crate::texback::wanted(resource) || crate::texback::render_target_wanted(resource) {
+            self.register_texture_back(resource);
+        }
+    }
+
+    fn register_texture_back(&self, resource: crate::object::This) {
         let mut deferred = self.deferred();
         if !deferred
             .back_wanted
@@ -5979,6 +6081,7 @@ impl HostList {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .note_unknown();
+        self.deferred().unknown_other = true;
     }
 
     /// Notes that an inline indirect clamp was recorded in this list so later
@@ -6253,15 +6356,29 @@ impl HostList {
         self.deferred().after.push(Box::new(work));
     }
 
-    /// A texture copy writes its footprint into title memory on landing.
-    pub(crate) fn defer_footprint_readback(&self, work: impl Fn() + Send + 'static) {
+    /// A texture copy writes its footprint into title memory `[from, to)`
+    /// on landing.
+    pub(crate) fn defer_footprint_readback(
+        &self,
+        (from, to): (usize, usize),
+        work: impl Fn() + Send + 'static,
+    ) {
         let mut deferred = self.deferred();
         deferred.has_footprint_readback = true;
+        deferred.footprint_backs.push((from, to));
         deferred.after.push(Box::new(work));
     }
 
     pub(crate) fn has_footprint_readback(&self) -> bool {
         self.deferred().has_footprint_readback
+    }
+
+    /// A footprint upload the GPU reads from a host copy refreshed when the
+    /// list is submitted (`MANGROVE_GPU_UPLOADS`): that refresh reads title
+    /// memory during preparation as a fill does, so the list waits, as with
+    /// a fill, for a footprint readback before it in the same piece to land.
+    pub(crate) fn note_footprint_refresh(&self) {
+        self.deferred().has_footprint_upload = true;
     }
 
     /// CPU title copy, CPU footprint upload, and GPU footprint readback.
@@ -6315,123 +6432,6 @@ impl HostList {
 
     /// Summary of deferred CPU/GPU side effects on this list for submission
     /// coalescing (`crate::hold::can_join_batch`).
-    /// Whether the list's landing changes nothing a later submission's
-    /// preparation reads: no ranges or texels go back to title memory, no
-    /// shader marks, no work after it or bottom-of-pipe writes, and no
-    /// staging of its own uploads still read (`MANGROVE_PREP_AHEAD`).
-    pub(crate) fn quiet_at_landing(&self) -> bool {
-        let marks = self.marks_writes();
-        let d = self.deferred();
-        !marks
-            && d.after.is_empty()
-            && d.writes.is_empty()
-            && d.texture_backs.is_empty()
-            && d.back_wanted.is_empty()
-            && !d.has_gpu_writes
-            && !d.has_textures
-    }
-
-    /// Whether the list's shaders may mark what they write in the view
-    /// write bitmaps, which every landing takes
-    /// ([`crate::shadow::copy_back_marks`]).
-    /// Why the list is not [`Self::quiet_at_landing`], as [`flight::NotQuiet`]
-    /// bits (the `MANGROVE_PREP_AHEAD` probe).
-    pub(crate) fn not_quiet_reasons(&self) -> u8 {
-        use flight::NotQuiet as N;
-        let marks = self.marks_writes();
-        let d = self.deferred();
-        let mut bits = 0;
-        let mut set = |r: N, on: bool| bits |= u8::from(on) << r as u8;
-        set(
-            N::Declared,
-            d.gpu_write_steps.iter().any(|&i| {
-                matches!(d.copies.get(i as usize), Some(Step::GpuWrite(_, _, _, false, _)))
-            }),
-        );
-        set(N::Marks, marks);
-        set(N::After, !d.after.is_empty());
-        set(N::BottomOfPipe, !d.writes.is_empty());
-        set(N::ReadBack, !d.texture_backs.is_empty() || !d.back_wanted.is_empty());
-        set(N::Textures, d.has_textures);
-        bits
-    }
-
-    /// Adds what the list's landing writes to `w`
-    /// (`MANGROVE_PREP_AHEAD=ranges`); `false` if that is not known before it
-    /// runs: work after it, read-backs, table textures, or a bottom-of-pipe
-    /// write into a host copy (shaders after it would read the copy's older
-    /// bytes until a refresh).
-    pub(crate) fn ahead_writes(&self, w: &mut flight::Writes) -> bool {
-        use flight::NotQuiet as N;
-        let known = (1 << N::Declared as u8)
-            | (1 << N::Marks as u8)
-            | (1 << N::BottomOfPipe as u8)
-            | (1 << N::Textures as u8);
-        if self.not_quiet_reasons() & !known != 0 {
-            return false;
-        }
-        if self.marks_writes() {
-            w.marks();
-        }
-        let d = self.deferred();
-        for &(at, _, bytes) in &d.writes {
-            if crate::shadow::find(at as u64, bytes as u64).is_some() {
-                return false;
-            }
-            w.span(at, at.saturating_add(bytes));
-        }
-        for &step_idx in &d.gpu_write_steps {
-            if let Some(Step::GpuWrite(shadow, address, len, marked, _)) =
-                d.copies.get(step_idx as usize)
-            {
-                let (copy, (start, size)) = (std::sync::Arc::as_ptr(shadow) as usize, shadow.range());
-                if shadow.is_aliased() && !shadow.has_widened() {
-                    if *marked {
-                        w.span(start as usize, (start + size) as usize);
-                    } else {
-                        w.span(*address, address.saturating_add(*len));
-                    }
-                } else if *marked {
-                    w.whole(copy, start as usize, (start + size) as usize);
-                } else {
-                    w.declared(copy, *address, address.saturating_add(*len));
-                }
-            }
-        }
-        true
-    }
-
-    /// Whether shaders of the list may write direct title memory shown at
-    /// two addresses (`crate::direct`): writes it knows only by their marks
-    /// or not at all ([`HostList::marks_writes`]) while some page is shown
-    /// twice, a program using title memory through a page table, or a
-    /// declared write over such pages.
-    pub(crate) fn writes_shared_direct(&self) -> bool {
-        if !crate::direct::any_shared() {
-            return false;
-        }
-        if self.marks_writes() {
-            return true;
-        }
-        let d = self.deferred();
-        d.copies.iter().any(|s| match s {
-            Step::GpuWrite(_, at, len, _, _) => crate::direct::shares(*at, *len),
-            Step::Memory(_) => true,
-            _ => false,
-        })
-    }
-
-    pub(crate) fn marks_writes(&self) -> bool {
-        let unknown = self.clamps.lock().unwrap_or_else(|e| e.into_inner()).hazard.unknown;
-        let d = self.deferred();
-        unknown
-            || d.marks
-            || !d.missed.is_empty()
-            || d.gpu_write_steps.iter().any(|&i| {
-                matches!(d.copies.get(i as usize), Some(Step::GpuWrite(_, _, _, true, _)))
-            })
-    }
-
     pub(crate) fn batch_flags(&self) -> crate::hold::BatchFlags {
         let d = self.deferred();
         let mut flags = crate::hold::BatchFlags {
@@ -6688,7 +6688,7 @@ impl HostList {
         (arguments, len): (u64, u64),
         recent: impl FnOnce() -> Vec<ID3D12Resource>,
     ) -> Option<(GroupSeat, bool)> {
-        use crate::indirect::{GROUP_JOBS, GROUP_SOURCES, GROUP_TABLE};
+        use crate::indirect::{GROUP_JOBS, GROUP_SOURCES};
         // SAFETY: live buffers.
         let gpu = |b: &ID3D12Resource| unsafe { b.GetGPUVirtualAddress() };
         let at = gpu(source);
@@ -6721,72 +6721,12 @@ impl HostList {
         if !at.is_multiple_of(4) || !crate::indirect::group_available() {
             return None;
         }
-        let budget = self.budget()?;
-        let (table_gpu, table) = self.scratch(GROUP_TABLE)?;
-        // SAFETY: the list's upload memory, until it is reset; no job yet.
-        unsafe { table.cast::<u32>().write_volatile(0) };
-        let mut sources = [at; GROUP_SOURCES];
-        let mut bound = 1;
-        self.keep(source);
-        for buffer in recent() {
-            let other = gpu(&buffer);
-            if bound == GROUP_SOURCES {
-                break;
-            }
-            if other.is_multiple_of(4) && !sources[..bound].contains(&other) {
-                // Read only if a job names it; kept as the copies draws read.
-                self.keep(&buffer);
-                sources[bound] = other;
-                bound += 1;
-            }
-        }
-        let host = host()?;
-        let mut clamps = self.clamps.lock().unwrap_or_else(|e| e.into_inner());
-        if clamps.group_current < clamps.group_chunks.len()
-            && clamps.group_used + GROUP_OUT > GROUP_CHUNK
-        {
-            (clamps.group_current, clamps.group_used) = (clamps.group_current + 1, 0);
-        }
-        if clamps.group_current == clamps.group_chunks.len() {
-            let buffer = take_clamp_group_buffer(host)?;
-            clamps.group_chunks.push(GroupChunk {
-                buffer,
-                readable: false,
-            });
-            clamps.group_used = 0;
-        }
-        let chunk = clamps.group_current;
-        let out = &mut clamps.group_chunks[chunk];
-        let before = if out.readable {
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
-        } else {
-            D3D12_RESOURCE_STATE_COMMON
-        };
-        let pass = (&out.buffer, before);
-        let cmd7 = self.narrow_clamp_sync_list();
-        if !crate::indirect::record_group(&self.list, cmd7, pass, budget, table_gpu, &sources) {
-            return None;
-        }
-        // Narrow clamp sync leaves it common.
-        out.readable |= cmd7.is_none();
-        let base = clamps.group_used;
-        clamps.group_used += GROUP_OUT;
-        clamps.group_passes += 1;
-        let pass = clamps.group_passes;
-        // Later clamps stay out of the prelude, where they would be charged
-        // before this pass's.
-        clamps.hazard.note_inline();
-        clamps.group = Some(ClampGroup {
-            pass,
-            table: table as usize,
-            jobs: 0,
-            sources,
-            chunk,
-            base,
-            since: WriteHazard::default(),
-        });
-        drop(clamps);
-        self.note_work(true);
+        let pass = self.open_group(true, |list| {
+            let mut sources = [at; GROUP_SOURCES];
+            list.keep(source);
+            list.bind_sources(&mut sources, 1, recent());
+            Some(sources)
+        })?;
         Some((GroupSeat { pass, source: 0 }, true))
     }
 
@@ -6826,10 +6766,13 @@ impl HostList {
             table.write_volatile(i + 1);
         }
         group.jobs += 1;
-        let chunk = group.chunk;
+        let (chunk, seated) = (group.chunk, group.seated);
         let out = clamps.group_chunks[chunk].buffer.clone();
         drop(clamps);
         crate::indirect::note_grouped();
+        if seated {
+            crate::indirect::note_seated(true);
+        }
         Some((out, to))
     }
 
@@ -7241,8 +7184,17 @@ impl HostList {
                     continue;
                 }
                 &Step::Memory(heap) => {
-                    if batch.need_memory(heap) {
-                        crate::memory::prepare(heap, |s, a, l| batch.add(s, a, l));
+                    // A flight in the air may read the table this would
+                    // rewrite (`MANGROVE_MEMORY_READS_KNOWN`): landed first.
+                    if batch.need_memory(heap)
+                        && !crate::memory::prepare(heap, flight::ahead_reads_tables(), |s, a, l| {
+                            batch.add(s, a, l)
+                        })
+                    {
+                        flight::before_table_rewrite();
+                        let prepared =
+                            crate::memory::prepare(heap, false, |s, a, l| batch.add(s, a, l));
+                        debug_assert!(prepared, "a table rewritten");
                     }
                     continue;
                 }
@@ -8195,6 +8147,18 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
+/// [`read_into`], reading in place where it can (a guarded read, whose
+/// fault on an unmapped page falls back to the kernel, which tells): no
+/// system call for memory that is there. Records mode's reads of the title's
+/// view records (`crate::records`).
+pub(crate) fn read_into_direct(src: *const u8, dst: &mut [u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if crate::texture::direct_read::read_in_place(dst, src) {
+        return true;
+    }
+    read_into(src, dst)
+}
+
 /// Whether any page in `[addr, addr + len)` is mapped and readable.
 pub(crate) fn has_mapped_memory(addr: u64, len: u64) -> bool {
     if addr == 0 || len == 0 {
@@ -8438,7 +8402,7 @@ mod title_copies {
 #[derive(Default)]
 pub(crate) struct HostResidency(#[allow(dead_code)] Option<ID3D12Heap>);
 
-fn open_existing_heap_buffer(
+pub(crate) fn open_existing_heap_buffer(
     device: &ID3D12Device,
     address: usize,
     len: usize,
@@ -8512,7 +8476,7 @@ fn open_existing_heap_buffer(
 }
 
 impl Host {
-    fn open_existing_heap_supported(&self) -> bool {
+    pub(crate) fn open_existing_heap_supported(&self) -> bool {
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
         *SUPPORTED.get_or_init(|| {
             if cfg!(feature = "diagnostics") && crate::switch::on("MANGROVE_D3D12_WARP") {
@@ -9612,6 +9576,8 @@ struct FrameWindow {
     since: Instant,
     frames: u64,
     drawn: u64,
+    /// Frame generation's in-between pictures presented.
+    generated: u64,
 }
 
 struct FrameRates {
@@ -9619,6 +9585,9 @@ struct FrameRates {
     fps: f64,
     ms: f64,
     draws: f64,
+    /// The pictures shown a second, frame generation's included; `None`
+    /// when it presented none.
+    shown_fps: Option<f64>,
 }
 
 impl FrameWindow {
@@ -9631,12 +9600,14 @@ impl FrameWindow {
         let seconds = elapsed.as_secs_f64();
         let frames = (next.frames - self.frames) as f64;
         let draws = (next.drawn - self.drawn) as f64 / frames;
+        let generated = next.generated - self.generated;
         *self = next;
         Some(FrameRates {
             frames,
             fps: frames / seconds,
             ms: seconds * 1000.0 / frames,
             draws,
+            shown_fps: (generated > 0).then(|| (frames + generated as f64) / seconds),
         })
     }
 }
@@ -9657,6 +9628,7 @@ impl Meter {
             since: Instant::now(),
             frames: 0,
             drawn: crate::draw::drawn(),
+            generated: crate::external::framegen_generated(),
         };
         Meter {
             frames: 0,
@@ -9671,6 +9643,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "mangrove_gpu::frame", token = crate::frame::current(), "present");
         self.frames += 1;
+        crate::caption::presented(hwnd);
         crate::memory::log_frame();
         crate::rewritten::frame();
         crate::watch::frame_end();
@@ -9680,12 +9653,13 @@ impl Meter {
             since: Instant::now(),
             frames: self.frames,
             drawn: crate::draw::drawn(),
+            generated: crate::external::framegen_generated(),
         };
         let Some(caption_rates) = self.caption_window.sample(next, Duration::from_secs(1)) else {
             return;
         };
         if let Some(report) = self.report_window.sample(next, Duration::from_secs(5)) {
-            let FrameRates { frames: report_frames, fps, ms, draws } = report;
+            let FrameRates { frames: report_frames, fps, ms, draws, .. } = report;
             let [cpu, gpu] = SUBMISSION_US.each_ref().map(|counter| {
                 counter.swap(0, Ordering::Relaxed) as f64 / 1000.0 / report_frames
             });
@@ -9719,6 +9693,9 @@ impl Meter {
             ] = crate::indirect::take_groups().map(|n| n as f64 / report_frames);
             let [barrier_calls, barriers] =
                 crate::indirect::take_barriers().map(|n| n as f64 / report_frames);
+            crate::indirect::log_named(report_frames);
+            let [seated, seated_grouped] =
+                crate::indirect::take_seated().map(|n| n as f64 / report_frames);
             let switches = take_work_switches() as f64 / report_frames;
             let [past_half, most_spent] = take_budget_spent();
             let past_half = past_half as f64 / report_frames;
@@ -9736,7 +9713,8 @@ impl Meter {
                  {theirs:.0} after a write of theirs, {after_inline:.0} after an inline one, \
                  {unbatched:.0} unbatched, {inline_in_place:.0} read in place; \
                  {clamp_cuts:.1} host lists started for clamps; {grouped:.0} in {passes:.0} \
-                 group passes; out of the prelude {after_clamp:.0} after a clamp of the list \
+                 group passes ({seated_grouped:.0} in {seated:.0} seated at a span's start); \
+                 out of the prelude {after_clamp:.0} after a clamp of the list \
                  not in it, {after_unknown:.0} after a write anywhere, {over_written:.0} over \
                  written bytes, {in_place:.0} read in place; {barrier_calls:.0} barrier calls \
                  of {barriers:.0} barriers; {past_half:.1} host lists past half of their \
@@ -9780,6 +9758,7 @@ impl Meter {
                 crate::texture::ALIAS_COPIES.swap(0, Ordering::Relaxed) as f64 / report_frames,
                 crate::twin::COPIES.swap(0, Ordering::Relaxed) as f64 / report_frames,
             );
+            crate::texture::log_bytes(report_frames);
             crate::twin::log(report_frames);
             crate::census::log(report_frames);
             crate::draw::table_memo_line(report_frames);
@@ -9851,12 +9830,16 @@ impl Meter {
             }
             #[cfg(windows)]
             crate::descriptor::log_sync(report_frames);
+            #[cfg(windows)]
+            crate::sync_parallel::log(report_frames);
             crate::shadow::log_refreshed(report_frames);
             log_in_place_whole(report_frames);
             crate::tiled::log_made(report_frames);
             crate::descriptor::host::log_typed_raw(report_frames);
             crate::direct::log_frame(report_frames);
             crate::alias::log_unaliased();
+            #[cfg(windows)]
+            crate::prep_overlap::log(report_frames);
             {
                 let k = COPY_KINDS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
                 let per = |n: u64| n as f64 / report_frames;
@@ -9885,6 +9868,7 @@ impl Meter {
                     if same_copy::mode() == same_copy::Mode::Skip { ", left out" } else { "" },
                 );
                 gpu_copies::log_frame(report_frames);
+                crate::list::log_gpu_uploads(report_frames);
             }
             let c = crate::rewritten::take();
             if c.late + c.snapshots + c.left + c.after_shader + c.tables > 0 {
@@ -9993,6 +9977,13 @@ impl Meter {
                 );
             }
         }
+        let FrameRates { fps, ms, draws, shown_fps, .. } = caption_rates;
+        let rates = crate::caption::Rates { fps, ms, draws, shown_fps };
+        // With the loading status on, its timer shows the frame rate
+        // (`crate::caption::start`).
+        if crate::caption::publish(rates) {
+            return;
+        }
         if self.caption.is_none() {
             // The window's own text, read without a message.
             let mut buffer = vec![0u16; 512];
@@ -10002,8 +9993,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let FrameRates { fps, ms, draws, .. } = caption_rates;
-        let text = format!("{fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let text = crate::caption::world_text(&rates, crate::caption::Switches::get().fg_fps);
         let mut text: Vec<u16> = crate::caption::with_stats(caption, &text);
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,

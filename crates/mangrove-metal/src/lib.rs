@@ -456,6 +456,27 @@ pub struct Winemetal {
     pub MTLDevice_newFence: unsafe extern "C" fn(Handle) -> Handle,
     /// `property::*` of a command buffer.
     pub MTLCommandBuffer_property: unsafe extern "C" fn(Handle, u32) -> u64,
+    /// Shared events, where this winemetal exports them ([`Events`]).
+    pub events: Option<Events>,
+}
+
+/// winemetal's shared-event exports (DXMT's `winemetal.h`): a GPU-side
+/// signal and wait between command queues. Loaded apart from the rest, so a
+/// winemetal without them still gives the Metal host.
+#[allow(non_snake_case)]
+pub struct Events {
+    /// `id<MTLSharedEvent>`, owned by the caller (starts at 0).
+    pub MTLDevice_newSharedEvent: unsafe extern "C" fn(Handle) -> Handle,
+    /// The event's `signaledValue`.
+    pub MTLSharedEvent_signaledValue: unsafe extern "C" fn(Handle) -> u64,
+    /// Sets the event's `signaledValue` from the CPU.
+    pub MTLSharedEvent_signalValue: unsafe extern "C" fn(Handle, u64),
+    /// `[cmdbuf encodeSignalEvent:event value:]` (no encoder open): set
+    /// once the command buffer's earlier passes are done.
+    pub MTLCommandBuffer_encodeSignalEvent: unsafe extern "C" fn(Handle, Handle, u64),
+    /// `[cmdbuf encodeWaitForEvent:event value:]` (no encoder open): the
+    /// command buffer's later passes wait for the value.
+    pub MTLCommandBuffer_encodeWaitForEvent: unsafe extern "C" fn(Handle, Handle, u64),
 }
 
 #[cfg(windows)]
@@ -489,7 +510,18 @@ impl Winemetal {
                 unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, _>(f) }
             }};
         }
+        // Optional: `None` where any one of them is missing.
+        let events = (|| {
+            Some(Events {
+                MTLDevice_newSharedEvent: export!(MTLDevice_newSharedEvent),
+                MTLSharedEvent_signaledValue: export!(MTLSharedEvent_signaledValue),
+                MTLSharedEvent_signalValue: export!(MTLSharedEvent_signalValue),
+                MTLCommandBuffer_encodeSignalEvent: export!(MTLCommandBuffer_encodeSignalEvent),
+                MTLCommandBuffer_encodeWaitForEvent: export!(MTLCommandBuffer_encodeWaitForEvent),
+            })
+        })();
         Some(Winemetal {
+            events,
             WMTCopyAllDevices: export!(WMTCopyAllDevices),
             NSArray_object: export!(NSArray_object),
             NSObject_retain: export!(NSObject_retain),

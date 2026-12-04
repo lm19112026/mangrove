@@ -331,6 +331,9 @@ impl Device_Impl {
 pub struct Queue {
     pub(crate) device: ID3D12Device2,
     pub(crate) desc: D3D12_COMMAND_QUEUE_DESC,
+    /// The lane it encodes into (`lanes`): 1 for a compute queue with
+    /// `MANGROVE_ASYNC_QUEUE=1`, else 0.
+    pub(crate) lane: usize,
 }
 
 #[implement(ID3D12CommandAllocator)]
@@ -472,6 +475,34 @@ pub(crate) enum Cmd {
     /// barrier (two resources in the same memory).
     Barrier {
         aliasing: bool,
+        /// The buffers its transitions and unordered-access barriers name
+        /// (`resource::Resource` addresses), for what looks ahead past it
+        /// (`MANGROVE_D3D12_GROUPS_AHEAD`): only they may hold other bytes
+        /// behind it than a reader ahead of it would find.
+        buffers: Vec<usize>,
+        /// An unordered-access barrier naming no resource: any of them.
+        every: bool,
+        /// Where every barrier of the call that stands beside unordered
+        /// writes (an unordered-access barrier, a transition out of or into
+        /// `UNORDERED_ACCESS` or `COMMON`, half of a split one) names a
+        /// buffer, whole, and none is of everything or aliasing: those
+        /// buffers' address ranges `[from, to)` and Metal buffers
+        /// (`MANGROVE_D3D12_NAMED_BARRIERS`). Empty otherwise, and where no
+        /// barrier of the call stands beside unordered writes.
+        named: Vec<(u64, u64, Handle)>,
+        /// The call's transitions, where every barrier of it is a whole
+        /// transition of a texture with a known state on a side
+        /// (`order::known_state`), for `MANGROVE_D3D12_ENCODER_ORDER=exact`
+        /// and `MANGROVE_D3D12_DISPATCHES_AHEAD=2`; empty otherwise (a
+        /// barrier of everything), and without either switch.
+        transitions: Vec<order::Transition>,
+    },
+    /// `DiscardResource` of a whole texture (its own Metal texture): what it
+    /// holds is undefined until written again (`MANGROVE_D3D12_DISCARDS`,
+    /// `MANGROVE_D3D12_DISCARD_STORES`; recorded only with either, or where
+    /// passes are counted).
+    Discard {
+        texture: Handle,
     },
     /// A title's heap translated into a heap of ours on the GPU
     /// (`heaps::MangroveTranslateHeap`).
@@ -516,6 +547,8 @@ pub struct Fence {
     /// The highest value a queue or the CPU asked it to reach, for the
     /// stall report (`submit::watch`).
     pub(crate) asked: std::sync::atomic::AtomicU64,
+    /// Its side on the GPU between lanes (`lanes`).
+    pub(crate) gpu: Mutex<lanes::FenceGpu>,
 }
 
 #[implement(ID3D12DescriptorHeap)]
@@ -599,6 +632,7 @@ impl ID3DBlob_Impl for Blob_Impl {
 
 mod alias;
 pub mod archive;
+mod actions;
 mod cache;
 pub mod queues;
 mod cmds;
@@ -616,6 +650,7 @@ pub mod heaps;
 mod indirect;
 mod keeper;
 mod kernels;
+mod lanes;
 mod memheap;
 mod msvc;
 mod order;
@@ -658,6 +693,86 @@ pub(crate) fn hand_out<I: Interface>(
 #[unsafe(no_mangle)]
 pub extern "system" fn MangrovePipelineArchiveWrite() {
     archive::write_at_end();
+}
+
+/// `MangroveExecuteHeld`: `ExecuteCommandLists` of `count` lists on `queue`
+/// (none: only the hold begins), encoded now and held uncommitted, with the
+/// signals after them and whatever is submitted after them on any queue,
+/// until [`MangroveRelease`] (or a watchdog after 2 s from the hold's start,
+/// with an error line). It begins once an encoding under way has finished,
+/// so nothing submitted before it is held. Work submitted during the hold
+/// that must see the GPU done with what came before (records read on the
+/// CPU, a buffer UAV clear on the CPU, a tile mapping waited for on the
+/// CPU) and presents wait for the release, in the call that submitted them
+/// ([`MangroveHoldState`] 2): never from the thread that releases. `S_FALSE`
+/// (nothing executed) where holds do not work here (`MANGROVE_D3D12_SYNC`,
+/// no `MTLFence`, the profile, the trace, one list at a time) or one lasts
+/// already.
+///
+/// # Safety
+/// `queue` is a live `ID3D12CommandQueue` of ours; `lists` holds `count`
+/// entries (or is null where `count` is 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn MangroveExecuteHeld(
+    queue: *mut c_void,
+    lists: *const Option<ID3D12CommandList>,
+    count: u32,
+) -> HRESULT {
+    let Some(gpu) = gpu() else {
+        return E_FAIL;
+    };
+    if queue.is_null() || (lists.is_null() && count > 0) {
+        return E_POINTER;
+    }
+    // SAFETY: by the caller.
+    let Some(q) = (unsafe { ID3D12CommandQueue::from_raw_borrowed(&queue) }) else {
+        return E_POINTER;
+    };
+    let lists: &[Option<ID3D12CommandList>] = if count == 0 {
+        &[]
+    } else {
+        // SAFETY: by the caller.
+        unsafe { std::slice::from_raw_parts(lists, count as usize) }
+    };
+    // SAFETY: lists of the caller's, on our queue.
+    let held = submit::execute_held(gpu, || unsafe { q.ExecuteCommandLists(lists) });
+    if held { S_OK } else { S_FALSE }
+}
+
+/// `MangroveRelease`: commits what is held, in order, after the residency
+/// set took in what was made since; `S_FALSE` if nothing was held (the
+/// watchdog released it).
+///
+/// # Safety
+/// `queue` is null or a live `ID3D12CommandQueue` of ours (holds are one
+/// for all queues).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn MangroveRelease(queue: *mut c_void) -> HRESULT {
+    let _ = queue;
+    let Some(gpu) = gpu() else {
+        return E_FAIL;
+    };
+    if submit::release_held(gpu) {
+        S_OK
+    } else {
+        S_FALSE
+    }
+}
+
+/// `MangroveHangReport`: prints what our D3D12 holds and waits for now (the
+/// encoder lock, a hold, each lane's work in flight, the stall report):
+/// mangrove-gpu's hang watchdog (`MANGROVE_HANG_DUMP=1`) calls it.
+#[unsafe(no_mangle)]
+pub extern "system" fn MangroveHangReport() {
+    submit::hang_report();
+}
+
+/// `MangroveHoldState`: 0 where no hold lasts, 1 while one does, 2 while one
+/// does and an encoding waits for its release (the `ExecuteCommandLists` or
+/// present it is in returns only after the release).
+#[unsafe(no_mangle)]
+pub extern "system" fn MangroveHoldState() -> u32 {
+    submit::hold_state()
 }
 
 /// `D3D12CreateDevice`: a device on the Mac's GPU, whatever adapter is named.
@@ -808,11 +923,46 @@ pub(crate) fn indirect_scope() -> bool {
 
 /// The memory barriers put between two dispatches of one compute encoder so
 /// far, by cause: behind a kernel of ours, a resource barrier, a UAV clear,
-/// an indirect dispatch's own (for its records), a list's start, every
-/// dispatch (`MANGROVE_D3D12_DISPATCH_BARRIERS` other than `d3d12`). For
-/// tests.
-pub fn dispatch_barriers_by_cause() -> [u64; 6] {
+/// an indirect dispatch's own (for its records), a list's start, a barrier
+/// naming a buffer the dispatch binds (`MANGROVE_D3D12_NAMED_BARRIERS`),
+/// every dispatch (`MANGROVE_D3D12_DISPATCH_BARRIERS` other than `d3d12`).
+/// For tests.
+pub fn dispatch_barriers_by_cause() -> [u64; 7] {
     submit::dispatch_barriers_ever()
+}
+
+/// The render passes' counts so far, for tests: clear-only passes, clears a
+/// pass took as its load action and kept clears made passes that share them
+/// (`MANGROVE_D3D12_CLEARS_AHEAD`), kernel runs for geometry pipelines'
+/// groups (`MANGROVE_D3D12_GROUPS_AHEAD`), draw passes opened again on the
+/// targets of the pass before, and those of them behind compute.
+#[doc(hidden)]
+pub fn test_pass_counts() -> [u64; 6] {
+    use submit::{S, ever};
+    [
+        ever(S::ClearPasses),
+        ever(S::ClearsFolded),
+        ever(S::ClearsMerged),
+        ever(S::GeometryGroupRuns),
+        ever(S::PassesReopened),
+        ever(S::ReopenedAfterCompute),
+    ]
+}
+
+/// Tests: attachments of passes so far that nothing read before a discard
+/// or clear replaced them, and of them those left unstored
+/// (`MANGROVE_D3D12_DISCARD_STORES`; counted where it or
+/// `MANGROVE_FRAME_BUDGET` is on).
+#[doc(hidden)]
+pub fn test_stores_unneeded() -> (u64, u64) {
+    actions::totals()
+}
+
+/// Tests: nanoseconds the GPU ran our command buffers so far (those whose
+/// completion was seen).
+#[doc(hidden)]
+pub fn test_gpu_busy_ns() -> u64 {
+    submit::ever(submit::S::GpuBusyNs)
 }
 
 /// Committed buffers taken again from the pool so far
@@ -831,4 +981,98 @@ pub fn buffer_counts() -> String {
         recycle::ZEROED_BYTES_TOTAL.load(Relaxed) as f64 / (1 << 20) as f64,
         recycle::ZEROED_NS_TOTAL.load(Relaxed) as f64 / 1e6
     )
+}
+
+/// Tests: so far, barriers of named buffers taken per buffer
+/// (`MANGROVE_D3D12_NAMED_BARRIERS=1`), those of them whose buffers no
+/// dispatch since the encoder's last memory barrier had bound, and the
+/// dispatches such a barrier put behind a memory barrier; and whether the
+/// switch is on.
+#[doc(hidden)]
+pub fn test_named_barriers() -> ([u64; 3], bool) {
+    use submit::{S, ever};
+    (
+        [
+            ever(S::NamedBarriers),
+            ever(S::NamedBarriersApart),
+            ever(S::NamedWaits),
+        ],
+        named_barriers(),
+    )
+}
+
+/// Metal buffers a descriptor was ever written over ([`views::write`]), as
+/// bits by a hash of the handle: a buffer whose bit is clear is reached by
+/// shaders only through root views and as indirect arguments. Bits are
+/// never cleared and two buffers may share one, which only makes a buffer
+/// count as viewed that is not.
+static VIEWED: [std::sync::atomic::AtomicU64; 1 << 14] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 1 << 14];
+
+fn viewed_bit(buffer: Handle) -> (usize, u64) {
+    let h = (buffer >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 44;
+    ((h >> 6) as usize & ((1 << 14) - 1), 1 << (h & 63))
+}
+
+/// A descriptor names `buffer` from now on.
+pub(crate) fn note_viewed(buffer: Handle) {
+    if buffer != 0 {
+        let (word, bit) = viewed_bit(buffer);
+        if VIEWED[word].load(std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+            VIEWED[word].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether a descriptor may name `buffer` ([`VIEWED`]).
+pub(crate) fn maybe_viewed(buffer: Handle) -> bool {
+    let (word, bit) = viewed_bit(buffer);
+    VIEWED[word].load(std::sync::atomic::Ordering::Relaxed) & bit != 0
+}
+
+/// `MANGROVE_D3D12_NAMED_BARRIERS=1` (off by default): a resource barrier
+/// that names buffers (their transitions, or unordered-access barriers of
+/// them, and nothing else beside unordered writes) orders only the
+/// dispatches that bind one of those buffers, where no descriptor was ever
+/// written over them: such a buffer is reached only through root views and
+/// as indirect arguments, both of which a dispatch names by address. The
+/// barrier then puts a memory barrier before the next dispatch that binds
+/// one of the buffers, and only if a dispatch since the last memory
+/// barrier of the encoder bound it; every other dispatch goes on beside
+/// the ones before. So two dispatches that touch a named buffer still have
+/// the barrier between them, as D3D12 orders them; the host layer's own
+/// kernels (indirect clamp passes), whose buffers no title shader reaches,
+/// no longer end the run of the title's dispatches. Only where every
+/// encoder waits for the one before (`order::Mode::Chain`), and not where
+/// heap entries are also written on the GPU (`patches::on`), which are not
+/// seen here.
+pub(crate) fn named_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MANGROVE_D3D12_NAMED_BARRIERS").is_ok_and(|v| v == "1")
+            && order::mode() == order::Mode::Chain
+            && !patches::on();
+        if on {
+            let line = "mangrove-d3d12: a barrier naming buffers no descriptor names orders only the dispatches that bind them (MANGROVE_D3D12_NAMED_BARRIERS=1)";
+            tracing::info!("{line}");
+            eprintln!("{line}");
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+mod viewed_tests {
+    /// A buffer a descriptor was written over counts as viewed from then
+    /// on; one that was not does not (unless it shares the other's bit).
+    #[test]
+    fn a_buffer_a_descriptor_names_counts_as_viewed() {
+        let (a, b) = (0x7f00_1234_5670u64, 0x7f00_9abc_def0u64);
+        assert_ne!(super::viewed_bit(a), super::viewed_bit(b));
+        assert!(!super::maybe_viewed(a));
+        super::note_viewed(a);
+        assert!(super::maybe_viewed(a));
+        assert!(!super::maybe_viewed(b));
+        super::note_viewed(0);
+    }
 }

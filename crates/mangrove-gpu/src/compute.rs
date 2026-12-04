@@ -139,6 +139,9 @@ pub(crate) fn pipeline_with_digest(
     ))
 }
 
+/// A root signature of `params` (tests and `replay::testing`: a pass of
+/// their own).
+#[cfg(any(test, feature = "replay-testing"))]
 pub(crate) fn root_signature(device: &ID3D12Device, params: &[Param]) -> Result<ID3D12RootSignature> {
     let blob = serialize_root_signature(params)?;
     // SAFETY: `blob` owns its serialized root signature bytes.

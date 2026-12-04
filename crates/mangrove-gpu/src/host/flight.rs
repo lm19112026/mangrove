@@ -17,6 +17,14 @@
 //! holding `HELD` or `Host::submitted`, then acquires `Host::submitted` to
 //! land the completed flight so fence waiters and BoP pollers wake promptly
 //! even when the title submits no further work.
+//!
+//! `MANGROVE_LAUNCH_HELD=1` (`super::held`): a flight whose shaders mark their
+//! writes, prepared behind flights in the air, is launched held instead of
+//! landing them first: `mangrove-launch` begins a hold of our D3D12 and gives
+//! it the lists, encoded now and committed on the release. Whichever thread
+//! lands the last flight ahead arms it and releases it right after that
+//! landing ([`Host::release_held_front`]); nothing waits for a held flight's
+//! fence before that.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -26,9 +34,17 @@ use super::calls::{LeftOut, Path};
 use super::{Batch, Holding, Host, HostList, Mark};
 use crate::object::This;
 
+pub(crate) mod split;
+
 /// Whether asynchronous submission launching (`ExecuteCommandLists` + `Signal`
 /// on the dedicated `mangrove-launch` worker thread) is enabled (`MANGROVE_ASYNC_LAUNCH=1`).
 pub(crate) fn async_launch_enabled() -> bool {
+    #[cfg(test)]
+    match TEST_ASYNC_LAUNCH.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = crate::switch::on("MANGROVE_ASYNC_LAUNCH");
@@ -40,6 +56,11 @@ pub(crate) fn async_launch_enabled() -> bool {
         on
     })
 }
+
+/// Tests: 0 as the environment says, 1 off, 2 on.
+#[cfg(test)]
+pub(crate) static TEST_ASYNC_LAUNCH: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
 
 struct SendLists(Vec<Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandList>>);
 
@@ -54,6 +75,10 @@ struct LaunchJob {
     writes_shared_direct: bool,
     lists: SendLists,
     launch_seq: u64,
+    /// `MANGROVE_LAUNCH_HELD=1`: launched held behind the flights ahead
+    /// (`super::held`): the hold begins first, and the lists and their
+    /// signal are held behind it until the release.
+    held: Option<Arc<super::held::HeldLaunch>>,
 }
 
 static LAUNCH_QUEUE: Mutex<VecDeque<LaunchJob>> = Mutex::new(VecDeque::new());
@@ -101,10 +126,29 @@ fn ensure_launch_worker() {
                         }
                         q.pop_front().expect("non-empty queue")
                     };
+                    let queue = if job.is_async {
+                        host.async_queue().unwrap_or_else(|| host.queue())
+                    } else {
+                        host.queue()
+                    };
+                    // `MANGROVE_LAUNCH_HELD=1`: the hold begins first (no lists, at
+                    // once), so the lists and their signal below are held.
+                    let refused = job.held.as_ref().is_some_and(|held| {
+                        let holding = begin_hold(&queue);
+                        if !holding {
+                            super::held::add(super::held::Count::Refused, 1);
+                        }
+                        held.begun(holding);
+                        !holding
+                    });
                     let head_target = head_drained_fn()
                         .map_or(0, |f| {
                             // SAFETY: zero-arg atomic read exported by `mangrove-d3d12`.
-                            unsafe { f() }.saturating_add(1)
+                            let drained = unsafe { f() };
+                            // Refused, it waits for the release below: its
+                            // head is not waited for (held launches have heaps
+                            // written in place, so its head drains nothing).
+                            if refused { drained } else { drained.saturating_add(1) }
                         });
                     ACTIVE_HEAD_TARGET.store(head_target, Ordering::Release);
                     ACTIVE_LAUNCH_SEQ.store(job.launch_seq, Ordering::Release);
@@ -112,12 +156,12 @@ fn ensure_launch_worker() {
                         let _g = LAUNCH_DONE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                         LAUNCH_DONE.notify_all();
                     }
+                    // Refused: given to the queue once the flights ahead
+                    // landed and it was armed (slower, as exact).
+                    if refused && let Some(held) = &job.held {
+                        held.wait_released();
+                    }
 
-                    let queue = if job.is_async {
-                        host.async_queue().unwrap_or_else(|| host.queue())
-                    } else {
-                        host.queue()
-                    };
                     let fence = if job.is_async {
                         host.async_fence().unwrap_or(&host.fence)
                     } else {
@@ -147,6 +191,92 @@ fn ensure_launch_worker() {
     });
 }
 
+/// Begins the hold of a held launch on our D3D12 (`super::held::begin`);
+/// false where it refused. A refusal turns held launches off from then on:
+/// our D3D12 refuses for its settings (work waited for piece by piece, the
+/// profile, the trace, one list at a time), which do not change.
+fn begin_hold(queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue) -> bool {
+    #[cfg(test)]
+    if TEST_REFUSE_HOLD.load(Ordering::Acquire) {
+        return false;
+    }
+    let holding = super::held::begin(queue);
+    if !holding && !HOLDS_REFUSED.swap(true, Ordering::AcqRel) {
+        tracing::warn!(
+            "our D3D12 refused to hold a host flight: it is given to the queue once the flights ahead have landed, \
+             and no flight is launched held from now on (MANGROVE_LAUNCH_HELD=1)"
+        );
+    }
+    holding
+}
+
+/// Our D3D12 refused a hold: no flight is launched held from then on.
+static HOLDS_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tests: our D3D12's hold is taken as refused (`mangrove-launch` then waits
+/// for the release).
+#[cfg(test)]
+pub(super) static TEST_REFUSE_HOLD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// What the hang watchdog names (`crate::hang`, `MANGROVE_HANG_DUMP=1`).
+static HANG_FINISHER_IDLE: crate::hang::Label =
+    crate::hang::Label("mangrove-flight's wait for a flight in the air (idle)");
+static HANG_FINISHER_GPU: crate::hang::Label =
+    crate::hang::Label("mangrove-flight's wait for the host GPU to finish the oldest flight");
+static HANG_LAUNCHED: crate::hang::Label =
+    crate::hang::Label("a wait for mangrove-launch to hand a flight to the host queue");
+static HANG_HEAD: crate::hang::Label =
+    crate::hang::Label("a wait for our D3D12 to drain the head of the launch in progress");
+static HANG_LAND: crate::hang::Label = crate::hang::Label("a flight's landing");
+/// `Host::submitted`, as the hang watchdog names it.
+pub(super) static HANG_SUBMITTED: crate::hang::Label =
+    crate::hang::Label("Host::submitted (one submission at a time, its landings too)");
+
+/// The launch worker's and flights' state for the hang watchdog
+/// (`crate::hang`), read without waiting for a lock.
+pub(crate) fn flight_hang_state() -> String {
+    format!(
+        "launches: enqueued {}, launched {} (fence {}), active {}",
+        ENQUEUED_LAUNCHES.load(Ordering::Acquire),
+        LAUNCHED_COUNT.load(Ordering::Acquire),
+        LAUNCHED_FENCE.load(Ordering::Acquire),
+        ACTIVE_LAUNCH_SEQ.load(Ordering::Acquire),
+    )
+}
+
+impl Host {
+    /// `Host::submitted` and the flights in the air for the hang watchdog,
+    /// read without waiting for a lock.
+    pub(crate) fn hang_state(&self) -> String {
+        let submitted = crate::hang::try_state(&self.submitted, "Host::submitted", |s| {
+            format!("{s} begun")
+        });
+        let flight = crate::hang::try_state(&self.flight, "the flight state", |f| {
+            format!(
+                "{} in the air (fences {:?}), landing {}",
+                f.flights.len(),
+                f.flights.iter().map(|f| f.fence_value).collect::<Vec<_>>(),
+                f.landing
+            )
+        });
+        format!(
+            "host: {submitted}; {flight}; submissions done {}",
+            super::SUBMISSIONS_DONE.load(Ordering::Acquire)
+        )
+    }
+}
+
+/// Flights in the air launched held and not yet released (one at a time):
+/// a landing looks for one only then.
+static HELD_IN_AIR: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// This thread is `mangrove-flight` (who released a held flight, for the
+    /// frame report).
+    static FINISHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Blocks until `fence_value` has completed `ExecuteCommandLists` and `Signal`.
 pub(crate) fn wait_until_launched(fence_value: u64) {
     if !async_launch_enabled() || LAUNCHED_FENCE.load(Ordering::Acquire) >= fence_value {
@@ -155,6 +285,7 @@ pub(crate) fn wait_until_launched(fence_value: u64) {
     if LAUNCHED_COUNT.load(Ordering::Acquire) >= ENQUEUED_LAUNCHES.load(Ordering::Acquire) {
         return;
     }
+    let _waits = crate::hang::within(&HANG_LAUNCHED);
     let mut g = LAUNCH_DONE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     while LAUNCHED_FENCE.load(Ordering::Acquire) < fence_value
         && LAUNCHED_COUNT.load(Ordering::Acquire) < ENQUEUED_LAUNCHES.load(Ordering::Acquire)
@@ -173,6 +304,7 @@ pub(crate) fn wait_all_launched() {
     if LAUNCHED_COUNT.load(Ordering::Acquire) >= target {
         return;
     }
+    let _waits = crate::hang::within(&HANG_LAUNCHED);
     let mut g = LAUNCH_DONE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     while LAUNCHED_COUNT.load(Ordering::Acquire) < target {
         g = LAUNCH_DONE.wait(g).unwrap_or_else(|e| e.into_inner());
@@ -214,6 +346,7 @@ pub(crate) fn wait_until_head_drained() {
         return;
     }
     // `patches::apply` finishes in ~50 us at the top of `ExecuteCommandLists`.
+    let _waits = crate::hang::within(&HANG_HEAD);
     loop {
         // SAFETY: zero-arg atomic read exported by `mangrove-d3d12`.
         let drained = unsafe { head_fn() };
@@ -482,7 +615,17 @@ impl GateFence {
 #[cfg(test)]
 impl Gate {
     pub(crate) fn hold(host: &Host) -> Gate {
-        // SAFETY: plain creation; our queue waits on our fence.
+        Self::hold_after(host, None)
+    }
+
+    /// As [`Gate::hold`], the gate's fence signalled (to 0) by `signaller`
+    /// first: our D3D12 with `MANGROVE_ASYNC_QUEUE=1` holds a queue on the
+    /// GPU only for a fence a queue of the other Metal queue signalled last.
+    pub(crate) fn hold_after(
+        host: &Host,
+        signaller: Option<&windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue>,
+    ) -> Gate {
+        // SAFETY: plain creation; our queues signal and wait on our fence.
         let fence = unsafe {
             let fence: windows::Win32::Graphics::Direct3D12::ID3D12Fence = host
                 .device
@@ -491,6 +634,9 @@ impl Gate {
                     windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE,
                 )
                 .expect("a gate fence");
+            if let Some(q) = signaller {
+                q.Signal(&fence, 0).expect("the signaller signals the gate");
+            }
             host.queue()
                 .Wait(&fence, 1)
                 .expect("the queue waits on the gate");
@@ -565,7 +711,17 @@ enum Step {
 
 fn add_step(step: Step, d: std::time::Duration) {
     FLIGHT_US[step as usize].fetch_add(d.as_micros() as u64, Ordering::Relaxed);
+    // The submit worker's own share of the first three: what its busy line
+    // breaks its host submissions into (other threads run flights too, a
+    // present's drain).
+    if (step as usize) < WORKER_FLIGHT_US.len() && crate::queue::on_submit_worker() {
+        WORKER_FLIGHT_US[step as usize].fetch_add(d.as_micros() as u64, Ordering::Relaxed);
+    }
 }
+
+/// Of [`FLIGHT_US`]' landing, preparing and launching: the microseconds the
+/// submit worker spent so, since the last frame report.
+static WORKER_FLIGHT_US: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// The GPU's idle time before a flight launched at `launched`, split at
 /// when its work was there: from `free` (the GPU finished our last work)
@@ -624,11 +780,17 @@ pub(crate) enum Early {
     /// `MANGROVE_PREP_AHEAD=ranges`: the new flight reads title memory on
     /// the CPU (a fill or texture staging that overlaps writes, or host work).
     CpuRead,
+    /// `MANGROVE_MEMORY_READS_KNOWN`: the new flight's preparation rewrites a
+    /// page table that programs of the flight in the air read.
+    Tables,
+    /// `MANGROVE_MARKS_BEHIND`: the new flight indexes a heap owing first
+    /// reads, which a landing ahead of it could make ([`owing_blocks`]).
+    Owing,
 }
 
 /// [`AHEAD`]'s slots: flights prepared while one was in the air, of them
 /// launched while it still was, then one per [`Early`].
-const AHEAD_SLOTS: usize = 2 + Early::CpuRead as usize + 1;
+const AHEAD_SLOTS: usize = 2 + Early::Owing as usize + 1;
 
 /// Fence-wait microseconds incurred by preparation, indexed by the early
 /// landing reason. Copy-back and callbacks after the fence are excluded.
@@ -652,6 +814,9 @@ thread_local! {
     /// (`MANGROVE_PREP_AHEAD=ranges`): what that one writes, which the
     /// preparation must not read or rewrite before it lands.
     static AHEAD_OF: std::cell::RefCell<Option<Writes>> = const { std::cell::RefCell::new(None) };
+    /// Why [`land_ahead`] last landed the flights in the air for this
+    /// thread's preparation behind them (`MANGROVE_FLY_BEHIND`'s line).
+    static LANDED_FOR: std::cell::Cell<Option<Early>> = const { std::cell::Cell::new(None) };
 }
 
 /// What a flight writes that a preparation behind it must not read early
@@ -673,6 +838,10 @@ pub(crate) struct Writes {
     written: std::collections::HashSet<usize>,
     /// Whether its shaders mark what they write.
     marks: bool,
+    /// Whether its programs read title memory through page tables
+    /// (`MANGROVE_MEMORY_READS_KNOWN`): a preparation behind it rewrites none
+    /// of them before it lands ([`before_table_rewrite`]).
+    tables: bool,
 }
 
 impl Writes {
@@ -701,12 +870,26 @@ impl Writes {
         self.marks = true;
     }
 
+    /// The flight's programs read title memory through page tables.
+    pub(crate) fn tables(&mut self) {
+        self.tables = true;
+    }
+
+    /// Adds a write its landing makes on the CPU into host copy `copy`'s
+    /// memory at known bytes (`MANGROVE_BOTTOM_OF_PIPE_KNOWN`,
+    /// `MANGROVE_READ_BACK_KNOWN`; the bytes go in as a [`Self::span`]): a
+    /// preparation behind it declares no shader write of the copy.
+    pub(crate) fn landing_write(&mut self, copy: usize) {
+        self.written.insert(copy);
+    }
+
     /// Unions `other` into `self` (call [`Self::behind`] or [`Self::seal`] before querying).
     fn merge(&mut self, other: &Self) {
         self.spans.extend_from_slice(&other.spans);
         self.whole.extend(&other.whole);
         self.written.extend(&other.written);
         self.marks |= other.marks;
+        self.tables |= other.tables;
     }
 
     /// Sorts and merges the spans.
@@ -776,6 +959,24 @@ impl Writes {
 /// Whether the current preparation has an in-flight footprint to check.
 pub(crate) fn has_ahead_footprint() -> bool {
     AHEAD_OF.with(|footprint| footprint.borrow().is_some())
+}
+
+/// Whether programs of a flight in the air that this thread prepares behind
+/// read title memory through page tables (`MANGROVE_MEMORY_READS_KNOWN`):
+/// then no page table is rewritten before it lands
+/// ([`before_table_rewrite`]).
+pub(crate) fn ahead_reads_tables() -> bool {
+    AHEAD_OF.with(|w| w.borrow().as_ref().is_some_and(|w| w.tables))
+}
+
+/// Before a preparation rewrites a page table (`crate::memory::prepare`):
+/// lands the flights in the air first if programs of theirs read title
+/// memory through page tables (`MANGROVE_MEMORY_READS_KNOWN`), as the GPU
+/// reads the table while they run and their landing looks bits up in it.
+pub(crate) fn before_table_rewrite() {
+    if ahead_reads_tables() {
+        land_ahead(Early::Tables);
+    }
 }
 
 /// Whether refreshing any range in `ranges` of copy `copy` conflicts with the
@@ -897,6 +1098,7 @@ pub(crate) fn land_ahead(why: Early) {
     let (host, submitted) = unsafe { (&*host, &mut *submitted) };
     if host.has_in_flight() {
         AHEAD[2 + why as usize].fetch_add(1, Ordering::Relaxed);
+        LANDED_FOR.with(|c| c.set(Some(why)));
         PREPARING_AHEAD.with(|c| c.set(None));
         AHEAD_OF.with(|w| w.borrow_mut().take());
         host.finish_flight_locked_for(submitted, None, None, Some(why));
@@ -936,6 +1138,67 @@ pub(crate) fn prep_ahead_enabled() -> bool {
         }
         on
     })
+}
+
+#[cfg(test)]
+static TEST_LATE_FENCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether a title queue's `Wait(fence, value)` counts as met for the work
+/// it holds back once a signal of at least `value` is queued behind a
+/// flight in the air (`MANGROVE_LATE_FENCE=1`, off by default;
+/// [`Host::queued_signal`]). The waiting work then goes to the host queue
+/// behind that flight instead of being held until it lands. The host queue
+/// runs its submissions in order, so the work runs after what the
+/// signalling queue gave before its signal, which is the order the wait
+/// asks for. Its preparation stays after what that flight's landing writes
+/// as any later submission's does: the flight lands first, or the
+/// preparation goes ahead of the landing only where `MANGROVE_PREP_AHEAD`
+/// lets it ([`prep_ahead_enabled`]). The title's fences still move only
+/// when the flights land.
+///
+/// Off with `MANGROVE_ASYNC_COMPUTE=1`: the title's compute queues then go
+/// to a second host queue, which runs beside the first, so the waiting
+/// work could run before the flight that carries the signal.
+///
+/// Ported from the xmem fork 9d72949 by `luniiya` (GPL-3.0), their #212.
+pub(crate) fn late_fence_enabled() -> bool {
+    #[cfg(test)]
+    match TEST_LATE_FENCE.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return !super::async_compute_enabled(),
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if !crate::switch::on("MANGROVE_LATE_FENCE") {
+            return false;
+        }
+        if super::async_compute_enabled() {
+            tracing::warn!(
+                "MANGROVE_LATE_FENCE=1 left off: with MANGROVE_ASYNC_COMPUTE=1 the title's compute queues go to a \
+                 second host queue, which is not ordered with the first"
+            );
+            return false;
+        }
+        tracing::info!(
+            "a queue's fence wait is met by a signal queued behind a flight in the air (MANGROVE_LATE_FENCE=1)"
+        );
+        true
+    })
+}
+
+/// Runs `f` with `MANGROVE_LATE_FENCE` on or off.
+#[cfg(test)]
+fn with_late_fence<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(u8);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_LATE_FENCE.store(self.0, Ordering::Release);
+        }
+    }
+    let prev = TEST_LATE_FENCE.swap(if on { 2 } else { 1 }, Ordering::AcqRel);
+    let _restore = Restore(prev);
+    f()
 }
 
 /// `MANGROVE_PREP_AHEAD=ranges` (off by default): a submission is also
@@ -1005,12 +1268,476 @@ pub(crate) fn prep_ranges_enabled() -> bool {
     })
 }
 
+/// A rule that makes more of what a flight's landing writes known before
+/// it runs ([`HostList::ahead_writes`]), so that a preparation goes behind
+/// it instead of after its landing. Each is off by default and needs
+/// `MANGROVE_PREP_AHEAD=ranges`; `MANGROVE_FLY_BEHIND=1` turns all on unless
+/// one is set to `0`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Known {
+    /// `MANGROVE_MEMORY_READS_KNOWN`: programs using title memory through a
+    /// page table none of which stores there write nothing at the landing.
+    MemoryReads,
+    /// `MANGROVE_READ_BACK_KNOWN`: a texture read back into a title buffer
+    /// (`CopyTextureRegion`) is a landing write of the footprint's bytes.
+    ReadBack,
+    /// `MANGROVE_BOTTOM_OF_PIPE_KNOWN`: a bottom-of-pipe write into a host
+    /// copy is a landing write of its bytes.
+    BottomOfPipe,
+}
+
+impl Known {
+    const ALL: [Self; 3] = [Self::MemoryReads, Self::ReadBack, Self::BottomOfPipe];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::MemoryReads => "MANGROVE_MEMORY_READS_KNOWN",
+            Self::ReadBack => "MANGROVE_READ_BACK_KNOWN",
+            Self::BottomOfPipe => "MANGROVE_BOTTOM_OF_PIPE_KNOWN",
+        }
+    }
+
+    /// Whether the rule is on (and `MANGROVE_PREP_AHEAD=ranges` is).
+    pub(crate) fn on(self) -> bool {
+        #[cfg(test)]
+        {
+            let set = TEST_KNOWN.load(Ordering::Acquire);
+            if set & TEST_KNOWN_SET != 0 {
+                return set & (1 << self as u8) != 0 && prep_ranges_enabled();
+            }
+        }
+        static ON: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
+        let asked = ON.get_or_init(|| {
+            let fly = fly_behind_asked();
+            let on = Self::ALL.map(|k| match std::env::var_os(k.name()) {
+                Some(v) => crate::switch::value_is_on(Some(&v)),
+                None => fly,
+            });
+            for (k, &on) in Self::ALL.iter().zip(&on) {
+                let name = k.name();
+                if on && !prep_ranges_enabled() {
+                    tracing::warn!("{name} needs MANGROVE_PREP_AHEAD=ranges (and Flight-1): off");
+                } else if on {
+                    tracing::info!("{name} on: a flight's landing writes known before it runs");
+                }
+            }
+            on
+        });
+        asked[self as usize] && prep_ranges_enabled()
+    }
+}
+
+/// Whether `MANGROVE_FLY_BEHIND=1` was asked for.
+fn fly_behind_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MANGROVE_FLY_BEHIND");
+        if on && !prep_ranges_enabled() {
+            tracing::warn!("MANGROVE_FLY_BEHIND needs MANGROVE_PREP_AHEAD=ranges and Flight-1: off");
+        }
+        on
+    })
+}
+
+/// `MANGROVE_FLY_BEHIND=1` (off by default; with `MANGROVE_PREP_AHEAD=ranges`):
+/// every [`Known`] rule, [`marks_behind_enabled`] and [`owing_exact`] on
+/// unless set to `0`, and the frame report's line
+/// of what kept each flight from launching behind the one in the air
+/// ([`Blocked`]).
+pub(crate) fn fly_behind_enabled() -> bool {
+    #[cfg(test)]
+    if TEST_KNOWN.load(Ordering::Acquire) & TEST_KNOWN_SET != 0 {
+        return prep_ranges_enabled();
+    }
+    fly_behind_asked() && prep_ranges_enabled()
+}
+
+/// Tests: [`Known::on`] for the rules whose bits are set, when
+/// [`TEST_KNOWN_SET`] is.
+#[cfg(test)]
+static TEST_KNOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+#[cfg(test)]
+const TEST_KNOWN_SET: u8 = 0x80;
+
+/// Tests: the [`Known`] rules in `on` (and no others) while it lives, as
+/// they were when dropped.
+#[cfg(test)]
+pub(crate) struct KnownGuard(u8);
+
+#[cfg(test)]
+impl KnownGuard {
+    pub(crate) fn set(on: &[Known]) -> Self {
+        Self::with_marks(on, false, false)
+    }
+
+    /// [`Self::set`], with [`marks_behind_enabled`] and [`owing_exact`] as
+    /// given.
+    pub(crate) fn with_marks(on: &[Known], marks_behind: bool, owing_exact: bool) -> Self {
+        let bits = on.iter().fold(TEST_KNOWN_SET, |b, &k| b | 1 << k as u8)
+            | u8::from(marks_behind) << TEST_MARKS_BEHIND
+            | u8::from(owing_exact) << TEST_OWING_EXACT;
+        Self(TEST_KNOWN.swap(bits, Ordering::AcqRel))
+    }
+}
+
+/// [`TEST_KNOWN`]'s bits of [`marks_behind_enabled`] and [`owing_exact`].
+#[cfg(test)]
+const TEST_MARKS_BEHIND: u8 = 3;
+#[cfg(test)]
+const TEST_OWING_EXACT: u8 = 4;
+
+/// A switch on with `MANGROVE_FLY_BEHIND=1` unless set to `0`, off by
+/// default; with `MANGROVE_PREP_AHEAD=ranges`. `bit`: its test bit in
+/// [`TEST_KNOWN`].
+fn fly_rule(on: &'static std::sync::OnceLock<bool>, name: &str, what: &str, _bit: u8) -> bool {
+    #[cfg(test)]
+    {
+        let set = TEST_KNOWN.load(Ordering::Acquire);
+        if set & TEST_KNOWN_SET != 0 {
+            return set & (1 << _bit) != 0 && prep_ranges_enabled();
+        }
+    }
+    let asked = *on.get_or_init(|| {
+        let on = match std::env::var_os(name) {
+            Some(v) => crate::switch::value_is_on(Some(&v)),
+            None => fly_behind_asked(),
+        };
+        if on && !prep_ranges_enabled() {
+            tracing::warn!("{name} needs MANGROVE_PREP_AHEAD=ranges (and Flight-1): off");
+        } else if on {
+            tracing::info!("{name} on: {what}");
+        }
+        on
+    });
+    asked && prep_ranges_enabled()
+}
+
+/// `MANGROVE_MARKS_BEHIND=1` (off by default; with `MANGROVE_PREP_AHEAD=ranges`;
+/// on with `MANGROVE_FLY_BEHIND=1` unless `0`): a flight whose shaders mark
+/// what they write is launched behind the flights in the air instead of
+/// landing them first, where its marked writes and theirs reach memory read
+/// in place only ([`marks_in_place`]).
+///
+/// Without it every marking flight lands the flights ahead at its launch
+/// (`Early::Marks`): the two view-write bitmaps are global, and a landing
+/// takes (reads and zeroes) them whole, which would zero words the later
+/// flight's shaders are setting bits in and hand its marks to the wrong
+/// landing; and arming and the bytes kept for a marked copy-back are by
+/// host copy, not by flight.
+///
+/// With it, a landing with a marking flight launched after it still in the
+/// air only peeks ([`InFlight::peeks_marks`], `shadow::peek_marks`): it
+/// reads the bits and tells the trackers of the in-place pages set, and
+/// leaves every bit, the read marks and the counts to the last lander,
+/// which takes them as before. Exact because:
+/// - the GPU runs submissions in launch order: a later flight reads an
+///   earlier one's writes into in-place memory as it does now; only the
+///   CPU's take of the marks moves, to a landing in launch order with no
+///   flight that could set a bit in the air;
+/// - a peek tells a superset of the pages its flight wrote, and telling a
+///   tracker early or twice only makes it look again; each mark is taken
+///   and counted once, by the last lander;
+/// - none of these flights' marked writes reaches a host copy, so no
+///   copy-back by marks, no arming of undeclared writes and no kept bytes
+///   are shared between flights in the air; none has programs using title
+///   memory (whose withheld writes are by landing);
+/// - a preparation that reads what a flight in the air writes lands it
+///   first by the ranges rules (its marks span every copy owning mark
+///   bits);
+/// - no slot was left null since the read marks were last taken
+///   (`shadow::forgets_pending`): the take after both flights would clear
+///   the later one's read of it, which the earlier one's take leaves;
+/// - no flight is launched behind a landing that could make a view it
+///   reads at a slot left for its first read ([`owing_blocks`]); this holds
+///   for flights that mark nothing too, while the switch is on.
+pub(crate) fn marks_behind_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    let bit = TEST_MARKS_BEHIND;
+    #[cfg(not(test))]
+    let bit = 0;
+    fly_rule(
+        &ON,
+        "MANGROVE_MARKS_BEHIND",
+        "a marking flight is launched behind flights whose marked writes reach in-place memory only; their \
+         landings peek at the marks, the last lander takes them",
+        bit,
+    )
+}
+
+/// `MANGROVE_OWING_EXACT=1` (with `MANGROVE_MARKS_BEHIND`; on with
+/// `MANGROVE_FLY_BEHIND=1` unless `0`): which flights a heap owing first
+/// reads keeps from flying behind ([`owing_blocks`]). A program takes a view
+/// at an index it computes from a heap (a flight's heap steps; a draw's
+/// table slots are made at the draw), and a heap owes a slot whose view was
+/// left for its first read (`bindless::Viewed::owe`): a shader reading it
+/// reads null, marks the read, and the landing that takes the read marks
+/// makes the view in every heap at that index
+/// (`crate::descriptor::make_read`).
+/// - Without it, a flight indexing an owing heap flies behind nothing.
+/// - With it, it flies behind flights none of which marks reads of a heap
+///   it indexes, if no landing since the read marks were last taken peeked
+///   behind one that did: no landing ahead of it can make a view it reads.
+///   In launch order alone the first read of such a slot is null as well,
+///   and its own landing (or the last lander behind it) makes it.
+/// - A flight indexing no owing heap reads no slot left for a first read
+///   and flies behind any flight.
+pub(crate) fn owing_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    let bit = TEST_OWING_EXACT;
+    #[cfg(not(test))]
+    let bit = 0;
+    marks_behind_enabled()
+        && fly_rule(
+            &ON,
+            "MANGROVE_OWING_EXACT",
+            "a flight indexing a heap owing first reads flies behind flights that mark no heap reads",
+            bit,
+        )
+}
+
+/// Whether a flight that indexes a heap owing first reads (`indexes_owing`)
+/// must land the flights in the air first ([`owing_exact`]): `ahead_reads`
+/// whether one of them, or a landing that peeked since the read marks were
+/// last taken, marks reads of slots of a heap.
+pub(super) fn owing_blocks(indexes_owing: bool, ahead_reads: bool, exact: bool) -> bool {
+    indexes_owing && (!exact || ahead_reads)
+}
+
+/// Whether a landing peeked behind a flight whose programs mark reads of a
+/// heap's slots since the read marks were last taken ([`owing_exact`]).
+static READS_LEFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Why a marking flight was not launched behind the flights in the air
+/// (`MANGROVE_MARKS_BEHIND`): it landed them first, as without the switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotBehind {
+    /// A marked write of its lists, or an unordered view of a heap its
+    /// programs write through, reaches a host copy or memory with widened
+    /// views.
+    HostCopy,
+    /// It has programs using title memory.
+    TitleMemory,
+    /// A flight in the air is not one whose marked writes all reach memory
+    /// read in place.
+    Ahead,
+    /// A slot was left null since the read marks were last taken.
+    Forgets,
+    /// It indexes a heap owing first reads ([`owing_blocks`]).
+    Owing,
+}
+
+/// Since the last frame report: marking flights launched behind flights in
+/// the air for their marks being in place, those that landed them first by
+/// [`NotBehind`], landings that peeked, landings that took, and the pages
+/// peeks told.
+static MARKS_BEHIND: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// `MANGROVE_MARKS_BEHIND`: whether every copy the marked writes of a flight
+/// of `segments` (its heaps `heaps`) can reach is memory read in place with
+/// no widened views: the copies its lists declared marked writes of, and,
+/// where a program writes through a heap's own views, every unordered view
+/// its heaps hold at the launch (the title rewrites no slot a submitted
+/// list uses until it ran). Lists that mark nothing reach nothing.
+pub(super) fn marks_in_place(
+    segments: &[Arc<HostList>],
+    heaps: &[Arc<crate::bindless::Viewed>],
+) -> Result<(), NotBehind> {
+    let mut through_heap = false;
+    for list in segments.iter().filter(|s| s.marks_writes()) {
+        through_heap |= list.marks_in_place()?;
+    }
+    if through_heap {
+        let mut all = true;
+        for heap in heaps {
+            crate::bindless::written_ranges(heap, |copy, _, _| {
+                all &= copy.is_aliased() && !copy.has_widened();
+            });
+        }
+        if !all {
+            return Err(NotBehind::HostCopy);
+        }
+    }
+    Ok(())
+}
+
+/// A landing peeked at the view-write marks (`peeked`) or took them;
+/// `reads`: its flight marks reads of a heap's slots.
+fn note_marks_landing(peeked: bool, reads: bool) {
+    MARKS_BEHIND[if peeked { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
+    if !peeked {
+        READS_LEFT.store(false, Ordering::Release);
+    } else if reads {
+        READS_LEFT.store(true, Ordering::Release);
+    }
+}
+
+/// The frame report's `MANGROVE_MARKS_BEHIND` line; none without it.
+fn marks_behind_line(frames: f64) -> Option<String> {
+    let per = |c: &AtomicU64| c.swap(0, Ordering::Relaxed) as f64 / frames.max(f64::MIN_POSITIVE);
+    let m = MARKS_BEHIND.each_ref().map(per);
+    if !marks_behind_enabled() {
+        return None;
+    }
+    Some(format!(
+        "marking flights behind flights in the air per frame (MANGROVE_MARKS_BEHIND, MANGROVE_OWING_EXACT {}): launched \
+         behind for their marks being in place {:.1}; landed the flights ahead first for: a host copy its marked \
+         writes reach {:.1}, title-memory programs {:.1}, a flight ahead not in place {:.1}, a slot left null since \
+         the read marks were taken {:.1}, a heap owing first reads {:.1}; landings that peeked {:.1} (in-place pages \
+         told {:.0}), that took the marks {:.1}; heap slots owing first reads now {}",
+        if owing_exact() { "on" } else { "off" },
+        m[0],
+        m[1],
+        m[2],
+        m[3],
+        m[4],
+        m[5],
+        m[6],
+        m[8],
+        m[7],
+        crate::bindless::owed_total(),
+    ))
+}
+
+thread_local! {
+    /// While this thread lands a flight with a marking flight launched after
+    /// it still in the air (`MANGROVE_MARKS_BEHIND`): its landing peeks.
+    static PEEKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the landing in progress on this thread only peeks at the
+/// view-write marks and leaves them, the read marks and the counts to the
+/// last lander ([`marks_behind_enabled`]).
+pub(crate) fn peeks_marks() -> bool {
+    PEEKING.with(std::cell::Cell::get)
+}
+
+/// A landing that [`peeks_marks`] told `pages` in-place pages.
+pub(crate) fn peeked(pages: usize) {
+    MARKS_BEHIND[8].fetch_add(pages as u64, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+impl Drop for KnownGuard {
+    fn drop(&mut self) {
+        TEST_KNOWN.store(self.0, Ordering::Release);
+    }
+}
+
+/// Why what a flight's landing writes is not known before it runs
+/// ([`HostList::ahead_writes`]), the first such of its lists.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Unknown {
+    /// Programs using title memory through a page table that store there
+    /// (or were bound with no pipeline telling): their copy-back.
+    MemoryStores,
+    /// A texture read back into a title buffer.
+    ReadBack,
+    /// Other work after a list (diagnostics).
+    After,
+    /// Texture read-backs into title textures (`MANGROVE_TEXTURE_BACK`).
+    TextureBacks,
+    /// A bottom-of-pipe write into a host copy, or one into memory read in
+    /// place.
+    BottomOfPipe,
+}
+
+/// What kept a flight from launching behind the one in the air, the first
+/// thing (`MANGROVE_FLY_BEHIND`'s frame line, [`BLOCKED`]).
+#[derive(Clone, Copy)]
+enum Blocked {
+    /// Nothing: launched behind one in the air.
+    Behind,
+    /// None was in the air when it was asked for.
+    NoneInAir,
+    /// Prepared behind one that then landed by itself, its run done, before
+    /// this one launched.
+    Ran,
+    /// The one in the air: not quiet with its landing's writes unknown,
+    /// for [`Unknown`] (the next four after this one).
+    Unknown,
+}
+
+/// Since the last frame report: flights launched by [`Blocked`] (the
+/// [`Unknown`] ones each), then by [`Early`] (landed first while prepared
+/// behind, as [`AHEAD`] counts them but only for flights that did not end
+/// up behind one).
+static BLOCKED: [AtomicU64; Blocked::Unknown as usize + 5 + Early::Owing as usize + 1] =
+    [const { AtomicU64::new(0) }; Blocked::Unknown as usize + 5 + Early::Owing as usize + 1];
+
+fn note_blocked(slot: usize) {
+    BLOCKED[slot].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The `MANGROVE_FLY_BEHIND` frame line: what kept each flight launched
+/// from launching behind the one in the air, per frame; none without it.
+fn blocked_line(frames: f64) -> Option<String> {
+    let n = BLOCKED.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+    if !fly_behind_enabled() {
+        return None;
+    }
+    let per = |i: usize| n[i] as f64 / frames.max(f64::MIN_POSITIVE);
+    let u = Blocked::Unknown as usize;
+    let e = u + 5;
+    let early = |x: Early| per(e + x as usize);
+    let on = |b: bool| if b { "on" } else { "off" };
+    let rules = Known::ALL
+        .iter()
+        .map(|&k| format!("{} {}", k.name(), on(k.on())))
+        .chain([
+            format!("MANGROVE_MARKS_BEHIND {}", on(marks_behind_enabled())),
+            format!("MANGROVE_OWING_EXACT {}", on(owing_exact())),
+        ])
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "flights launched per frame {:.1}: behind one in the air {:.1}; none in the air {:.1}; prepared behind one \
+         that landed by itself first {:.1}; kept off by the one in \
+         the air's landing writes not known before it ran: title-memory stores {:.1}, a texture read into a buffer \
+         {:.1}, other work after it {:.1}, texture read-backs {:.1}, a bottom-of-pipe write into a host copy {:.1}; \
+         prepared behind it, then landed it for: eviction {:.1}, view remake {:.1}, barrier lists {:.1}, heap fill \
+         {:.1}, title copies {:.1}, write marks of the new one {:.1}, no second mark {:.1}, what it writes {:.1}, CPU \
+         reads {:.1}, page tables it reads {:.1}, first reads it may make {:.1} (MANGROVE_FLY_BEHIND: {rules})",
+        n.iter().sum::<u64>() as f64 / frames.max(f64::MIN_POSITIVE),
+        per(Blocked::Behind as usize),
+        per(Blocked::NoneInAir as usize),
+        per(Blocked::Ran as usize),
+        per(u),
+        per(u + 1),
+        per(u + 2),
+        per(u + 3),
+        per(u + 4),
+        early(Early::Eviction),
+        early(Early::Remake),
+        early(Early::Barriers),
+        early(Early::Quiet),
+        early(Early::TitleCopy),
+        early(Early::Marks),
+        early(Early::NoMark),
+        early(Early::Overlap),
+        early(Early::CpuRead),
+        early(Early::Tables),
+        early(Early::Owing),
+    ))
+}
+
 /// The frame report's line for asynchronous submission, per frame over
 /// `frames` frames: nothing unless a flight was launched.
 pub(crate) fn log_frame(frames: f64) {
     crate::slot_group::log(frames);
+    super::held::log(frames);
+    split::log_frame(frames);
     let (flights, us) = take_flight_times();
     let worker = crate::queue::take_worker_us();
+    let parts = crate::queue::take_worker_parts();
+    let worker_steps = WORKER_FLIGHT_US
+        .each_ref()
+        .map(|a| a.swap(0, Ordering::Relaxed));
+    let mut refusals = crate::queue::take_mapping_refusals(frames);
+    if let Some(behind) = crate::queue::take_map_behind(frames) {
+        refusals = format!("{refusals}; {behind}");
+    }
     let ahead = AHEAD.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
     #[cfg(feature = "diagnostics")]
     let ahead_wait = AHEAD_WAIT_US
@@ -1023,6 +1750,12 @@ pub(crate) fn log_frame(frames: f64) {
         tracing::info!("{line}");
     }
     crate::refresh_split::log(frames);
+    if let Some(line) = blocked_line(frames) {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = marks_behind_line(frames) {
+        tracing::info!("{line}");
+    }
     crate::mem_census::log();
     crate::guard_fast::log(frames);
     if flights == 0 {
@@ -1030,13 +1763,39 @@ pub(crate) fn log_frame(frames: f64) {
     }
     let ms = |us: u64| us as f64 / 1e3 / frames;
     let [landing, preparing, launching, unasked, idle_preparing] = us.map(ms);
+    // The worker's busy time adds up: its parts (host submissions apart),
+    // and of its host submissions the flights' steps it ran and the work
+    // around them; the rest is its loop. The steps above count every
+    // thread's flights: those other threads ran (a present's drain) are
+    // named after.
+    use crate::queue::WorkerPart;
+    let submissions = parts[WorkerPart::Submissions as usize];
+    let own_steps: u64 = worker_steps.iter().sum();
+    let all_steps = us[0] + us[1] + us[2];
+    let named: Vec<String> = crate::queue::WORKER_PART_NAMES
+        .iter()
+        .zip(parts)
+        .enumerate()
+        .filter(|&(i, _)| i != WorkerPart::Submissions as usize)
+        .map(|(_, (name, us))| format!("{name} {:.1}", ms(us)))
+        .collect();
+    let rest = worker.saturating_sub(parts.iter().sum());
     tracing::info!(
         "host submissions in flight per frame: {:.1}; ms per frame: submit worker busy {:.1} (waiting for the last \
          to land {landing:.1}, preparing {preparing:.1}, launching {launching:.1}); host GPU idle before them \
-         {:.1} (nothing to run {unasked:.1}, preparing {idle_preparing:.1})",
+         {:.1} (nothing to run {unasked:.1}, preparing {idle_preparing:.1}); the worker's busy time by part: host \
+         submissions {:.1} (their landing, preparing and launching on it {:.1}, the work around them {:.1}), {}, \
+         its loop {:.1}; landing, preparing and launching on other threads {:.1}; page mappings that landed the \
+         flights in the air first, per frame by why: {refusals}",
         flights as f64 / frames,
         ms(worker),
         unasked + idle_preparing,
+        ms(submissions),
+        ms(own_steps),
+        ms(submissions.saturating_sub(own_steps)),
+        named.join(", "),
+        ms(rest),
+        ms(all_steps.saturating_sub(own_steps)),
     );
     let [early, early_us] = SYNCED_EARLY.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
     if sync_early_enabled() {
@@ -1071,7 +1830,7 @@ pub(crate) fn log_frame(frames: f64) {
              was {:.1}; landed it first for: not quiet at landing {:.1}, eviction {:.1}, view remake {:.1}, \
              barrier lists {:.1}, heap fill {:.1}, title copies {:.1}, marks of the new one {:.1}, no second \
              mark {:.1}; behind one not quiet by ranges {:.1} (MANGROVE_PREP_AHEAD=ranges), landed it first for \
-             what it writes {:.1}, CPU reads {:.1}",
+             what it writes {:.1}, CPU reads {:.1}, page tables it reads {:.1}, first reads it may make {:.1}",
             per(ahead[0]),
             per(ahead[1]),
             per(ahead[2]),
@@ -1085,6 +1844,8 @@ pub(crate) fn log_frame(frames: f64) {
             per(BEHIND_BY_RANGES.swap(0, Ordering::Relaxed)),
             per(ahead[10]),
             per(ahead[11]),
+            per(ahead[12]),
+            per(ahead[13]),
         );
         #[cfg(feature = "diagnostics")]
         {
@@ -1296,9 +2057,24 @@ struct InFlight {
     /// Not quiet, but what its landing writes is known
     /// (`MANGROVE_PREP_AHEAD=ranges`).
     writes: Option<Writes>,
+    /// Not quiet, and why what its landing writes is not known.
+    unknown: Option<Unknown>,
     /// Flight slot index (`0..MAX_FLIGHTS_CAP`) owning this submission's
     /// upload pool, barrier lists, and end-of-submission mark.
     slot: usize,
+    /// `MANGROVE_LAUNCH_HELD=1`: launched held and not yet released
+    /// ([`Host::release_held_front`]).
+    held: Option<Arc<super::held::HeldLaunch>>,
+    /// `MANGROVE_MARKS_BEHIND`: a marking flight was launched behind it while
+    /// it was in the air: its landing peeks at the view-write marks and
+    /// leaves them, the read marks and the counts to the last lander.
+    peeks_marks: bool,
+    /// `MANGROVE_MARKS_BEHIND`: its marked writes, if any, reach memory read
+    /// in place only ([`marks_in_place`]): a marking flight may fly behind it.
+    in_place_marks: bool,
+    /// Its programs mark reads of slots of heaps they index
+    /// ([`owing_exact`]).
+    reads_heaps: bool,
 }
 
 impl HostList {
@@ -1351,7 +2127,7 @@ impl Host {
         }
 
         let asked = std::time::Instant::now();
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = crate::hang::lock(&self.submitted, &HANG_SUBMITTED);
         let _holding = Holding::enter();
         let ahead = prep_ahead_enabled();
         let limit = max_flights();
@@ -1401,6 +2177,19 @@ impl Host {
             if ahead && self.has_in_flight() {
                 AHEAD[2 + Early::NotQuiet as usize].fetch_add(1, Ordering::Relaxed);
             }
+            let first_unknown = {
+                let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+                if state.flights.is_empty() {
+                    None
+                } else {
+                    let first = state.flights.iter().find_map(|f| f.unknown);
+                    Some(first.unwrap_or(Unknown::After))
+                }
+            };
+            note_blocked(match first_unknown {
+                None => Blocked::NoneInAir as usize,
+                Some(u) => Blocked::Unknown as usize + u as usize,
+            });
             // `MANGROVE_SYNC_EARLY=1`: what the title wrote into its heaps is
             // mirrored while Flight N-1 still runs, not after it landed.
             if sync_early_enabled() && self.has_in_flight() {
@@ -1419,6 +2208,7 @@ impl Host {
         let next = *submitted;
         if behind {
             AHEAD[0].fetch_add(1, Ordering::Relaxed);
+            LANDED_FOR.with(|c| c.set(None));
             let counter: *mut u64 = &mut *submitted;
             PREPARING_AHEAD.with(|c| c.set(Some((self as *const Host, counter))));
             if ahead_of.is_some() {
@@ -1445,8 +2235,29 @@ impl Host {
         }
         // Still behind a flight in the air: it lands before this one runs if
         // this one marks its writes, or if there is no second mark.
-        if behind && segments.iter().any(|s| s.marks_writes()) {
-            land_ahead(Early::Marks);
+        // `MANGROVE_MARKS_BEHIND`: unless its marked writes and theirs reach
+        // memory read in place only, and it reads no view a landing ahead
+        // of it could make ([`Host::stays_behind`]).
+        let marks = segments.iter().any(|s| s.marks_writes());
+        // `MANGROVE_ASYNC_QUEUE=1` under direct title memory: its title
+        // compute queues' segments go to the second host queue (`split`),
+        // launched here in calls of their own, never split at preludes.
+        let splitting = split::applies() && segments.iter().any(|s| split::is_compute(s));
+        let in_place_marks = marks_behind_enabled().then(|| marks_in_place(&segments, &prep.heaps));
+        let mut hold = false;
+        if let Some(in_place) = in_place_marks.filter(|_| behind && self.has_in_flight()) {
+            if let Err(why) = self.stays_behind(marks, in_place, &prep.heaps) {
+                land_ahead(why);
+            }
+        } else if behind && marks {
+            // `MANGROVE_LAUNCH_HELD=1`: marking, it is launched held behind
+            // the flights in the air instead, and runs once they landed
+            // ([`Self::release_held_front`]); not one split over two host
+            // queues, which is launched here, not by the launch worker.
+            hold = !splitting && self.may_hold();
+            if !hold {
+                land_ahead(Early::Marks);
+            }
         }
         if behind && self.has_in_flight() && self.mark_for_slot(slot).is_none() {
             land_ahead(Early::NoMark);
@@ -1457,8 +2268,20 @@ impl Host {
         if still_behind {
             AHEAD[1].fetch_add(1, Ordering::Relaxed);
         }
+        let holding = hold && still_behind;
+        if behind {
+            let landed_for = LANDED_FOR.with(std::cell::Cell::take);
+            note_blocked(match (still_behind, landed_for) {
+                (true, _) => Blocked::Behind as usize,
+                (false, Some(why)) => Blocked::Unknown as usize + 5 + why as usize,
+                (false, None) => Blocked::Ran as usize,
+            });
+        }
 
         let mut native_boundaries = prep.native_boundaries;
+        if splitting {
+            native_boundaries.clear();
+        }
         let fence_value = *submitted + 1;
         let mark = self.mark_for_slot(slot);
         // Split marks are shared: kept together behind a flight in the air.
@@ -1499,16 +2322,24 @@ impl Host {
         crate::resource::life::note(0, crate::resource::life::SUBMITTED, fence_value, 0);
 
         let mut group = prep.lists;
+        let titles_end = group.len();
         if let Some(mark) = mark {
             mark.arm(fence_value);
             group.push(mark.list());
         }
         // Armed before the GPU may write: a title write from here on saves
-        // its page.
-        let armed = arm_undeclared(&segments, &prep.heaps);
+        // its page. Held, once the flights ahead landed and disarmed what
+        // they armed (the same copies, often), before the release.
+        let armed = if holding {
+            Vec::new()
+        } else {
+            arm_undeclared(&segments, &prep.heaps)
+        };
+        let held = holding.then(|| Arc::new(super::held::HeldLaunch::default()));
         // Direct title memory's arena changes are in the host queue's
         // order: all its work stays on that queue (`crate::direct`).
         let is_async = use_async_queue
+            && !splitting
             && crate::host::async_compute_enabled()
             && !crate::direct::active()
             && self.async_queue().is_some()
@@ -1531,7 +2362,10 @@ impl Host {
         let launched = std::time::Instant::now();
         crate::backend::HostMemory::make_title_memory_resident(self);
         let writes_shared_direct = segments.iter().any(|s| s.writes_shared_direct());
-        let waited = if async_launch_enabled() && native_boundaries.is_empty() {
+        debug_assert!(
+            !holding || (async_launch_enabled() && native_boundaries.is_empty() && !splitting)
+        );
+        let waited = if async_launch_enabled() && native_boundaries.is_empty() && !splitting {
             ensure_launch_worker();
             #[cfg(test)]
             super::tests::native_call(group.len());
@@ -1547,6 +2381,7 @@ impl Host {
                     writes_shared_direct,
                     lists: SendLists(group),
                     launch_seq,
+                    held: held.clone(),
                 });
             }
             LAUNCH_WORK.notify_one();
@@ -1557,8 +2392,30 @@ impl Host {
             // hand-off are mapped on the queue ahead of its lists.
             crate::direct::launching(&queue, fence_value);
             crate::direct::launched(fence_value, writes_shared_direct);
+            let plan = splitting
+                .then(|| {
+                    split::plan(
+                        self,
+                        &segments,
+                        &barrier_before,
+                        &group,
+                        &prep.firsts,
+                        usize::from(prep.uploads.is_some()),
+                        titles_end,
+                        mark.is_some().then(|| group[titles_end].clone()),
+                    )
+                })
+                .flatten();
             // SAFETY: closed lists; fence and events are ours.
             unsafe {
+                if let Some(plan) = &plan {
+                    #[cfg(test)]
+                    super::tests::native_call(plan.lists);
+                    super::calls::call(Path::Flight, plan.lists);
+                    super::calls::submission(Path::Flight);
+                    split::launch(self, &queue, plan);
+                    group.clear();
+                }
                 let mut first = 0;
                 for (&end, m) in native_boundaries.iter().zip(split_marks) {
                     m.arm(fence_value);
@@ -1570,11 +2427,13 @@ impl Host {
                     queue.ExecuteCommandLists(&marked);
                     first = end;
                 }
-                #[cfg(test)]
-                super::tests::native_call(group.len() - first);
-                super::calls::call(Path::Flight, group.len() - first);
-                super::calls::submission(Path::Flight);
-                queue.ExecuteCommandLists(&group[first..]);
+                if plan.is_none() {
+                    #[cfg(test)]
+                    super::tests::native_call(group.len() - first);
+                    super::calls::call(Path::Flight, group.len() - first);
+                    super::calls::submission(Path::Flight);
+                    queue.ExecuteCommandLists(&group[first..]);
+                }
                 match queue.Signal(fence, queue_fence_value).and_then(|()| {
                     fence.SetEventOnCompletion(queue_fence_value, self.event)?;
                     fence.SetEventOnCompletion(queue_fence_value, self.flight_event)
@@ -1596,13 +2455,17 @@ impl Host {
         crate::watch::causes::flight();
 
         let quiet = prep.uploads.is_none() && segments.iter().all(|s| s.quiet_at_landing());
-        let writes = (!quiet && prep_ranges_enabled())
-            .then(|| {
-                let mut w = Writes::default();
-                segments.iter().all(|s| s.ahead_writes(&mut w)).then_some(w)
-            })
-            .flatten();
+        let (writes, unknown) = if !quiet && prep_ranges_enabled() {
+            let mut w = Writes::default();
+            match segments.iter().try_for_each(|s| s.ahead_writes(&mut w)) {
+                Ok(()) => (Some(w), None),
+                Err(why) => (None, Some(why)),
+            }
+        } else {
+            (None, None)
+        };
         let split_count = native_boundaries.len();
+        let reads_heaps = marks && !prep.heaps.is_empty();
         let flight = InFlight {
             fence_value,
             queue_fence_value,
@@ -1620,8 +2483,17 @@ impl Host {
             quiet,
             signals: Vec::new(),
             writes,
+            unknown,
             slot,
+            held,
+            peeks_marks: false,
+            in_place_marks: !marks || matches!(in_place_marks, Some(Ok(()))),
+            reads_heaps,
         };
+        if holding {
+            HELD_IN_AIR.fetch_add(1, Ordering::AcqRel);
+            super::held::add(super::held::Count::Held, 1);
+        }
         {
             let mut state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
             debug_assert!(state.flights.len() < limit && (state.flights.is_empty() || still_behind));
@@ -1637,6 +2509,57 @@ impl Host {
             }
         }
         self.flight_wake.notify_one();
+    }
+
+    /// `MANGROVE_MARKS_BEHIND`: whether a flight launched now (`marks`: its
+    /// shaders mark their writes; `in_place`: [`marks_in_place`] of it; its
+    /// heaps `heaps`) stays behind the flights in the air; why it lands them
+    /// first if not. A marking flight that stays makes each of them peek at
+    /// its landing ([`InFlight::peeks_marks`]).
+    fn stays_behind(
+        &self,
+        marks: bool,
+        in_place: Result<(), NotBehind>,
+        heaps: &[Arc<crate::bindless::Viewed>],
+    ) -> Result<(), Early> {
+        let indexes_owing = heaps.iter().any(|v| v.owes_any());
+        let mut state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+        let ahead_reads =
+            READS_LEFT.load(Ordering::Acquire) || state.flights.iter().any(|f| f.reads_heaps);
+        let why = if owing_blocks(indexes_owing, ahead_reads, owing_exact()) {
+            Some(NotBehind::Owing)
+        } else if !marks {
+            None
+        } else if let Err(why) = in_place {
+            Some(why)
+        } else if !state.flights.iter().all(|f| f.in_place_marks) {
+            Some(NotBehind::Ahead)
+        } else if crate::shadow::forgets_pending() {
+            Some(NotBehind::Forgets)
+        } else {
+            None
+        };
+        match why {
+            None => {
+                if marks {
+                    // Set before the GPU is given this flight: from here on
+                    // no landing of theirs zeroes a word it may mark.
+                    state.flights.iter_mut().for_each(|f| f.peeks_marks = true);
+                    MARKS_BEHIND[0].fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+            Some(why) => {
+                if marks {
+                    MARKS_BEHIND[1 + why as usize].fetch_add(1, Ordering::Relaxed);
+                }
+                Err(if why == NotBehind::Owing {
+                    Early::Owing
+                } else {
+                    Early::Marks
+                })
+            }
+        }
     }
 
     /// Runs `segments` synchronously and recycles them afterward. Used by the
@@ -1675,10 +2598,116 @@ impl Host {
         true
     }
 
+    /// The highest value a title fence signal queued behind the flights in
+    /// the air, or behind the one landing, sets `fence` to when they land
+    /// ([`Self::attach_signal`]); `None` if none is queued for it. Without
+    /// `MANGROVE_ASYNC_COMPUTE=1` every flight is on the one host queue, so
+    /// what it is given from now on runs after those flights.
+    pub(crate) fn queued_signal(&self, fence: usize) -> Option<u64> {
+        let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+        let landing: &[(usize, u64)] = if state.landing {
+            &state.landing_signals
+        } else {
+            &[]
+        };
+        state
+            .flights
+            .iter()
+            .flat_map(|f| &f.signals)
+            .chain(landing)
+            .filter(|&&(f, _)| f == fence)
+            .map(|&(_, v)| v)
+            .max()
+    }
+
     /// Notes that a synchronous submission left the host GPU free at `at`,
     /// for the next flight's idle time.
     pub(super) fn note_gpu_free(&self, at: std::time::Instant) {
         self.flight.lock().unwrap_or_else(|e| e.into_inner()).free_since = Some(at);
+    }
+
+    /// `MANGROVE_LAUNCH_HELD=1`: whether a flight prepared behind the flights
+    /// in the air may be launched held behind them: launched on
+    /// `mangrove-launch`, none held already (one at a time), our D3D12 holding
+    /// nothing, and direct title memory off (`MANGROVE_DIRECT_MEMORY`: its
+    /// arena's changes are mapped on the queue at each launch, where a hold
+    /// would keep them back).
+    fn may_hold(&self) -> bool {
+        super::held::launch_held_enabled()
+            && async_launch_enabled()
+            && !HOLDS_REFUSED.load(Ordering::Acquire)
+            && HELD_IN_AIR.load(Ordering::Acquire) == 0
+            && !crate::direct::enabled()
+            && super::held::available()
+            && self.has_in_flight()
+    }
+
+    /// `MANGROVE_LAUNCH_HELD=1`, under `Host::submitted` right after a
+    /// landing, by whichever thread landed it: if the flight now oldest in
+    /// the air was launched held, the flights ahead of it have landed (their
+    /// marks taken, their copies disarmed). It is armed
+    /// ([`arm_undeclared`]) and released: our D3D12 commits it and what was
+    /// submitted after it. `ahead_done`: when the GPU was done with the
+    /// flight that landed.
+    fn release_held_front(&self, ahead_done: std::time::Instant) {
+        self.release_held(ahead_done, true);
+    }
+
+    /// [`Self::release_held_front`]; with `front_only` false, the held flight
+    /// wherever it is in the air (a lost mark's probe waits for the newest
+    /// flight: a held one behind flights not yet landed is released first,
+    /// ahead of their landing, as nothing else would release it).
+    fn release_held(&self, ahead_done: std::time::Instant, front_only: bool) {
+        if HELD_IN_AIR.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let taken = {
+            let mut state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+            let n = if front_only { 1 } else { state.flights.len() };
+            state.flights.iter_mut().take(n).find_map(|f| {
+                let held = f.held.take()?;
+                Some((held, f.segments.clone(), f.heaps.clone(), f.fence_value))
+            })
+        };
+        let Some((held, segments, heaps, value)) = taken else {
+            return;
+        };
+        HELD_IN_AIR.fetch_sub(1, Ordering::AcqRel);
+        let armed = arm_undeclared(&segments, &heaps);
+        {
+            // Nothing lands it meanwhile: landings hold `Host::submitted`.
+            let mut state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+            match state.flights.iter_mut().find(|f| f.fence_value == value) {
+                Some(f) => f.armed = armed,
+                None => {
+                    debug_assert!(false, "a held flight landed before its release");
+                    for copy in &armed {
+                        copy.disarm_undeclared();
+                    }
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            let delay = TEST_RELEASE_DELAY_US.load(Ordering::Acquire);
+            if delay > 0 {
+                std::thread::sleep(std::time::Duration::from_micros(delay));
+            }
+        }
+        // Refused: `mangrove-launch` gives it to the queue now.
+        if held.release() == super::held::Hold::Holding && !super::held::release(&self.queue()) {
+            super::held::add(super::held::Count::TimedOut, 1);
+        }
+        let by = if FINISHER.with(std::cell::Cell::get) {
+            super::held::Count::ByFinisher
+        } else {
+            super::held::Count::ByWorker
+        };
+        super::held::add(by, 1);
+        super::held::add(
+            super::held::Count::GapUs,
+            ahead_done.elapsed().as_micros() as u64,
+        );
     }
 
     /// Whether a flight is currently in the air or landing.
@@ -1702,13 +2731,44 @@ impl Host {
                 .any(|s| s.lands_into(from, to))
     }
 
+    /// Waits for and lands the flights in the air whose fence values are
+    /// `through` or less, oldest first, and for a landing under way
+    /// (`MANGROVE_MAP_BEHIND=1`: a page mapping lands the flights holding its
+    /// queue's work, not those launched after them). A flight leaves the
+    /// list as its landing begins and lands under `Host::submitted`, so
+    /// taking that lock waits for its copy-backs too. Locks as
+    /// [`Self::finish_flight_now`]: `Host::flight` alone, then
+    /// `Host::submitted` and under it `Host::flight`. Returns `true` if it
+    /// landed one.
+    pub(crate) fn land_through(&self, through: u64) -> bool {
+        let next = || {
+            let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+            let front = state
+                .flights
+                .front()
+                .map(|f| f.fence_value)
+                .filter(|&v| v <= through);
+            (front, state.landing)
+        };
+        if next() == (None, false) {
+            return false;
+        }
+        let mut submitted = crate::hang::lock(&self.submitted, &HANG_SUBMITTED);
+        let _holding = Holding::enter();
+        let mut landed = false;
+        while let (Some(v), _) = next() {
+            landed |= self.finish_flight_locked(&mut submitted, Some(v), None);
+        }
+        landed
+    }
+
     /// Waits for and lands every flight in the air now. Returns `true` if a
     /// flight was landed by this call.
     pub(crate) fn finish_flight_now(&self) -> bool {
         if !self.has_in_flight() {
             return false;
         }
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = crate::hang::lock(&self.submitted, &HANG_SUBMITTED);
         let _holding = Holding::enter();
         self.finish_flight_locked(&mut submitted, None, None)
     }
@@ -1755,7 +2815,10 @@ impl Host {
             let Some(flight) = flight else {
                 return landed_any;
             };
-            self.land(submitted, flight, waited_at.filter(|_| !landed_any), reason);
+            let gpu_done = self.land(submitted, flight, waited_at.filter(|_| !landed_any), reason);
+            // A flight launched held behind it is released now, before
+            // anything waits for it (the loop's next landing among them).
+            self.release_held_front(gpu_done);
             landed_any = true;
             if only_if_fence.is_some() {
                 return true;
@@ -1763,14 +2826,20 @@ impl Host {
         }
     }
 
-    /// Lands `flight`, taken from the front of `Host::flight`'s flights.
+    /// Lands `flight`, taken from the front of `Host::flight`'s flights;
+    /// when the GPU was done with it.
     fn land(
         &self,
         submitted: &mut u64,
         flight: InFlight,
         waited_at: Option<std::time::Instant>,
         _reason: Option<Early>,
-    ) {
+    ) -> std::time::Instant {
+        debug_assert!(
+            flight.held.is_none(),
+            "a held flight lands before its release"
+        );
+        let _landing = crate::hang::within(&HANG_LAND);
         wait_until_launched(flight.fence_value);
         let gpu_done = if flight.waited {
             let fence = if flight.is_async {
@@ -1826,7 +2895,9 @@ impl Host {
             && unsafe { self.device.GetDeviceRemovedReason() }.is_ok()
         {
             // A newer flight in the air ran on the same queue: done with it
-            // first, as the probe that follows submits behind it.
+            // first, as the probe that follows submits behind it (a held
+            // one released first: nothing else would).
+            self.release_held(gpu_done, false);
             let newest = {
                 let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
                 state.flights.back().map(|f| (f.is_async, f.queue_fence_value))
@@ -1857,6 +2928,7 @@ impl Host {
                 .into_iter()
                 .chain(flight.segments.iter().map(|s| &**s))
                 .collect();
+            PEEKING.with(|c| c.set(flight.peeks_marks));
             self.finish_post_gpu(
                 &run_refs,
                 flight.batch,
@@ -1867,6 +2939,10 @@ impl Host {
                 None,
                 done,
             );
+            PEEKING.with(|c| c.set(false));
+            if marks_behind_enabled() {
+                note_marks_landing(flight.peeks_marks, flight.reads_heaps);
+            }
         }
 
         // Its copy-back is done: what it armed is as anything else again.
@@ -1918,8 +2994,14 @@ impl Host {
         state.landing = false;
         drop(state);
         crate::back_split::landing_done(gpu_done);
+        gpu_done
     }
 }
+
+/// Tests: the release of a held flight waits this long first (nothing of
+/// it may run meanwhile).
+#[cfg(test)]
+pub(super) static TEST_RELEASE_DELAY_US: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 pub(super) static TEST_PAUSE_LANDING: std::sync::atomic::AtomicBool =
@@ -1931,11 +3013,13 @@ fn spawn_flight_worker() {
         .spawn(|| {
             // `MANGROVE_HOST_QOS`: raised with the submit worker.
             crate::cores::started(crate::cores::Role::Flight);
+            FINISHER.with(|f| f.set(true));
             let Some(host) = super::host() else {
                 return;
             };
             loop {
                 let (fence_value, queue_fence_value, is_async, waited) = {
+                    let _idle = crate::hang::within(&HANG_FINISHER_IDLE);
                     let mut state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
                     while state.flights.is_empty() {
                         state = host
@@ -1950,6 +3034,7 @@ fn spawn_flight_worker() {
                 // `Host::submitted`, ensuring `mangrove-launch` already signaled it.
                 wait_until_launched(fence_value);
                 if waited {
+                    let _waits = crate::hang::within(&HANG_FINISHER_GPU);
                     host.wait_for_queue_on_event(is_async, host.flight_event, queue_fence_value, 250);
                 }
                 let gpu_done = std::time::Instant::now();
@@ -1970,7 +3055,7 @@ fn spawn_flight_worker() {
                     continue;
                 }
                 let landed = {
-                    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut submitted = crate::hang::lock(&host.submitted, &HANG_SUBMITTED);
                     let _holding = Holding::enter();
                     host.finish_flight_locked(&mut submitted, Some(fence_value), Some(gpu_done))
                 };
@@ -1989,6 +3074,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
+
+    mod known_tests;
+    mod marks_behind_tests;
 
     use super::*;
     use crate::backend::{
@@ -3513,8 +4601,12 @@ void main() {
     static MAPPED: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
     mod direct_mapping_tests;
+    mod held_tests;
+    mod late_fence_tests;
     mod mapping_tests;
     mod present_tests;
+    mod pump_tests;
+    mod split_tests;
 
     fn recording_mapper(to: u64, from: u64, len: u64) -> bool {
         let fence = MAPPING_FENCE.load(Ordering::Acquire) as This;
@@ -3611,7 +4703,17 @@ void main() {
             let (out_a, out_a_ptr) = host.mapped_buffer(64, true).expect("out_a");
             let (out_b, out_b_ptr) = host.mapped_buffer(64, true).expect("out_b");
 
-            let mut gate = Gate::hold(host);
+            // Our D3D12 with `MANGROVE_ASYNC_QUEUE=1`: the async host queue
+            // is a compute queue on a Metal queue of its own, and the direct
+            // queue is held on the GPU for a gate the async queue signalled
+            // first. Without the switch our D3D12 runs both host queues on
+            // one Metal queue and holds neither.
+            let held = crate::host::gpu_copies::async_queue();
+            let mut gate = if held {
+                Gate::hold_after(host, host.async_queue().as_ref())
+            } else {
+                Gate::hold(host)
+            };
             host.execute_flight1_on(vec![quiet_copy(host, 0x1111_0001, &out_a)], vec![], false);
 
             let async_before = host.async_submitted.load(Ordering::Acquire);
@@ -3635,6 +4737,17 @@ void main() {
             );
             // SAFETY: async_target fence completed, so out_b is written.
             assert_eq!(unsafe { out_b_ptr.cast::<u32>().read_volatile() }, 0x7777_0007);
+            if held {
+                // SAFETY: a plain read of our mapped buffer.
+                let direct = unsafe { out_a_ptr.cast::<u32>().read_volatile() };
+                assert_ne!(
+                    direct, 0x1111_0001,
+                    "the direct queue's flight stays behind the gate while the async queue's runs"
+                );
+            }
+            eprintln!(
+                "async compute host queue ran beside the gated direct queue (held on our D3D12's first Metal queue: {held})"
+            );
 
             gate.open();
             host.finish_flight_now();

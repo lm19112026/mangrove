@@ -24,6 +24,9 @@ mod paged;
 // The heap syncs' side of the descriptor store hooks (`MANGROVE_DESCRIPTOR_STORES`).
 #[cfg(windows)]
 mod stores;
+// Records mode through the host: draws of translated programs, on and off.
+#[cfg(all(test, windows))]
+mod records_tests;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -129,6 +132,15 @@ impl Heap {
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
                 for i in pending.drain(..) {
                     h.mirror(i, self.start + u64::from(i) * step, false);
+                }
+                // Records mode: canonical slots and reserved ones.
+                if self.desc.kind == VIEWS_KIND && crate::records::on() {
+                    crate::records::attach(
+                        &h,
+                        std::ptr::from_ref(self) as usize,
+                        self.start,
+                        self.desc.count,
+                    );
                 }
                 Some(h)
             })
@@ -274,6 +286,17 @@ fn mirror(handle: u64) {
     let Some(index) = heap.index(handle) else {
         return;
     };
+    // Records mode (`crate::records`): a heap whose writes no sync is told
+    // of (in memory of ours, written through these calls) tells its slot
+    // here; the adopted heap's slots are told by its marks and, unless
+    // checked, are not made as host slots at all.
+    if heap.desc.kind == VIEWS_KIND && crate::records::on() {
+        if heap.told.is_none() && heap.written.is_none() {
+            crate::records::tell_one(at, heap.start, heap.desc.count, index);
+        } else if heap.told.is_some() && !crate::records::title_slots_made() {
+            return;
+        }
+    }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
@@ -431,6 +454,11 @@ pub(crate) fn log_sync(frames: f64) {
     crate::port_descriptors::log(frames);
     #[cfg(windows)]
     gpu_views::log_stats(frames);
+    // Records mode: its line.
+    #[cfg(windows)]
+    if crate::records::on() {
+        crate::records::line(frames);
+    }
 }
 
 /// `MANGROVE_VIEW_PROBE=1` (off by default): counts views a heap sync
@@ -524,13 +552,32 @@ pub(crate) fn sync_batch_slots() -> usize {
 /// world 1,300-14,400 slots a frame, against a few hundred views made by
 /// calls). Called before each submission: shaders take descriptors from the
 /// heap at indices in their data, where a slot never mirrored reads nothing.
+///
+/// With `MANGROVE_PREP_OVERLAP=1` `mangrove-prep-next` also syncs while the
+/// worker prepares (`crate::prep_overlap`), one sync at a time: this one
+/// waits for one in progress to make the slots it took.
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
+    let _one = crate::prep_overlap::one_at_a_time();
+    sync_heaps_held();
+}
+
+/// [`sync_heaps`], with [`crate::prep_overlap::one_at_a_time`] held by the
+/// caller (or not needed).
+#[cfg(windows)]
+pub(crate) fn sync_heaps_held() {
+    static HANG: crate::hang::Label = crate::hang::Label("a heap sync (descriptor::sync_heaps)");
+    let _sync = crate::hang::within(&HANG);
     if gpu::enabled() {
         crate::host::wait_until_head_drained();
     }
     /// A heap's start, its address, and the ranges written since the last sync.
     type Written = (u64, usize, Vec<(usize, usize)>);
+    // Records mode: one round at a time, told as the sync goes.
+    let _round = crate::records::round_guard();
+    let records = crate::records::on();
+    // The heap whose ranges are checked (records mode's rounds).
+    let telling = std::cell::Cell::new(0usize);
     // The written ranges of every heap, taken in one short hold of the lock.
     let taking = std::time::Instant::now();
     sync_stat(SyncStat::Syncs, 1);
@@ -566,7 +613,8 @@ pub(crate) fn sync_heaps() {
     thread_local! {
         static SYNC_PAGE_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let batch_slots = sync_batch_slots();
+    // `MANGROVE_SYNC_PARALLEL`: a batch's worth for each of its parts.
+    let batch_slots = crate::sync_parallel::batch_slots(sync_batch_slots());
     let batched = batch_slots > 0;
     let sync_range = |host: &host::HostHeap,
                       count: u32,
@@ -588,6 +636,17 @@ pub(crate) fn sync_heaps() {
         crate::copystat::add(crate::copystat::C::SyncSlots, last.saturating_sub(first));
         sync_stat(SyncStat::Slots, last.saturating_sub(first));
         let checking = std::time::Instant::now();
+        // Records mode: the round is told of the records written here (a
+        // heap not adopted keeps its slots made as before).
+        if records && step == 32 {
+            crate::records::tell(
+                telling.get(),
+                start,
+                count,
+                first as u32,
+                (last - first) as u32,
+            );
+        }
         if batched {
             host.sync_slots_bytes_gathered(
                 first as u32,
@@ -633,6 +692,7 @@ pub(crate) fn sync_heaps() {
     }
     let mut gathered: Vec<(u32, [u32; 3])> = Vec::new();
     for (start, at, ranges) in work {
+        telling.set(at);
         for (from, to) in ranges {
             for page in (from & !(page_size - 1)..to).step_by(page_size) {
                 let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -718,6 +778,11 @@ pub(crate) fn sync_heaps() {
     SYNC_PAGE_BUF.with(|b| {
         *b.borrow_mut() = page_buf;
     });
+    // Records mode: the round's end (the audit once a frame, and the steps
+    // that wait for submissions).
+    if records {
+        crate::records::round_end();
+    }
 }
 
 /// Makes the views of slots `slots` that were left null (textures the title
@@ -726,6 +791,21 @@ pub(crate) fn sync_heaps() {
 /// they view as used (`crate::resource::evict`).
 #[cfg(windows)]
 pub(crate) fn make_read(slots: &[u32]) {
+    // Records mode: programs mark the canonical slots they read.
+    if crate::records::on() {
+        return crate::records::make_read(slots);
+    }
+    // Their reads are seen: no heap owes them any more (`Viewed::owe`).
+    if crate::bindless::owed_total() != 0 {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        for &(_, _, at) in heaps.iter() {
+            // SAFETY: registered heaps are live (removed when dropped).
+            let heap = unsafe { &*(at as *const Heap) };
+            if let Some(host) = heap.made_host() {
+                slots.iter().for_each(|&slot| host.viewed.owed_made(slot));
+            }
+        }
+    }
     if crate::heap_worker::on() {
         let frame = crate::queue::presented();
         let mut kick_heaps: Vec<usize> = Vec::new();
@@ -836,6 +916,9 @@ pub(crate) fn show_held() {
             host.show_held();
         }
     }
+    drop(heaps);
+    // Records mode: the canonical slots held back.
+    crate::records::show_held();
 }
 
 /// Wakes the background heap worker for any shader-visible view heap that has
@@ -875,6 +958,9 @@ pub(crate) fn remake_unordered() {
             made += host.remake_unordered(start, u64::from(step));
         }
     }
+    drop(heaps);
+    // Records mode: the canonical slots' too.
+    made += crate::records::remake_unordered();
     tracing::info!(made, "shaders write through heaps: unordered texture views made again");
 }
 
@@ -890,6 +976,12 @@ pub(crate) fn read_textures(slots: &[u32]) -> std::collections::HashSet<usize> {
         if let (Some(Some(host)), VIEWS_KIND) = (heap.host.get(), heap.desc.kind) {
             textures.extend(host.textures_at(slots));
         }
+    }
+    drop(heaps);
+    // Records mode: the read marks are canonical slots' numbers.
+    if crate::records::on() {
+        textures = Default::default();
+        crate::records::textures_at(slots, &mut textures);
     }
     textures
 }
@@ -911,6 +1003,8 @@ pub(crate) fn evict(textures: &std::collections::HashSet<usize>) {
         }
     }
     gpu_views::on_textures_evicted(textures);
+    // Records mode: canonical slots holding them are left null too.
+    crate::records::evict(textures);
 }
 
 /// Gives back dynamic slots of the host heap behind the title heap at
@@ -923,6 +1017,28 @@ pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.release(id, first, n);
+    }
+}
+
+/// Records mode (`crate::records`): `each` called for every shader-visible
+/// view heap of the title's while none can be released: its address (as the
+/// registry has it), its first slot's address, its slots, and its host heap
+/// if made.
+#[cfg(windows)]
+pub(crate) fn view_heaps_each(mut each: impl FnMut(usize, u64, u32, Option<&host::HostHeap>)) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(start, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped, which waits
+        // for the lock we hold).
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.desc.kind == VIEWS_KIND {
+            each(
+                at,
+                start,
+                heap.desc.count,
+                heap.host.get().and_then(Option::as_ref),
+            );
+        }
     }
 }
 
@@ -958,6 +1074,9 @@ impl Drop for Heap {
         if let Some(token) = self.told {
             crate::port_descriptors::let_go(token);
         }
+        // Records mode: its canonical slots' heap goes, and what its slots
+        // named is let go.
+        crate::records::detach(at, self.host.get().and_then(Option::as_ref));
     }
 }
 
@@ -1304,6 +1423,15 @@ fn shape_number(shape: Shape) -> Option<u32> {
         return None;
     }
     let at = shapes.list.len() as u32;
+    // Records mode: the shape's row, before any record can name the shape.
+    #[cfg(windows)]
+    if crate::records::on() {
+        let (unordered, resource, rest) = shape;
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&rest[..10]);
+        desc[12..].copy_from_slice(&rest[10..]);
+        crate::records::shape_made(at, &View::Placed(unordered, resource, desc));
+    }
     shapes.list.push(shape);
     shapes.index.insert(shape, at);
     SHAPES_KNOWN.store(shapes.list.len(), std::sync::atomic::Ordering::Release);
@@ -1434,8 +1562,7 @@ fn record(handle: u64, view: View) {
     }
     // A view its record names whole needs neither the table nor its lock.
     if let Some([i, generation]) = inline_words(&view) {
-        // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-        unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+        put_record(handle, i, generation, &view);
         #[cfg(windows)]
         mirror(handle);
         return;
@@ -1448,8 +1575,7 @@ fn record(handle: u64, view: View) {
         drop(waited);
         let found = views.index.get(&view).map(|&i| (i, views.list[i as usize].1));
         if let Some((i, generation)) = found {
-            // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-            unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+            put_record(handle, i, generation, &view);
         }
         found.is_some()
     };
@@ -1462,13 +1588,39 @@ fn record(handle: u64, view: View) {
     let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     drop(waited);
     let (i, generation) = views.entry_kept(view);
+    // Records mode: the entry's row, before a record names it.
+    #[cfg(windows)]
+    if crate::records::on() {
+        crate::records::entry_made(i, generation, Some(&views.list[i as usize].0));
+    }
     // Before the record names it, as the heap syncs check it without the lock.
     set_view_gen(i, generation);
-    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    put_record(handle, i, generation, &views.list[i as usize].0);
     drop(views);
     #[cfg(windows)]
     mirror(handle);
+}
+
+/// Writes the record `[VIEW_TAG, i, generation]` of `view` at `handle`; in
+/// records mode (`crate::records`, `MANGROVE_RECORDS=1`) a view's record has
+/// a fourth word, its hint (`records::describe`), and is written in one
+/// store where it can be: programs read it in place.
+fn put_record(handle: u64, i: u32, generation: u32, view: &View) {
+    #[cfg(windows)]
+    if crate::records::on() && !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+        let hint = crate::records::describe(view, i, generation);
+        crate::records::store_record(handle, [VIEW_TAG, i, generation, hint]);
+        return;
+    }
+    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+}
+
+/// Records mode (`crate::records`): the view the record words `(i,
+/// generation)` name, if it is current, pinned.
+#[cfg(windows)]
+pub(crate) fn view_of(i: u32, generation: u32) -> Option<ViewPin> {
+    view_at(i, generation)
 }
 
 /// Lock-free mirror of each recorded view entry's active generation (0 when
@@ -1528,6 +1680,8 @@ pub(crate) fn views_forgot() -> u64 {
 
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
+    #[cfg(windows)]
+    let mut gone: Vec<(u32, u32)> = Vec::new();
     let removed = {
         let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
         let Some(entries) = views.by_resource.remove(&resource) else {
@@ -1548,6 +1702,8 @@ pub(crate) fn forget(resource: usize) {
             // `forget` of that resource skips.
             views.free.push(i);
             removed = true;
+            #[cfg(windows)]
+            gone.push((i, generation));
         }
         if removed {
             VIEWS_FORGOT.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -1560,6 +1716,11 @@ pub(crate) fn forget(resource: usize) {
     }
     #[cfg(not(windows))]
     let _ = removed;
+    // Records mode: their rows cleared, their canonical slots given up.
+    #[cfg(windows)]
+    if crate::records::on() {
+        crate::records::forgotten(&gone);
+    }
 }
 
 /// A current view whose resources cannot be freed while it is used: it holds
@@ -1745,6 +1906,25 @@ pub(crate) fn view_safe(handle: u64) -> Option<ViewPin> {
     let i = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
     let generation = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
     (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten()
+}
+
+/// Like [`view_safe`], reading the slot in place where the host can
+/// (`crate::host::read_into_direct`: a fault on an unmapped page falls back
+/// to the kernel): no system call for a slot that is there.
+#[cfg(windows)]
+pub(crate) fn view_direct(handle: u64) -> Option<ViewPin> {
+    if handle == 0 {
+        return None;
+    }
+    let mut raw = [0u8; 12];
+    if !crate::host::read_into_direct(handle as *const u8, &mut raw) {
+        return None;
+    }
+    let word =
+        |w: usize| u32::from_le_bytes([raw[4 * w], raw[4 * w + 1], raw[4 * w + 2], raw[4 * w + 3]]);
+    (word(0) == VIEW_TAG)
+        .then(|| view_at(word(1), word(2)))
+        .flatten()
 }
 
 /// The view recorded at `handle` and the `(generation << 32) | index` key that
@@ -2041,7 +2221,21 @@ pub(crate) extern "system" fn create_heap(
         }
         (placement.address, None)
     } else {
-        match Memory::zeroed(size, 64) {
+        // Records mode: a view heap of ours in whole pages, which the host
+        // reads in place (`HostHeap::attach_records`).
+        #[cfg(windows)]
+        let (own, align) = if desc.kind == VIEWS_KIND
+            && desc.flags & SHADER_VISIBLE != 0
+            && crate::records::on()
+        {
+            let page = crate::watch::PAGE as u64;
+            (size.next_multiple_of(page), page)
+        } else {
+            (size, 64)
+        };
+        #[cfg(not(windows))]
+        let (own, align) = (size, 64);
+        match Memory::zeroed(own, align) {
             Ok(memory) => (memory.address(), Some(memory)),
             Err(hr) => return hr,
         }
@@ -2085,6 +2279,39 @@ pub(crate) extern "system" fn create_heap(
         crate::title_split::set_heaps(&heaps);
     }
     result
+}
+
+/// Tests (`crate::records`): a shader-visible view heap of `count` slots in
+/// memory of ours: the object and its first slot's address. Released with
+/// [`test_release_heap`].
+#[cfg(all(test, windows))]
+pub(crate) fn test_view_heap(count: u32) -> (This, u64) {
+    #[repr(C)]
+    struct Described(HeapDesc, Placement);
+    let described = Described(
+        HeapDesc {
+            kind: VIEWS_KIND,
+            count,
+            flags: SHADER_VISIBLE,
+            nodes: 0,
+        },
+        Placement {
+            address: 0,
+            size: 0,
+        },
+    );
+    let mut this = std::ptr::null();
+    assert_eq!(
+        create_heap(std::ptr::null(), &described.0, &HEAP_IIDS[0], &mut this),
+        crate::object::S_OK
+    );
+    (this, heap(this).start)
+}
+
+/// Tests: releases a heap [`test_view_heap`] made.
+#[cfg(all(test, windows))]
+pub(crate) fn test_release_heap(this: This) {
+    release(this);
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -3043,7 +3270,7 @@ pub(crate) mod tests {
             user_data: 4,
             slot: 1,
         };
-        let made = state.tables(&list, &[range], &[], true, &[(1, 8)], true);
+        let made = state.tables(&list, &[range], &[], true, &[(1, 8)], true, false);
         let [(1, offset)] = made[..] else {
             panic!("one fresh table for root parameter 1, not {made:?}");
         };
@@ -3197,5 +3424,368 @@ pub(crate) mod tests {
         assert_eq!(next_generation(1), 2);
         assert_eq!(next_generation(GENERATION_MASK), 1);
         assert_eq!(next_generation(u32::MAX), 1);
+    }
+
+    #[cfg(windows)]
+    mod hang_stress_tests;
+
+    /// `MANGROVE_PREP_OVERLAP=1` (`crate::prep_overlap`): heap syncs on
+    /// `mangrove-prep-next` beside the worker, one at a time.
+    #[cfg(windows)]
+    mod overlap_tests {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        /// Distinct sampler records, as the title copies them into its heap.
+        fn sampler_records() -> Vec<[u8; 16]> {
+            let mut out = Vec::new();
+            for filter in [0u32, 1, 4, 5, 16, 17, 20, 21] {
+                for mode in 1u32..=4 {
+                    let mut rec = [0u64; 2];
+                    let mut desc = [0u32; 13];
+                    desc[..4].copy_from_slice(&[filter, mode, mode, mode]);
+                    (desc[5], desc[11]) = (1, 0x7f7f_ffff);
+                    create_sampler(std::ptr::null(), &desc, rec.as_mut_ptr() as u64);
+                    // SAFETY: 16 bytes of `rec`.
+                    out.push(unsafe { std::mem::transmute::<[u64; 2], [u8; 16]>(rec) });
+                }
+            }
+            out
+        }
+
+        /// The made key of a record (`HostHeap::made_key`): its second and
+        /// third words.
+        fn key(rec: &[u8; 16]) -> u64 {
+            let word = |i: usize| {
+                u64::from(u32::from_le_bytes(
+                    rec[4 * i..4 * i + 4].try_into().unwrap(),
+                ))
+            };
+            word(2) << 32 | word(1)
+        }
+
+        /// A sync waits for one in progress on another thread: that one took
+        /// the written ranges, and their slots must be made before the
+        /// submission that asked for this sync runs.
+        #[test]
+        fn a_sync_waits_for_one_ahead_in_progress() {
+            let _serial = crate::prep_overlap::test_serial();
+            let _gate = crate::prep_overlap::test_gate();
+            let (held, holding) = std::sync::mpsc::channel();
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    crate::prep_overlap::as_ahead(|| {
+                        let gate = crate::prep_overlap::one_at_a_time();
+                        assert!(gate.is_some(), "syncs go one at a time");
+                        held.send(()).unwrap();
+                        std::thread::sleep(Duration::from_millis(80));
+                        drop(gate);
+                    });
+                });
+                holding.recv().unwrap();
+                let started = Instant::now();
+                sync_heaps();
+                assert!(
+                    started.elapsed() >= Duration::from_millis(60),
+                    "the sync went ahead of the one in progress ({:?})",
+                    started.elapsed()
+                );
+            });
+        }
+
+        /// The title writes records into its heap while another thread
+        /// syncs over and over, as `mangrove-prep-next` does; each sync of
+        /// the worker's after the writes finds every slot made from the last
+        /// record written to it, whichever thread took the page.
+        #[test]
+        fn a_sync_after_syncs_ahead_has_every_record_written_before_it() {
+            let _serial = crate::prep_overlap::test_serial();
+            let _gate = crate::prep_overlap::test_gate();
+            let _going = crate::prep_overlap::test_keep_going();
+            const PAGES: usize = 2;
+            let memory = crate::watch::tests::pool(PAGES);
+            let count = (PAGES * crate::watch::PAGE / 16) as u32;
+            let desc = HeapDesc {
+                kind: SAMPLERS,
+                count,
+                flags: SHADER_VISIBLE,
+                nodes: 1,
+            };
+            let placement = Placement {
+                address: memory as u64,
+                size: u64::from(count) * 16,
+            };
+            let h = owner(desc, placement);
+            if let Some(host) = heap(h.0).host() {
+                let records = sampler_records();
+                let done = AtomicBool::new(false);
+                let mut seed = 0x2545_f491_u64;
+                let mut next = move || {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as usize
+                };
+                let ahead = std::thread::scope(|s| {
+                    let ahead = s.spawn(|| {
+                        let mut n = 0u64;
+                        while !done.load(Ordering::Acquire) {
+                            n += u64::from(crate::prep_overlap::sync_once());
+                            std::thread::yield_now();
+                        }
+                        n
+                    });
+                    for round in 0..300 {
+                        let mut last = std::collections::HashMap::new();
+                        for _ in 0..1 + next() % 96 {
+                            let i = (next() % count as usize) as u32;
+                            let rec = &records[next() % records.len()];
+                            // SAFETY: slot `i` of the heap's memory, ours;
+                            // its page is guarded (our handler opens it).
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    rec.as_ptr(),
+                                    (memory + i as usize * 16) as *mut u8,
+                                    16,
+                                );
+                            }
+                            last.insert(i, key(rec));
+                        }
+                        sync_heaps();
+                        for (&i, &k) in &last {
+                            assert_eq!(
+                                host.made_key(i),
+                                Some(k),
+                                "round {round}: slot {i} made from its last record"
+                            );
+                        }
+                    }
+                    done.store(true, Ordering::Release);
+                    ahead.join().unwrap()
+                });
+                assert!(ahead > 0, "syncs ran ahead");
+            }
+            drop(h);
+            crate::watch::tests::free(memory);
+        }
+
+        /// A kick starts `mangrove-prep-next`, which syncs again until a sync
+        /// of the worker's begins; that sync waits for the one in progress,
+        /// and none is made ahead after it until the next kick.
+        #[test]
+        fn a_kick_syncs_ahead_until_the_workers_sync_begins() {
+            let _serial = crate::prep_overlap::test_serial();
+            struct Off;
+            impl Drop for Off {
+                fn drop(&mut self) {
+                    crate::prep_overlap::TEST_OVERLAP.store(false, Ordering::Release);
+                }
+            }
+            crate::prep_overlap::TEST_OVERLAP.store(true, Ordering::Release);
+            let _off = Off;
+            // `prep_overlap`'s counters: kicks, and syncs on mangrove-prep-next.
+            const KICKS: usize = 0;
+            const SYNCS: usize = 2;
+            // Other tests run beside this one: their heap syncs end the syncs
+            // ahead too, and their submissions kick. A round they disturbed
+            // is tried again.
+            let (mut most, mut checked) = (0, false);
+            for _ in 0..50 {
+                let _ = crate::prep_overlap::take_for_test();
+                crate::prep_overlap::kick();
+                // Syncs ahead begin, and are made again
+                // (`MANGROVE_PREP_OVERLAP_MS` 1 by default).
+                let started = Instant::now();
+                let mut ran = 0;
+                while ran < 2 && started.elapsed() < Duration::from_secs(2) {
+                    std::thread::sleep(Duration::from_millis(2));
+                    ran += crate::prep_overlap::take_for_test()[SYNCS];
+                }
+                most = most.max(ran);
+                if ran < 2 {
+                    continue;
+                }
+                // The worker's own sync ends them (one in progress finishes
+                // first, while the worker waits for it; its count may come
+                // a little later).
+                sync_heaps();
+                let early = crate::prep_overlap::take_for_test();
+                std::thread::sleep(Duration::from_millis(30));
+                let late = crate::prep_overlap::take_for_test();
+                std::thread::sleep(Duration::from_millis(60));
+                let after = crate::prep_overlap::take_for_test();
+                // A kick since then (another test's submission) starts
+                // syncs ahead again, as it should.
+                if early[KICKS] + late[KICKS] + after[KICKS] > 0 {
+                    eprintln!("kicked again by another test: {early:?} {late:?} {after:?}");
+                    continue;
+                }
+                assert_eq!(
+                    after[SYNCS], 0,
+                    "no sync ahead after the worker's began: {after:?}"
+                );
+                checked = true;
+                break;
+            }
+            assert!(
+                checked,
+                "mangrove-prep-next synced again after a kick (at most {most} syncs in a round)"
+            );
+        }
+
+        /// The submit worker's time a frame with and without the next
+        /// preparation's heap sync beside the rest of this one, as a world
+        /// frame of Grand Theft Auto VI has them (~45k slots made again a
+        /// frame, four big host submissions, 15 ms of other preparing each):
+        /// a title thread writes constant buffer views into a heap of 256k
+        /// slots in title memory and submits four times a frame, at most a
+        /// frame ahead; the worker syncs at each submission, then spins for
+        /// the rest of its preparing. Prints the worker's ms a frame, in its
+        /// syncs and whole. `--ignored --nocapture bench_prep_overlap`;
+        /// `PREP_OVERLAP_BENCH_OTHER_US` sets the rest of a submission's
+        /// preparing (default 15000).
+        #[test]
+        #[ignore = "times the submit worker's heap syncs with and without the overlap"]
+        fn bench_prep_overlap() {
+            let _serial = crate::prep_overlap::test_serial();
+            const SLOTS: u32 = 1 << 18;
+            const SUBS: usize = 4;
+            const CHANGED: usize = 11_000;
+            const FRAMES: usize = 16;
+            const WARM: usize = 3;
+            const RING: usize = 4 << 20;
+            let other = Duration::from_micros(
+                std::env::var("PREP_OVERLAP_BENCH_OTHER_US")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(15_000),
+            );
+            let pages = SLOTS as usize * 32 / crate::watch::PAGE;
+            let memory = crate::watch::tests::pool(pages);
+            let ring = crate::watch::tests::pool(RING / crate::watch::PAGE);
+            crate::shadow::register(ring, ring as u64, RING as u64);
+            let h = owner(
+                HeapDesc {
+                    kind: VIEWS_KIND,
+                    count: SLOTS,
+                    flags: SHADER_VISIBLE,
+                    nodes: 1,
+                },
+                Placement {
+                    address: memory as u64,
+                    size: u64::from(SLOTS) * 32,
+                },
+            );
+            if heap(h.0).host().is_none() {
+                crate::shadow::unregister(ring, ring as u64);
+                return; // no host GPU here
+            }
+            // Constant buffer views into the ring, as the title's per-draw
+            // constants: records of ours, copied into the heap as bytes.
+            let records: Vec<[u32; 3]> = (0..4096usize)
+                .map(|n| {
+                    let address = ring as u64 + (n % 8192) as u64 * 512;
+                    let mut rec = [0u32; 8];
+                    create_cbv(
+                        std::ptr::null(),
+                        &[address as u32, (address >> 32) as u32, 256, 0],
+                        rec.as_mut_ptr() as u64,
+                    );
+                    [rec[0], rec[1], rec[2]]
+                })
+                .collect();
+            struct Off;
+            impl Drop for Off {
+                fn drop(&mut self) {
+                    crate::prep_overlap::TEST_OVERLAP.store(false, Ordering::Release);
+                }
+            }
+            let _off = Off;
+            // (the overlap, the title's writes spread over its part's time).
+            for (overlap, paced) in [(false, false), (true, false), (false, true), (true, true)] {
+                crate::prep_overlap::TEST_OVERLAP.store(overlap, Ordering::Release);
+                let (submit, submitted) = std::sync::mpsc::sync_channel::<()>(SUBS);
+                let mut sync_time = Duration::ZERO;
+                let mut wall = Duration::ZERO;
+                let _ = crate::prep_overlap::take_for_test();
+                std::thread::scope(|s| {
+                    // The title: a frame's writes in four parts, each
+                    // submitted; paced, a part's writes spread over the
+                    // worker's time for a submission, as the title's threads
+                    // write while it runs.
+                    s.spawn(|| {
+                        let mut seed = 0x9e37_79b9_u64;
+                        let mut next = move || {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 7;
+                            seed ^= seed << 17;
+                            seed as usize
+                        };
+                        let page_slots = crate::watch::PAGE / 32;
+                        for _ in 0..(WARM + FRAMES) * SUBS {
+                            // ~32 pages a part, ~340 slots each.
+                            for _ in 0..32 {
+                                let page = next() % pages;
+                                for _ in 0..CHANGED / 32 {
+                                    let i = page * page_slots + next() % page_slots;
+                                    let k = next() % records.len();
+                                    // SAFETY: slot `i` of the heap's memory.
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            records[k].as_ptr().cast::<u8>(),
+                                            (memory + i * 32) as *mut u8,
+                                            12,
+                                        );
+                                    }
+                                }
+                                if paced {
+                                    std::thread::sleep(other / 40);
+                                }
+                            }
+                            submit.send(()).unwrap();
+                        }
+                    });
+                    // The submit worker.
+                    let mut frame_started = Instant::now();
+                    for n in 0..(WARM + FRAMES) * SUBS {
+                        submitted.recv().unwrap();
+                        if n == WARM * SUBS {
+                            frame_started = Instant::now();
+                            sync_time = Duration::ZERO;
+                        }
+                        let syncing = Instant::now();
+                        sync_heaps();
+                        sync_time += syncing.elapsed();
+                        crate::prep_overlap::kick();
+                        let spin = Instant::now();
+                        while spin.elapsed() < other {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    wall = frame_started.elapsed();
+                });
+                // The last kick's syncs end with this sync.
+                sync_heaps();
+                let stats = crate::prep_overlap::take_for_test();
+                eprintln!(
+                    "overlap {}, title {}: submit worker {:.1} ms a frame, {:.1} of it in its heap syncs (the rest \
+                     {:.1} ms a submission); mangrove-prep-next: {} syncs, {:.1} ms, {} slots; the worker's waits \
+                     for one {} ({:.1} ms)",
+                    if overlap { "on" } else { "off" },
+                    if paced { "paced" } else { "back to back" },
+                    wall.as_secs_f64() * 1e3 / FRAMES as f64,
+                    sync_time.as_secs_f64() * 1e3 / FRAMES as f64,
+                    other.as_secs_f64() * 1e3,
+                    stats[2],
+                    stats[3] as f64 / 1e6,
+                    stats[4],
+                    stats[6],
+                    stats[7] as f64 / 1e6,
+                );
+            }
+            drop(h);
+            crate::shadow::unregister(ring, ring as u64);
+        }
     }
 }

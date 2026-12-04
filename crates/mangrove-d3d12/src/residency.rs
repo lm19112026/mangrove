@@ -31,6 +31,16 @@ struct State {
     /// Writable aliases of title memory (`alias`) let go: address, bytes,
     /// and the work they wait for, freed after the buffers over them.
     aliases: Vec<(usize, usize, u64)>,
+    /// The second lane's (`lanes`): mangrovemsc adds a set to the queue it
+    /// is made for only, so the lane has a set of its own holding what this
+    /// one holds. What this set holds (kept with `MANGROVE_ASYNC_QUEUE=1`,
+    /// for the lane's set when it is made), the lane's set, and what it
+    /// still lacks (added before the lane's next submission; removals go
+    /// into it at once, before their release).
+    members: Option<std::collections::HashSet<Handle>>,
+    lane_set: Handle,
+    lane_pending: Vec<Handle>,
+    lane_failed: bool,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -39,6 +49,10 @@ static STATE: Mutex<State> = Mutex::new(State {
     failed: false,
     retired: Vec::new(),
     aliases: Vec::new(),
+    members: None,
+    lane_set: 0,
+    lane_pending: Vec::new(),
+    lane_failed: false,
 });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
@@ -87,6 +101,10 @@ static TILES: Mutex<State> = Mutex::new(State {
     failed: false,
     retired: Vec::new(),
     aliases: Vec::new(),
+    members: None,
+    lane_set: 0,
+    lane_pending: Vec::new(),
+    lane_failed: false,
 });
 
 fn tiles() -> std::sync::MutexGuard<'static, State> {
@@ -371,6 +389,16 @@ fn apply(gpu: &Gpu, s: &mut State, remove: &[Handle], main: bool) {
             );
         }
     }
+    if done.is_ok() {
+        mirror(
+            gpu,
+            msc,
+            s,
+            &add,
+            remove,
+            if main { "the" } else { "the tiles'" },
+        );
+    }
     if !main {
         if let Err(why) = done {
             // Only the making of the set fails: what it was to hold joins
@@ -392,4 +420,104 @@ fn apply(gpu: &Gpu, s: &mut State, remove: &[Handle], main: bool) {
         s.failed = true;
     }
     ACTIVE.store(s.set != 0 && !s.failed, Ordering::Release);
+}
+
+/// After `add` joined and `remove` left the set of `s` (`which`), with
+/// `MANGROVE_ASYNC_QUEUE=1`: noted in what it holds, the additions left for
+/// the second lane's set ([`flush_lane`]), the removals made there now
+/// (before the release behind them).
+fn mirror(
+    gpu: &Gpu,
+    msc: &mangrove_metal::Msc,
+    s: &mut State,
+    add: &[Handle],
+    remove: &[Handle],
+    which: &str,
+) {
+    if !crate::lanes::on() {
+        return;
+    }
+    let members = s.members.get_or_insert_with(Default::default);
+    members.extend(add.iter().copied());
+    for h in remove {
+        members.remove(h);
+    }
+    if s.lane_set == 0 || s.lane_failed {
+        return;
+    }
+    s.lane_pending.extend_from_slice(add);
+    let mut gone = Vec::new();
+    for &h in remove {
+        match s.lane_pending.iter().position(|&p| p == h) {
+            Some(i) => {
+                s.lane_pending.swap_remove(i);
+            }
+            None => gone.push(h),
+        }
+    }
+    if gone.is_empty() {
+        return;
+    }
+    let queue = crate::lanes::metal_queue(gpu, 1);
+    // SAFETY: our device, the lane's queue and set; the allocations are
+    // live (a removal comes before its release).
+    if let Err(why) = unsafe { msc.residency(gpu.device, queue, &mut s.lane_set, &[], &gone) } {
+        eprintln!(
+            "mangrove-d3d12: {which} residency set of the second Metal queue failed a removal ({why})"
+        );
+        s.lane_failed = true;
+    }
+}
+
+/// Before a submission on lane `lane` (`lanes`): its residency sets get
+/// what the first lane's hold and they lack yet (made with all of it, and
+/// added to the lane's queue, the first time).
+pub(crate) fn flush_lane(gpu: &Gpu, lane: usize) {
+    if lane == 0 || !crate::lanes::active() {
+        return;
+    }
+    let Some(msc) = gpu.msc else { return };
+    let queue = crate::lanes::metal_queue(gpu, lane);
+    for (state, which) in [(&STATE, "the"), (&TILES, "the tiles'")] {
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.set == 0 || s.failed || s.lane_failed {
+            continue;
+        }
+        let add: Vec<Handle> = if s.lane_set == 0 {
+            s.lane_pending.clear();
+            s.members
+                .as_ref()
+                .map(|m| m.iter().copied().collect())
+                .unwrap_or_default()
+        } else if s.lane_pending.is_empty() {
+            continue;
+        } else {
+            std::mem::take(&mut s.lane_pending)
+        };
+        let first = s.lane_set == 0;
+        let started = std::time::Instant::now();
+        // SAFETY: our device, the lane's queue and set; the allocations are
+        // live (removals reach this set before their release).
+        let done = unsafe { msc.residency(gpu.device, queue, &mut s.lane_set, &add, &[]) };
+        let took = started.elapsed();
+        match done {
+            Ok(()) if first => eprintln!(
+                "mangrove-d3d12: {which} residency set of the second Metal queue made with {} allocations ({:.1} ms)",
+                add.len(),
+                took.as_secs_f64() * 1e3
+            ),
+            Ok(()) if took.as_millis() >= SLOW_COMMIT_MS => eprintln!(
+                "mangrove-d3d12: a commit of {which} residency set of the second Metal queue took {:.1} ms ({} added)",
+                took.as_secs_f64() * 1e3,
+                add.len()
+            ),
+            Ok(()) => {}
+            Err(why) => {
+                eprintln!(
+                    "mangrove-d3d12: no {which} residency set for the second Metal queue ({why})"
+                );
+                s.lane_failed = true;
+            }
+        }
+    }
 }

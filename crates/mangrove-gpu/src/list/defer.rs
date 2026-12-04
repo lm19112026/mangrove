@@ -567,9 +567,15 @@ fn replay(this: This, cmds: &[Cmd], progress: &watchdog::Progress) {
                 super::with_state(this, |list, s| s.set_targets(list, handles, depth));
             }
             Cmd::Barrier(count, barriers) => {
-                super::barrier(this, count, barriers);
+                super::with_span_ahead(span_ahead(&cmds[at + 1..]), || {
+                    super::barrier(this, count, barriers);
+                });
             }
-            Cmd::BarrierGroups(count, groups) => super::barrier_groups(this, count, groups),
+            Cmd::BarrierGroups(count, groups) => {
+                super::with_span_ahead(span_ahead(&cmds[at + 1..]), || {
+                    super::barrier_groups(this, count, groups);
+                });
+            }
             Cmd::CopyBuffer(dst, dst_offset, src, src_offset, len) => {
                 super::copy_buffer_region(this, dst, dst_offset, src, src_offset, len);
             }
@@ -610,6 +616,47 @@ fn replay(this: This, cmds: &[Cmd], progress: &watchdog::Progress) {
             }
         }
     }
+}
+
+/// For a title barrier being replayed, with clamp group passes seated at
+/// the start of a span (`crate::indirect::span_gate_enabled`): the records
+/// of the indirect executions in `after` (the calls after it) up to the
+/// span's end that a group pass could take (`super::groupable_records`).
+fn span_ahead(after: &[Cmd]) -> Option<Vec<(u64, u64)>> {
+    if !crate::indirect::span_gate_enabled() || !crate::indirect::groups_enabled() {
+        return None;
+    }
+    Some(
+        span_indirects(after)
+            .filter_map(|(signature, max, arguments, offset, count)| {
+                super::groupable_records(signature, max, arguments, offset, count)
+            })
+            .collect(),
+    )
+}
+
+/// The indirect executions (signature, max, arguments, offset, count) of
+/// `cmds` up to the end of the span they start in: the next barrier, or a
+/// wait (which starts a host list of its own, `super::wait`).
+fn span_indirects(cmds: &[Cmd]) -> impl Iterator<Item = (This, u32, This, u64, This)> + '_ {
+    cmds.iter()
+        .take_while(|c| {
+            !matches!(
+                c,
+                Cmd::Barrier(..) | Cmd::BarrierGroups(..) | Cmd::Wait32(..) | Cmd::Wait64(..)
+            )
+        })
+        .filter_map(|c| match *c {
+            Cmd::Indirect {
+                signature,
+                max,
+                arguments,
+                offset,
+                count,
+                ..
+            } => Some((signature, max, arguments, offset, count)),
+            _ => None,
+        })
 }
 
 /// What a translation replays: the calls and the pipelines they hold.
@@ -1253,5 +1300,50 @@ mod tests {
     #[test]
     fn a_call_is_a_few_words() {
         assert!(size_of::<Cmd>() <= 56, "{}", size_of::<Cmd>());
+    }
+
+    /// A span's indirect executions, for a clamp group pass seated at its
+    /// start, are those before the next barrier or wait, in order.
+    #[test]
+    fn a_span_ends_at_the_next_barrier_or_wait() {
+        let indirect = |offset: u64| Cmd::Indirect {
+            signature: std::ptr::null(),
+            max: 1,
+            arguments: std::ptr::null(),
+            offset,
+            count: std::ptr::null(),
+            count_offset: 0,
+        };
+        let offsets = |cmds: &[Cmd]| -> Vec<u64> {
+            span_indirects(cmds).map(|(_, _, _, at, _)| at).collect()
+        };
+        let ends = [
+            Cmd::Barrier(0, std::ptr::null()),
+            Cmd::BarrierGroups(0, std::ptr::null()),
+            Cmd::Wait32(0, 0, 0, 0, 0),
+            Cmd::Wait64(0, 0, 0, 0),
+        ];
+        for end in ends {
+            let cmds = [
+                indirect(0),
+                Cmd::Draw(3, 1, 0, 0),
+                Cmd::Dispatch(1, 1, 1),
+                indirect(12),
+                end,
+                indirect(24),
+            ];
+            assert_eq!(offsets(&cmds), [0, 12]);
+            assert_eq!(
+                offsets(&cmds[4..]),
+                [] as [u64; 0],
+                "one starts with its end"
+            );
+            assert_eq!(offsets(&cmds[5..]), [24]);
+        }
+        assert_eq!(offsets(&[]), [] as [u64; 0]);
+        // Not looked at with the switch off.
+        crate::indirect::with_span_gate(false, || {
+            assert!(span_ahead(&[indirect(0)]).is_none());
+        });
     }
 }

@@ -165,6 +165,33 @@ pub fn run(
             None => println!("hang watchdog  left on: unknown build"),
         }
     }
+    // `MANGROVE_HANG_SPIN=1`: when our hang watchdog (`MANGROVE_HANG_DUMP=1`)
+    // fires, the title threads spinning in Series 1.0.2.1's hash probe are
+    // read from inside the process and logged (mangrove_loader::title_spin).
+    #[cfg(windows)]
+    if std::env::var_os("MANGROVE_HANG_SPIN").is_some_and(|v| v == "1") {
+        if hash.as_str() != "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93" {
+            println!("hang spin      off: only Series 1.0.2.1 has its layout");
+        } else if !mangrove_loader::title_spin::arm(
+            image.base(),
+            mangrove_loader::title_spin::SERIES_1_0_2_1,
+        ) {
+            println!(
+                "hang spin      off: the probe's call and load are not where 1.0.2.1 has them"
+            );
+        } else {
+            mangrove_gpu::add_hang_reporter(mangrove_loader::title_spin::report);
+            if std::env::var_os("MANGROVE_HANG_DUMP").is_some_and(|v| v == "1") {
+                println!(
+                    "hang spin      armed: the hang watchdog reads the threads in the title's hash probe"
+                );
+            } else {
+                println!(
+                    "hang spin      armed, but it runs only with the hang watchdog (MANGROVE_HANG_DUMP=1)"
+                );
+            }
+        }
+    }
     // The title's output size, render scale and upscaler (`MANGROVE_OUTPUT`,
     // `MANGROVE_RENDER_SCALE`, `MANGROVE_UPSCALER`; the output size 1280x720
     // on a Mac without the first, the other two off without theirs),

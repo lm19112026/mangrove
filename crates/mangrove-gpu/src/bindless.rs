@@ -77,6 +77,29 @@ pub(crate) struct Viewed {
     hull_generation: AtomicU64,
     /// Whether fast multiply-and-fold hashing is active (`MANGROVE_QUICK_SYNC`).
     quick_maps: bool,
+    /// The heap's slots holding a texture view left for its first read
+    /// ([`Viewed::owe`]): a submission reading one through the heap reads
+    /// null until a landing has seen the read mark and made the view.
+    owed: Mutex<std::collections::HashSet<u32>>,
+    /// Whether `owed` holds any (one load per flight indexing the heap).
+    owes: AtomicBool,
+}
+
+/// Slots owed over all heaps ([`Viewed::owe`]), for the frame report.
+static OWED_TOTAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many heap slots hold a view left for its first read, all heaps.
+pub(crate) fn owed_total() -> usize {
+    OWED_TOTAL.load(Relaxed)
+}
+
+impl Drop for Viewed {
+    fn drop(&mut self) {
+        let n = self.owed.get_mut().map_or(0, |o| o.len());
+        if n != 0 {
+            OWED_TOTAL.fetch_sub(n, Relaxed);
+        }
+    }
 }
 
 impl Default for Viewed {
@@ -109,7 +132,42 @@ impl Viewed {
             fast: fast.then(SnapshotCache::default),
             hull_generation: AtomicU64::new(0),
             quick_maps,
+            owed: Mutex::default(),
+            owes: AtomicBool::new(false),
         }
+    }
+
+    /// Slot `slot` of the heap holds a texture view left for its first read
+    /// (a texture the title placed itself, one given up): made once a
+    /// landing has seen a shader read it (`crate::descriptor::make_read`).
+    pub(crate) fn owe(&self, slot: u32) {
+        let mut owed = self.owed.lock().unwrap_or_else(|e| e.into_inner());
+        if owed.insert(slot) {
+            OWED_TOTAL.fetch_add(1, Relaxed);
+            self.owes.store(true, Release);
+        }
+    }
+
+    /// Slot `slot` holds a view again, or a landing saw its read and makes
+    /// the view.
+    pub(crate) fn owed_made(&self, slot: u32) {
+        if !self.owes_any() {
+            return;
+        }
+        let mut owed = self.owed.lock().unwrap_or_else(|e| e.into_inner());
+        if owed.remove(&slot) {
+            OWED_TOTAL.fetch_sub(1, Relaxed);
+            if owed.is_empty() {
+                self.owes.store(false, Release);
+            }
+        }
+    }
+
+    /// Whether a slot of the heap holds a view left for its first read
+    /// (`MANGROVE_MARKS_BEHIND`: a flight whose programs index the heap may
+    /// read null where the landing of a flight ahead would have made it).
+    pub(crate) fn owes_any(&self) -> bool {
+        self.owes.load(Acquire)
     }
 
     /// Monotonic generation bumped whenever `inner.hulls` changes.
@@ -1684,7 +1742,7 @@ fn resolve_views(
 }
 
 /// What a made view reads that title memory feeds.
-fn seen(view: &View) -> Option<Seen> {
+pub(crate) fn seen(view: &View) -> Option<Seen> {
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
     if let View::Shader(resource, _) = view

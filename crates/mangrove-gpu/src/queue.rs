@@ -154,6 +154,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         for &l in lists {
             for segment in crate::list::segments(l) {
                 let waits = segment.waits();
+                // Whose queue it is, for a flight cut over two host queues
+                // (`MANGROVE_ASYNC_QUEUE=1`, `host::split`).
+                crate::host::split::note_queue(&segment, queue(this).kind == 2);
                 held.push(this as usize, Item::Segment(segment, waits));
             }
             if let Some(snap) = crate::list::clone_framegen_snapshot(l) {
@@ -276,6 +279,18 @@ static SUBMIT_DRAIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static SUBMIT_WORK: (std::sync::Mutex<bool>, std::sync::Condvar) =
     (std::sync::Mutex::new(false), std::sync::Condvar::new());
 
+/// What the hang watchdog names (`crate::hang`, `MANGROVE_HANG_DUMP=1`).
+#[cfg(windows)]
+static HANG_DRAIN: crate::hang::Label = crate::hang::Label("SUBMIT_DRAIN (the queues' pump)");
+#[cfg(windows)]
+static HANG_HELD: crate::hang::Label = crate::hang::Label("HELD (every queue's held work)");
+#[cfg(windows)]
+static HANG_IDLE: crate::hang::Label =
+    crate::hang::Label("mangrove-submit's wait for work (idle)");
+#[cfg(windows)]
+static HANG_PRESENTS: crate::hang::Label =
+    crate::hang::Label("a wait for queued presents to be prepared or shown (PresentX)");
+
 #[cfg(windows)]
 thread_local! {
     /// True while this thread holds `SUBMIT_DRAIN` (so nested `Host::execute`
@@ -319,8 +334,10 @@ fn wake_submit() {
 #[cfg(windows)]
 fn submit_worker() {
     crate::cores::started(crate::cores::Role::Submit);
+    IS_WORKER.with(|w| w.set(true));
     loop {
         {
+            let _idle = crate::hang::within(&HANG_IDLE);
             let mut work = SUBMIT_WORK.0.lock().unwrap_or_else(|e| e.into_inner());
             while !*work {
                 work = SUBMIT_WORK.1.wait(work).unwrap_or_else(|e| e.into_inner());
@@ -329,12 +346,306 @@ fn submit_worker() {
         }
         let started = std::time::Instant::now();
         {
-            let _drain = SUBMIT_DRAIN.lock().unwrap_or_else(|e| e.into_inner());
+            let _drain = crate::hang::lock(&SUBMIT_DRAIN, &HANG_DRAIN);
+            worker_part(WorkerPart::DrainLock, started);
             let _on = OnSubmit::enter();
             pump_ready_under_drain(Why::Submission);
         }
         WORKER_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// True on `mangrove-submit` ([`submit_worker`]): what it runs counts in
+    /// [`WORKER_PARTS`].
+    static IS_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calling thread is the submit worker (`mangrove-submit`).
+#[cfg(windows)]
+pub(crate) fn on_submit_worker() -> bool {
+    IS_WORKER.with(std::cell::Cell::get)
+}
+
+/// Parts of the submit worker's busy time ([`WORKER_US`]), in
+/// [`WORKER_PART_NAMES`]' order: what the frame report's "submit worker
+/// busy" line breaks it into besides the host submissions' landing,
+/// preparing and launching.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(crate) enum WorkerPart {
+    /// Waiting for `SUBMIT_DRAIN` (another thread pumping: a present's
+    /// drain, our own synchronous host work, a page mapping done at once).
+    DrainLock,
+    /// Taking the next ready work out of the queues (`HELD`, its lock too).
+    Picking,
+    /// Running host submissions (`Ready::Segments`), all of it.
+    Submissions,
+    /// Landing the flights in the air before a page mapping
+    /// (`CopyPageMappingsBatchX` queued behind its queue, [`direct_only`]
+    /// refusing it).
+    MappingLanding,
+    /// The page mapping itself; with [`map_behind`] its landing of its
+    /// queue's flights too, and the mappings set aside when they run.
+    Mapping,
+    /// Landing the flights in the air before any other queued action
+    /// (a queued present, our host work).
+    ActionLanding,
+    /// That action itself.
+    Action,
+    /// Fence signals the queues held.
+    Signals,
+    /// Noting the frames queued with presents that are prepared now.
+    Prepared,
+}
+
+/// [`WorkerPart`]'s names, for the frame report.
+#[cfg(windows)]
+pub(crate) const WORKER_PART_NAMES: [&str; 9] = [
+    "waiting for the queues' pump lock",
+    "taking ready work",
+    "host submissions",
+    "landing the flights in the air before a page mapping",
+    "page mappings",
+    "landing them before another queued action",
+    "other queued actions",
+    "fence signals",
+    "noting frames prepared",
+];
+
+/// Microseconds of each [`WorkerPart`] since the last [`take_worker_parts`].
+#[cfg(windows)]
+static WORKER_PARTS: [AtomicU64; WORKER_PART_NAMES.len()] =
+    [const { AtomicU64::new(0) }; WORKER_PART_NAMES.len()];
+
+/// Counts the time since `since` as `part`'s, on the submit worker only.
+#[cfg(windows)]
+fn worker_part(part: WorkerPart, since: std::time::Instant) {
+    if on_submit_worker() {
+        WORKER_PARTS[part as usize]
+            .fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
+/// `MANGROVE_LEAN_PUMP=1` (off by default; the coalesced pump of
+/// `MANGROVE_ASYNC_SUBMIT=1`): a take asks each held segment's hazard flags
+/// once and keeps the piece's as it grows ([`crate::hold::JoinFlags`]).
+/// Without it every join test folds the flags of the whole piece, walking
+/// every deferred step of every segment in it, for each segment of a run.
+/// It takes the same work either way. In a GTA world frame the keep-stores
+/// line's pump spent 62 ms outside host submissions without it, 25 ms with
+/// it (runs 88b, 88c); here the worker's line names it ("taking ready
+/// work").
+#[cfg(windows)]
+pub(crate) fn lean_pump() -> bool {
+    #[cfg(test)]
+    match TEST_LEAN_PUMP.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MANGROVE_LEAN_PUMP");
+        if on {
+            tracing::info!(
+                "the held-work pump asks each segment's flags once a take (MANGROVE_LEAN_PUMP=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Tests: [`lean_pump`] (0 as the environment says, 1 off, 2 on).
+#[cfg(all(windows, test))]
+pub(crate) static TEST_LEAN_PUMP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `MANGROVE_MAP_BEHIND=1` (off by default): a page mapping queued behind
+/// its queue's work (`CopyPageMappingsBatchX`, an [`Item::Action`]) lands
+/// only the flights holding that queue's work, through the last of them
+/// ([`land_queue_work`], `Host::land_through`), before it maps: flights
+/// launched after them with other queues' work stay in the air, as the
+/// console runs a queue's mapping after that queue's work and orders it
+/// with no other queue's. And without queued presents (every queue action
+/// is then a page mapping), a mapping whose queue's work is still in the
+/// air is set aside until it lands, its queue held, while the pump takes
+/// and launches other queues' work ([`defer_mapping`]). Without the switch
+/// the pump lands every flight in the air before any action that needs a
+/// landing, and the submit worker waits for the GPU there (2.6 queued
+/// mappings a GTA world frame). A queued present lands everything, as
+/// before; a mapping over direct memory alone ([`mapping_refusal`]) lands
+/// nothing, as before.
+#[cfg(windows)]
+pub(crate) fn map_behind() -> bool {
+    #[cfg(test)]
+    match TEST_MAP_BEHIND.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MANGROVE_MAP_BEHIND");
+        if on {
+            tracing::info!(
+                "page mappings land only the flights with their queue's work (MANGROVE_MAP_BEHIND=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Tests: [`map_behind`] (0 as the environment says, 1 off, 2 on).
+#[cfg(all(windows, test))]
+pub(crate) static TEST_MAP_BEHIND: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Tests: host submissions the pump took ([`Ready::Segments`]), counted
+/// as they are taken (before they are prepared).
+#[cfg(all(windows, test))]
+pub(crate) static PIECES_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// Per queue, the host submission (its number, `crate::host::submissions_begun`)
+/// last holding its work ([`map_behind`]). A leaf lock: nothing is taken
+/// under it, and it is taken under `SUBMIT_DRAIN` alone.
+#[cfg(windows)]
+static LAST_FLIGHT_OF: std::sync::Mutex<Vec<(usize, u64)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+fn note_last_flight(queues: &[usize], value: u64) {
+    let mut last = LAST_FLIGHT_OF.lock().unwrap_or_else(|e| e.into_inner());
+    for &q in queues {
+        match last.iter_mut().find(|(lq, _)| *lq == q) {
+            Some((_, v)) => *v = (*v).max(value),
+            None => last.push((q, value)),
+        }
+    }
+}
+
+/// The host submission last holding `queue`'s work, if any did.
+#[cfg(windows)]
+fn last_flight_of(queue: usize) -> Option<u64> {
+    LAST_FLIGHT_OF
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(q, _)| *q == queue)
+        .map(|&(_, v)| v)
+}
+
+/// Page mappings taken while their queue's work was still in the air
+/// ([`defer_mapping`]): the queue, the submission its work lands with, the
+/// mapping. Their queues stay running (held) until they ran. A leaf lock:
+/// let go before a mapping runs or its queue is let go (`HELD`).
+#[cfg(windows)]
+static DEFERRED_MAPPINGS: std::sync::Mutex<Vec<(usize, u64, Action)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// [`map_behind`]'s counts since the last frame report: mappings set aside,
+/// mappings that landed only their queue's flights, and those that landed
+/// every flight (a queue no submission held yet).
+#[cfg(windows)]
+static MAP_BEHIND_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// With [`map_behind`] and no queued presents: `run`, a page mapping of
+/// `queue` that must land its queue's work first, is set aside if the
+/// submission holding the queue's last work has not landed (`None`), to run
+/// once it has ([`run_due_mappings`]); the pump goes on with other queues'
+/// work meanwhile instead of waiting for the GPU. Otherwise `run` back.
+#[cfg(windows)]
+fn defer_mapping(queue: usize, run: Action) -> Option<Action> {
+    if present_queued() {
+        return Some(run);
+    }
+    match last_flight_of(queue) {
+        Some(v) if crate::host::submissions_done() < v => {
+            DEFERRED_MAPPINGS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((queue, v, run));
+            MAP_BEHIND_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        _ => Some(run),
+    }
+}
+
+/// Runs the page mappings set aside whose queue's work has landed (all of
+/// them with `all`: nothing is in the air), oldest first, and lets their
+/// queues go on; whether any ran. Each lands its queue's work itself
+/// ([`land_queue_work`]), so one whose landing is still under way (its
+/// copy-backs) waits for it.
+#[cfg(windows)]
+fn run_due_mappings(all: bool) -> bool {
+    let due: Vec<(usize, u64, Action)> = {
+        let mut deferred = DEFERRED_MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
+        if deferred.is_empty() {
+            return false;
+        }
+        let done = crate::host::submissions_done();
+        let (due, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut *deferred)
+            .into_iter()
+            .partition(|&(_, v, _)| all || v <= done);
+        *deferred = wait;
+        due
+    };
+    let ran = !due.is_empty();
+    for (queue, _, run) in due {
+        run();
+        held().finish_running(&[queue]);
+    }
+    ran
+}
+
+/// Before a page mapping of `queue` runs (`MANGROVE_MAP_BEHIND=1`): the
+/// queue's work before it has run and landed. The flights through the last
+/// holding its work land, those after it stay in the air; for a queue no
+/// submission held yet, every flight lands.
+#[cfg(windows)]
+fn land_queue_work(host: &crate::host::Host, queue: usize) {
+    match last_flight_of(queue) {
+        Some(v) => {
+            host.land_through(v);
+            MAP_BEHIND_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        None => {
+            host.finish_flight_now();
+            MAP_BEHIND_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Tests: page mappings set aside so far ([`defer_mapping`]), not cleared.
+#[cfg(all(windows, test))]
+pub(crate) fn set_aside_for_test() -> u64 {
+    MAP_BEHIND_COUNTS[0].load(Ordering::Relaxed)
+}
+
+/// [`MAP_BEHIND_COUNTS`] per frame over `frames`, cleared: nothing with
+/// the switch off.
+#[cfg(windows)]
+pub(crate) fn take_map_behind(frames: f64) -> Option<String> {
+    let [aside, own, all] = MAP_BEHIND_COUNTS
+        .each_ref()
+        .map(|a| a.swap(0, Ordering::Relaxed));
+    map_behind().then(|| {
+        format!(
+            "set aside until their queue's work landed {:.1}, landed only their queue's flights {:.1}, \
+             every flight {:.1} (MANGROVE_MAP_BEHIND=1)",
+            aside as f64 / frames,
+            own as f64 / frames,
+            all as f64 / frames
+        )
+    })
+}
+
+/// [`WORKER_PARTS`] since the last call, cleared (the frame report).
+#[cfg(windows)]
+pub(crate) fn take_worker_parts() -> [u64; WORKER_PART_NAMES.len()] {
+    WORKER_PARTS
+        .each_ref()
+        .map(|a| a.swap(0, Ordering::Relaxed))
 }
 
 /// Microseconds `mangrove-submit` spent running queued work since the last
@@ -463,7 +774,7 @@ fn pump_ready_under_drain(why: Why) -> bool {
     let Some(host) = crate::host::host() else {
         return false;
     };
-    let fence = |f: usize| crate::fence::value(f as This);
+    let fence = held_fence;
     let max_lists = join_lists();
     let mut moved_any = false;
     let mut pieces = 0u32;
@@ -474,7 +785,16 @@ fn pump_ready_under_drain(why: Why) -> bool {
     let mut waited_all = Vec::new();
     let started = std::time::Instant::now();
     let mut ran = std::time::Duration::ZERO;
+    let lean = lean_pump();
     loop {
+        // `MANGROVE_MAP_BEHIND=1`: page mappings set aside whose queue's
+        // work has landed since run now.
+        let at = std::time::Instant::now();
+        if run_due_mappings(false) {
+            moved_any = true;
+            worker_part(WorkerPart::Mapping, at);
+        }
+        let picking = std::time::Instant::now();
         let next = {
             let mut held = held();
             if held.is_empty() {
@@ -492,17 +812,27 @@ fn pump_ready_under_drain(why: Why) -> bool {
                                   wait: &crate::hold::ValueWait| {
                     seg.will_write(wait)
                 };
-                let can_join = |piece: &[(std::sync::Arc<crate::host::HostList>, bool)],
-                                next: &std::sync::Arc<crate::host::HostList>| {
+                // `MANGROVE_LEAN_PUMP=1`: each segment's flags once a take,
+                // the piece's kept as it grows (`crate::hold::JoinFlags`).
+                type List = std::sync::Arc<crate::host::HostList>;
+                let memo = crate::hold::JoinFlags::new();
+                let flags = |s: &List| s.batch_flags();
+                let key = |s: &List| std::sync::Arc::as_ptr(s) as usize;
+                let can_join = |piece: &[(List, bool)], next: &List| {
                     if piece.len() >= max_lists {
                         return false;
                     }
-                    let existing = piece
-                        .iter()
-                        .fold(crate::hold::BatchFlags::default(), |acc, (s, _)| {
-                            acc.merge(s.batch_flags())
-                        });
-                    crate::hold::can_join_batch(existing, next.batch_flags(), piece.len(), max_lists)
+                    let (existing, next_flags) = if lean {
+                        (memo.piece(piece, &key, &flags), memo.of(next, &key, &flags))
+                    } else {
+                        let existing = piece
+                            .iter()
+                            .fold(crate::hold::BatchFlags::default(), |acc, (s, _)| {
+                                acc.merge(s.batch_flags())
+                            });
+                        (existing, next.batch_flags())
+                    };
+                    crate::hold::can_join_batch(existing, next_flags, piece.len(), max_lists)
                 };
                 let item = held.take_ready_with(
                     &read_value,
@@ -514,32 +844,72 @@ fn pump_ready_under_drain(why: Why) -> bool {
                 if item.is_none() && !held.is_empty() {
                     start_held_timer();
                 }
+                #[cfg(test)]
+                if matches!(item, Some(Ready::Segments { .. })) {
+                    PIECES_TAKEN.fetch_add(1, Ordering::Relaxed);
+                }
                 item
             }
         };
+        worker_part(WorkerPart::Picking, picking);
         let Some(ready) = next else {
             break;
         };
         moved_any = true;
         match ready {
             Ready::Action { queue, run } => {
+                // Counted apart on the submit worker: a page mapping, or
+                // something else.
+                let mapping = on_submit_worker() && is_mapping(&run);
+                let (landing, running) = if mapping {
+                    (WorkerPart::MappingLanding, WorkerPart::Mapping)
+                } else {
+                    (WorkerPart::ActionLanding, WorkerPart::Action)
+                };
                 // The queue's work before it is on the host GPU: land it
                 // (as the next preparation would), so its copy-back reaches
                 // memory as it was mapped, then act. A page mapping over
-                // direct title memory alone lands nothing (`direct_mapping`).
-                if !direct_mapping(&run) {
-                    host.finish_flight_now();
+                // direct title memory alone lands nothing (`mapping_refusal`).
+                // `MANGROVE_MAP_BEHIND=1`: each action lands what it needs
+                // itself (a page mapping the flights holding its queue's
+                // work, a queued present all), and a page mapping whose
+                // queue's work is still in the air is set aside until it
+                // lands, its queue held, while the pump takes other work.
+                let at = std::time::Instant::now();
+                let refusal = mapping_refusal(&run);
+                if let Some(why) = refusal
+                    && mapping
+                {
+                    MAPPING_REFUSALS[why as usize].fetch_add(1, Ordering::Relaxed);
                 }
+                let run = if !map_behind() {
+                    if refusal.is_some() {
+                        host.finish_flight_now();
+                    }
+                    run
+                } else if refusal.is_some() {
+                    match defer_mapping(queue, run) {
+                        Some(run) => run,
+                        None => continue,
+                    }
+                } else {
+                    run
+                };
+                worker_part(landing, at);
+                let at = std::time::Instant::now();
                 run();
                 held().finish_running(&[queue]);
+                worker_part(running, at);
             }
             Ready::Signal { fence, value } => {
+                let at = std::time::Instant::now();
                 if !crate::host::flight1_enabled()
                     || !host.attach_signal(fence as This, value, true)
                 {
                     crate::fence::set(fence as This, value);
                     crate::fence::let_go(fence as This);
                 }
+                worker_part(WorkerPart::Signals, at);
             }
             Ready::Segments {
                 queues,
@@ -570,6 +940,10 @@ fn pump_ready_under_drain(why: Why) -> bool {
                         host.execute_sync_segments(run_segments, barriers);
                     }
                 });
+                // The host submission now holding these queues' latest work:
+                // a page mapping behind it lands through it
+                // (`MANGROVE_MAP_BEHIND=1`). Noted before the queues run on.
+                note_last_flight(&queues, crate::host::submissions_begun());
                 for (fence, value) in signals {
                     if !crate::host::flight1_enabled()
                         || !host.attach_signal(fence as This, value, true)
@@ -580,11 +954,14 @@ fn pump_ready_under_drain(why: Why) -> bool {
                 }
                 ran += at.elapsed();
                 held().finish_running(&queues);
+                worker_part(WorkerPart::Submissions, at);
             }
         }
         // What was taken is handed to the host GPU: frames queued with a
         // present before it may be prepared now (`MANGROVE_ASYNC_PRESENT`).
+        let at = std::time::Instant::now();
         note_prepared();
+        worker_part(WorkerPart::Prepared, at);
     }
     if segments_count > 0 || unknown_count > 0 {
         let mut a = account();
@@ -606,7 +983,9 @@ fn pump_ready_under_drain(why: Why) -> bool {
 /// [`BLOCKED_US`] as `why`'s.
 #[cfg(windows)]
 fn pump_unlocked(why: Why) {
+    let waits = crate::hang::waits(&HANG_DRAIN);
     let _drain = lock_timed(&SUBMIT_DRAIN, &BLOCKED_US[why as usize][0]);
+    waits.acquired();
     let _on = OnSubmit::enter();
     let entered = std::time::Instant::now();
     pump_ready_under_drain(why);
@@ -627,13 +1006,17 @@ pub(crate) fn drain_submit(why: Why) {
     }
     // The calling thread waits here for the submit worker's turn and the
     // flight in the air, then runs what is left: counted as `why`'s.
+    let waits = crate::hang::waits(&HANG_DRAIN);
     let _drain = lock_timed(&SUBMIT_DRAIN, &BLOCKED_US[why as usize][0]);
+    waits.acquired();
     let _on = OnSubmit::enter();
     let entered = std::time::Instant::now();
     loop {
         let moved = pump_ready_under_drain(why);
         let landed = host.finish_flight_now();
-        if !moved && !landed && !host.has_in_flight() {
+        // Nothing in the air: page mappings set aside for a flight run now
+        // (`MANGROVE_MAP_BEHIND=1`), and what their queues held may follow.
+        if !moved && !landed && !host.has_in_flight() && !run_due_mappings(true) {
             break;
         }
     }
@@ -741,6 +1124,7 @@ pub(crate) fn on_flight_landed() {
 
 #[cfg(windows)]
 fn held() -> std::sync::MutexGuard<'static, Holding> {
+    let _waits = crate::hang::waits(&HANG_HELD);
     HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -770,6 +1154,7 @@ fn add_run(why: Why, entered: std::time::Instant) {
 /// lock counted in [`BLOCKED_US`].
 #[cfg(windows)]
 fn held_for(why: Why) -> std::sync::MutexGuard<'static, Holding> {
+    let _waits = crate::hang::waits(&HANG_HELD);
     lock_timed(&HELD, &BLOCKED_US[why as usize][0])
 }
 
@@ -1003,7 +1388,7 @@ fn pump_work(held: &mut Holding, why: Why) {
         account().forced += 1;
         tracing::warn!(queue = kind(queue), ?waits, "held work runs without its waits after {VALVE:?} (safety valve)");
     }
-    let fence = |f: usize| crate::fence::value(f as This);
+    let fence = held_fence;
     let max_lists = join_lists();
     let will_write = |seg: &std::sync::Arc<crate::host::HostList>, wait: &crate::hold::ValueWait| {
         seg.will_write(wait)
@@ -1097,6 +1482,40 @@ struct Account {
     hazard_splits: u32,
     /// Time in the pump outside host submissions.
     pump: std::time::Duration,
+    /// The title's queue Waits for a fence value not reached yet, which
+    /// hold their queue's later work ([`wait`]), and of them those a signal
+    /// already queued behind a flight in the air meets (what
+    /// `MANGROVE_LATE_FENCE=1` lets go at once, [`held_fence`]).
+    queue_waits: u32,
+    queue_waits_queued: u32,
+}
+
+/// A fence's value as the fence Waits of held work see it: the title's,
+/// or with `MANGROVE_LATE_FENCE=1` the value a signal queued behind the
+/// flights in the air sets it to when they land, if higher
+/// ([`crate::host::late_fence_enabled`]). The work behind such a wait goes
+/// to the host queue behind those flights.
+#[cfg(windows)]
+fn held_fence(fence: usize) -> u64 {
+    let now = crate::fence::value(fence as This);
+    if !crate::host::late_fence_enabled() {
+        return now;
+    }
+    crate::host::host()
+        .and_then(|h| h.queued_signal(fence))
+        .map_or(now, |queued| now.max(queued))
+}
+
+/// Counts a queue Wait for `value` of `fence` that holds its queue's later
+/// work, for the frame line ([`Account::queue_waits`]).
+#[cfg(windows)]
+fn note_queue_wait(fence: usize, value: u64) {
+    let queued = crate::host::host()
+        .and_then(|h| h.queued_signal(fence))
+        .is_some_and(|v| v >= value);
+    let mut a = account();
+    a.queue_waits += 1;
+    a.queue_waits_queued += u32::from(queued);
 }
 
 #[cfg(windows)]
@@ -1119,7 +1538,13 @@ fn account_frame(frame: u64, drained: bool) {
     } else {
         Vec::new()
     };
-    if a.released.is_empty() && blocked.is_empty() && a.forced == 0 && a.unknown == 0 && a.mappings == 0 {
+    if a.released.is_empty()
+        && blocked.is_empty()
+        && a.forced == 0
+        && a.unknown == 0
+        && a.mappings == 0
+        && a.queue_waits == 0
+    {
         return;
     }
     let longest = a.released.iter().map(|r| r.1).max().unwrap_or_default();
@@ -1141,11 +1566,14 @@ fn account_frame(frame: u64, drained: bool) {
         pump_ms = a.pump.as_secs_f64() * 1e3,
         fence_waits,
         fence_wait_ms = fence_waited.as_secs_f64() * 1e3,
+        queue_waits = a.queue_waits,
+        queue_waits_queued = a.queue_waits_queued,
         "held work this frame (submissions; host submissions, segments; lists cut at waits; lists reset or released \
          while held, each keeping its own host list; segments that waited, released by \
          submission/signal/wait/fence/present/sync/timer/flight {by:?}; coalesced BoP waits and hazard splits; time in the pump \
-         outside host submissions; events the title waited on for fence values and their summed waits); held at the \
-         present: {}",
+         outside host submissions; events the title waited on for fence values and their summed waits; queue Waits for \
+         a fence value not reached yet, and of them those a signal queued behind a flight in the air meets, which \
+         MANGROVE_LATE_FENCE=1 lets go at once); held at the present: {}",
         blocked.len()
     );
     tracing::debug!(
@@ -1253,16 +1681,20 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     S_OK
 }
-/// The queue's later work waits until the fence reaches `value`.
+/// The queue's later work waits until the fence reaches `value`
+/// (with `MANGROVE_LATE_FENCE=1`, or until a signal that sets it there is
+/// queued behind a flight in the air, [`held_fence`]).
 ///
 /// shortcut: the fence is not kept alive while the queue waits for it;
-/// Grand Theft Auto VI makes no queue wait for a fence.
+/// Grand Theft Auto VI makes no queue wait for a fence (the held work's
+/// frame line counts those that hold work, `queue_waits`).
 extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
     #[cfg(windows)]
     if crate::host::host().is_some() && crate::fence::value(fence) < value {
+        note_queue_wait(fence as usize, value);
         let mut held = held_for(Why::Wait);
         held.push(this as usize, Item::FenceWait(fence as usize, value));
         if crate::host::async_submit_enabled() {
@@ -1628,6 +2060,58 @@ fn present_queued() -> bool {
     present_ahead().is_some()
 }
 
+/// Tests: [`prepared_lists`] as the environment says (0), off (1) or on (2).
+#[cfg(all(windows, test))]
+pub(crate) static TEST_PREPARED_LISTS: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// `MANGROVE_PREPARED_LISTS=1` (with `MANGROVE_ASYNC_PRESENT`): a frame queued
+/// with a present counts as prepared once its present's action has begun
+/// and every list the title submitted before the present, on any queue,
+/// was handed to the host GPU. Fence waits, Signals and our actions (page
+/// mappings) that the queues still hold from before the present do not
+/// hold it: they are no work of the frame's, and what waits behind them
+/// waits for something later (when the present's action begins, everything
+/// before it on its own queue was handed over).
+///
+/// Without it, any item pushed before the present holds the frame. In
+/// Grand Theft Auto VI's cutscenes (2.2 to 4.7 page mappings a frame queued
+/// behind their queue's fence waits, against 0.2 in the world) one is still
+/// held when the frame before's present begins in a third of the frames,
+/// and is taken only after the title's next frame has run: that PresentX
+/// then waits for two frames' work (~195 ms) and the next returns at once
+/// (~5 ms), while the presents shown are ~97 ms apart.
+///
+/// Lists still bound the title, so `MANGROVE_ASYNC_PRESENT`'s ring contract
+/// is unchanged.
+#[cfg(windows)]
+fn prepared_lists() -> bool {
+    #[cfg(test)]
+    match TEST_PREPARED_LISTS.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MANGROVE_PREPARED_LISTS");
+        if on {
+            tracing::info!(
+                "frames queued with a present count as prepared once the title's lists before the present are \
+                 handed to the host GPU (MANGROVE_PREPARED_LISTS=1): fence waits, Signals and page mappings the \
+                 queues hold from before it do not hold the title at the bound"
+            );
+        }
+        on
+    })
+}
+
+/// Frames counted prepared by [`prepared_lists`] while a fence wait, Signal
+/// or action from before their present was still held, since the last
+/// frame report: those the title went on from earlier than without it.
+#[cfg(windows)]
+static PREPARED_BY_LISTS: AtomicU64 = AtomicU64::new(0);
+
 /// A present queued and its frame not yet prepared: its number, when it was
 /// queued (when PresentX let the title go on), and whether its action has
 /// begun (its queue's work before it handed to the host GPU).
@@ -1738,6 +2222,13 @@ fn queue_present_with(queue: This, show: impl FnOnce() + Send + 'static) {
     held_for(Why::Present).push(
         queue as usize,
         Item::Action(Box::new(move || {
+            // Everything before it landed (`MANGROVE_MAP_BEHIND=1` leaves the
+            // landing to each action; without it the pump landed it).
+            if map_behind()
+                && let Some(host) = crate::host::host()
+            {
+                host.finish_flight_now();
+            }
             present_begun(id);
             show();
             count_queued(Queued::Shown, 1);
@@ -1763,24 +2254,42 @@ fn present_begun(id: u64) {
 /// Notes the frames queued with presents that are prepared now: the
 /// present's action has begun, and no queue holds work pushed before the
 /// present was (other queues' work of the frame was handed to the host GPU
-/// too). Called by whatever pumps the queues, after each thing it took and
-/// ran (nothing is being prepared then), and by a present's action.
+/// too); with [`prepared_lists`], no queue holds a list pushed before it.
+/// Called by whatever pumps the queues, after each thing it took and ran
+/// (nothing is being prepared then), and by a present's action.
 #[cfg(windows)]
 fn note_prepared() {
     if UNPREPARED.load(Ordering::Relaxed) == 0 {
         return;
     }
-    let oldest = held().oldest_pushed();
+    let lists = prepared_lists();
+    let (oldest, oldest_list) = {
+        let held = held();
+        let oldest = held.oldest_pushed();
+        (
+            oldest,
+            if lists {
+                held.oldest_segment_pushed()
+            } else {
+                oldest
+            },
+        )
+    };
     let mut p = presents();
     let before = p.pending.len();
     let mut latency = 0;
+    let mut by_lists = 0;
     p.pending.retain(|f| {
-        let prepared = f.begun && oldest.is_none_or(|o| o > f.at);
+        let prepared = f.begun && oldest_list.is_none_or(|o| o > f.at);
         if prepared {
             latency += f.at.elapsed().as_micros() as u64;
+            by_lists += u64::from(oldest.is_some_and(|o| o <= f.at));
         }
         !prepared
     });
+    if by_lists > 0 {
+        PREPARED_BY_LISTS.fetch_add(by_lists, Ordering::Relaxed);
+    }
     UNPREPARED.store(p.pending.len() as u64, Ordering::Relaxed);
     let prepared = (before - p.pending.len()) as u64;
     if prepared > 0 {
@@ -1827,6 +2336,7 @@ fn wait_presents(may_go: impl Fn(&Presents) -> bool) -> (std::time::Duration, bo
     let started = std::time::Instant::now();
     let mut idle = 0;
     let mut at_all = false;
+    let _waits = crate::hang::within(&HANG_PRESENTS);
     let went = loop {
         {
             let p = presents();
@@ -1861,6 +2371,21 @@ fn submit_worker_idle() -> bool {
     };
     !*SUBMIT_WORK.0.lock().unwrap_or_else(|e| e.into_inner())
         && !crate::host::host().is_some_and(crate::host::Host::has_in_flight)
+}
+
+/// The queues' state for the hang watchdog (`crate::hang`), read without
+/// waiting for a lock.
+#[cfg(windows)]
+pub(crate) fn hang_state() -> String {
+    let drain = crate::hang::try_state(&SUBMIT_DRAIN, "SUBMIT_DRAIN", |_| String::new());
+    let work = crate::hang::try_state(&SUBMIT_WORK.0, "mangrove-submit's work flag", |w| {
+        format!("asked {w}")
+    });
+    let held = crate::hang::try_state(&HELD, "HELD", |_| String::new());
+    format!(
+        "queues: {drain}; {work}; {held}; frames presented {}",
+        FRAMES.load(Ordering::Relaxed)
+    )
 }
 
 /// The frame report's line for [`QUEUED_PRESENTS`]: nothing unless presents
@@ -1903,6 +2428,14 @@ fn log_queued_presents(frames: f64) {
         per(q[Queued::WaitedUs as usize]) / 1e3,
         q[Queued::WentOn as usize],
     );
+    let by_lists = PREPARED_BY_LISTS.swap(0, Ordering::Relaxed);
+    if prepared_lists() {
+        tracing::info!(
+            "frames counted prepared by their lists while a fence wait, Signal or page mapping from before their \
+             present was still held (MANGROVE_PREPARED_LISTS=1), per frame: {:.2}",
+            per(by_lists)
+        );
+    }
 }
 
 /// [`queue_present_with`] for tests: queues `show` on `queue`.
@@ -2098,6 +2631,7 @@ fn show(
     #[cfg(windows)] fg_snap: Option<crate::external::FrameGenSnapshot>,
 ) {
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::hang::progress();
     #[cfg(windows)]
     crate::slow_frames::presented(frame, &crate::host::SLOW_PHASE_NAMES);
     #[cfg(windows)]
@@ -2334,7 +2868,7 @@ extern "system" fn copy_page_mappings(
             }
             queues.push(
                 queue,
-                Item::Action(queued_mapping(map, batches, pool, pool_pages)),
+                Item::Action(queued_mapping(map, batches, pool, pool_pages, queue)),
             );
             drop(queues);
             drop(drain);
@@ -2360,7 +2894,7 @@ extern "system" fn copy_page_mappings(
 /// A page mapping queued behind its queue's work, as the action the pump
 /// runs. With direct title memory it is noted ([`DIRECT_MAPPINGS`]): the
 /// pump then runs it without landing the flights in the air first when it
-/// maps direct memory alone ([`direct_mapping`]), and it decides again as
+/// maps direct memory alone ([`mapping_refusal`]), and it decides again as
 /// it runs, landing them itself if not.
 #[cfg(windows)]
 fn queued_mapping(
@@ -2368,9 +2902,18 @@ fn queued_mapping(
     batches: Vec<(u64, Vec<PageRange>)>,
     pool: u64,
     pool_pages: u32,
+    queue: usize,
 ) -> Action {
     if !crate::direct::active() {
-        return Box::new(move || map_pages(map, &batches, pool, pool_pages));
+        return Box::new(move || {
+            // `MANGROVE_MAP_BEHIND=1`: the pump left the landing to it.
+            if map_behind()
+                && let Some(host) = crate::host::host()
+            {
+                land_queue_work(host, queue);
+            }
+            map_pages(map, &batches, pool, pool_pages)
+        });
     }
     let batches = std::sync::Arc::new(batches);
     let token = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2378,7 +2921,11 @@ fn queued_mapping(
     let action: Action = Box::new(move || {
         let direct = forget_direct_mapping(mine.load(Ordering::Acquire)) && direct_only(&mapped);
         if !direct && let Some(host) = crate::host::host() {
-            host.finish_flight_now();
+            if map_behind() {
+                land_queue_work(host, queue);
+            } else {
+                host.finish_flight_now();
+            }
         }
         map_pages(map, &mapped, pool, pool_pages)
     });
@@ -2401,11 +2948,113 @@ fn queued_mapping(
 /// in the air reads the old ones.
 #[cfg(windows)]
 pub(crate) fn direct_only(batches: &[(u64, Vec<PageRange>)]) -> bool {
+    direct_refusal(batches).is_none()
+}
+
+/// Why [`direct_only`] refuses a page mapping (it lands the flights in the
+/// air first), in [`REFUSAL_NAMES`]' order; counted for the submit
+/// worker's line ([`MAPPING_REFUSALS`]).
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum Refusal {
+    /// No direct title memory, no host, or a mapping not noted as one.
+    Off,
+    NotDirect,
+    ShownTwice,
+    Aliased,
+    Tracked,
+    HostCopy,
+    Widened,
+    FlightWrites,
+    /// It maps nothing (only skipped pages).
+    Nothing,
+}
+
+#[cfg(windows)]
+const REFUSAL_NAMES: [&str; 9] = [
+    "not a direct mapping",
+    "a page not in direct title memory",
+    "a page shown twice",
+    "a page shown at another address",
+    "a texture's or heap's tracker over a page",
+    "a host copy over a page",
+    "a widened view over a page",
+    "a flight in the air writing there at its landing",
+    "nothing mapped",
+];
+
+/// Page mappings the submit worker landed the flights in the air for, by
+/// [`Refusal`], since the last frame report.
+#[cfg(windows)]
+static MAPPING_REFUSALS: [AtomicU64; REFUSAL_NAMES.len()] =
+    [const { AtomicU64::new(0) }; REFUSAL_NAMES.len()];
+
+/// [`MAPPING_REFUSALS`] per frame over `frames`, the reasons that had any,
+/// cleared: "none" if no mapping landed the flights.
+#[cfg(windows)]
+pub(crate) fn take_mapping_refusals(frames: f64) -> String {
+    let parts: Vec<String> = REFUSAL_NAMES
+        .iter()
+        .zip(
+            MAPPING_REFUSALS
+                .each_ref()
+                .map(|a| a.swap(0, Ordering::Relaxed)),
+        )
+        .filter(|&(_, n)| n > 0)
+        .map(|(why, n)| format!("{why} {:.1}", n as f64 / frames))
+        .collect();
+    if parts.is_empty() {
+        "none".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// `MANGROVE_MAP_OVER_TEXTURES=1` (off by default): [`direct_only`] lets a
+/// page mapping over direct title memory run with flights in the air when
+/// only textures' staging trackers hold its pages; a descriptor heap's
+/// tracker still lands them first. A texture's tracker writes nothing when
+/// a flight lands: the mapping tells it its pages changed
+/// (`watch::title_memory_remapped`, as every mapping does), the work in the
+/// air reads the arena's old tiles and the uploads staged before it, and
+/// what a landing does write on the CPU (bottom-of-pipe writes, read-backs)
+/// [`Host::flights_land_into`](crate::host::Host::flights_land_into) still
+/// refuses. Before, every mapping of streamed texture pages into the
+/// title's tiled heap landed the flights first.
+#[cfg(windows)]
+pub(crate) fn map_over_textures() -> bool {
+    #[cfg(test)]
+    match TEST_MAP_OVER_TEXTURES.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MANGROVE_MAP_OVER_TEXTURES");
+        if on {
+            tracing::info!(
+                "page mappings over direct memory that textures track run with flights in the air (MANGROVE_MAP_OVER_TEXTURES=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Tests: [`map_over_textures`] (0 as the environment says, 1 off, 2 on).
+#[cfg(all(windows, test))]
+pub(crate) static TEST_MAP_OVER_TEXTURES: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// [`direct_only`]'s answer with its reason: `None` if the mapping may run
+/// with flights in the air.
+#[cfg(windows)]
+fn direct_refusal(batches: &[(u64, Vec<PageRange>)]) -> Option<Refusal> {
     if !crate::direct::active() {
-        return false;
+        return Some(Refusal::Off);
     }
     let Some(host) = crate::host::host() else {
-        return false;
+        return Some(Refusal::Off);
     };
     let mut any = false;
     for (destination, ranges) in batches {
@@ -2415,22 +3064,36 @@ pub(crate) fn direct_only(batches: &[(u64, Vec<PageRange>)]) -> bool {
             // Skipped pages (3) keep what they show.
             if r.kind != 3 && len > 0 {
                 let end = at.saturating_add(len);
-                if !crate::direct::covers(at, len)
-                    || crate::direct::shares(at, len)
-                    || crate::watch::aliased(at, len)
-                    || crate::watch::tracked_by_others(at, len)
-                    || crate::shadow::over(at, end).iter().any(|s| !s.is_aliased())
-                    || !crate::shadow::widened_in(at, end).is_empty()
-                    || host.flights_land_into(at, end)
-                {
-                    return false;
+                let refused = if !crate::direct::covers(at, len) {
+                    Some(Refusal::NotDirect)
+                } else if crate::direct::shares(at, len) {
+                    Some(Refusal::ShownTwice)
+                } else if crate::watch::aliased(at, len) {
+                    Some(Refusal::Aliased)
+                } else if if map_over_textures() {
+                    crate::watch::tracked_by_heaps(at, len)
+                } else {
+                    crate::watch::tracked_by_others(at, len)
+                } {
+                    Some(Refusal::Tracked)
+                } else if crate::shadow::over(at, end).iter().any(|s| !s.is_aliased()) {
+                    Some(Refusal::HostCopy)
+                } else if !crate::shadow::widened_in(at, end).is_empty() {
+                    Some(Refusal::Widened)
+                } else if host.flights_land_into(at, end) {
+                    Some(Refusal::FlightWrites)
+                } else {
+                    None
+                };
+                if refused.is_some() {
+                    return refused;
                 }
                 any = true;
             }
             at = at.saturating_add(len);
         }
     }
-    any
+    (!any).then_some(Refusal::Nothing)
 }
 
 /// Tests: [`direct_only`] of one batch mapping `pages` pages at `at`.
@@ -2490,22 +3153,39 @@ fn forget_direct_mapping(k: usize) -> bool {
         .is_some()
 }
 
-/// Whether `action` is a page mapping that may run without landing the
-/// flights in the air now ([`direct_only`]).
+/// Whether `action` is a queued page mapping, for the submit worker's parts
+/// ([`WorkerPart::Mapping`]): known with direct title memory, which notes
+/// every mapping it queues ([`queued_mapping`]); without it, counted with
+/// the other actions.
 #[cfg(windows)]
-fn direct_mapping(action: &Action) -> bool {
+fn is_mapping(action: &Action) -> bool {
     if !crate::direct::active() {
         return false;
+    }
+    let k = action_key(action);
+    DIRECT_MAPPINGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|(x, t, _)| *x == k && t.strong_count() > 0)
+}
+
+/// `None` if `action` is a page mapping that may run without landing the
+/// flights in the air now ([`direct_only`]), else why not.
+#[cfg(windows)]
+fn mapping_refusal(action: &Action) -> Option<Refusal> {
+    if !crate::direct::active() {
+        return Some(Refusal::Off);
     }
     let k = action_key(action);
     let batches = {
         let m = DIRECT_MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
         let Some((_, _, b)) = m.iter().find(|(x, t, _)| *x == k && t.strong_count() > 0) else {
-            return false;
+            return Some(Refusal::Off);
         };
         b.clone()
     };
-    direct_only(&batches)
+    direct_refusal(&batches)
 }
 
 /// Maps `batches` of `pool` (`pool_pages` pages) with `map`.

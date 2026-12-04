@@ -383,6 +383,37 @@ fn run(
     shaders: (&str, &str),
     stencil: Stencil,
 ) -> Option<Vec<u32>> {
+    run_with(draws, indirect, shaders, stencil, Between::Nothing)
+}
+
+/// What the list records between two indirect draws on the same targets.
+#[derive(Clone, Copy, PartialEq)]
+enum Between {
+    Nothing,
+    /// A resource barrier on a texture no draw uses.
+    TextureBarriers,
+    /// The next draw's record copied into the records' buffer (zeros until
+    /// then), between the barriers D3D12 asks for.
+    RecordsCopied,
+    /// The depth plane cleared again before each draw after the first (the
+    /// stencil and the colour stay).
+    DepthCleared,
+    /// The colour target cleared to 5 and then to 0 before the draws.
+    ClearedTwice,
+    /// The colour target cleared to 3 after the draws: read back as that.
+    ClearedAfter,
+    /// A target the draws do not use cleared to 9 before them, and read
+    /// back in place of theirs.
+    SpareCleared,
+}
+
+fn run_with(
+    draws: &[Rects],
+    indirect: bool,
+    shaders: (&str, &str),
+    stencil: Stencil,
+    between: Between,
+) -> Option<Vec<u32>> {
     let device = device()?;
     // SAFETY: plain D3D12 calls; every description, blob, heap and
     // resource outlives the calls and the work that uses it.
@@ -503,6 +534,8 @@ fn run(
             rtvs.GetCPUDescriptorHandleForHeapStart(),
             dsvs.GetCPUDescriptorHandleForHeapStart(),
         );
+        let spare_rtvs = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        let spare_rtv = spare_rtvs.GetCPUDescriptorHandleForHeapStart();
         device.CreateRenderTargetView(&target, None, rtv);
         device.CreateDepthStencilView(
             &depth,
@@ -529,6 +562,27 @@ fn run(
                 .write_unaligned([d.vertices, d.instances, d.first, 0]);
         }
         args.Unmap(0, None);
+        // `Between::TextureBarriers`: a texture of its own to name.
+        let spare = resource(
+            &device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            &texture_desc(
+                DXGI_FORMAT_R32_UINT,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ),
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            None,
+        );
+        // `Between::RecordsCopied`: the records the draws read, zeros (no
+        // instances) until the list copies each in.
+        let late = resource(
+            &device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            &buffer_desc(16 * draws.len() as u64),
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            None,
+        );
+        device.CreateRenderTargetView(&spare, None, spare_rtv);
         let argument = D3D12_INDIRECT_ARGUMENT_DESC {
             Type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
             ..Default::default()
@@ -564,6 +618,12 @@ fn run(
         let list: ID3D12GraphicsCommandList = device
             .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
             .expect("a list");
+        if between == Between::ClearedTwice {
+            list.ClearRenderTargetView(rtv, &[5.0; 4], None);
+        }
+        if between == Between::SpareCleared {
+            list.ClearRenderTargetView(spare_rtv, &[9.0; 4], None);
+        }
         list.ClearRenderTargetView(rtv, &[0.0; 4], None);
         if stencil == Stencil::Copied {
             let plane = |offset, format, pitch| D3D12_TEXTURE_COPY_LOCATION {
@@ -638,14 +698,47 @@ fn run(
         list.SetPipelineState(&rects);
         for (k, d) in draws.iter().enumerate() {
             list.SetGraphicsRoot32BitConstants(0, 2, [k as u32, d.mask].as_ptr().cast(), 0);
-            if indirect {
+            if k > 0 && between == Between::DepthCleared {
+                list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
+            }
+            if indirect && between == Between::TextureBarriers {
+                let (a, b) = (
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                );
+                let (before, after) = if k % 2 == 0 { (a, b) } else { (b, a) };
+                list.ResourceBarrier(&[transition(&spare, before, after)]);
+            }
+            if indirect && between == Between::RecordsCopied {
+                list.ResourceBarrier(&[transition(
+                    &late,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                list.CopyBufferRegion(&late, 16 * k as u64, &args, 16 * k as u64, 16);
+                list.ResourceBarrier(&[transition(
+                    &late,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                )]);
+                list.ExecuteIndirect(&signature, 1, &late, 16 * k as u64, None, 0);
+            } else if indirect {
                 list.ExecuteIndirect(&signature, 1, &args, 16 * k as u64, None, 0);
             } else {
                 list.DrawInstanced(d.vertices, d.instances, d.first, 0);
             }
         }
+        if between == Between::ClearedAfter {
+            list.ClearRenderTargetView(rtv, &[3.0; 4], None);
+        }
+        // What is read back: the draws' target, or the spare one.
+        let target = if between == Between::SpareCleared {
+            &spare
+        } else {
+            &target
+        };
         list.ResourceBarrier(&[transition(
-            &target,
+            target,
             D3D12_RESOURCE_STATE_RENDER_TARGET,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
         )]);
@@ -670,7 +763,7 @@ fn run(
             0,
             0,
             &D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&target),
+                pResource: std::mem::transmute_copy(target),
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     SubresourceIndex: 0,
@@ -775,6 +868,172 @@ fn rectangles_of_indirect_draws_cover_their_tiles_under_the_stencil() {
     };
     let wrong = differences(&got, &expected(&DRAWS));
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A line with a hash of the pixels read back, to compare two runs of the
+/// test binary (`MANGROVE_D3D12_GROUPS_AHEAD` on and off) pixel for pixel.
+fn note_pixels(what: &str, got: &[u32]) {
+    let hash = got.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, p| {
+        (h ^ u64::from(*p)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    eprintln!("pixels {what}: {} values, hash {hash:016x}", got.len());
+}
+
+/// Resource barriers on a texture the draws do not use between the
+/// indirect draws (as the host layer's texture transitions stand between
+/// GTA's): the same pixels. With `MANGROVE_D3D12_GROUPS_AHEAD=1` the draws'
+/// groups are worked out once ahead of them all and the pass stays open.
+#[test]
+fn rectangles_of_indirect_draws_with_texture_barriers_between_are_the_same() {
+    let Some(got) = run_with(
+        &DRAWS,
+        true,
+        (VS2, GS2),
+        Stencil::Drawn,
+        Between::TextureBarriers,
+    ) else {
+        eprintln!("no Metal device (winemetal not installed): skipped");
+        return;
+    };
+    note_pixels("texture barriers between", &got);
+    let wrong = differences(&got, &expected(&DRAWS));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let plain = run(&DRAWS, true, (VS2, GS2), Stencil::Drawn).expect("the device again");
+    assert!(got == plain, "the same pixels as without the barriers");
+}
+
+/// Each draw's record copied into the records' buffer just before it,
+/// between the barriers of that buffer: every draw reads its own record,
+/// not the zeros there before (nothing looks ahead past the copy, nor past
+/// a barrier naming the buffer to a draw that reads it).
+#[test]
+fn rectangles_of_indirect_draws_read_records_copied_in_between_them() {
+    let Some(got) = run_with(
+        &DRAWS,
+        true,
+        (VS2, GS2),
+        Stencil::Drawn,
+        Between::RecordsCopied,
+    ) else {
+        eprintln!("no Metal device (winemetal not installed): skipped");
+        return;
+    };
+    note_pixels("records copied between", &got);
+    let wrong = differences(&got, &expected(&DRAWS));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Clears among the draws (`MANGROVE_D3D12_CLEARS_AHEAD=1` keeps a clear
+/// for the next pass's load action): the depth cleared again before each
+/// draw, and the colour cleared twice before them, leave the same pixels.
+#[test]
+fn clears_between_and_before_the_draws_leave_the_same_pixels() {
+    for (what, between) in [
+        ("depth cleared between", Between::DepthCleared),
+        ("cleared twice", Between::ClearedTwice),
+    ] {
+        for indirect in [false, true] {
+            let Some(got) = run_with(&DRAWS, indirect, (VS2, GS2), Stencil::Drawn, between) else {
+                eprintln!("no Metal device (winemetal not installed): skipped");
+                return;
+            };
+            note_pixels(what, &got);
+            let wrong = differences(&got, &expected(&DRAWS));
+            assert!(wrong.is_empty(), "{what}: {}", wrong.join("\n"));
+        }
+    }
+}
+
+/// A clear no render pass follows is still made: the colour target
+/// cleared after the draws reads back as cleared, and so does a target
+/// cleared before draws that do not use it.
+#[test]
+fn a_clear_no_pass_takes_is_made_before_what_reads_its_target() {
+    for (what, between, value) in [
+        ("cleared after the draws", Between::ClearedAfter, 3),
+        ("another target cleared", Between::SpareCleared, 9),
+    ] {
+        let Some(got) = run_with(&DRAWS, true, (VS2, GS2), Stencil::Drawn, between) else {
+            eprintln!("no Metal device (winemetal not installed): skipped");
+            return;
+        };
+        note_pixels(what, &got);
+        assert!(
+            got.iter().all(|p| *p == value),
+            "{what}: every pixel {value}"
+        );
+    }
+}
+
+/// What the switches change, counted (run alone: `--ignored
+/// --test-threads=1`; the counts are the process's). Four indirect draws
+/// with a texture barrier before each: their groups take one kernel run
+/// with `MANGROVE_D3D12_GROUPS_AHEAD=1` and no pass is opened again behind
+/// compute; without it a run before each draw, which ends the pass. The
+/// list's two clears (colour, depth and stencil) are passes of their own,
+/// or with `MANGROVE_D3D12_CLEARS_AHEAD=1` the first draw pass's load
+/// actions.
+#[test]
+#[ignore = "counts the process's passes: run alone"]
+fn the_switches_change_the_passes_as_they_say() {
+    let on = |name: &str| std::env::var(name).is_ok_and(|v| v != "0");
+    let (groups, clears) = (
+        on("MANGROVE_D3D12_GROUPS_AHEAD"),
+        on("MANGROVE_D3D12_CLEARS_AHEAD"),
+    );
+    // The pattern drawn by copy, so the list's first draw is an indirect one.
+    let before = mangrove_d3d12::test_pass_counts();
+    let counted = run_with(
+        &DRAWS,
+        true,
+        (VS2, GS2),
+        Stencil::Drawn,
+        Between::TextureBarriers,
+    )
+    .map(|got| {
+        let after = mangrove_d3d12::test_pass_counts();
+        assert!(differences(&got, &expected(&DRAWS)).is_empty());
+        std::array::from_fn::<u64, 6, _>(|i| after[i] - before[i])
+    });
+    let Some(
+        [
+            clear_passes,
+            folded,
+            _merged,
+            runs,
+            reopened,
+            behind_compute,
+        ],
+    ) = counted
+    else {
+        eprintln!("no Metal device (winemetal not installed): skipped");
+        return;
+    };
+    eprintln!(
+        "passes groups_ahead={groups} clears_ahead={clears}: clear passes {clear_passes}, clears folded {folded}, \
+         group kernel runs {runs}, passes opened again {reopened} (behind compute {behind_compute})"
+    );
+    if groups {
+        assert_eq!(
+            (runs, behind_compute),
+            (1, 0),
+            "one run ahead of the draws, the pass stays open"
+        );
+    } else {
+        assert!(
+            runs >= 3 && behind_compute >= 2,
+            "a run before each draw ends the pass: {runs}, {behind_compute}"
+        );
+    }
+    if clears {
+        assert_eq!(
+            (clear_passes, folded),
+            (0, 2),
+            "both clears are the first pass's load actions"
+        );
+    } else {
+        assert_eq!((clear_passes, folded), (2, 0));
+    }
 }
 
 /// With GTA's second vertex output and depth, and the right angle found
