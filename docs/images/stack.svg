@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="560" viewBox="0 0 900 560" role="img" aria-label="The layers between the game and the Mac: the game's own code, Mangrove, Wine, D3DMetal and Rosetta 2, then Metal and the Apple Silicon GPU and CPU">
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="560" viewBox="0 0 900 560" role="img" aria-label="The layers between the game and the Mac: the game's own code, Mangrove, Wine, Direct3D 12 on Metal (D3DMetal or Mangrove's own) and Rosetta 2, then Metal and the Apple Silicon GPU and CPU">
   <style>
     .t { font-family: -apple-system, Segoe UI, Helvetica, Arial, sans-serif; fill: #ffffff; }
     .s { font-family: -apple-system, Segoe UI, Helvetica, Arial, sans-serif; fill: #e6e4f5; font-size: 15px; }
@@ -17,9 +17,9 @@
   <text class="s" x="64" y="310">Windows system calls on macOS,</text>
   <text class="s" x="64" y="332">built from CodeWeavers' source</text>
   <rect x="460" y="250" width="400" height="110" rx="14" fill="#c0396b"/>
-  <text class="t h" x="484" y="284">D3DMetal</text>
-  <text class="s" x="484" y="310">Direct3D 12 to Metal, from Apple's</text>
-  <text class="s" x="484" y="332">Game Porting Toolkit</text>
+  <text class="t h" x="484" y="284">Direct3D 12 on Metal</text>
+  <text class="s" x="484" y="310">Mangrove's own (MANGROVE_HOST=metal),</text>
+  <text class="s" x="484" y="332">or D3DMetal from Apple's toolkit</text>
   <rect x="40" y="380" width="400" height="80" rx="14" fill="#2b8a6e"/>
   <text class="t h" x="64" y="414">Rosetta 2</text>
   <text class="s" x="64" y="440">x86-64 and AVX2 on Apple Silicon</text>

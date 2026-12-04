@@ -20,19 +20,41 @@ If you want to see GTA VI on a Mac, please star the repo and read <a href="CONTR
 
 <table>
 <tr>
-<td width="50%"><a href="https://github.com/user-attachments/assets/da277c75-8045-48d5-9b90-ab3c14563018"><img src="https://github.com/user-attachments/assets/da277c75-8045-48d5-9b90-ab3c14563018" alt="The player in an orange prison uniform beside a guard in the prison block"></a><br><sub>The prison block with a guard, <b>5 fps</b> (191.8 ms a frame)</sub></td>
-<td width="50%"><a href="https://github.com/user-attachments/assets/9bb0c416-43e0-4304-92e8-8c15f3b5a472"><img src="https://github.com/user-attachments/assets/9bb0c416-43e0-4304-92e8-8c15f3b5a472" alt="A guard leads the player down a lit prison corridor"></a><br><sub>Led down the prison corridor, <b>3 fps</b> (333.7 ms a frame)</sub></td>
+<td width="50%"><a href="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224531.jpg"><img src="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224531.jpg" alt="A man in a cap stands at the bow of a boat on green water and looks at a long bridge under towering clouds"></a><br><sub>A boat ride towards the bridge, <b>7 fps</b> (137 ms a frame, 15 fps shown with frame generation)</sub></td>
+<td width="50%"><a href="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224732.jpg"><img src="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224732.jpg" alt="The player steers a motorboat under a concrete bridge in bright sun, with the minimap and a subtitle on screen"></a><br><sub>Under the bridge in the open world, <b>4 fps</b> (241 ms a frame, 5,331 draws)</sub></td>
 </tr>
 <tr>
-<td width="50%"><a href="https://github.com/user-attachments/assets/6aaefdbd-88fb-42c2-a9eb-2b19b298af6c"><img src="https://github.com/user-attachments/assets/6aaefdbd-88fb-42c2-a9eb-2b19b298af6c" alt="Jason drives a pickup truck down a dirt road in town, with the minimap and money on screen"></a><br><sub>Driving through town in the open world, <b>1 fps</b> (986 ms a frame, 10,064 draws)</sub></td>
-<td width="50%"><a href="https://github.com/user-attachments/assets/ac52b73c-b29e-4e14-8e31-c6bbea976125"><img src="https://github.com/user-attachments/assets/ac52b73c-b29e-4e14-8e31-c6bbea976125" alt="An airboat chase across a river with a bridge, trees and clouds"></a><br><sub>An airboat chase on the river, <b>2 fps</b> (520.8 ms a frame)</sub></td>
+<td width="50%"><a href="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224129.jpg"><img src="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224129.jpg" alt="Close-up of a woman in an orange prison top in a sunlit room, with detailed hair and skin"></a><br><sub>An indoor cutscene in the prison, <b>11 fps</b> (95 ms a frame, 21 fps shown)</sub></td>
+<td width="50%"><a href="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224330.jpg"><img src="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224330.jpg" alt="A bearded man in a backwards cap and a white shirt on a boat, with mangroves, water and storm clouds behind him"></a><br><sub>A cutscene on the boat, <b>4 fps</b> (228 ms a frame, 2,973 draws)</sub></td>
 </tr>
 </table>
 
-<p align="center"><sub>Played on main by Animacustoms on a 32 GB M1 Max with the Series S profile, 28 to 30 November 2026 (#662). A 128 GB M4 Max runs the same world at 11 to 12 fps (#829). Each window title shows the frame rate at that moment. Click a picture for its full size, and see <a href="docs/gallery.md">docs/gallery.md</a> for more.</sub></p>
+<p align="center"><sub>Played on a 128 GB MacBook Pro M5 Max on 3 December 2026, on Mangrove's own D3D12 on Metal, rendered at 2560x1440 and upscaled to 3840x2160 with MetalFX, with frame generation ×2. Each caption gives the frame rate the game window showed at that moment. These runs used the development line, which is not on main yet (see <a href="#measured-on-an-m5-max">Measured on an M5 Max</a>). Click a picture to download it at full size, and see <a href="docs/gallery.md">docs/gallery.md</a> for more.</sub></p>
 
 > [!IMPORTANT]
-> **The game is not playable yet, but its story and open world now run on a Mac at 1 to 12 fps.** On current main the game boots, runs its menus at about 30 fps, loads into the world and gives the player control, and testers have driven through the open world. The fastest Mac so far is a 128 GB M4 Max at 11 to 12 fps in the world with the Series S profile at 1280x720, `MANGROVE_SET=m5pro` and a large GPU budget (#829). An M5 Max with 128 GB moves around the prison at 3 to 5 fps (#857), an M5 Pro runs a world frame in about 277 ms (3.6 fps, #753), and a 32 GB M1 Max plays at 2 to 5 fps in the prison and about 1 fps in the busiest open-world scenes (#662). Ahmet Dedeler's separate branch reaches 6 to 8 fps on an M5 Max (#870). What is still wrong: some lighting and ray-traced effects are missing or flash white, a few dozen of the game's compute shaders do not translate for Apple's 32-lane GPU waves, and long runs can still stall. Macs with 32 GB or less should start with `MANGROVE_SET=16gb` or `24gb`. No game files are included here or ever will be. You need your own copy of the game.
+> **The game is not playable yet, but its story and open world run on a Mac.** On a 128 GB MacBook Pro M5 Max with 4K output, standing still in the prison prologue takes 84 to 87 ms a frame (about 12 fps) on the benchmark line, against 111 to 114 ms on main of 2 December. In the open world the development line runs at 4 to 11 fps (95 to 241 ms a frame), or 8 to 21 fps shown with frame generation. The limit is the CPU path that feeds the GPU, not the GPU: in the open world the GPU is busy for about 90 ms of a 194 ms frame. What is still wrong: the game's hash lookup can spin forever a few minutes in (`MANGROVE_GUARD_LOOKUP=1` works around it), a band along the horizon stays black and some leaves turn neon green with `MANGROVE_RAY_SKIP=resolve`, a rectangle can show in the water, and decals and the shadows of local lights are missing. Other Macs reached 1 to 12 fps in the [earlier tester reports](#earlier-tester-reports). Macs with 32 GB or less should start with `MANGROVE_SET=16gb` or `24gb`. No game files are included here or ever will be. You need your own copy of the game.
+
+## Measured on an M5 Max
+
+<p align="center"><img src="docs/images/frame-times.svg" width="760" alt="Bar chart of frame time on an M5 Max in 4K. Standing-still benchmark of 2 December 2026: main 111 to 114 ms, with zero copy 91 to 94 ms, with the title CPU switches 85 to 88 ms, with descriptor stores 84 to 87 ms. Open world on 3 December with frame generation: 95 ms in an indoor cutscene up to 241 ms under the bridge, session median 194 ms."></p>
+
+Every number here comes from one 128 GB MacBook Pro M5 Max (18 cores) on macOS 27.2, running Mangrove's own D3D12 on Metal (`MANGROVE_HOST=metal`) with `MANGROVE_SET=m5pro`. The game renders at 2560x1440 (`MANGROVE_FFX_SCALE=2/3`), and the picture is upscaled to 3840x2160. A frame is the time between two of the game's presents, as Mangrove's frame report gives it every 5 seconds (`X fps, Y ms/frame`). With frame generation, the rendered frame is the one quoted.
+
+- **The standing-still benchmark** (29 November to 2 December) starts from the prologue save in the prison and replays the same input every run. It measures 75 to 150 seconds of the settled world and takes the median of the 5-second windows. After each run the screenshots were compared with a reference: a faster run with a wrong picture did not count, and a gain counted only once it repeated.
+- **The play sessions** (3 December) were played with a controller through the open world, boat rides and cutscenes, at 1,500 to 5,700 draws a frame. They show the real game, but they are not a controlled comparison, and the frame time rises with the draws.
+
+Where an open-world frame goes, as medians over the session of 3 December (193.7 ms a rendered frame, scenes with at least 3,000 draws):
+
+- **The GPU is busy for about 90 ms**, by Metal's own command-buffer times. For about 77 ms it waits for the next submission.
+- **One thread, the submit worker, is busy for 182.6 ms.** It prepares, launches and lands every submission, so it sets the frame. Its time goes to page mappings and the landings they force (about 64 ms, over 90 in busy windows), to waiting while the present drains the queues (about 50 ms), and to the submissions themselves (about 63 ms, with the descriptor heap sync and Metal encoding the largest parts).
+- Even with a free CPU path, the GPU's own work would allow about 90 to 110 ms. Getting under 50 ms needs GPU work as well, such as the roughly 210 render passes that are opened again every frame.
+
+### Not on main yet
+
+The faster numbers above come from two lines that are not on main yet. Each change in them is behind a switch, and the switches are off unless noted.
+
+- **The development line** used in the play sessions is main plus 22 branches and the fixes of 3 December (65 commits). It adds heap sync on several threads (`MANGROVE_SYNC_PARALLEL`), a second Metal queue for async compute (`MANGROVE_ASYNC_QUEUE`), launching a submission while the one before is still on the GPU (`MANGROVE_FLY_BEHIND`, `MANGROVE_LAUNCH_HELD`), records mode (`MANGROVE_RECORDS`), native half-precision multiply-adds (`MANGROVE_SHADER_F16_FMA`), presents paced by the GPU (`MANGROVE_PRESENT_PACING`), fewer render passes and barriers (`MANGROVE_D3D12_NAMED_BARRIERS`, `MANGROVE_D3D12_DISCARDS`), the MetalFX jitter fix (`MANGROVE_METALFX_UNJITTER`), a hang watchdog that names the locks of a freeze (`MANGROVE_HANG_DUMP`), the XOR texture modes, and the ocean maps copied back into the game's memory so that boats float (on by default).
+- **The benchmark line** behind 84 to 87 ms adds zero copy, the title CPU switches and descriptor stores. About 490 of its commits still have to be ported topic by topic.
 
 ## What works today
 
@@ -42,7 +64,7 @@ Every part of Mangrove now runs on an Apple Silicon Mac, and its full test suite
 | --- | --- | --- |
 | Loader | Maps the game's executable and DLLs into one process and runs its code unchanged | Works |
 | Console runtime | Stands in for the Xbox: memory, files, saves, input, audio and network rules | Works |
-| GPU layer | Turns the console's Direct3D 12.X into desktop Direct3D 12 | Works on Metal through D3DMetal |
+| GPU layer | Turns the console's Direct3D 12.X into desktop Direct3D 12 | Works on Metal, through Mangrove's own D3D12 on Metal (`MANGROVE_HOST=metal`) or Apple's D3DMetal |
 | Shader recompiler | Recompiles the console GPU's shaders, checked against the hardware's results | All 69 checks pass on Metal |
 | Test suite | 1,922 tests across every crate under Wine, 908 natively | 1,860 and 885 passed, 0 failed, on main on 29 November 2026 |
 
@@ -52,9 +74,12 @@ The picture is the first clean run of `./setup.sh` and the test suite on a MacBo
 
 Getting there took a few Mac-specific fixes, and each one is explained in [docs/macos.md](docs/macos.md). Two of them fixed real bugs that would have broken the picture on screen. Texture uploads were being skipped because Wine cannot see the memory that D3DMetal maps, and Metal's `sin` and `cos` return 0 where the console GPU returns NaN.
 
-## What testers see in the game
+## Earlier tester reports
 
-Several people who own the game have run it on their Macs and reported back in the issues. The game starts, plays its audio and runs its menus, and on current main the picture shows on Series X. Here is what they have seen so far.
+Before Mangrove, people who own the game ran it on their own Macs with VIctory for macOS, the project Mangrove was forked from, and reported back in that project's issues from 25 November to 3 December 2026. The game started, played its audio and ran its menus, and later reached the prison and the open world. Their reports stay here. The issue numbers refer to that project's tracker, which is no longer online.
+
+<details>
+<summary>All tester reports, 25 November to 3 December 2026</summary>
 
 | Mac | What happened | Issue |
 | --- | --- | --- |
@@ -71,7 +96,7 @@ Several people who own the game have run it on their Macs and reported back in t
 | M2 Air, 16 GB, Series S, 25 November | On main of 25 November the game reached a menu and then stopped on a black screen at 1 fps, using over 13 GB of memory. | #140 |
 | M5 Max, 128 GB, Series S, 29 November | With `MANGROVE_SET=m5pro`, `MANGROVE_UPSCALER=6` and `MANGROVE_GPU_BUDGET_MB=49152` at 1280x720, the game boots after 10 to 15 seconds of black screen and the player moves around the prison at 3 to 5 fps, dropping to 1 fps now and then. | #857 |
 | M1 Max, 32 GB, Series S, 30 November | Main drove through the open world and reached a dockside house at about 1 fps with over 10,000 draws a frame. `MANGROVE_SET=zerocopy` gave no gain on this Mac (510 to 540 ms against 512 to 585 ms), with more time copying. The Metal host drafts (#832 to #835) reached their first frame and then crashed. | #662 |
-| M5 Max, Series S, 30 November | In Jason’s house on the Ahmet-based branch, seven CPU and descriptor changes together improved rendered FPS from 5.85 to 6.70 (+14.54%) across 23 matched pairs. At fixed settings the same preset averaged 10.92 FPS over two minutes and 8.93 on repeat. The game rendered at 853×480 with 720p output. A later 14-frame trace linked 74.8 of 76.1 ms per frame of post-Close graphics queue idle to the game's recording threads holding command lists open or waiting for another recorder. A follow-up traced the last recorder to buffer-view creation. A cache avoided about 5,000 D3D12 calls per treated frame and moved pooled FPS from 5.55 to 5.61 across both test orders. With the cache enabled continuously, the same view averaged 5.10 FPS over two minutes. | [Source, settings and measurements](gdemontalivet's fork/tree/d56c63b88319eb03b6e2c16d1c634ebf066659df/docs/benchmarks/m5-max) · [Final recorder trace and gameplay A/B](gdemontalivet's fork/blob/33ceefe87852df3030adc98992c1a373de692700/docs/benchmarks/m5-max/README.md#the-recording-worker-that-released-submission) · [Descriptor and submission follow-up](docs/m5-max-house-descriptors.md) |
+| M5 Max, Series S, 30 November | In Jason’s house on the Ahmet-based branch, seven CPU and descriptor changes together improved rendered FPS from 5.85 to 6.70 (+14.54%) across 23 matched pairs. At fixed settings the same preset averaged 10.92 FPS over two minutes and 8.93 on repeat. The game rendered at 853×480 with 720p output. A later 14-frame trace linked 74.8 of 76.1 ms per frame of post-Close graphics queue idle to the game's recording threads holding command lists open or waiting for another recorder. A follow-up traced the last recorder to buffer-view creation. A cache avoided about 5,000 D3D12 calls per treated frame and moved pooled FPS from 5.55 to 5.61 across both test orders. With the cache enabled continuously, the same view averaged 5.10 FPS over two minutes. | [Source, settings and measurements](https://github.com/gdemontalivet/VIctory-macOS/tree/d56c63b88319eb03b6e2c16d1c634ebf066659df/docs/benchmarks/m5-max) · [Final recorder trace and gameplay A/B](https://github.com/gdemontalivet/VIctory-macOS/blob/33ceefe87852df3030adc98992c1a373de692700/docs/benchmarks/m5-max/README.md#the-recording-worker-that-released-submission) · [Descriptor and submission follow-up](docs/m5-max-house-descriptors.md) |
 | M4 Max, 128 GB, Series S, 29 November | With `MANGROVE_SET=m5pro`, `MANGROVE_UPSCALER=6` and `MANGROVE_GPU_BUDGET_MB=49152` at 1280x720 the menus ran at 31 to 33 fps and the prologue's world at 11 to 12 fps (82 to 94 ms a frame) with the game's pools full. Without `MANGROVE_UPSCALER=6` the world load stopped on the FSR4 size check. The budget held 15.8 GB of heaps and textures with no eviction. The tester warmed the pipelines first (2,440 compiled in 213 s). | #829 |
 | M4 Max, 128 GB, Series S, 29 November | With no switches the game reached the main menu at a steady 30 fps and aliased about 4.7 GB of title buffers with no copy. Two mesh shaders were over Metal's 32 KiB output limit and took the fallback path. The prison cell was not reached in the 10 minutes of the run. | #798 |
 | M5 MacBook Air | Got past the early Rosetta hang. The intro animation and the menu appeared with a local workaround that showed the game's 3840x2160 image directly, and the first scene's audio played. Without the workaround the window stays black. | #1, #15 |
@@ -96,19 +121,21 @@ Several people who own the game have run it on their Macs and reported back in t
 | M3 Max, Series X | On 25 November the picture showed with no workaround. The intro played and the game reached the "Vice City, two years ago" title card, where it froze while Apple's shader compiler kept crashing. A second run with a warm shader cache had no compiler crashes, but the window went black after the loading artwork. In a later run the game world appeared on screen before the game's own watchdog stopped it, with frames taking up to 28 seconds, most of it copying memory. With the store patch from #59 and #60 and fault tracking on, loading ran at 26 fps instead of 8 and copies fell from 158.7 MB to under 1 MB per frame, until a freeze about three minutes in. After the freeze fixes, plain main stayed in the world for over 20 minutes without freezing, at 0.1 to 0.2 fps, with far fewer shader compiler crashes (37 against about 150). With today's speed changes frames there were 14% faster, and a later run stayed in the world for 11 minutes before the game's own timing checks gave up at about 12 seconds per frame. | #50 |
 
 
-<p align="center">More screenshots and videos from testers are in <a href="docs/gallery.md">docs/gallery.md</a>.</p>
-
 The black screen from #15 is solved: on Series S Mangrove now shows the game's scene plane and draws its UI plane on top. Loading used to crawl because Mangrove copied all of the game's memory on every submission, since tracking which pages changed hangs Rosetta on the game's AVX stores. #59 and #60 rewrite those 1,234 stores at load time so tracking can run. The loading freeze is fixed: Wine's file metadata calls from our shader cache (#72, #75) and write guards that reached the process heap (#78) caused two deadlocks. The open problems now are the game's speed in the world (about 2 to 3 seconds per frame on most Macs, and under 1 second with the atomic lock rounds from #257, which are now the default under Wine; the time is split between preparing copies, the GPU, copying back and memory protection changes), lighting that is still broken in the world (#15) and crashes in Apple's shader compiler while the game builds its world shaders.
+
+</details>
+
+<p align="center">More screenshots and videos from testers are in <a href="docs/gallery.md">docs/gallery.md</a>.</p>
 
 ## How it works
 
-<p align="center"><img src="docs/images/stack.svg" width="720" alt="The layers between the game and the Mac: the game's code, Mangrove, CrossOver Wine and D3DMetal, Rosetta 2 and Metal, and the Apple Silicon Mac at the bottom"></p>
+<p align="center"><img src="docs/images/stack.svg" width="720" alt="The layers between the game and the Mac: the game's code, Mangrove, CrossOver Wine and Direct3D 12 on Metal (Mangrove's own or D3DMetal), Rosetta 2 and Metal, and the Apple Silicon Mac at the bottom"></p>
 
 The Xbox Series version of the game is x86-64 code, like a Windows program. Mangrove loads that code and supplies everything the console would have supplied. On a Mac, Mangrove itself runs as a Windows program:
 
 - **Rosetta 2** runs the x86-64 code, including the AVX2 instructions that the game uses.
 - **CrossOver Wine** provides Windows. The setup builds it from the source that CodeWeavers publishes, because Apple's D3DMetal only works with that branch of Wine.
-- **D3DMetal**, from Apple's Game Porting Toolkit, turns Direct3D 12 into Metal.
+- **Direct3D 12 on Metal** comes from Mangrove itself (`MANGROVE_HOST=metal`, see [docs/backend.md](docs/backend.md)) or from **D3DMetal** in Apple's Game Porting Toolkit. Mangrove's own route can put Metal buffers over the game's memory with no copy, which D3DMetal cannot, and all the M5 Max numbers above use it.
 
 ## Set it up in three steps
 
@@ -117,7 +144,7 @@ You need an Apple Silicon Mac (M1 or newer) on macOS 15 Sequoia or newer, [Homeb
 **1. Get the code.**
 
 ```bash
-git clone <your mangrove repository>
+git clone https://github.com/lm19112026/mangrove.git
 cd mangrove
 ```
 
@@ -150,6 +177,8 @@ tools/macos/mangrove.sh run --execute <the game's executable>
 ```
 
 For now this gets as far as the Windows original does, as the note at the top explains.
+
+The M5 Max numbers at the top all use Mangrove's own D3D12 on Metal instead of D3DMetal. Its Wine needs DXMT's winemetal and mangrovemsc, so run the setup as `MANGROVE_WINEMETAL=1 ./setup.sh`, then start the game with `MANGROVE_HOST=metal` in front of the command above. [docs/backend.md](docs/backend.md) explains how that route works.
 
 To warm the pipelines a previous run requested, or recover a large D3DMetal cache, see [Prewarm a recorded working set](docs/macos.md#prewarm-a-recorded-working-set).
 
@@ -311,6 +340,6 @@ Code comments name the forks that work was ported from by a short name:
 | the AMD fork | VIctory AMD |
 | the ReVI fork | ReVIctory |
 
-Issue and pull request numbers such as #221 refer to the tracker of VIctory for macOS.
+Issue and pull request numbers such as #221 refer to the tracker of VIctory for macOS, which is no longer online.
 
 Thanks also go to CodeWeavers for publishing CrossOver's source, to the Wine project, and to Apple for the Game Porting Toolkit.

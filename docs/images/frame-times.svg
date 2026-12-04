@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="886" viewBox="0 0 900 886" role="img" aria-label="Bar chart of frame time on an M5 Max in 4K. Standing-still benchmark of 2 December 2026: main 111 to 114 ms, with zero copy 91 to 94 ms, with the title CPU switches 85 to 88 ms, with descriptor stores 84 to 87 ms (about 12 fps). Open world on 3 December with frame generation: 95 ms in an indoor cutscene up to 241 ms under the bridge, session median 194 ms.">
+<rect width="900" height="886" rx="20" fill="#14122b"/>
+<g font-family="-apple-system, &#x27;Segoe UI&#x27;, Helvetica, Arial, sans-serif">
+<text x="32.0" y="46.0" font-size="22" fill="#efefef" font-weight="700">Frame time on a MacBook Pro M5 Max, 4K output</text>
+<text x="32.0" y="72.0" font-size="14" fill="#a9a6c4">Milliseconds per rendered frame, lower is better. Rendered at 2560×1440 and upscaled to 3840×2160.</text>
+<text x="32.0" y="120.0" font-size="17" fill="#efefef" font-weight="700">Standing-still benchmark: prison prologue, 2 December 2026</text>
+<text x="32.0" y="142.0" font-size="13" fill="#a9a6c4">Each change on top of the one above; the three changes are not on main yet. Median of 5-second windows, range over repeat runs.</text>
+<line x1="330.0" y1="158" x2="330.0" y2="338" stroke="#2e2b4d" stroke-width="1"/>
+<text x="330.0" y="356.0" font-size="12" fill="#a9a6c4" text-anchor="middle">0</text>
+<line x1="425.0" y1="158" x2="425.0" y2="338" stroke="#2e2b4d" stroke-width="1"/>
+<text x="425.0" y="356.0" font-size="12" fill="#a9a6c4" text-anchor="middle">50</text>
+<line x1="520.0" y1="158" x2="520.0" y2="338" stroke="#2e2b4d" stroke-width="1"/>
+<text x="520.0" y="356.0" font-size="12" fill="#a9a6c4" text-anchor="middle">100</text>
+<line x1="615.0" y1="158" x2="615.0" y2="338" stroke="#2e2b4d" stroke-width="1"/>
+<text x="615.0" y="356.0" font-size="12" fill="#a9a6c4" text-anchor="middle">150</text>
+<line x1="710.0" y1="158" x2="710.0" y2="338" stroke="#2e2b4d" stroke-width="1"/>
+<text x="710.0" y="356.0" font-size="12" fill="#a9a6c4" text-anchor="middle">200</text>
+<line x1="805.0" y1="158" x2="805.0" y2="338" stroke="#2e2b4d" stroke-width="1"/>
+<text x="805.0" y="356.0" font-size="12" fill="#a9a6c4" text-anchor="middle">250 ms</text>
+<text x="32.0" y="179.0" font-size="15" fill="#efefef">main of 2 December</text>
+<text x="32.0" y="197.0" font-size="12.5" fill="#a9a6c4">≈ 9 fps</text>
+<path d="M330.0,168.0 H539.8 A4,4 0 0 1 543.8,172.0 V182.0 A4,4 0 0 1 539.8,186.0 H330.0 Z" fill="#338ced"/>
+<text x="551.8" y="182.0" font-size="13" fill="#efefef" stroke="#14122b" stroke-width="5" stroke-linejoin="round" paint-order="stroke">111–114 ms</text>
+<text x="32.0" y="223.0" font-size="15" fill="#efefef">+ zero copy</text>
+<text x="32.0" y="241.0" font-size="12.5" fill="#a9a6c4">≈ 11 fps</text>
+<path d="M330.0,212.0 H501.8 A4,4 0 0 1 505.8,216.0 V226.0 A4,4 0 0 1 501.8,230.0 H330.0 Z" fill="#338ced"/>
+<text x="513.8" y="226.0" font-size="13" fill="#efefef" stroke="#14122b" stroke-width="5" stroke-linejoin="round" paint-order="stroke">91–94 ms</text>
+<text x="32.0" y="267.0" font-size="15" fill="#efefef">+ title CPU switches</text>
+<text x="32.0" y="285.0" font-size="12.5" fill="#a9a6c4">≈ 11.5 fps</text>
+<path d="M330.0,256.0 H490.4 A4,4 0 0 1 494.4,260.0 V270.0 A4,4 0 0 1 490.4,274.0 H330.0 Z" fill="#338ced"/>
+<text x="502.4" y="270.0" font-size="13" fill="#efefef" stroke="#14122b" stroke-width="5" stroke-linejoin="round" paint-order="stroke">85–88 ms</text>
+<text x="32.0" y="311.0" font-size="15" fill="#efefef" font-weight="700">+ descriptor stores, all on</text>
+<text x="32.0" y="329.0" font-size="12.5" fill="#a9a6c4">≈ 11.5–12 fps</text>
+<path d="M330.0,300.0 H488.4 A4,4 0 0 1 492.4,304.0 V314.0 A4,4 0 0 1 488.4,318.0 H330.0 Z" fill="#338ced"/>
+<text x="500.4" y="314.0" font-size="13" fill="#efefef" stroke="#14122b" stroke-width="5" stroke-linejoin="round" paint-order="stroke" font-weight="700">84–87 ms</text>
+<text x="32.0" y="388.0" font-size="17" fill="#efefef" font-weight="700">Open world: play session of 3 December 2026, frame generation ×2 on</text>
+<text x="32.0" y="410.0" font-size="13" fill="#a9a6c4">The frame rate in the game window when each screenshot was taken. Rendered fps, then fps shown with frame generation.</text>
+<line x1="330.0" y1="450" x2="330.0" y2="806" stroke="#2e2b4d" stroke-width="1"/>
+<text x="330.0" y="824.0" font-size="12" fill="#a9a6c4" text-anchor="middle">0</text>
+<line x1="425.0" y1="450" x2="425.0" y2="806" stroke="#2e2b4d" stroke-width="1"/>
+<text x="425.0" y="824.0" font-size="12" fill="#a9a6c4" text-anchor="middle">50</text>
+<line x1="520.0" y1="450" x2="520.0" y2="806" stroke="#2e2b4d" stroke-width="1"/>
+<text x="520.0" y="824.0" font-size="12" fill="#a9a6c4" text-anchor="middle">100</text>
+<line x1="615.0" y1="450" x2="615.0" y2="806" stroke="#2e2b4d" stroke-width="1"/>
+<text x="615.0" y="824.0" font-size="12" fill="#a9a6c4" text-anchor="middle">150</text>
+<line x1="710.0" y1="450" x2="710.0" y2="806" stroke="#2e2b4d" stroke-width="1"/>
+<text x="710.0" y="824.0" font-size="12" fill="#a9a6c4" text-anchor="middle">200</text>
+<line x1="805.0" y1="450" x2="805.0" y2="806" stroke="#2e2b4d" stroke-width="1"/>
+<text x="805.0" y="824.0" font-size="12" fill="#a9a6c4" text-anchor="middle">250 ms</text>
+<line x1="698.0" y1="446" x2="698.0" y2="806" stroke="#a9a6c4" stroke-width="1.5" stroke-dasharray="4 4"/>
+<text x="698.0" y="440.0" font-size="12" fill="#a9a6c4" text-anchor="middle">session median 194 ms</text>
+<text x="32.0" y="471.0" font-size="15" fill="#efefef">Indoor cutscene, prison</text>
+<text x="32.0" y="489.0" font-size="12.5" fill="#a9a6c4">11 fps · 21 shown · 1,572 draws</text>
+<path d="M330.0,460.0 H506.9 A4,4 0 0 1 510.9,464.0 V474.0 A4,4 0 0 1 506.9,478.0 H330.0 Z" fill="#338ced"/>
+<text x="518.9" y="474.0" font-size="13" fill="#efefef" stroke="#14122b" stroke-width="5" stroke-linejoin="round" paint-order="stroke">95 ms</text>
+<text x="32.0" y="515.0" font-size="15" fill="#efefef">Boat ride towards the bridge</text>
+<text x="32.0" y="533.0" font-size="12.5" fill="#a9a6c4">7 fps · 15 shown · 3,634 draws</text>
+<path d="M330.0,504.0 H586.3 A4,4 0 0 1 590.3,508.0 V518.0 A4,4 0 0 1 586.3,522.0 H330.0 Z" fill="#338ced"/>
+<text x="598.3" y="518.0" font-size="13" fill="#efefef" stroke="#14122b" stroke-width="5" stroke-linejoin="round" paint-order="stroke">137 ms</text>
+<text x="32.0" y="559.0" font-size="15" fill="#efefef">Heading for the town</text>
+<text x="32.0" y="577.0" font-size="12.5" fill="#a9a6c4">6 fps · 12 shown · 4,779 draws</text>
+<path d="M330.0,548.0 H633.8 A4,4 0 0 1 637.8,552.0 V562.0 A4,4 0 0 1 633.8,566.0 H330.0 Z" fill="#338ced"/>
+<text x="645.8" y="562.0" font-size="13" fill="#efefef" stroke="#14122b" stroke-width="5" stroke-linejoin="round" paint-order="stroke">162 ms</text>
+<text x="32.0" y="603.0" font-size="15" fill="#efefef">Boat ride, boat lit</text>
+<text x="32.0" y="621.0" font-size="12.5" fill="#a9a6c4">5 fps · 11 shown · 4,208 draws</text>
+<path d="M330.0,592.0 H677.5 A4,4 0 0 1 681.5,596.0 V606.0 A4,4 0 0 1 677.5,610.0 H330.0 Z" fill="#338ced"/>
+<text x="689.5" y="606.0" font-size="13" fill="#efefef" stroke="#14122b" stroke-width="5" stroke-linejoin="round" paint-order="stroke">185 ms</text>
+<text x="32.0" y="647.0" font-size="15" fill="#efefef">“CHAPTER I” over the ocean</text>
+<text x="32.0" y="665.0" font-size="12.5" fill="#a9a6c4">5 fps · 10 shown · 1,856 draws</text>
+<path d="M330.0,636.0 H709.8 A4,4 0 0 1 713.8,640.0 V650.0 A4,4 0 0 1 709.8,654.0 H330.0 Z" fill="#338ced"/>
+<text x="721.8" y="650.0" font-size="13" fill="#efefef" stroke="#14122b" stroke-width="5" stroke-linejoin="round" paint-order="stroke">202 ms</text>
+<text x="32.0" y="691.0" font-size="15" fill="#efefef">Open water</text>
+<text x="32.0" y="709.0" font-size="12.5" fill="#a9a6c4">5 fps · 9 shown · 4,658 draws</text>
+<path d="M330.0,680.0 H730.7 A4,4 0 0 1 734.7,684.0 V694.0 A4,4 0 0 1 730.7,698.0 H330.0 Z" fill="#338ced"/>
+<text x="742.7" y="694.0" font-size="13" fill="#efefef" stroke="#14122b" stroke-width="5" stroke-linejoin="round" paint-order="stroke">213 ms</text>
+<text x="32.0" y="735.0" font-size="15" fill="#efefef">Cutscene on the boat</text>
+<text x="32.0" y="753.0" font-size="12.5" fill="#a9a6c4">4 fps · 9 shown · 2,973 draws</text>
+<path d="M330.0,724.0 H759.2 A4,4 0 0 1 763.2,728.0 V738.0 A4,4 0 0 1 759.2,742.0 H330.0 Z" fill="#338ced"/>
+<text x="771.2" y="738.0" font-size="13" fill="#efefef" stroke="#14122b" stroke-width="5" stroke-linejoin="round" paint-order="stroke">228 ms</text>
+<text x="32.0" y="779.0" font-size="15" fill="#efefef">Under the bridge</text>
+<text x="32.0" y="797.0" font-size="12.5" fill="#a9a6c4">4 fps · 8 shown · 5,331 draws</text>
+<path d="M330.0,768.0 H783.9 A4,4 0 0 1 787.9,772.0 V782.0 A4,4 0 0 1 783.9,786.0 H330.0 Z" fill="#338ced"/>
+<text x="795.9" y="782.0" font-size="13" fill="#efefef" stroke="#14122b" stroke-width="5" stroke-linejoin="round" paint-order="stroke">241 ms</text>
+<text x="32.0" y="842.0" font-size="12.5" fill="#a9a6c4">The two panels are different scenes and are not comparable: the open world draws more, streams the map and maps</text>
+<text x="32.0" y="860.0" font-size="12.5" fill="#a9a6c4">memory pages every frame, and its development line does not yet hold most of the benchmark line&#x27;s changes.</text>
+</g>
+</svg>

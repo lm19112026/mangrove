@@ -1,6 +1,50 @@
 # What testers have seen
 
-Screenshots and videos that testers posted in the issues. The newest are at the top, and the older ones follow. They are kept here rather than in the README so the README loads quickly. Each one is the game window only, from the tester's own copy of the game.
+Screenshots and videos from Mac runs of the game. The newest are at the top, and the older ones follow. They are kept here rather than in the README so the README loads quickly. Each one is the game window only, from the player's own copy of the game, and none of them is stored in this repository.
+
+## M5 Max, 3 December 2026
+
+One play session on a 128 GB MacBook Pro M5 Max, on Mangrove's development line (not on main yet) with its own D3D12 on Metal. The game rendered at 2560x1440 and MetalFX upscaled it to 3840x2160, with frame generation ×2. Each line gives the frame rate the game window showed when the screenshot was taken: rendered fps first, then fps shown with frame generation. The frame times are charted in the README, under [Measured on an M5 Max](../README.md#measured-on-an-m5-max).
+
+- An indoor cutscene in the prison, 11 fps (21 shown), 95.2 ms a frame, 1,572 draws. Face, skin and hair are lit correctly.
+
+  <img src="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224129.jpg" width="480" alt="Close-up of a woman in an orange prison top in a sunlit room" loading="lazy">
+
+- "CHAPTER I" over the ocean, 5 fps (10 shown), 202 ms a frame, 1,856 draws. Water and clouds are right, but a band along the horizon is black, a known bug with `MANGROVE_RAY_SKIP=resolve`.
+
+  <img src="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224229.jpg" width="480" alt="The chapter title over the ocean seen from the air, with a black band along the horizon" loading="lazy">
+
+- A cutscene on the boat, 4 fps (9 shown), 228 ms a frame, 2,973 draws, past frame 1,300 with no freeze.
+
+  <img src="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224330.jpg" width="480" alt="A bearded man in a backwards cap on a boat, with mangroves and storm clouds behind him" loading="lazy">
+
+- A boat ride towards the bridge, 7 fps (15 shown), 137 ms a frame, 3,634 draws. Some leaves at the shore show bright green spots, a known bug with `MANGROVE_RAY_SKIP=resolve`.
+
+  <img src="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224531.jpg" width="480" alt="A man in a cap at the bow of a boat looks at a long bridge across green water" loading="lazy">
+
+- The same boat ride with the boat lit, 5 fps (11 shown), 185 ms a frame, 4,208 draws.
+
+  <img src="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224632.jpg" width="480" alt="A motorboat heads for a long bridge under a bright sky, with a mission hint on screen" loading="lazy">
+
+- Under the bridge, 4 fps (8 shown), 241 ms a frame, 5,331 draws. The frame time rises with the draws.
+
+  <img src="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224732.jpg" width="480" alt="A motorboat passes under a concrete bridge in bright sun" loading="lazy">
+
+- Open water, heading for a sailing boat, 5 fps (9 shown), 213 ms a frame, 4,658 draws.
+
+  <img src="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224833.jpg" width="480" alt="A motorboat on open turquoise water with islands and a sailing boat ahead" loading="lazy">
+
+- Heading for the town, 6 fps (12 shown), 162 ms a frame, 4,779 draws. A rectangle shows in the water with its edges at about 92 % of the height and the width, and the minimap has a matching one, a known bug.
+
+  <img src="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224934.jpg" width="480" alt="A motorboat crosses turquoise water towards the town; the waves and the minimap show a rectangular edge at the lower right" loading="lazy">
+
+- Earlier the same day, before that evening's tile and lighting fixes: 3 fps, 341 ms a frame, 6,906 draws, with black 16x16 tiles over the plants and the house and white steps on the figure.
+
+  <img src="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/202555.jpg" width="480" alt="A man with binoculars looks over bushes towards a house under a storm sky, with black square tiles over the plants and the house" loading="lazy">
+
+## Testers of VIctory for macOS, 25 to 30 November 2026
+
+These were posted in the issues of VIctory for macOS, the project Mangrove was forked from. Its tracker is no longer online.
 
 - Driving a pickup truck through town in the open world, 1 fps (986 ms a frame, 10,064 draws) on Animacustoms's 32 GB M1 Max, main, 30 November 2026 (#662).
 
