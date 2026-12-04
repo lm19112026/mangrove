@@ -1,0 +1,77 @@
+ntdll: unlink a woken wait-on-address entry before clearing its address.
+
+RtlWaitOnAddress puts an entry on the waiting thread's stack into a queue
+and sleeps in NtWaitForAlertByThreadId. RtlWakeAddressSingle and
+RtlWakeAddressAll cleared the entry's addr and only then unlinked it, both
+under the queue's spin lock. A waiter that woke on its own (a timeout, or
+an alert from elsewhere) checks addr without the lock: it could see NULL
+between the two stores, return, and reuse its stack while the waker still
+unlinked through the entry. RtlWakeAddressAll also read the entry's tid
+after clearing addr. The queue is then damaged: a later wake faults in
+RtlWakeAddressSingle or never finishes its walk (the xmem fork saw both),
+or a waiter falls out of the queue and is never woken. Win32 SRW locks
+and condition variables, WaitOnAddress, and Rust std's Mutex, Condvar and
+thread parking all wait here.
+
+Now the waker reads tid, unlinks, and clears addr last with a release
+store, and the waiter's unlocked check is an acquire load, so a waiter
+that sees NULL is already out of the queue.
+
+This is Wine commit 81e52628b ("ntdll: Make sure entry is removed from
+queue if unlocked entry.addr precheck in RtlWaitOnAddress() suggests so.",
+Paul Gofman, October 2026), unchanged but for line offsets: CrossOver
+26.3.0's Wine 11.0 has the old order. The xmem fork #266 (TreXito) traced
+their random crashes and freezes to it, and its stress tool
+(tools/wake-race.c) stood still within seconds on Wine without the fix.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-crossover-wine.sh.
+
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -910,7 +910,7 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, co
+     ret = NtWaitForAlertByThreadId( NULL, timeout );
+ 
+     /* We may have already been removed by a call to RtlWakeAddressSingle() or RtlWakeAddressAll(). */
+-    if (entry.addr)
++    if (ReadPointerAcquire( (void * volatile *)&entry.addr ))
+     {
+         spin_lock( &queue->lock );
+         if (entry.addr)
+@@ -933,6 +933,7 @@ void WINAPI RtlWakeAddressAll( const void *addr )
+     struct futex_entry *entry, *next;
+     unsigned int count = 0;
+     HANDLE tids[256];
++    DWORD tid;
+ 
+     TRACE("%p\n", addr);
+ 
+@@ -947,14 +948,15 @@ void WINAPI RtlWakeAddressAll( const void *addr )
+     {
+         if (entry->addr == addr)
+         {
+-            entry->addr = NULL;
++            tid = entry->tid;
+             list_remove( &entry->entry );
++            WritePointerRelease( (void * volatile *)&entry->addr, NULL );
+             if (count == ARRAY_SIZE(tids))
+             {
+                 NtAlertMultipleThreadByThreadId( tids, count, NULL, NULL );
+                 count = 0;
+             }
+-            tids[count++] = (HANDLE)(ULONG_PTR)entry->tid;
++            tids[count++] = (HANDLE)(ULONG_PTR)tid;
+         }
+     }
+ 
+@@ -994,8 +996,8 @@ void WINAPI RtlWakeAddressSingle( const void *addr )
+             /* Remove this entry from the queue, so that a simultaneous call to
+              * RtlWakeAddressSingle() will not also wake it—two simultaneous
+              * calls must wake at least two waiters if they exist. */
+-            entry->addr = NULL;
+-            list_remove( &entry->entry );
++            list_remove( &entry->entry );
++            WritePointerRelease( (void * volatile *)&entry->addr, NULL );
+             break;
+         }
+     }

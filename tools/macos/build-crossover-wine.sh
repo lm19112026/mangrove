@@ -125,19 +125,20 @@ fi
 patch_paths() { grep -h '^+++ ' "$@" /dev/null | awk '{sub(/^b\//, "", $2); print $2}' | sort -u; }
 
 # An installed Wine has D3DMetal's DLLs copied over Wine's own, and make
-# install would put Wine's back. So it gets only its server, ntdll's Unix
-# library and the HID bus's (winebus.so, where SDL2 support lives) rebuilt,
-# which D3DMetal does not replace. That is enough only while neither the
-# patches baked into the installed Wine nor the current ones change anything
-# but the server and ntdll, and the installed release matches. The paths of
-# the applied patches are recorded next to the install stamp.
+# install would put Wine's back. So it gets only its server, both sides of
+# ntdll (ntdll.dll and its Unix library) and the HID bus's Unix library
+# (winebus.so, where SDL2 support lives) rebuilt, which D3DMetal does not
+# replace. That is enough only while neither the patches baked into the
+# installed Wine nor the current ones change anything but the server and
+# ntdll, and the installed release matches. The paths of the applied
+# patches are recorded next to the install stamp.
 installed=0
 PATCH_PATHS="$PREFIX/.mangrove-patch-paths"
 if [[ -x $PREFIX/bin/wine && -f $PREFIX/.mangrove-patches && -f $PATCH_PATHS ]]; then
   if [[ "$(< "$PREFIX/.mangrove-patches")" != "$VERSION:"* ]]; then
     echo "the installed CrossOver release changed or was not recorded: reinstalling Wine fully"
   else
-    outside=($( { patch_paths "${PATCHES[@]}"; cat "$PATCH_PATHS"; } | grep -v -e '^server/' -e '^dlls/ntdll/unix/' -e '^$' | sort -u || true))
+    outside=($( { patch_paths "${PATCHES[@]}"; cat "$PATCH_PATHS"; } | grep -v -e '^server/' -e '^dlls/ntdll/' -e '^$' | sort -u || true))
     if (( ${#outside} > 0 )); then
       echo "the patches change ${outside[*]}: reinstalling Wine fully"
     else
@@ -188,10 +189,11 @@ if [[ ! -f Makefile ]] || ! grep -q '^#define SONAME_LIBSDL2 ' include/config.h 
 fi
 if (( installed )); then
   echo "rebuilding the server, ntdll and HID bus of the installed CrossOver Wine"
-  x86 make -j"$JOBS" server/wineserver dlls/ntdll/ntdll.so dlls/winebus.sys/winebus.so > make.log 2>&1 || { grep -E 'error:|\*\*\*' make.log | grep -v Wno-error | head -5; exit 1; }
+  x86 make -j"$JOBS" server/wineserver dlls/ntdll/ntdll.so dlls/ntdll/x86_64-windows/ntdll.dll dlls/winebus.sys/winebus.so > make.log 2>&1 || { grep -E 'error:|\*\*\*' make.log | grep -v Wno-error | head -5; exit 1; }
   rm -f "$PREFIX/.mangrove-patches" "$PATCH_PATHS"
   install -m 755 server/wineserver "$PREFIX/bin/wineserver"
   install -m 755 dlls/ntdll/ntdll.so "$PREFIX/lib/wine/x86_64-unix/ntdll.so"
+  install -m 644 dlls/ntdll/x86_64-windows/ntdll.dll "$PREFIX/lib/wine/x86_64-windows/ntdll.dll"
   install -m 755 dlls/winebus.sys/winebus.so "$PREFIX/lib/wine/x86_64-unix/winebus.so"
   # install removes the old file first. A dylib written over in place keeps
   # its old code signature in the kernel, and Rosetta then fails to load it.
