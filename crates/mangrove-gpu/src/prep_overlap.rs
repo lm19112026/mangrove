@@ -180,7 +180,19 @@ pub(crate) fn one_at_a_time() -> Option<GateGuard> {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             let waiting = Instant::now();
-            let guard = GATE.lock().unwrap_or_else(|e| e.into_inner());
+            // `MANGROVE_SYNC_PARTS`: until the sync in progress lets the
+            // gate go this thread makes chunks of its batches (it took the
+            // ranges this one needs made).
+            let helped =
+                crate::sync_parallel::help_until(GATE_HELP_FOR, || match GATE.try_lock() {
+                    Ok(guard) => Some(guard),
+                    Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) => None,
+                });
+            let guard = match helped {
+                Some(guard) => guard,
+                None => GATE.lock().unwrap_or_else(|e| e.into_inner()),
+            };
             if !ahead {
                 STATS[Stat::Waits as usize].fetch_add(1, Ordering::Relaxed);
                 STATS[Stat::WaitNs as usize]
@@ -197,6 +209,17 @@ pub(crate) fn one_at_a_time() -> Option<GateGuard> {
         _guard: guard,
         _mark: mark,
     })
+}
+
+/// `MANGROVE_SYNC_PARTS`: the longest a thread at the gate looks for chunks
+/// of the sync in progress before it sleeps on the gate as without the
+/// switch (a wait was 2.3 ms on average in the old line's run mt359).
+const GATE_HELP_FOR: Duration = Duration::from_millis(6);
+
+/// Whether this thread's syncs count as ahead (`mangrove-prep-next`, or
+/// inside [`as_ahead`]).
+pub(crate) fn is_ahead() -> bool {
+    AHEAD.with(std::cell::Cell::get)
 }
 
 /// Runs `f` as `mangrove-prep-next` does: its syncs count as ahead and do
@@ -264,7 +287,23 @@ static ARRIVED: AtomicBool = AtomicBool::new(true);
 /// A heap sync not made ahead begins ([`one_at_a_time`]).
 fn arrived() {
     ARRIVED.store(true, Ordering::Release);
+    // `MANGROVE_SYNC_PARTS`: `mangrove-prep-next`, asleep between two syncs,
+    // wakes to make chunks of this one.
+    if crate::sync_parallel::queued() {
+        drop(NAP.0.lock().unwrap_or_else(|e| e.into_inner()));
+        NAP.1.notify_all();
+    }
 }
+
+/// `MANGROVE_SYNC_PARTS`: where `mangrove-prep-next` sleeps between two
+/// syncs, so that [`arrived`] can wake it.
+static NAP: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
+/// `MANGROVE_SYNC_PARTS`: the longest `mangrove-prep-next` looks for chunks
+/// of the worker's sync after it began, before it sleeps until the next
+/// kick (the worker's syncs took 1.5 ms each in the old line's run mt359,
+/// and a kick follows each).
+const HELP_FOR: Duration = Duration::from_millis(5);
 
 /// Whether the next sync is asked for, and the condition the thread waits on.
 static WORK: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
@@ -298,6 +337,14 @@ fn start() {
 
 fn run() {
     loop {
+        // `MANGROVE_SYNC_PARTS`: the worker's own sync has begun (it ended
+        // the syncs made for it below), and until its kick this thread has
+        // nothing to do: it makes chunks of that sync's batches.
+        if crate::sync_parallel::queued() && ARRIVED.load(Ordering::Acquire) {
+            let _ = crate::sync_parallel::help_until(HELP_FOR, || {
+                (*WORK.0.lock().unwrap_or_else(|e| e.into_inner())).then_some(())
+            });
+        }
         {
             let _idle = crate::hang::within(&HANG_IDLE);
             let mut work = WORK.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -330,7 +377,16 @@ fn run() {
                 break;
             }
             if let Some(left) = every.checked_sub(started.elapsed()) {
-                std::thread::sleep(left);
+                if crate::sync_parallel::queued() {
+                    // As the sleep, ended by the worker's sync beginning.
+                    let nap = NAP.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = NAP
+                        .1
+                        .wait_timeout_while(nap, left, |_| !ARRIVED.load(Ordering::Acquire))
+                        .unwrap_or_else(|e| e.into_inner());
+                } else {
+                    std::thread::sleep(left);
+                }
             }
             if ARRIVED.load(Ordering::Acquire) {
                 break;

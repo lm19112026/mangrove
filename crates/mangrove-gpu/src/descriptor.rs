@@ -576,6 +576,8 @@ pub(crate) fn sync_heaps_held() {
     // Records mode: one round at a time, told as the sync goes.
     let _round = crate::records::round_guard();
     let records = crate::records::on();
+    // `MANGROVE_SYNC_PARTS`: its wall time, for the queue's report line.
+    let _wall = crate::sync_parallel::sync_wall();
     // The heap whose ranges are checked (records mode's rounds).
     let telling = std::cell::Cell::new(0usize);
     // The written ranges of every heap, taken in one short hold of the lock.
