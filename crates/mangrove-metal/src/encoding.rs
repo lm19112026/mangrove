@@ -107,9 +107,11 @@ std::thread_local! {
     static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// One thread inside an encoding scope, until dropped ([`enter`]).
+/// One thread inside an encoding scope, until dropped ([`enter`]). It
+/// stays on the thread that entered (not `Send`): the nesting is counted
+/// per thread.
 #[must_use = "the scope ends when this is dropped"]
-pub struct Scope(());
+pub struct Scope(std::marker::PhantomData<*const ()>);
 
 /// Enters an encoding scope. While the process is ending ([`close`]), a
 /// thread outside any scope waits here for the end and never returns; a
@@ -130,7 +132,7 @@ pub fn enter() -> Scope {
         }
     }
     DEPTH.with(|d| d.set(depth + 1));
-    Scope(())
+    Scope(std::marker::PhantomData)
 }
 
 impl Drop for Scope {

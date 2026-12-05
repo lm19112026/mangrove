@@ -809,7 +809,11 @@ mod tests {
     /// encodes Metal work (open-bugs H): arms the quit file and keeps a
     /// thread encoding, each compute encoder open for 300 ms as a long
     /// submission's is, inside the encoding gate (`mangrove_metal::encoding`)
-    /// or, with `MANGROVE_TEST_UNGATED`, without it.
+    /// or, with `MANGROVE_TEST_UNGATED`, without it. With
+    /// `MANGROVE_TEST_END_THREADS` it does not wait for the quit file but
+    /// ends its other threads itself, mid-encoder, as the quit does where
+    /// audio streams are open (the game's case): the gate settled first
+    /// ([`settle_metal`]) unless ungated, then [`end_other_threads`].
     #[test]
     #[ignore = "run by the quit tests that end a process while it encodes, in a process of its own"]
     fn encoding_child() {
@@ -824,7 +828,7 @@ mod tests {
         // SAFETY: a winemetal call on the device.
         let queue = unsafe { (wm.MTLDevice_newCommandQueue)(device, 4) };
         let (open, opened) = mpsc::channel();
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             loop {
                 let scope = gated.then(|| mangrove_metal::encoding::Encoding::begin(wm));
                 // SAFETY: winemetal calls on our queue, its command buffer and
@@ -846,15 +850,37 @@ mod tests {
         });
         opened.recv().unwrap();
         println!("encoding child ready (gated {gated})");
+        if std::env::var_os("MANGROVE_TEST_END_THREADS").is_some() {
+            // Mid-way through an encoder held open.
+            std::thread::sleep(Duration::from_millis(100));
+            // SAFETY: plain query.
+            let me = unsafe { GetCurrentThreadId() };
+            let (encoding, _) = if gated { settle_metal() } else { (0, None) };
+            let ended = end_other_threads(&[me]);
+            // Whether the encoding thread is gone. (Ended with an encoder
+            // open, it aborts in its TLS cleanup on Metal's assertion, which
+            // goes to the process's unix standard error, not to this one;
+            // Wine counts the thread ended either way.)
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: the thread's own handle, kept open by `worker`.
+            let gone = unsafe { WaitForSingleObject(worker.as_raw_handle() as HANDLE, 3000) }
+                == WAIT_OBJECT_0;
+            raw_line(&format!(
+                "encoding child: {encoding} thread(s) still encoding, {ended} threads ended, the encoding thread gone {gone}; exiting with 0\n"
+            ));
+            // SAFETY: ends this process.
+            unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+        }
         std::thread::sleep(Duration::from_secs(30));
         println!("encoding child: still running");
         std::process::exit(3);
     }
 
     /// Runs [`encoding_child`] (gated or not), asks it to quit while its
-    /// thread has an encoder open, and gives back its exit code (`None`: no
-    /// exit within 10 s, so it was ended), its output and its errors.
-    fn quit_while_encoding(gated: bool) -> (Option<i32>, String, String) {
+    /// thread has an encoder open (by the quit file, or `end_threads`: it ends
+    /// its threads itself), and gives back its exit code (`None`: no exit
+    /// within 10 s, so it was ended), its output and its errors.
+    fn quit_while_encoding(gated: bool, end_threads: bool) -> (Option<i32>, String, String) {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("quit");
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
@@ -865,6 +891,9 @@ mod tests {
             .stderr(std::process::Stdio::piped());
         if !gated {
             command.env("MANGROVE_TEST_UNGATED", "1");
+        }
+        if end_threads {
+            command.env("MANGROVE_TEST_END_THREADS", "1");
         }
         let mut child = command.spawn().unwrap();
         let (lines, received) = mpsc::channel();
@@ -893,7 +922,9 @@ mod tests {
         // Mid-way through an encoder held open.
         std::thread::sleep(Duration::from_millis(100));
         let asked = Instant::now();
-        std::fs::write(&file, b"").unwrap();
+        if !end_threads {
+            std::fs::write(&file, b"").unwrap();
+        }
         let code = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break status.code();
@@ -915,30 +946,49 @@ mod tests {
     /// ("Command encoder released without endEncoding", open-bugs H).
     #[test]
     fn the_quit_waits_for_metal_encoding_and_exits_cleanly() {
-        let (code, out, errors) = quit_while_encoding(true);
+        let (code, out, errors) = quit_while_encoding(true, false);
         println!("{out}\n{errors}");
         if out.contains("no Metal") {
             return;
         }
-        assert!(!errors.contains("failed assertion"), "{errors}");
         assert_eq!(code, Some(0), "{out}\n{errors}");
         assert!(errors.contains("Mangrove: quit: 0 thread(s) still encoding Metal work"), "{errors}");
     }
 
-    /// The same without the gate reproduces open-bugs H: the thread is ended
-    /// with an encoder open, Metal asserts on the dying thread and the
-    /// process hangs until it is killed. Run by name: it leaves a process
-    /// spinning for 10 s before it is ended.
+    /// Ending the other threads, as the quit does where audio streams are
+    /// open (the game's case: `TerminateThread`, which Wine carries out
+    /// through `pthread_exit` and the thread's TLS cleanup), with one of them
+    /// mid-encoder: the gate settled first, the encoder under way is ended,
+    /// the thread waits at the gate, and the process exits with 0 and no
+    /// Metal assertion.
     #[test]
-    #[ignore = "reproduces open-bugs H (a hung child for 10 s): run by name"]
-    fn an_encoder_open_at_quit_without_the_gate_asserts() {
-        let (code, out, errors) = quit_while_encoding(false);
-        println!("{out}\n{errors}\nexit {code:?}");
+    fn threads_ended_after_the_gate_settles_leave_no_open_encoder() {
+        let (code, out, errors) = quit_while_encoding(true, true);
+        println!("{out}\n{errors}");
         if out.contains("no Metal") {
             return;
         }
-        assert!(errors.contains("Command encoder released without endEncoding"), "{errors}");
-        assert_ne!(code, Some(0));
+        assert_eq!(code, Some(0), "{out}\n{errors}");
+        assert!(errors.contains("encoding child: 0 thread(s) still encoding"), "{errors}");
+        assert!(errors.contains("the encoding thread gone true"), "{errors}");
+    }
+
+    /// The same without the gate reproduces open-bugs H, for the eye: the
+    /// thread is ended with an encoder open, and Metal asserts on the dying
+    /// thread ("-[_MTLCommandEncoder dealloc]:134: failed assertion `Command
+    /// encoder released without endEncoding'", then `abort()` there). The
+    /// assertion goes to the process's unix standard error, which Wine does
+    /// not hand to the pipe this test reads: look for it in the test run's
+    /// output (`tools/macos/test-wine.sh`), and for its absence in the runs
+    /// of the two tests above. Here the child's own `TerminateProcess` still
+    /// ends the process; in the game the aborting thread spun in Wine's
+    /// signal handler and the process hung. Run by name.
+    #[test]
+    #[ignore = "shows open-bugs H's assertion in the run's output: run by name"]
+    fn an_encoder_open_at_quit_without_the_gate_asserts() {
+        let (code, out, errors) = quit_while_encoding(false, true);
+        println!("{out}\n{errors}\nexit {code:?}");
+        println!("Metal's assertion, if any, is above in the run's output (unix standard error)");
     }
 
     /// The quit file ends a process playing audio with exit code 0 within
