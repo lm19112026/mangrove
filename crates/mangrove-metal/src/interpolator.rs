@@ -32,7 +32,14 @@ pub mod code {
     pub const ENCODE: u32 = 2;
     /// [`super::Release`].
     pub const RELEASE: u32 = 3;
+    /// [`super::Signature`].
+    pub const SIGNATURE: u32 = 4;
 }
+
+/// How many calls the unix library has. Wine does not bound a call's
+/// number, so a newer call made into an older library would run whatever
+/// follows its table: [`Supported::calls`] says how many it has.
+pub const CALLS: u32 = 5;
 
 /// Whether MetalFX has a frame interpolator for `device`.
 #[repr(C)]
@@ -41,8 +48,44 @@ pub struct Supported {
     pub device: Handle,
     /// Out: 1 if it has.
     pub supported: u32,
-    pub reserved: u32,
+    /// Out, whatever the device: [`CALLS`] of the unix library (0 from one
+    /// older than [`code::SIGNATURE`]).
+    pub calls: u32,
 }
+
+/// The process's code signature status flags, as
+/// `csops(getpid(), CS_OPS_STATUS)` gives them, and the executable it runs
+/// as (under Wine, Wine's loader), all out.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Signature {
+    pub status: u32,
+    /// 1 if `csops` answered.
+    pub answered: u32,
+    /// The executable's path (`proc_pidpath`), NUL-terminated; empty if
+    /// not known.
+    pub path: [u8; 1024],
+}
+
+impl Default for Signature {
+    fn default() -> Self {
+        Self { status: 0, answered: 0, path: [0; 1024] }
+    }
+}
+
+/// What [`Client::code_signature`] reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeSignature {
+    /// `csops`'s status flags ([`CS_VALID`] among them when valid).
+    pub status: u32,
+    /// The executable the process runs as (empty if not known).
+    pub executable: String,
+}
+
+/// `CS_VALID` (`<kern/cs_blobs.h>`): the process's code signature is valid.
+/// Without it, macOS services that check their caller refuse it: the
+/// Neural Engine refuses MetalFX's temporal scaler (Code=26).
+pub const CS_VALID: u32 = 0x1;
 
 /// A frame interpolator for these formats (`MTLPixelFormat`s; `ui_format` 0
 /// for none) and sizes: `input` is the depth's and motion vectors', `output`
@@ -142,6 +185,7 @@ pub struct Release {
 
 const _: () = {
     assert!(size_of::<Supported>() == 16);
+    assert!(size_of::<Signature>() == 1032);
     assert!(size_of::<Create>() == 336);
     assert!(std::mem::offset_of!(Create, interpolator) == 48);
     assert!(std::mem::offset_of!(Create, error) == 80);
@@ -154,6 +198,8 @@ const _: () = {
 #[cfg(windows)]
 pub struct Client {
     call: unsafe extern "system" fn(u32, *mut std::ffi::c_void) -> i32,
+    /// [`Supported::calls`] of its unix library.
+    calls: u32,
 }
 
 #[cfg(windows)]
@@ -201,7 +247,7 @@ impl Client {
         // SAFETY: a loaded module and a NUL-terminated name.
         let f = unsafe { GetProcAddress(module, CALL.as_ptr().cast()) }
             .ok_or("mangrovefx.dll has no mangrove_fx_call")?;
-        let client = Client {
+        let mut client = Client {
             // SAFETY: the export has this signature (`crates/mangrovefx`).
             call: unsafe {
                 std::mem::transmute::<
@@ -209,6 +255,7 @@ impl Client {
                     unsafe extern "system" fn(u32, *mut std::ffi::c_void) -> i32,
                 >(f)
             },
+            calls: 0,
         };
         let mut probe = Supported::default();
         // SAFETY: a call whose parameters are ours; device 0 asks nothing.
@@ -218,6 +265,7 @@ impl Client {
                 "mangrovefx.dll has no unix library (mangrovefx.so beside it, in x86_64-unix)".into(),
             );
         }
+        client.calls = probe.calls;
         Ok(client)
     }
 
@@ -228,6 +276,27 @@ impl Client {
     pub unsafe fn call<T>(&self, code: u32, params: &mut T) -> i32 {
         // SAFETY: by the caller.
         unsafe { (self.call)(code, std::ptr::from_mut(params).cast()) }
+    }
+
+    /// This process's code signature status (`csops` with
+    /// `CS_OPS_STATUS`; [`CS_VALID`] among the flags when it is valid) and
+    /// the executable it runs as, or `None` when the unix library is older
+    /// than the call or `csops` did not answer.
+    pub fn code_signature(&self) -> Option<CodeSignature> {
+        if self.calls <= code::SIGNATURE {
+            return None;
+        }
+        let mut p = Signature::default();
+        // SAFETY: a call whose parameters are ours.
+        let status = unsafe { self.call(code::SIGNATURE, &mut p) };
+        if status != 0 || p.answered != 1 {
+            return None;
+        }
+        let end = p.path.iter().position(|&b| b == 0).unwrap_or(p.path.len());
+        Some(CodeSignature {
+            status: p.status,
+            executable: String::from_utf8_lossy(&p.path[..end]).into_owned(),
+        })
     }
 
     /// Whether MetalFX has a frame interpolator for `device`.
@@ -265,5 +334,35 @@ impl Client {
         let mut p = Release { object };
         // SAFETY: an interpolator of `create`'s, released once.
         unsafe { self.call(code::RELEASE, &mut p) };
+    }
+}
+
+/// The signature call reads this process's real `csops` status and the
+/// executable it runs as: under Wine, Wine's loader. Needs `mangrovefx` on
+/// `WINEDLLPATH` (`tools/macos/build-mangrovefx.sh`); says so and does
+/// nothing without it. Prints what it read, so a run under a signed and an
+/// unsigned Wine shows both.
+#[cfg(all(test, windows))]
+mod signature_tests {
+    use super::*;
+
+    #[test]
+    fn the_signature_call_reads_the_loader() {
+        let client = match Client::get() {
+            Ok(client) => client,
+            Err(why) => {
+                eprintln!("the_signature_call_reads_the_loader: {why}; nothing run");
+                return;
+            }
+        };
+        let signature = client.code_signature().expect("csops answers for our own process");
+        eprintln!(
+            "the_signature_call_reads_the_loader: status {:#x} (CS_VALID {}), executable {}",
+            signature.status,
+            signature.status & CS_VALID != 0,
+            signature.executable
+        );
+        assert!(!signature.executable.is_empty(), "{signature:?}");
+        assert!(client.calls >= CALLS);
     }
 }

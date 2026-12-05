@@ -143,6 +143,15 @@ else
   trap - EXIT
 fi
 
+# 6a. Wine's loaders, signed ad hoc. Every Windows program runs as
+# lib/wine/x86_64-unix/wine, and a source build leaves it unsigned: the
+# process then has no valid code signature, and the Neural Engine behind
+# MetalFX's temporal scaler refuses it (Code=26, then ~4 s command buffers
+# and GPU timeouts). Checked on every run, as an install that is up to date
+# is never rebuilt (tools/macos/sign-wine.sh).
+say "checking Wine's code signatures"
+tools/macos/sign-wine.sh "$WINE_DIR" || die "Wine's loaders could not be signed (codesign's message is above). Run ./setup.sh again once that's fixed"
+
 # 6b. DXMT's winemetal, the bridge the opt-in Metal host uses (#221,
 # docs/backend.md). The default route (D3D12 through D3DMetal) does not use
 # it, so it is fetched only with MANGROVE_WINEMETAL=1 while the Metal host is

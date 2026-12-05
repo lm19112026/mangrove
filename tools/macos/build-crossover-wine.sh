@@ -213,6 +213,9 @@ else
     install -m 755 "$DEPS/lib/lib$lib.dylib" "$PREFIX/lib/"
   done
 fi
+# What was just installed is unsigned: sign the loaders and the server ad
+# hoc (MetalFX's temporal scaler needs a valid code signature).
+"${0:A:h}/sign-wine.sh" "$PREFIX"
 patch_paths "${PATCHES[@]}" > "$PATCH_PATHS"
 print -r -- "$build_stamp" > "$PREFIX/.mangrove-patches"
 echo "installed in $PREFIX"
