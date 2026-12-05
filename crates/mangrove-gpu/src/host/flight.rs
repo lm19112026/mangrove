@@ -2012,6 +2012,45 @@ impl Unknown {
 /// [`Unknown`]'s count.
 const UNKNOWNS: usize = Unknown::ALL.len();
 
+/// Since the last frame report (`MANGROVE_SPEC_PREP=1`): preparations
+/// behind flights writing at addresses known only at their landing (each
+/// settles), then by [`Unknown`] (one may have several).
+static SETTLE_WHY: [AtomicU64; 1 + UNKNOWNS] = [const { AtomicU64::new(0) }; 1 + UNKNOWNS];
+
+/// Counts a preparation that settles behind flights writing at unknown
+/// addresses for `why` ([`Writes::unknown_for`]'s bits).
+fn note_settle_why(why: u8) {
+    SETTLE_WHY[0].fetch_add(1, Ordering::Relaxed);
+    for u in Unknown::ALL {
+        if why & (1 << u as u8) != 0 {
+            SETTLE_WHY[1 + u as usize].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The frame report's line of [`SETTLE_WHY`], cleared; none without
+/// `MANGROVE_SPEC_PREP=1`.
+fn settle_why_line(frames: f64) -> Option<String> {
+    let n = SETTLE_WHY.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if !spec_prep_enabled() {
+        return None;
+    }
+    let per = |i: usize| n[i] as f64 / frames.max(f64::MIN_POSITIVE);
+    Some(format!(
+        "preparations that settle behind flights writing at addresses known only at their landing per frame: \
+         {:.2}; by why (one may have several): title-memory stores {:.2}, a texture read into a buffer {:.2}, \
+         other work after a list {:.2}, texture read-backs {:.2}, a bottom-of-pipe write into a host copy {:.2}, \
+         a host copy showing pages they write {:.2}",
+        per(0),
+        per(1 + Unknown::MemoryStores as usize),
+        per(1 + Unknown::ReadBack as usize),
+        per(1 + Unknown::After as usize),
+        per(1 + Unknown::TextureBacks as usize),
+        per(1 + Unknown::BottomOfPipe as usize),
+        per(1 + Unknown::CopyShown as usize),
+    ))
+}
+
 /// What kept a flight from launching behind the one in the air, the first
 /// thing (`MANGROVE_FLY_BEHIND`'s frame line, [`BLOCKED`]).
 #[derive(Clone, Copy)]
@@ -2185,6 +2224,9 @@ pub(crate) fn log_frame(frames: f64) {
     if spec_prep_enabled()
         && let Some(line) = crate::spec_prep::report(&spec, frames)
     {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = settle_why_line(frames) {
         tracing::info!("{line}");
     }
     let elsewhere = ELSEWHERE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
@@ -2564,6 +2606,9 @@ impl Host {
                     shown = true;
                     (false, None)
                 } else {
+                    if all.unknown != 0 {
+                        note_settle_why(all.unknown);
+                    }
                     (true, Some(all))
                 }
             } else {
@@ -5951,5 +5996,23 @@ void main() {
             }
             in_air && clean_at_the_ask
         });
+    }
+
+    /// `MANGROVE_SPEC_PREP=1`: the frame report counts the preparations that
+    /// settle by each reason their flights' writes are not known.
+    #[test]
+    fn settles_are_counted_by_why() {
+        let _mode = ModeGuard::with_spec_prep();
+        let _ = settle_why_line(1.0);
+        note_settle_why((1 << Unknown::BottomOfPipe as u8) | (1 << Unknown::CopyShown as u8));
+        let line = settle_why_line(1.0).expect("a line with MANGROVE_SPEC_PREP=1");
+        for part in [
+            "per frame: 1.00;",
+            "a bottom-of-pipe write into a host copy 1.00",
+            "a host copy showing pages they write 1.00",
+            "title-memory stores 0.00",
+        ] {
+            assert!(line.contains(part), "{part:?} in {line:?}");
+        }
     }
 }
