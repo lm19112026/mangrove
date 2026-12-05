@@ -18,7 +18,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 
-use mangrove_metal::interpolator::{Create, Encode, Release, Supported};
+use mangrove_metal::interpolator::{CALLS, Create, Encode, Release, Signature, Supported};
 
 type Id = *mut c_void;
 type Sel = *const c_void;
@@ -31,6 +31,17 @@ unsafe extern "C" {
     fn objc_autoreleasePoolPush() -> *mut c_void;
     fn objc_autoreleasePoolPop(pool: *mut c_void);
 }
+
+unsafe extern "C" {
+    /// `<sys/codesign.h>`.
+    fn csops(pid: i32, ops: u32, useraddr: *mut c_void, usersize: usize) -> i32;
+    fn getpid() -> i32;
+    /// `<libproc.h>`: the executable's path, its length (0 on failure).
+    fn proc_pidpath(pid: i32, buffer: *mut c_void, size: u32) -> i32;
+}
+
+/// `CS_OPS_STATUS`: the process's code signature status flags.
+const CS_OPS_STATUS: u32 = 0;
 
 #[link(name = "Foundation", kind = "framework")]
 unsafe extern "C" {}
@@ -85,6 +96,7 @@ fn write_error(error: &mut [u8; 256], why: &str) {
 unsafe extern "C" fn supported(args: *mut c_void) -> u32 {
     // SAFETY: the DLL passes a `Supported`.
     let p = unsafe { &mut *args.cast::<Supported>() };
+    p.calls = CALLS;
     let class = descriptor_class();
     p.supported = 0;
     if class.is_null() {
@@ -234,8 +246,31 @@ unsafe extern "C" fn release(args: *mut c_void) -> u32 {
     SUCCESS
 }
 
-/// Wine's table of this library's calls, by number
-/// (`mangrove_metal::interpolator::code`).
+/// This process's code signature status (`Signature`): under Wine, every
+/// Windows program runs as Wine's loader, whose signature this is.
+unsafe extern "C" fn signature(args: *mut c_void) -> u32 {
+    // SAFETY: the DLL passes a `Signature`.
+    let p = unsafe { &mut *args.cast::<Signature>() };
+    let mut status = 0u32;
+    // SAFETY: our own process; a 4-byte out-buffer of ours.
+    let answered = unsafe { csops(getpid(), CS_OPS_STATUS, (&raw mut status).cast(), 4) } == 0;
+    p.status = status;
+    p.answered = u32::from(answered);
+    p.path = [0; 1024];
+    // SAFETY: our own process; the buffer is the DLL's. libproc takes no
+    // buffer under PROC_PIDPATHINFO_SIZE (MAXPATHLEN, 1024) and writes a
+    // path of less than that, NUL-terminated.
+    let n = unsafe { proc_pidpath(getpid(), p.path.as_mut_ptr().cast(), p.path.len() as u32) };
+    if n <= 0 {
+        p.path[0] = 0;
+    }
+    if answered { SUCCESS } else { UNSUCCESSFUL }
+}
+
+/// The calls, by number (`mangrove_metal::interpolator::code`).
+const FUNCS: [unsafe extern "C" fn(*mut c_void) -> u32; CALLS as usize] =
+    [supported, create, encode, release, signature];
+
+/// Wine's table of this library's calls, by number.
 #[unsafe(no_mangle)]
-pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 4] =
-    [supported, create, encode, release];
+pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; CALLS as usize] = FUNCS;

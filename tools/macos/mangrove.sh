@@ -72,6 +72,13 @@ if [ -z "${WINE:-}" ]; then
     [ -x "$WINE" ] || WINE="$HOME/Library/Caches/mangrove-macos/target/wine-cx/bin/wine"
 fi
 [ -x "$WINE" ] || { echo "no Wine at $WINE: run tools/macos/build-crossover-wine.sh first" >&2; exit 1; }
+# MetalFX's temporal scaler needs a valid code signature, and every Windows
+# program runs as Wine's loader: unsigned, the Neural Engine refuses it and
+# the scaler's command buffers time out (tools/macos/sign-wine.sh).
+loader="$(dirname "$WINE")/../lib/wine/x86_64-unix/wine"
+if [ -f "$loader" ] && ! codesign --verify "$loader" 2> /dev/null; then
+    echo "warning: Wine's loader is not signed ($loader): MetalFX's temporal scaler will fail; run tools/macos/sign-wine.sh $(dirname "$(dirname "$WINE")")" >&2
+fi
 [ -d "$(dirname "$WINE")/../lib/external/D3DMetal.framework" ] || {
     echo "D3DMetal is missing: copy the redist/lib folder of Apple's evaluation environment over $(dirname "$WINE")/../lib" >&2
     exit 1

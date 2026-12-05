@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use mangrove_gpu::object::Object;
 use mangrove_metal::framegen::{self, Args as FgArgs, DEPTH_INVERTED, Kernels, Owned, Pack};
 use mangrove_metal::fx::{MetalFx, SpatialScalerInfo, TemporalScalerInfo, TemporalScalerProps};
+use mangrove_metal::interpolator::CodeSignature;
 use mangrove_metal::{Handle, Winemetal, texture_usage};
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource};
 use windows::core::Interface;
@@ -522,9 +523,11 @@ impl MetalCtx {
         let pool = unsafe { (wm.NSAutoreleasePool_alloc_init)() };
         let mut chosen: Option<CachedScaler> = None;
 
-        // 1. Try MTLFXTemporalScaler unless user forced Spatial or ANE already failed.
+        // 1. Try MTLFXTemporalScaler unless user forced Spatial, ANE already
+        // failed, or the process is unsigned and asked for spatial then.
         if self.mode != MetalFxMode::Spatial
             && !inner.temporal_failed
+            && temporal_by_signature()
             && key.depth_fmt != 0
             && key.motion_fmt != 0
             // SAFETY: live device handle.
@@ -1420,8 +1423,99 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+/// What the process's code signature allows of MetalFX's temporal scaler:
+/// whether to make it, and what to say about it once. `signature` is what
+/// `mangrovefx`'s signature call read (`None`: not known); `spatial` is
+/// `MANGROVE_METALFX_UNSIGNED=spatial`.
+///
+/// Under Wine every Windows program runs as Wine's loader. Unsigned (a
+/// source build), the process has no `CS_VALID`, the Neural Engine refuses
+/// the temporal scaler's model (`com.apple.appleneuralengine Code=26`, aned
+/// "bundleID rejected"), and under load its command buffers take about 4 s
+/// each and time out the GPU (macbox-gdk dffcb7fbfa). Signed ad hoc, the
+/// first run took 4.7 ms instead of about 4,000 ms on an M5 Max. The
+/// temporal scaler is still made unless the switch asks for the spatial
+/// one: that is a lower quality, so only on request.
+fn signature_verdict(signature: Option<&CodeSignature>, spatial: bool) -> (bool, Option<String>) {
+    use mangrove_metal::interpolator::CS_VALID;
+    let Some(signature) = signature.filter(|s| s.status & CS_VALID == 0) else {
+        return (true, None);
+    };
+    let loader = if signature.executable.is_empty() {
+        "Wine's loader (lib/wine/x86_64-unix/wine)".to_owned()
+    } else {
+        format!("Wine's loader {}", signature.executable)
+    };
+    // The Wine folder, where the loader is where Wine installs it.
+    let folder = signature
+        .executable
+        .strip_suffix("/lib/wine/x86_64-unix/wine")
+        .map_or_else(|| "<the Wine folder>".to_owned(), str::to_owned);
+    let target = if signature.executable.is_empty() { "<the loader>" } else { &signature.executable };
+    let why = format!(
+        "MetalFX: this process has no valid code signature (csops status {:#x}, no CS_VALID): {loader} is not signed. \
+         The Neural Engine refuses MetalFX's temporal scaler then (Code=26), and its command buffers wait about 4 s \
+         and time out the GPU. Sign it ad hoc: codesign -f -s - {target} (tools/macos/sign-wine.sh {folder} signs it, \
+         bin/wine and bin/wineserver), then start again",
+        signature.status
+    );
+    if spatial {
+        (false, Some(format!("{why}. MANGROVE_METALFX_UNSIGNED=spatial: the spatial scaler instead (a lower quality, as asked)")))
+    } else {
+        (true, Some(format!("{why}. The temporal scaler is made anyway; MANGROVE_METALFX_UNSIGNED=spatial takes the spatial one instead (a lower quality)")))
+    }
+}
+
+/// [`signature_verdict`] for this process, decided and said once.
+fn temporal_by_signature() -> bool {
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        let client = mangrove_metal::interpolator::Client::get();
+        let signature = client.as_ref().ok().and_then(|c| c.code_signature());
+        let spatial = std::env::var("MANGROVE_METALFX_UNSIGNED").as_deref() == Ok("spatial");
+        let (allowed, said) = signature_verdict(signature.as_ref(), spatial);
+        match (&said, &signature) {
+            (Some(said), _) => tracing::warn!("{said}"),
+            (None, Some(s)) => tracing::info!(
+                status = format_args!("{:#x}", s.status),
+                executable = %s.executable,
+                "MetalFX: the process's code signature is valid"
+            ),
+            (None, None) => tracing::info!(
+                why = client.err().unwrap_or_else(|| "its unix library has no signature call".into()),
+                "MetalFX: the process's code signature is not known (mangrovefx); if the temporal scaler fails with Code=26, sign Wine's loaders (tools/macos/sign-wine.sh)"
+            ),
+        }
+        allowed
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    /// An unsigned process (no CS_VALID) is told why the temporal scaler
+    /// fails and how to sign; it gets the spatial scaler only on request.
+    /// A valid or unknown signature changes nothing.
+    #[test]
+    fn an_unsigned_process_is_told_and_gets_spatial_only_on_request() {
+        use super::signature_verdict;
+        use mangrove_metal::interpolator::CodeSignature;
+        let loader = "/Users/x/mangrove/target/wine-tiles/lib/wine/x86_64-unix/wine";
+        let at = |status: u32, executable: &str| CodeSignature { status, executable: executable.into() };
+        assert_eq!(signature_verdict(None, false), (true, None));
+        assert_eq!(signature_verdict(None, true), (true, None));
+        assert_eq!(signature_verdict(Some(&at(0x2600_0001, loader)), true), (true, None));
+        let (allowed, said) = signature_verdict(Some(&at(0x2600_0000, loader)), false);
+        let said = said.unwrap();
+        assert!(allowed && said.contains("no CS_VALID") && said.contains("made anyway"), "{said}");
+        assert!(said.contains(&format!("Wine's loader {loader} is not signed")), "{said}");
+        assert!(said.contains(&format!("codesign -f -s - {loader}")), "{said}");
+        assert!(said.contains("tools/macos/sign-wine.sh /Users/x/mangrove/target/wine-tiles signs it"), "{said}");
+        let (allowed, said) = signature_verdict(Some(&at(0, "")), true);
+        let said = said.unwrap();
+        assert!(!allowed && said.contains("MANGROVE_METALFX_UNSIGNED=spatial: the spatial scaler instead"), "{said}");
+        assert!(said.contains("codesign -f -s - <the loader>") && said.contains("sign-wine.sh <the Wine folder>"), "{said}");
+    }
+
     use super::*;
 
     fn header(kind: u64, next: *mut Header) -> Header {
