@@ -199,6 +199,12 @@ fn a_list_only_reading_title_memory_writes_nothing_unknown() {
     };
     // Our view heap's page table is the memory tests' too.
     let _one = crate::memory::tests::gpu_test_lock();
+    // The arena of direct memory is up or not while this runs: a direct test
+    // on another thread would make the copy-backs known (direct memory's
+    // rule), and the unknown this test asserts would not be.
+    let _serial = crate::host::direct_tests::SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let _mode = ModeGuard::with_prep_ranges();
     for (on, stores) in [(false, false), (true, false), (true, true)] {
         let _known = KnownGuard::set(&[Known::MemoryReads][..usize::from(on)]);
@@ -292,4 +298,90 @@ fn the_blocker_line_counts_each_flight_once() {
         blocked_counts().iter().all(|&n| n == 0),
         "taken by the line"
     );
+}
+
+/// With direct title memory (`crate::direct`), the title-memory programs'
+/// copy-backs count as known writes, not as after-work at unknown
+/// addresses: a list whose after-work is only the copy-backs of its
+/// page-table programs has known landing writes, and the copies the page
+/// tables name go whole; the next submission does not settle for them.
+/// Without direct memory, the storing list's copy-backs keep it unknown
+/// (`Unknown::MemoryStores`), as before.
+#[test]
+fn copy_backs_over_direct_memory_are_known_writes() {
+    let Some(host) = host() else {
+        return;
+    };
+    // Our view heap's page table is the memory tests' too, and the arena of
+    // direct memory is up or not while this runs (a direct test on another
+    // thread would make the copy-backs known).
+    let _one = crate::memory::tests::gpu_test_lock();
+    let _serial = crate::host::direct_tests::SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _mode = ModeGuard::with_prep_ranges();
+    let _known = KnownGuard::set(&[Known::MemoryReads]);
+    // Without direct memory: unknown, as before.
+    crate::direct::TEST_DIRECT.with(|c| c.set(Some(false)));
+    let a = host.new_list().expect("a list");
+    let _map = crate::memory::bind(&a, crate::memory::OURS).expect("a page table");
+    a.note_memory_program(true);
+    a.close();
+    assert_eq!(
+        a.ahead_writes(&mut Writes::default()),
+        Err(Unknown::MemoryStores),
+        "a storing list's copy-backs without direct memory"
+    );
+    a.reset();
+    // With direct memory on this thread and the arena live: known.
+    crate::direct::TEST_DIRECT.with(|c| c.set(Some(true)));
+    if !crate::direct::enabled() {
+        crate::direct::TEST_DIRECT.with(|c| c.set(None));
+        return;
+    }
+    // SAFETY: a fresh read-write allocation of ours, one page of title
+    // memory backed by GPU heaps so the arena is live.
+    let at = unsafe {
+        windows_sys::Win32::System::Memory::VirtualAlloc(
+            std::ptr::null(),
+            crate::watch::PAGE,
+            windows_sys::Win32::System::Memory::MEM_RESERVE
+                | windows_sys::Win32::System::Memory::MEM_COMMIT,
+            windows_sys::Win32::System::Memory::PAGE_READWRITE,
+        )
+    } as usize;
+    assert_ne!(at, 0, "memory");
+    assert!(
+        crate::direct::back(at, crate::watch::PAGE),
+        "backed by GPU heaps"
+    );
+    let a = host.new_list().expect("a list");
+    let _map = crate::memory::bind(&a, crate::memory::OURS).expect("a page table");
+    a.note_memory_program(true);
+    a.close();
+    let mut w = Writes::default();
+    a.ahead_writes(&mut w).expect("known with direct memory");
+    let w = w.behind();
+    assert!(w.tables, "the page tables go with it");
+    let mut named = 0;
+    crate::memory::copies(crate::memory::OURS, |copy| {
+        named += 1;
+        assert!(
+            w.whole.contains(&(std::sync::Arc::as_ptr(copy) as usize)),
+            "the copy the page table names goes whole"
+        );
+    });
+    assert!(named > 0, "the page table names copies");
+    a.reset();
+    crate::direct::released(at, 0);
+    // SAFETY: ours.
+    unsafe {
+        windows_sys::Win32::System::Memory::VirtualFree(
+            at as *mut _,
+            0,
+            windows_sys::Win32::System::Memory::MEM_RELEASE,
+        )
+    };
+    crate::direct::TEST_DIRECT.with(|c| c.set(None));
+    crate::direct::reset_for_tests();
 }

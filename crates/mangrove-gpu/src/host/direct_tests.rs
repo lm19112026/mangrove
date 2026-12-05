@@ -43,7 +43,9 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// One direct-memory test at a time; the known-writes tests take it too,
+/// while the arena of direct memory is up or not.
+pub(crate) static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Direct title memory on for this thread, submissions synchronous, one
 /// test at a time; `None` where the host cannot do it.

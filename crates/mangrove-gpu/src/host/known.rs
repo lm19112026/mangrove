@@ -68,6 +68,11 @@ impl HostList {
     /// bottom-of-pipe write into a host copy (`MANGROVE_BOTTOM_OF_PIPE_KNOWN`):
     /// writes of known bytes the landing makes on the CPU
     /// ([`Self::known_landing_write`]).
+    ///
+    /// With direct title memory (`crate::direct`), the title-memory
+    /// programs' copy-backs count as known writes: the copies their page
+    /// tables name go whole, and after-work that is only copy-backs does
+    /// not keep the next preparation after the flight.
     pub(crate) fn ahead_writes(&self, w: &mut flight::Writes) -> Result<(), flight::Unknown> {
         use flight::{Known, NotQuiet as N, Unknown};
         let reasons = self.not_quiet_reasons();
@@ -77,7 +82,10 @@ impl HostList {
             return Err(Unknown::TextureBacks);
         }
         if reasons & (1 << N::After as u8) != 0 {
-            let copy_backs = if Self::memory_reads_only(&d) {
+            // With direct title memory (`crate::direct`) every copy-back
+            // counts as known (the copies of direct ranges have nothing to
+            // copy back), not only a read-only list's.
+            let copy_backs = if Self::memory_reads_only(&d) || crate::direct::active() {
                 d.after_copy_back
             } else {
                 0
@@ -102,6 +110,23 @@ impl HostList {
         }
         if !d.memory_keys.is_empty() {
             w.tables();
+        }
+        // With direct title memory (`crate::direct`), the copies its
+        // title-memory programs' page tables name go whole: the copy-backs
+        // after the list put the marked pages back into them at the landing,
+        // known bytes the next preparation keeps its refreshes off
+        // (`flight::conflicts_refresh`).
+        if crate::direct::active() && d.after_copy_back > 0 {
+            for &key in &d.memory_keys {
+                crate::memory::copies(key, |copy| {
+                    let (start, len) = copy.range();
+                    w.whole(
+                        std::sync::Arc::as_ptr(copy) as usize,
+                        start as usize,
+                        (start + len) as usize,
+                    );
+                });
+            }
         }
         let d = &mut *d;
         if !d.footprint_backs.is_empty() {
@@ -238,8 +263,15 @@ impl HostList {
                 )
             }),
         );
-        set(N::Marks, marks);
-        set(N::After, !d.after.is_empty());
+        // With direct title memory (`crate::direct`): the copies of direct
+        // ranges have nothing to copy back, the rest are known: the
+        // title-memory programs' copy-backs count as known writes (the
+        // copies their page tables name go whole in [`Self::ahead_writes`]),
+        // not as after-work at unknown addresses; the next submission does
+        // not settle for them.
+        let copy_back = crate::direct::active() && d.after_copy_back > 0;
+        set(N::Marks, marks || copy_back);
+        set(N::After, d.after.len() > if copy_back { d.after_copy_back } else { 0 });
         set(N::BottomOfPipe, !d.writes.is_empty());
         set(
             N::ReadBack,
