@@ -9694,6 +9694,7 @@ impl Meter {
             let [barrier_calls, barriers] =
                 crate::indirect::take_barriers().map(|n| n as f64 / report_frames);
             crate::indirect::log_named(report_frames);
+            crate::indirect::log_whole_pass(report_frames);
             let [seated, seated_grouped] =
                 crate::indirect::take_seated().map(|n| n as f64 / report_frames);
             let switches = take_work_switches() as f64 / report_frames;

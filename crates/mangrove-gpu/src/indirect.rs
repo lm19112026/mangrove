@@ -111,6 +111,21 @@ pub(crate) fn with_named_barriers<R>(enabled: bool, f: impl FnOnce() -> R) -> R 
 /// with one of every unordered access ([`named_barriers`]).
 static NAMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Group passes recorded on the whole-pass pipeline ([`whole_pass_enabled`]).
+static WHOLE_PASS: AtomicU64 = const { AtomicU64::new(0) };
+
+/// The frame line of [`WHOLE_PASS`] over `frames`, where
+/// [`whole_pass_enabled`].
+pub(crate) fn log_whole_pass(frames: f64) {
+    if whole_pass_enabled() {
+        let passes = WHOLE_PASS.swap(0, Ordering::Relaxed) as f64 / frames;
+        tracing::info!(
+            "indirect clamp group passes on the whole-pass pipeline per frame: {passes:.1} \
+             (MANGROVE_CLAMP_WHOLE_PASS on; their budget charges are one reduction each)"
+        );
+    }
+}
+
 /// The frame line of [`NAMED`] over `frames`, where [`named_barriers`].
 pub(crate) fn log_named(frames: f64) {
     let [named, everything] = NAMED
@@ -435,6 +450,17 @@ static const uint PAST = 0xffffffffu;
 groupshared uint tile_cost_lo;
 groupshared uint tile_cost_hi;
 #endif
+#ifdef WHOLE_PASS_BUDGET
+// `MANGROVE_CLAMP_WHOLE_PASS`: the quarter sums of the whole pass's costs
+// (16 lanes each; a lane caps its own at OVER, so a quarter stays under 2^32
+// and a capped lane alone puts the pass over any budget), and whether the
+// pass fits at all.
+groupshared uint whole_q0;
+groupshared uint whole_q1;
+groupshared uint whole_q2;
+groupshared uint whole_q3;
+static const uint OVER = BUDGET + 1u;
+#endif
 uint word(uint s, uint at) {
     if (s == 0u) { return src0[at]; }
     if (s == 1u) { return src1[at]; }
@@ -526,6 +552,47 @@ void main(uint3 id : SV_DispatchThreadID) {
     // only wait at them.
     uint tiles = 8u;
 #endif
+#ifdef WHOLE_PASS_BUDGET
+    // `MANGROVE_CLAMP_WHOLE_PASS`: charge the whole pass in one go. Every
+    // lane clamps every 64th job (the clamp itself is per record and needs
+    // no barrier), keeping its own total; the totals meet in four quarter
+    // sums. A pass whose costs all fit the budget (the norm: the title's
+    // lists spend most of it) is charged by one lane in one store, after
+    // two barriers, with no record left empty. Only a pass over budget —
+    // where the order of the charges decides which records run empty —
+    // falls through to the tile loop below, which clamps its jobs again
+    // (writing a record twice writes it the same) and charges it as before.
+    if (lane == 0u) {
+        whole_q0 = 0u;
+        whole_q1 = 0u;
+        whole_q2 = 0u;
+        whole_q3 = 0u;
+    }
+    uint mine = 0u;
+    for (uint j = lane; j < count; j += 64u) {
+        uint head = jobs[4u + j * 4u];
+        mine += clamped(head & 15u, (head >> 4) & 15u, (head >> 8) & 255u, jobs[5u + j * 4u], jobs[6u + j * 4u]);
+    }
+    mine = min(mine, OVER);
+    if (lane < 16u) {
+        InterlockedAdd(whole_q0, mine);
+    } else if (lane < 32u) {
+        InterlockedAdd(whole_q1, mine);
+    } else if (lane < 48u) {
+        InterlockedAdd(whole_q2, mine);
+    } else {
+        InterlockedAdd(whole_q3, mine);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint total =
+        min(OVER, whole_q0) + min(OVER, whole_q1) + min(OVER, whole_q2) + min(OVER, whole_q3);
+    if (total <= BUDGET - min(budgetWords[0], BUDGET)) {
+        if (lane == 0u) {
+            budget.Store(0u, min(budgetWords[0], BUDGET) + total);
+        }
+        return;
+    }
+#endif
 #ifdef WHOLE_GROUP_TILES
     if (tiles != 0u) {
         GroupMemoryBarrierWithGroupSync();
@@ -597,6 +664,39 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// Whether a group pass checks its whole job list's costs in one reduction
+/// before its tile loop (`MANGROVE_CLAMP_WHOLE_PASS=1`, off by default):
+/// the pass whose jobs all fit the budget — the norm — is charged by one
+/// lane in one store after two barriers, instead of per-tile barriers and
+/// charges. Only an over-budget pass runs the tile loop, as without it.
+pub(crate) fn whole_pass_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_WHOLE_PASS.with(std::cell::Cell::get) {
+        return enabled;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MANGROVE_CLAMP_WHOLE_PASS"))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_WHOLE_PASS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: [`whole_pass_enabled`] as `enabled` on this thread for `f`.
+#[cfg(test)]
+pub(crate) fn with_whole_pass<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_WHOLE_PASS.with(|c| c.set(self.0));
+        }
+    }
+    let previous = TEST_WHOLE_PASS.with(|c| c.replace(Some(enabled)));
+    let _restore = Restore(previous);
+    f()
+}
+
 /// The group pass's root signature and pipeline ([`GROUP_SOURCE`]): root
 /// constants (flags, widest), the table, `dest`, the budget as bytes and as
 /// words, the eight sources, and the active variant's view of the header.
@@ -604,6 +704,10 @@ struct GroupClamp {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     active_tiles: bool,
+    /// Built with `WHOLE_PASS_BUDGET` ([`whole_pass_enabled`]): the pass
+    /// checks its whole job list's costs in one reduction and, when they
+    /// all fit the budget, charges it in one store.
+    whole_pass: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -617,11 +721,15 @@ fn group_clamp() -> Option<&'static GroupClamp> {
         .get_or_init(|| {
             // A/B control on hosts that can build both variants.
             let active = crate::switch::on_by_default("MANGROVE_CLAMP_ACTIVE_TILES");
+            let whole_pass = whole_pass_enabled();
             match prefer_active_tiles(active, |active| {
-                if active && let Ok(clamp) = make_group_clamp(true, true) {
+                if active && let Ok(clamp) = make_group_clamp(true, true, whole_pass) {
                     return Ok(clamp);
                 }
-                make_group_clamp(active, false)
+                if active && whole_pass && let Ok(clamp) = make_group_clamp(true, true, false) {
+                    return Ok(clamp);
+                }
+                make_group_clamp(active, false, false)
             }) {
                 Ok(clamp) => Some(clamp),
                 Err(e) => {
@@ -646,7 +754,7 @@ fn prefer_active_tiles<T, E>(
     build(false)
 }
 
-fn make_group_clamp(active_tiles: bool, whole_tiles: bool) -> windows::core::Result<GroupClamp> {
+fn make_group_clamp(active_tiles: bool, whole_tiles: bool, whole_pass: bool) -> windows::core::Result<GroupClamp> {
     use crate::compute::Param;
     let mut params = vec![
         Param::Constants {
@@ -663,6 +771,11 @@ fn make_group_clamp(active_tiles: bool, whole_tiles: bool) -> windows::core::Res
     ];
     params.extend((1..=GROUP_SOURCES as u32).map(|register| Param::Srv { register, space: 0 }));
     let active_source;
+    let plain_source;
+    let mut prefix = String::new();
+    if whole_pass {
+        prefix.push_str("#define WHOLE_PASS_BUDGET\n");
+    }
     let (source, name) = if active_tiles {
         params.push(Param::Cbv {
             register: 1,
@@ -673,27 +786,29 @@ fn make_group_clamp(active_tiles: bool, whole_tiles: bool) -> windows::core::Res
         } else {
             ""
         };
-        active_source = format!("#define ACTIVE_GROUP_TILES\n{whole_source}{GROUP_SOURCE}");
+        active_source = format!("#define ACTIVE_GROUP_TILES\n{prefix}{whole_source}{GROUP_SOURCE}");
         (active_source.as_str(), s!("clamp groups active tiles"))
     } else {
-        (GROUP_SOURCE, s!("clamp groups"))
+        plain_source = format!("{prefix}{GROUP_SOURCE}");
+        (plain_source.as_str(), s!("clamp groups"))
     };
     let (root, pso, digest) = crate::compute::pipeline_with_digest(source, name, 0, &params)
         .inspect_err(|e| {
             if active_tiles {
-                tracing::info!(whole_tiles, error = %e, "active clamp tiles unavailable");
+                tracing::info!(whole_tiles, whole_pass, error = %e, "active clamp tiles unavailable");
             }
         })?;
     if (cfg!(feature = "diagnostics") || crate::switch::on("MANGROVE_D3D12_PROFILE"))
         && let Some(digest) = digest
     {
         let label: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        tracing::info!(active_tiles, whole_tiles, digest = %label, "group clamp pipeline");
+        tracing::info!(active_tiles, whole_tiles, whole_pass, digest = %label, "group clamp pipeline");
     }
     Ok(GroupClamp {
         root,
         pso,
         active_tiles,
+        whole_pass,
     })
 }
 
@@ -795,6 +910,9 @@ pub(crate) fn record_group(
         }
         dispatch_group(clamp, l, out.GetGPUVirtualAddress(), budget, table, sources);
         GROUPS[0].fetch_add(1, Ordering::Relaxed);
+        if clamp.whole_pass {
+            WHOLE_PASS.fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(cmd7) = cmd7 {
             global_barrier(
                 cmd7,
@@ -1670,6 +1788,9 @@ pub(crate) fn record_batch(
                 dispatch_group(group, cmd, out, budget, table_gpu, &sources);
                 GROUPS[6].fetch_add(1, Ordering::Relaxed);
                 GROUPS[7].fetch_add(jobs.len() as u64, Ordering::Relaxed);
+                if group.whole_pass {
+                    WHOLE_PASS.fetch_add(1, Ordering::Relaxed);
+                }
                 single = false;
                 at += taken;
                 continue;
@@ -2449,6 +2570,20 @@ void main(uint3 g : SV_GroupID) {
         }
     }
 
+    /// The whole-pass budget check is a switch (`MANGROVE_CLAMP_WHOLE_PASS=1`),
+    /// off unless set; tests turn it on and off per thread.
+    #[test]
+    fn whole_pass_switch_toggles_per_thread() {
+        super::with_whole_pass(true, || {
+            assert!(super::whole_pass_enabled());
+            super::with_whole_pass(false, || assert!(!super::whole_pass_enabled()));
+            assert!(super::whole_pass_enabled());
+        });
+        if std::env::var_os("MANGROVE_CLAMP_WHOLE_PASS").is_none() {
+            assert!(!super::whole_pass_enabled(), "off by default");
+        }
+    }
+
     #[test]
     fn write_hazard_tracks_overlaps_coalescing_and_order() {
         let mut h = crate::host::WriteHazard::default();
@@ -3149,10 +3284,13 @@ void main() {
         }
     }
 
-    /// Force the fixed, active, and whole-tile PSOs on the same host.
-    /// The table is at a nonzero aligned offset and its count is filled only
-    /// after closing the list. Check the entire output, including padding,
-    /// untouched slots and both budget policies at tile boundaries.
+    /// Force the fixed, active, whole-tile and whole-pass PSOs on the same
+    /// host. The table is at a nonzero aligned offset and its count is filled
+    /// only after closing the list. Check the entire output, including
+    /// padding, untouched slots and both budget policies at tile boundaries.
+    /// The whole-pass variant (`MANGROVE_CLAMP_WHOLE_PASS`) must write what
+    /// the tile loop writes: the runs with `used` over the budget fall back
+    /// to it, the ones under it take the whole-pass charge.
     #[test]
     #[ignore = "requires a D3D12 host that can build all group clamp variants"]
     fn group_tiles_read_the_final_count_and_preserve_budget_order() {
@@ -3161,15 +3299,19 @@ void main() {
         let variants = [
             (
                 "fixed",
-                make_group_clamp(false, false).expect("fixed group clamp pipeline"),
+                make_group_clamp(false, false, false).expect("fixed group clamp pipeline"),
             ),
             (
                 "active",
-                make_group_clamp(true, false).expect("active group clamp pipeline"),
+                make_group_clamp(true, false, false).expect("active group clamp pipeline"),
             ),
             (
                 "whole-tile",
-                make_group_clamp(true, true).expect("whole-tile group clamp pipeline"),
+                make_group_clamp(true, true, false).expect("whole-tile group clamp pipeline"),
+            ),
+            (
+                "whole-pass",
+                make_group_clamp(true, true, true).expect("whole-pass group clamp pipeline"),
             ),
         ];
         const MARK: u32 = 0x5a5a_a5a5;
@@ -3270,6 +3412,7 @@ void main() {
                 host.new_list().unwrap(),
                 host.new_list().unwrap(),
                 host.new_list().unwrap(),
+                host.new_list().unwrap(),
             ];
             for (count, used) in runs {
                 let mut expected = vec![MARK; output_words];
@@ -3332,6 +3475,32 @@ void main() {
             }
         }
         assert_eq!(host.log_messages(), None);
+    }
+
+    /// `MANGROVE_CLAMP_WHOLE_PASS`: the switch's variant builds on the host
+    /// and is the one the recorders count by; without the switch the
+    /// whole-tile pipeline stays the one built.
+    #[test]
+    #[ignore = "requires a D3D12 host that can build the whole-pass clamp"]
+    fn whole_pass_variant_builds_and_records_the_flag() {
+        use super::make_group_clamp;
+        if super::host().is_none() {
+            return; // no host GPU here
+        }
+        let src = format!(
+            "#define ACTIVE_GROUP_TILES\n#define WHOLE_GROUP_TILES\n#define WHOLE_PASS_BUDGET\n{}",
+            super::GROUP_SOURCE
+        );
+        let msg = compiler_messages(&src);
+        if !msg.starts_with("compiles") {
+            panic!("the whole-pass source: {msg}");
+        }
+        let clamp = make_group_clamp(true, true, true).expect("whole-pass group clamp pipeline");
+        assert!(clamp.active_tiles && clamp.whole_pass);
+        let plain = make_group_clamp(true, true, false).expect("whole-tile group clamp pipeline");
+        assert!(plain.active_tiles && !plain.whole_pass);
+        super::with_whole_pass(true, || assert!(super::whole_pass_enabled()));
+        super::with_whole_pass(false, || assert!(!super::whole_pass_enabled()));
     }
 
     /// `MANGROVE_CLAMP_NAMED_BARRIERS`: a group pass in a list none of whose
