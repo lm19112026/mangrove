@@ -260,11 +260,12 @@ pub fn run(
         }
     }
     // A way out of a title lookup that can loop forever on a Mac
-    // (mangrove_loader::probe_guard); off unless asked for.
-    let guard_lookup = std::env::var("MANGROVE_GUARD_LOOKUP").as_deref() == Ok("1");
-    if guard_lookup {
-        match mangrove_loader::probe_guard::patch(image.base() as u64) {
-            Ok(()) => println!("lookup guard   on: the lookup at +0x50eb750 gives up when its key is absent"),
+    // (mangrove_loader::probe_guard): MANGROVE_GUARD_LOOKUP=1 gives up after
+    // 4M passes, =empty leaves at the first empty slot; off unless asked for.
+    let guard_lookup = mangrove_loader::probe_guard::Mode::asked();
+    if let Some(mode) = guard_lookup {
+        match mangrove_loader::probe_guard::patch(image.base() as u64, mode) {
+            Ok(()) => println!("lookup guard   on: {}", mode.what()),
             Err(why) => println!("lookup guard   not applied: {why}"),
         }
     }
@@ -441,7 +442,7 @@ pub fn run(
     // run killed outright loses what it had recorded (MANGROVE_PIPELINE_BOOK).
     mangrove_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     mangrove_hle::runtime::use_console_timers();
-    if guard_lookup {
+    if guard_lookup.is_some() {
         mangrove_loader::probe_guard::watch();
     }
     #[cfg(feature = "diagnostics")]
