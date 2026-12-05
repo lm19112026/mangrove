@@ -342,6 +342,7 @@ fn describe(cmd: &Cmd) -> String {
 /// it (the trace's look at a texture, after the GPU did all before).
 fn run_blit(gpu: &Gpu, c: &CmdBase) {
     let wm = gpu.wm;
+    let _encoding = mangrove_metal::encoding::enter();
     // SAFETY: winemetal calls on objects of ours; the command lives on this
     // stack until `encodeCommands` returns; the autorelease pool holds the
     // command buffer and encoder until the work is done.

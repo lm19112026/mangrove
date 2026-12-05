@@ -418,6 +418,10 @@ impl SwapChain {
         if flags.0 & DXGI_PRESENT_TEST.0 != 0 {
             return S_OK;
         }
+        // The whole present is an encoding scope (`mangrove_metal::encoding`):
+        // while the process ends, a present waits here, before any lock, and
+        // one under way finishes before any thread is ended (open-bugs H).
+        let _encoding = mangrove_metal::encoding::enter();
         let (Some(gpu), Some(present)) = (gpu(), Present::get()) else {
             return DXGI_ERROR_DEVICE_REMOVED;
         };

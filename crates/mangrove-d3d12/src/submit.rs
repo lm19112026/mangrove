@@ -379,6 +379,11 @@ pub(crate) struct Batch {
     pub tag: u8,
     /// The lane (`lanes`) whose Metal queue and fence chain it encodes into.
     pub lane: usize,
+    /// The process-wide encoding scope it runs in
+    /// (`mangrove_metal::encoding`): taken before anything else, left after
+    /// its pool is popped and its locks let go, so the process ends with no
+    /// submission half encoded (open-bugs H). Last, so dropped last.
+    _encoding: mangrove_metal::encoding::Scope,
 }
 
 impl Batch {
@@ -390,6 +395,9 @@ impl Batch {
 
     /// As [`Batch::new`], into lane `lane`'s Metal queue (`lanes`).
     pub(crate) fn on_lane(gpu: &'static Gpu, queue: usize, lists: usize, lane: usize) -> Batch {
+        // While the process ends, a new submission waits here for the end,
+        // holding none of our locks.
+        let encoding = mangrove_metal::encoding::enter();
         // The lock `execute_held` took for the held submission, or our own.
         let lock = HANDED.with(|h| h.borrow_mut().take()).unwrap_or_else(lock);
         let submission = SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -450,6 +458,7 @@ impl Batch {
             _lock: lock,
             tag: 0,
             lane,
+            _encoding: encoding,
         }
     }
 
@@ -1972,6 +1981,9 @@ pub(crate) fn execute_held(gpu: &'static Gpu, execute: impl FnOnce()) -> bool {
     if hold().holding {
         return false;
     }
+    // Before the encoder lock: while the process ends, this waits here for
+    // the end holding none of our locks (`Batch::on_lane`'s scope nests).
+    let _encoding = mangrove_metal::encoding::enter();
     let encoder = lock();
     {
         let mut h = hold();
@@ -2095,6 +2107,32 @@ pub(crate) fn wait_idle() {
             p = finished.wait(p).unwrap_or_else(|e| e.into_inner());
         }
     }
+}
+
+/// [`wait_idle`], for at most `limit`: how many command buffers were still
+/// in flight then (0: every one is done).
+pub(crate) fn wait_idle_for(limit: Duration) -> u32 {
+    let until = Instant::now() + limit;
+    let mut left = 0u32;
+    for (lane, finished) in FINISHED.iter().enumerate().take(crate::lanes::count()) {
+        let mut p = pending_of(lane);
+        while p.in_flight > 0 {
+            let Some(rest) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+            else {
+                break;
+            };
+            p = finished.wait_timeout(p, rest).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        left = left.saturating_add(u32::try_from(p.in_flight).unwrap_or(u32::MAX));
+    }
+    left
+}
+
+/// The end of the process lands every flight in the air, for at most
+/// `timeout_ms` (`mangrove_metal::encoding::register_landing`): how many
+/// command buffers were still in flight then.
+pub(crate) unsafe extern "system" fn land_for_exit(timeout_ms: u32) -> u32 {
+    wait_idle_for(Duration::from_millis(u64::from(timeout_ms)))
 }
 
 /// Waits until every command buffer lane `lane` (`lanes`) committed so far
