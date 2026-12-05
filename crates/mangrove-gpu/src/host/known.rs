@@ -85,7 +85,7 @@ impl HostList {
             // With direct title memory (`crate::direct`) every copy-back
             // counts as known (the copies of direct ranges have nothing to
             // copy back), not only a read-only list's.
-            let copy_backs = if Self::memory_reads_only(&d) || crate::direct::active() {
+            let copy_backs = if Self::memory_reads_only(&d) || crate::direct::enabled() {
                 d.after_copy_back
             } else {
                 0
@@ -116,7 +116,7 @@ impl HostList {
         // after the list put the marked pages back into them at the landing,
         // known bytes the next preparation keeps its refreshes off
         // (`flight::conflicts_refresh`).
-        if crate::direct::active() && d.after_copy_back > 0 {
+        if crate::direct::enabled() && d.after_copy_back > 0 {
             for &key in &d.memory_keys {
                 crate::memory::copies(key, |copy| {
                     let (start, len) = copy.range();
@@ -269,7 +269,7 @@ impl HostList {
         // copies their page tables name go whole in [`Self::ahead_writes`]),
         // not as after-work at unknown addresses; the next submission does
         // not settle for them.
-        let copy_back = crate::direct::active() && d.after_copy_back > 0;
+        let copy_back = crate::direct::enabled() && d.after_copy_back > 0;
         set(N::Marks, marks || copy_back);
         set(N::After, d.after.len() > if copy_back { d.after_copy_back } else { 0 });
         set(N::BottomOfPipe, !d.writes.is_empty());
