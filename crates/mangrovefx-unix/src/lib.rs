@@ -38,6 +38,31 @@ unsafe extern "C" {
     fn getpid() -> i32;
     /// `<libproc.h>`: the executable's path, its length (0 on failure).
     fn proc_pidpath(pid: i32, buffer: *mut c_void, size: u32) -> i32;
+    /// `<mach-o/dyld.h>`: the images loaded.
+    fn _dyld_image_count() -> u32;
+    fn _dyld_get_image_name(index: u32) -> *const c_char;
+}
+
+/// Wine's installed loader: beside its `ntdll.so` (`lib/wine/x86_64-unix/`).
+/// The process runs it through a link in a temporary folder
+/// (CrossOver's `preloader_exec`), which `proc_pidpath` names instead, and
+/// signing that link would not reach the loader.
+fn installed_loader() -> Option<String> {
+    const NTDLL: &str = "/lib/wine/x86_64-unix/ntdll.so";
+    // SAFETY: dyld's own count of its list; a name stays valid while its
+    // image is loaded, and ntdll.so stays loaded for the process's life.
+    let count = unsafe { _dyld_image_count() };
+    (0..count).find_map(|i| {
+        // SAFETY: an index under dyld's count; null if the image went.
+        let name = unsafe { _dyld_get_image_name(i) };
+        if name.is_null() {
+            return None;
+        }
+        // SAFETY: a NUL-terminated path from dyld.
+        let name = unsafe { CStr::from_ptr(name) }.to_str().ok()?;
+        let folder = name.strip_suffix(NTDLL)?;
+        Some(format!("{folder}/lib/wine/x86_64-unix/wine"))
+    })
 }
 
 /// `CS_OPS_STATUS`: the process's code signature status flags.
@@ -257,12 +282,16 @@ unsafe extern "C" fn signature(args: *mut c_void) -> u32 {
     p.status = status;
     p.answered = u32::from(answered);
     p.path = [0; 1024];
-    // SAFETY: our own process; the buffer is the DLL's. libproc takes no
-    // buffer under PROC_PIDPATHINFO_SIZE (MAXPATHLEN, 1024) and writes a
-    // path of less than that, NUL-terminated.
-    let n = unsafe { proc_pidpath(getpid(), p.path.as_mut_ptr().cast(), p.path.len() as u32) };
-    if n <= 0 {
-        p.path[0] = 0;
+    if let Some(loader) = installed_loader().filter(|l| l.len() < p.path.len()) {
+        p.path[..loader.len()].copy_from_slice(loader.as_bytes());
+    } else {
+        // SAFETY: our own process; the buffer is the DLL's. libproc takes
+        // no buffer under PROC_PIDPATHINFO_SIZE (MAXPATHLEN, 1024) and
+        // writes a path of less than that, NUL-terminated.
+        let n = unsafe { proc_pidpath(getpid(), p.path.as_mut_ptr().cast(), p.path.len() as u32) };
+        if n <= 0 {
+            p.path[0] = 0;
+        }
     }
     if answered { SUCCESS } else { UNSUCCESSFUL }
 }
