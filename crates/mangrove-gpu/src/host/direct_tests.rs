@@ -862,3 +862,29 @@ fn a_decommit_keeps_direct_pages_zeroed() {
         vec![(other, PAGE)]
     );
 }
+
+/// Indirect records in direct memory are clamped where today's in-place
+/// records are: hoisted into the list's prelude unless the list itself
+/// writes them before (`HostList::clamp_blocker`), which a write declared
+/// over them makes it do.
+#[test]
+fn indirect_records_in_direct_memory_follow_their_lists_writes() {
+    let Some(_on) = On::new() else { return };
+    let host = crate::host::host().unwrap();
+    let m = Backed::new(1);
+    assert!(
+        !crate::indirect::clamped_in_place(m.at as u64, 64, None),
+        "not held back for being direct"
+    );
+    let list = host.new_list().unwrap();
+    assert!(
+        list.clamp_blocker(m.at as u64, 64, None).is_none(),
+        "nothing written before: hoisted"
+    );
+    arena(m.at).gpu_writes(&list, m.at as u64, 64, false);
+    assert!(
+        list.clamp_blocker(m.at as u64, 64, None).is_some(),
+        "written by the list before: not hoisted"
+    );
+    HostCommands::close(&list);
+}
