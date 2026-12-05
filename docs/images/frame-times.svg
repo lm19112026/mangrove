@@ -82,6 +82,6 @@
 <path d="M330.0,768.0 H783.9 A4,4 0 0 1 787.9,772.0 V782.0 A4,4 0 0 1 783.9,786.0 H330.0 Z" fill="#338ced"/>
 <text x="795.9" y="782.0" font-size="13" fill="#efefef" stroke="#14122b" stroke-width="5" stroke-linejoin="round" paint-order="stroke">241 ms</text>
 <text x="32.0" y="842.0" font-size="12.5" fill="#a9a6c4">The two panels are different scenes and are not comparable: the open world draws more, streams the map and maps</text>
-<text x="32.0" y="860.0" font-size="12.5" fill="#a9a6c4">memory pages every frame, and its development line does not yet hold most of the benchmark line&#x27;s changes.</text>
+<text x="32.0" y="860.0" font-size="12.5" fill="#a9a6c4">memory pages every frame, and the play line does not yet hold most of the benchmark line&#x27;s changes.</text>
 </g>
 </svg>

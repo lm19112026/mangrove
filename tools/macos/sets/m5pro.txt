@@ -59,7 +59,12 @@ MANGROVE_TABLE_MEMO=1
 # black (a backlit boat, skin in shade), with black blocks of 16x16 pixels
 # around characters and along foliage, the shape of the probes' tiles.
 # BareMetalVI turns its stand-in on by default while the builder is off.
-MANGROVE_AMBIENT=1
+# The estimate (avatarmanz's fork) rather than the constant stand-in (=1):
+# the constant one made skin white and flat, while the estimate takes the
+# light around from the picture itself and kept skin, hair and the sunlit
+# prison room right on an M5 Max on 4 and 5 December, in the cell and in
+# the open world.
+MANGROVE_AMBIENT=estimate
 # The sun-shadow min/max program (CS_ComputeMinMax, 07f451a14b13fecb) asks
 # its writable image's size for level 0: Mangrove's own D3D12 on Metal, as
 # D3DMetal, answers the undefined level DXC writes with 0, the program then

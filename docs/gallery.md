@@ -4,7 +4,7 @@ Screenshots and videos from Mac runs of the game. The newest are at the top, and
 
 ## M5 Max, 3 December 2026
 
-One play session on a 128 GB MacBook Pro M5 Max, on Mangrove's development line (not on main yet) with its own D3D12 on Metal. The game rendered at 2560x1440 and MetalFX upscaled it to 3840x2160, with frame generation ×2. Each line gives the frame rate the game window showed when the screenshot was taken: rendered fps first, then fps shown with frame generation. The frame times are charted in the README, under [Measured on an M5 Max](../README.md#measured-on-an-m5-max).
+One play session on a 128 GB MacBook Pro M5 Max, on Mangrove's play line of 3 December (on main since 5 December, with its speed switches on) and its own D3D12 on Metal. The game rendered at 2560x1440 and MetalFX upscaled it to 3840x2160, with frame generation ×2. Each line gives the frame rate the game window showed when the screenshot was taken: rendered fps first, then fps shown with frame generation. The frame times are charted in the README, under [Measured on an M5 Max](../README.md#measured-on-an-m5-max).
 
 - An indoor cutscene in the prison, 11 fps (21 shown), 95.2 ms a frame, 1,572 draws. Face, skin and hair are lit correctly.
 
