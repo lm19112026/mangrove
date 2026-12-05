@@ -9831,6 +9831,8 @@ impl Meter {
             #[cfg(windows)]
             crate::descriptor::log_sync(report_frames);
             #[cfg(windows)]
+            crate::shadow::log_negative(report_frames);
+            #[cfg(windows)]
             crate::sync_parallel::log(report_frames);
             crate::shadow::log_refreshed(report_frames);
             log_in_place_whole(report_frames);
