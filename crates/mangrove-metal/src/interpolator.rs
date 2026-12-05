@@ -62,8 +62,10 @@ pub struct Signature {
     pub status: u32,
     /// 1 if `csops` answered.
     pub answered: u32,
-    /// The executable's path (`proc_pidpath`), NUL-terminated; empty if
-    /// not known.
+    /// The executable to sign, NUL-terminated: Wine's installed loader
+    /// (beside its `ntdll.so`), else the executable's own path
+    /// (`proc_pidpath`, under CrossOver a link in a temporary folder);
+    /// empty if neither is known.
     pub path: [u8; 1024],
 }
 
@@ -362,7 +364,7 @@ mod signature_tests {
             signature.status & CS_VALID != 0,
             signature.executable
         );
-        assert!(!signature.executable.is_empty(), "{signature:?}");
+        assert!(signature.executable.ends_with("/lib/wine/x86_64-unix/wine"), "{signature:?}");
         assert!(client.calls >= CALLS);
     }
 }
