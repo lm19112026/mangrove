@@ -1008,9 +1008,72 @@ impl Writes {
             }
         }
         w.seal();
+        // What it writes is the title's physical memory: the pages that show
+        // the same memory at other addresses (`crate::watch::alias_pages`)
+        // are written with it, and a preparation behind it keeps off those
+        // too.
+        let page = crate::watch::PAGE;
+        let mut elsewhere: Vec<usize> = Vec::new();
+        for &(from, to) in &w.spans {
+            elsewhere.extend(crate::watch::alias_pages(from, to - from));
+        }
+        if !elsewhere.is_empty() {
+            elsewhere.sort_unstable();
+            elsewhere.dedup();
+            ELSEWHERE[0].fetch_add(elsewhere.len() as u64, Ordering::Relaxed);
+            for p in elsewhere {
+                w.spans.push((p * page, (p + 1) * page));
+            }
+            w.seal();
+        }
+        // A host copy lying over a page it writes (in place under the copy,
+        // or through another address) is not written by its shaders: its
+        // tracker hears of the write at the landing, and until then the copy
+        // counts as clean. A preparation passes clean copies by wherever it
+        // meets them (a refresh ask, a heap scan, a page table), so a
+        // submission run before that landing would read the copy without
+        // what the shaders wrote. Such a flight writes, for the preparation
+        // behind it, at addresses known only at its landing: the settle
+        // (`MANGROVE_SPEC_PREP=1`) asks again all it passed by once it has
+        // landed; without the settle it lands first (`Host::execute_flight1_on`).
+        if w.unknown == 0
+            && let Some((copy, from, to)) = w.copy_shown()
+        {
+            w.unknown_for(Unknown::CopyShown);
+            ELSEWHERE[1].fetch_add(1, Ordering::Relaxed);
+            static NAMED: AtomicU64 = AtomicU64::new(0);
+            if NAMED.fetch_add(1, Ordering::Relaxed) < 24 {
+                let (start, size) = copy.range();
+                tracing::info!(
+                    copy = format_args!("{start:#x}+{size:#x}"),
+                    written = format_args!("{from:#x}..{to:#x}"),
+                    "a host copy shows pages the flights in the air write: the preparation behind them settles, or \
+                     they land first (the first 24 are named)"
+                );
+            }
+        }
         w
     }
+
+    /// The first host copy, neither read in place nor written by the flight
+    /// itself, that holds a byte of what the flight writes (sealed spans,
+    /// other addresses included), with the written range it meets.
+    fn copy_shown(&self) -> Option<(Arc<crate::shadow::Shadow>, usize, usize)> {
+        self.spans.iter().find_map(|&(from, to)| {
+            crate::shadow::over(from, to).into_iter().find_map(|copy| {
+                let key = Arc::as_ptr(&copy) as usize;
+                (!copy.is_aliased() && !self.whole.contains(&key) && !self.written.contains(&key))
+                    .then_some((copy, from, to))
+            })
+        })
+    }
 }
+
+/// Since the last frame report: pages added to flights' footprints for
+/// showing, at another address, memory the flight writes, and footprints
+/// taken as writing at unknown addresses because a host copy shows pages
+/// they write ([`Writes::behind`]).
+static ELSEWHERE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether the current preparation has an in-flight footprint to check.
 pub(crate) fn has_ahead_footprint() -> bool {
@@ -1845,18 +1908,28 @@ pub(crate) enum Unknown {
     /// A bottom-of-pipe write into a host copy, or one into memory read in
     /// place.
     BottomOfPipe,
+    /// A host copy, neither read in place nor written by the flights, shows
+    /// a page they write, at the same address or at another one showing
+    /// the same memory: its tracker hears of the write only at the landing,
+    /// and a preparation passes clean copies by ([`Writes::behind`]; for
+    /// the flights in the air together, not one of them).
+    CopyShown,
 }
 
 impl Unknown {
     /// Every one, in order.
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::MemoryStores,
         Self::ReadBack,
         Self::After,
         Self::TextureBacks,
         Self::BottomOfPipe,
+        Self::CopyShown,
     ];
 }
+
+/// [`Unknown`]'s count.
+const UNKNOWNS: usize = Unknown::ALL.len();
 
 /// What kept a flight from launching behind the one in the air, the first
 /// thing (`MANGROVE_FLY_BEHIND`'s frame line, [`BLOCKED`]).
@@ -1870,7 +1943,7 @@ enum Blocked {
     /// this one launched.
     Ran,
     /// The one in the air: not quiet with its landing's writes unknown,
-    /// for [`Unknown`] (the next four after this one).
+    /// for [`Unknown`] (the next [`UNKNOWNS`] from this one).
     Unknown,
 }
 
@@ -1878,8 +1951,8 @@ enum Blocked {
 /// [`Unknown`] ones each), then by [`Early`] (landed first while prepared
 /// behind, as [`AHEAD`] counts them but only for flights that did not end
 /// up behind one).
-static BLOCKED: [AtomicU64; Blocked::Unknown as usize + 5 + Early::Settle as usize + 1] =
-    [const { AtomicU64::new(0) }; Blocked::Unknown as usize + 5 + Early::Settle as usize + 1];
+static BLOCKED: [AtomicU64; Blocked::Unknown as usize + UNKNOWNS + Early::Settle as usize + 1] =
+    [const { AtomicU64::new(0) }; Blocked::Unknown as usize + UNKNOWNS + Early::Settle as usize + 1];
 
 fn note_blocked(slot: usize) {
     BLOCKED[slot].fetch_add(1, Ordering::Relaxed);
@@ -1894,7 +1967,7 @@ fn blocked_line(frames: f64) -> Option<String> {
     }
     let per = |i: usize| n[i] as f64 / frames.max(f64::MIN_POSITIVE);
     let u = Blocked::Unknown as usize;
-    let e = u + 5;
+    let e = u + UNKNOWNS;
     let early = |x: Early| per(e + x as usize);
     let on = |b: bool| if b { "on" } else { "off" };
     let rules = Known::ALL
@@ -1910,7 +1983,8 @@ fn blocked_line(frames: f64) -> Option<String> {
         "flights launched per frame {:.1}: behind one in the air {:.1}; none in the air {:.1}; prepared behind one \
          that landed by itself first {:.1}; kept off by the one in \
          the air's landing writes not known before it ran: title-memory stores {:.1}, a texture read into a buffer \
-         {:.1}, other work after it {:.1}, texture read-backs {:.1}, a bottom-of-pipe write into a host copy {:.1}; \
+         {:.1}, other work after it {:.1}, texture read-backs {:.1}, a bottom-of-pipe write into a host copy {:.1}, \
+         a host copy showing pages they write {:.1}; \
          prepared behind it, then landed it for: eviction {:.1}, view remake {:.1}, barrier lists {:.1}, heap fill \
          {:.1}, title copies {:.1}, write marks of the new one {:.1}, no second mark {:.1}, what it writes {:.1}, CPU \
          reads {:.1}, page tables it reads {:.1}, first reads it may make {:.1}, its run done {:.1}, the settle of \
@@ -1924,6 +1998,7 @@ fn blocked_line(frames: f64) -> Option<String> {
         per(u + 2),
         per(u + 3),
         per(u + 4),
+        per(u + 5),
         early(Early::Eviction),
         early(Early::Remake),
         early(Early::Barriers),
@@ -2031,6 +2106,7 @@ pub(crate) fn log_frame(frames: f64) {
     {
         tracing::info!("{line}");
     }
+    let elsewhere = ELSEWHERE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if prep_ahead_enabled() {
         let per = |n: u64| n as f64 / frames;
         let p = PROBE.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
@@ -2056,7 +2132,9 @@ pub(crate) fn log_frame(frames: f64) {
              barrier lists {:.1}, heap fill {:.1}, title copies {:.1}, marks of the new one {:.1}, no second \
              mark {:.1}; behind one not quiet by ranges {:.1} (MANGROVE_PREP_AHEAD=ranges), landed it first for \
              what it writes {:.1}, CPU reads {:.1}, page tables it reads {:.1}, first reads it may make {:.1}, \
-             its run done {:.1}, the settle of its writes at unknown addresses {:.1} (MANGROVE_SPEC_PREP)",
+             its run done {:.1}, the settle of its writes at unknown addresses {:.1} (MANGROVE_SPEC_PREP); pages \
+             at other addresses added to flights' writes {:.0}, preparations behind flights whose written pages a \
+             host copy shows {:.1} (settled with MANGROVE_SPEC_PREP, else landed first)",
             per(ahead[0]),
             per(ahead[1]),
             per(ahead[2]),
@@ -2074,6 +2152,8 @@ pub(crate) fn log_frame(frames: f64) {
             per(ahead[13]),
             per(ahead[2 + Early::Done as usize]),
             per(ahead[2 + Early::Settle as usize]),
+            per(elsewhere[0]),
+            per(elsewhere[1]),
         );
         #[cfg(feature = "diagnostics")]
         {
@@ -2381,6 +2461,7 @@ impl Host {
         // Behind all flights in the air when every one is quiet at landing or
         // (`MANGROVE_PREP_AHEAD=ranges`) has known writes: union what the
         // preparation must keep off.
+        let mut shown = false;
         let (behind, ahead_of) = if ahead {
             let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
             if state.flights.is_empty() {
@@ -2394,7 +2475,16 @@ impl Host {
                         combined.merge(w);
                     }
                 }
-                (true, Some(combined.behind()))
+                let all = combined.behind();
+                // A host copy shows what they write and nothing settles
+                // (`Writes::behind`): they land first, as flights whose
+                // writes are not known.
+                if all.unknown != 0 && !spec_prep_enabled() {
+                    shown = true;
+                    (false, None)
+                } else {
+                    (true, Some(all))
+                }
             } else {
                 (false, None)
             }
@@ -2411,7 +2501,8 @@ impl Host {
                     None
                 } else {
                     let first = state.flights.iter().find_map(|f| f.unknown);
-                    Some(first.unwrap_or(Unknown::After))
+                    let other = if shown { Unknown::CopyShown } else { Unknown::After };
+                    Some(first.unwrap_or(other))
                 }
             };
             note_blocked(match first_unknown {
@@ -2514,7 +2605,7 @@ impl Host {
             let landed_for = LANDED_FOR.with(std::cell::Cell::take);
             note_blocked(match (still_behind, landed_for) {
                 (true, _) => Blocked::Behind as usize,
-                (false, Some(why)) => Blocked::Unknown as usize + 5 + why as usize,
+                (false, Some(why)) => Blocked::Unknown as usize + UNKNOWNS + why as usize,
                 (false, None) => Blocked::Ran as usize,
             });
         }
@@ -5570,6 +5661,152 @@ void main() {
                 assert_eq!(out_ptr.cast::<u32>().read_volatile(), 0x7B7B_0001);
             }
             taken
+        });
+    }
+
+    /// Behind a flight whose writes are known (`MANGROVE_PREP_AHEAD=ranges`),
+    /// a submission that reads a host copy showing, at another address, the
+    /// physical page that flight's shaders write reads what they wrote, as
+    /// the console's order gives it: the copy was clean when the
+    /// preparation asked for it, and goes dirty only at the landing.
+    #[test]
+    fn a_copy_at_another_address_reads_what_the_known_flight_ahead_wrote() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        let page = crate::watch::PAGE;
+        let mut round = 0u32;
+        until_taken(|| {
+            round += 1;
+            crate::resource::evict_unused();
+            let (a, b) = crate::watch::tests::twin_views(1);
+            // SAFETY: our fresh views of one page.
+            unsafe { (a as *mut u32).write_volatile(0x1111_0000) };
+            crate::shadow::register(a, a as u64, page as u64);
+            crate::shadow::register(b, b as u64, page as u64);
+            let a_copy =
+                crate::shadow::find(a as u64, page as u64).expect("a copy at the first address");
+            let b_copy =
+                crate::shadow::find(b as u64, page as u64).expect("a copy at the second address");
+            a_copy.update(a, page);
+            b_copy.update(b, page);
+            let tracked = b_copy.dirty_bit().is_some() && b_copy.clean();
+            let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+            let value = 0xC0DE_0000 + round;
+            TEST_PAUSE_LANDING.store(true, Ordering::Release);
+            host.execute_flight1(vec![writes_back(host, &a_copy, a as u64, value)], vec![]);
+            let in_air = flights_in_air(host) == 1;
+            let clean_at_the_ask = b_copy.clean();
+            host.execute_flight1(vec![reads(host, &b_copy, b as u64, &out)], vec![]);
+            TEST_PAUSE_LANDING.store(false, Ordering::Release);
+            host.finish_flight_now();
+            // SAFETY: both flights have landed; our views and mapped output.
+            let (title, read) = unsafe {
+                (
+                    (b as *const u32).read_volatile(),
+                    out_ptr.cast::<u32>().read_volatile(),
+                )
+            };
+            crate::shadow::unregister(a, a as u64);
+            crate::shadow::unregister(b, b as u64);
+            assert_eq!(
+                title, value,
+                "the flight's write reached the page, seen at the other address"
+            );
+            if !tracked {
+                crate::skipped_gpu_test("the second view's copy has no write tracking here");
+                return true;
+            }
+            if in_air && clean_at_the_ask {
+                assert_eq!(
+                    read, value,
+                    "the submission behind read the copy at the other address without the flight's write"
+                );
+            }
+            in_air && clean_at_the_ask
+        });
+    }
+
+    /// As [`a_copy_at_another_address_reads_what_the_known_flight_ahead_wrote`],
+    /// the copy reached through a page table: the table's step passes clean
+    /// copies by without asking for them, so only the flight's footprint
+    /// can tell that the copy shows what it writes (`Writes::behind`: the
+    /// preparation settles, and the table is looked at again after the
+    /// landing).
+    #[test]
+    fn a_page_table_copy_at_another_address_reads_what_the_known_flight_ahead_wrote() {
+        let _guard = crate::memory::tests::gpu_test_lock();
+        let (Some(host), Some(_views)) = (host(), crate::memory::heap()) else {
+            return;
+        };
+        let _mode = ModeGuard::with_spec_prep();
+        let page = crate::watch::PAGE;
+        let mut round = 0u32;
+        until_taken(|| {
+            round += 1;
+            crate::resource::evict_unused();
+            let (a, b) = crate::watch::tests::twin_views(1);
+            assert!(
+                b < 1 << 40,
+                "the second view at {b:#x}, above what a page table names"
+            );
+            // SAFETY: our fresh views of one page.
+            unsafe { (a as *mut u32).write_volatile(0x2222_0000) };
+            crate::shadow::register(a, a as u64, page as u64);
+            crate::shadow::register(b, b as u64, page as u64);
+            let a_copy =
+                crate::shadow::find(a as u64, page as u64).expect("a copy at the first address");
+            let b_copy =
+                crate::shadow::find(b as u64, page as u64).expect("a copy at the second address");
+            // A submission with the table: it names both copies from here on.
+            let warm = host.new_list().unwrap();
+            let _map = crate::memory::bind(&warm, crate::memory::OURS).expect("a page table");
+            warm.close();
+            host.execute(&[&warm]);
+            a_copy.update(a, page);
+            b_copy.update(b, page);
+            let tracked = b_copy.dirty_bit().is_some() && b_copy.clean();
+            let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+            let value = 0xFACE_0000 + round;
+            TEST_PAUSE_LANDING.store(true, Ordering::Release);
+            host.execute_flight1(vec![writes_back(host, &a_copy, a as u64, value)], vec![]);
+            let in_air = flights_in_air(host) == 1;
+            let clean_at_the_ask = b_copy.clean();
+            // The reader: its page table's step brings the copies it names
+            // up to date; it copies the copy's first word out.
+            let seg = Arc::new(host.new_list().expect("host list"));
+            let _map = crate::memory::bind(&seg, crate::memory::OURS).expect("a page table");
+            seg.copy_buffer(&out, 0, &b_copy.buffer, b_copy.offset(b as u64), 4);
+            seg.keep(&out);
+            seg.close();
+            host.execute_flight1(vec![seg], vec![]);
+            TEST_PAUSE_LANDING.store(false, Ordering::Release);
+            host.finish_flight_now();
+            // SAFETY: both flights have landed; our view and mapped output.
+            let (title, read) = unsafe {
+                (
+                    (b as *const u32).read_volatile(),
+                    out_ptr.cast::<u32>().read_volatile(),
+                )
+            };
+            crate::shadow::unregister(a, a as u64);
+            crate::shadow::unregister(b, b as u64);
+            assert_eq!(
+                title, value,
+                "the flight's write reached the page, seen at the other address"
+            );
+            if !tracked {
+                crate::skipped_gpu_test("the second view's copy has no write tracking here");
+                return true;
+            }
+            if in_air && clean_at_the_ask {
+                assert_eq!(
+                    read, value,
+                    "the submission behind read the page table's copy at the other address without the flight's write"
+                );
+            }
+            in_air && clean_at_the_ask
         });
     }
 }
