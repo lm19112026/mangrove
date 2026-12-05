@@ -97,6 +97,14 @@ impl Cache {
         path
     }
 
+    /// The cached output for `input`, if it is there: no conversion, and no
+    /// folder's or file's metadata beyond opening the entry itself. `None`
+    /// when nothing was kept under it.
+    pub fn get(&self, converter: &dyn Converter, input: &[u8]) -> Option<PathBuf> {
+        let path = self.path_for(&CacheKey::new(converter, input));
+        published(&path).then_some(path)
+    }
+
     /// Returns the cached output for `input`, converting it first if needed.
     ///
     /// Asks for no file's or folder's metadata, which under Wine is a call
@@ -245,6 +253,23 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(std::fs::read(&a).unwrap(), b"ABC");
         assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
+    }
+
+    /// A hit reads what `get_or_convert` wrote, and nothing else is made.
+    #[test]
+    fn get_reads_a_published_entry_and_nothing_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        assert!(cache.get(&conv, b"abc").is_none(), "nothing was kept yet");
+        let path = cache.get_or_convert(&conv, b"abc").unwrap();
+        assert_eq!(cache.get(&conv, b"abc").as_ref(), Some(&path));
+        assert!(cache.get(&conv, b"abd").is_none());
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 1, "get converts nothing");
+        assert_eq!(std::fs::read(path).unwrap(), b"ABC");
     }
 
     /// A converter may legitimately produce no bytes.

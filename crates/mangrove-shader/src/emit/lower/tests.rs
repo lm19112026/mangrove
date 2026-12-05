@@ -172,7 +172,16 @@ fn root(root: RootType, user_data: u8, slot: u8) -> RootParam {
 /// Lowers a one-thread compute program that copies four root constants
 /// (s0..s3) into v1..v4, runs `body`, and stores v0 to a raw buffer from a
 /// descriptor table, so the vector instructions in `body` have an effect.
-fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
+pub(crate) fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
+    lower_valu_with(body, false)
+}
+
+/// [`lower_valu`], the program declaring wave64.
+pub(crate) fn lower_valu_wave64(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
+    lower_valu_with(body, true)
+}
+
+fn lower_valu_with(body: &[u32], wave64: bool) -> Result<Lowered, crate::ShaderError> {
     let mut words = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
@@ -200,10 +209,11 @@ fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
         user_data: 4,
         slot: 1,
     };
-    lower_with(
+    lower_wave(
         &words,
         vec![constants, root(RootType::Table, 4, 1)],
         vec![buffer],
+        wave64,
     )
 }
 

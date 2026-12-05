@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Module, Term, V, pred};
 use super::container::SigElement;
+use super::features::{self, Features};
 use super::shader::{Shader, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
@@ -838,6 +839,11 @@ impl<'a> Lower<'a> {
             }
         }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
+        // The container's own wave64, whatever the host options say: the
+        // narrow-waves, literal-halves and halves switches key on it.
+        if x.native.wave64 {
+            features::note(Features::WAVE64);
+        }
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         if let Some(keep) = keep {
@@ -3149,6 +3155,8 @@ impl<'a> Lower<'a> {
     /// `1 / f`: correctly rounded, or with [`super::fast_rcp`] the host's
     /// reciprocal (a division allowed to be one: LLVM's `arcp`).
     fn reciprocal(&mut self, f: V) -> V {
+        // A reciprocal or a `1 / f`: `MANGROVE_SHADER_FAST_RCP` changes it.
+        features::note(Features::RCP);
         let c = self.cur;
         let one = self.s.m.f32(1.0f32.to_bits());
         if super::fast_rcp() {
@@ -4749,6 +4757,9 @@ impl<'a> Lower<'a> {
                 let props = if un.starts_with("buffer_load_format")
                     || un.starts_with("buffer_store_format")
                 {
+                    // A typed buffer view: `MANGROVE_TYPED_AS_RAW` makes the
+                    // host's view raw and converts in the shader.
+                    features::note(Features::TYPED_RAW);
                     // (Unsigned integers where the access moves halves.)
                     let halves = self
                         .table_place(&Source::Loaded { load: site, first })
@@ -4814,6 +4825,11 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        if image.is_some() && uav {
+            // A size query on a writable image: `MANGROVE_UAV_SIZE_LEVEL0`
+            // asks for level 0.
+            features::note(Features::UAV_SIZE);
+        }
         let mip = if image.is_some() && (!uav || self.x.uav_size_level0) {
             self.s.m.i32(0)
         } else {
@@ -7678,6 +7694,10 @@ impl<'a> Lower<'a> {
             // The console's multiply-adds are fused: rounded once, to
             // nearest even unless MODE says toward zero.
             let fused = matches!(name, "v_fma_f16" | "v_fmac_f16") && self.mode16 != Some(3);
+            if fused {
+                // `MANGROVE_SHADER_F16_FMA` changes these multiply-adds.
+                features::note(Features::F16_FMA);
+            }
             if fused && super::f16_fma() {
                 return self.fma16_native(inst, name, guard);
             }
@@ -9316,6 +9336,10 @@ impl<'a> Lower<'a> {
                 2 => true,
                 _ => return Err("an image atomic of more than two dwords"),
             };
+            if wide {
+                // A 64-bit image atomic: the atomic-lock switches change it.
+                features::note(Features::ATOMICS);
+            }
             let n = if wide { 2 } else { 1 };
             let iu = self.s.m.undef(self.s.t.i32);
             let mut cs = vec![iu; 3];
@@ -9605,6 +9629,11 @@ impl<'a> Lower<'a> {
             // in the first address: DXIL's dimensions; a channel DXIL leaves
             // out reads 1 (UAVs: one level).
             let h = self.handle(site, src, false, props)?;
+            if uav {
+                // A size query on a writable view: the level-0 switch asks
+                // for level 0.
+                features::note(Features::UAV_SIZE);
+            }
             let mip = if uav && self.x.uav_size_level0 {
                 self.s.m.i32(0)
             } else if uav {
@@ -9800,6 +9829,11 @@ impl<'a> Lower<'a> {
                 61 => {
                     let bias = addr_val(self, 0)?;
                     let bias = to_float(self, bias);
+                    if self.x.native.stage == HwStage::Cs {
+                        // A biased sample in compute: `MANGROVE_BIAS_AS_GRADIENTS`
+                        // runs it as a gradient sample.
+                        features::note(Features::BIAS);
+                    }
                     if self.x.bias_as_gradients && self.x.native.stage == HwStage::Cs {
                         // D3DMetal ignores SampleBias in compute shaders
                         // (found by nickorlabs, #30). Scale explicit quad
@@ -10454,6 +10488,11 @@ impl<'a> Lower<'a> {
         });
         let halves = place.is_some();
         // (Made raw, a view shows its bits itself: the host makes no twin.)
+        if typed && format.is_none() {
+            // A typed buffer view: `MANGROVE_TYPED_AS_RAW` makes the host's
+            // view raw and converts in the shader.
+            features::note(Features::TYPED_RAW);
+        }
         let typed_raw = typed && format.is_none() && super::typed_as_raw();
         let mode = match (d16, halves) {
             (true, _) => typed_raw::TypedMode::D16,

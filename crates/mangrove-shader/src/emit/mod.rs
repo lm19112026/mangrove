@@ -267,6 +267,7 @@ mod bvh_tests;
 mod container;
 #[cfg(all(test, windows))]
 mod crosslane_tests;
+mod features;
 #[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(all(test, windows))]
@@ -330,6 +331,7 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use features::Features;
 pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
@@ -1083,19 +1085,33 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 /// [`translate`] made as `options` say.
 pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
-    let prep = prepare(container)?;
-    emit_pruned(
-        &EmitInput {
-            c: &prep.c,
-            native: &prep.native,
-            p: &prep.p,
-            st: &prep.st,
-            io: &prep.io,
-            res: &prep.res,
-        },
-        options,
-        None,
-    )
+    translate_with_features(container, options).0
+}
+
+/// [`translate_with`], and which of the options the container's translation
+/// can depend on ([`Features`]): the bits noted while the program is lowered,
+/// at the sites where an option changes the translation, whatever the option
+/// says (`features`). `mangrove-gpu`'s shader cache keys its entries on them
+/// (`MANGROVE_SHADER_KEYS=per-shader`).
+pub fn translate_with_features(
+    container: &[u8],
+    options: Options,
+) -> (Result<HostShader, ShaderError>, Features) {
+    features::scoped(|| {
+        let prep = prepare(container)?;
+        emit_pruned(
+            &EmitInput {
+                c: &prep.c,
+                native: &prep.native,
+                p: &prep.p,
+                st: &prep.st,
+                io: &prep.io,
+                res: &prep.res,
+            },
+            options,
+            None,
+        )
+    })
 }
 
 /// Re-translates a mesh shader together with its paired pixel shader (or
