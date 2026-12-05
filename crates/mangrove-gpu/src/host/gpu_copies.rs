@@ -275,6 +275,9 @@ impl HostList {
         if !(gpu_title_copies() || crate::direct::covers(dst, len)) || len == 0 {
             return false;
         }
+        // What earlier commands wrote into copies over direct memory goes
+        // to the spans first (`HostList::flush_direct_backs`).
+        self.flush_direct_backs();
         if overlapping {
             gpu_copies_add(CPU_OVERLAP, 1);
             return false;
@@ -425,6 +428,9 @@ impl HostList {
         src: usize,
         len: usize,
     ) -> bool {
+        // What earlier commands wrote into copies over direct memory goes
+        // to the spans first (`HostList::flush_direct_backs`).
+        self.flush_direct_backs();
         // On D3DMetal into scratch shaders write (`HostList::scratch_in`).
         let direct = crate::direct::covers(src, len);
         if !direct && !self.gpu_copied_over(src, len) {

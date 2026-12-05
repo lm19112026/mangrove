@@ -811,6 +811,16 @@ impl Shadow {
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) -> bool {
         self.touch();
         let len = len.min(self.start + self.len - address);
+        // A copy over direct memory (`crate::direct`) that shaders wrote
+        // directly not long ago: refreshed on the CPU at the preparation,
+        // before those writes ran, so the bytes they wrote are copied from
+        // the span on the GPU here, before the command asking for them.
+        if !self.aliased
+            && crate::direct::active()
+            && let Some((a, b)) = crate::direct::written_recently(address as usize, len as usize)
+        {
+            list.copy_from_span(self, a, b - a);
+        }
         list.defer_refresh(self, address as usize, len as usize)
     }
 
@@ -1045,6 +1055,12 @@ impl Shadow {
     /// the pages they marked are compared ([`Shadow::copy_back_marked`]).
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, marked: bool) {
         let len = len.min(self.left(address));
+        // A direct write (the span itself, `MANGROVE_DIRECT_MIRROR`): copies
+        // over these bytes asked after it read them from the span on the GPU
+        // ([`Shadow::refresh`]).
+        if self.aliased && crate::direct::active() && crate::direct::covers(address as usize, len as usize) {
+            crate::direct::note_direct_write(address as usize, len as usize);
+        }
         // A host copy over direct title memory (`crate::direct`): what
         // shaders write here reaches the memory direct readers see only at
         // its copy-back (counted for the frame report).
@@ -1053,6 +1069,9 @@ impl Shadow {
             && crate::direct::covers(address as usize, len as usize)
         {
             crate::direct::note_copy_write_over(address as usize, len, self.slice.is_some());
+            if crate::direct::copy_sync() {
+                list.note_direct_back(self, address as usize, len as usize);
+            }
         }
         // Marked copy-back relies on write-fault guards to detect CPU writes;
         // if `[address, address + len)` touches untracked pages (never
