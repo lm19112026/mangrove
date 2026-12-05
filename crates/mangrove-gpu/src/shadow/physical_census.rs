@@ -1,4 +1,4 @@
-use super::{LOOSE, buffers_read};
+use super::buffers_read;
 use std::sync::OnceLock;
 
 /// A portion of a shadow's title range that currently maps physical memory.
@@ -73,7 +73,7 @@ pub(super) fn log() {
         );
     }
     {
-        let loose = LOOSE.lock().unwrap_or_else(|error| error.into_inner());
+        let loose = super::loose_read();
         ranges.extend(
             loose
                 .values()
