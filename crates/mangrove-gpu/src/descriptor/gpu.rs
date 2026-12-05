@@ -345,6 +345,14 @@ pub(crate) fn record_stats(slots: u64, runs: u64, cpu_us: u64) {
     STATS[3].fetch_add(cpu_us, Ordering::Relaxed);
 }
 
+/// The counters [`record_stats`] keeps, `[slots, runs, calls, cpu_us]`, for
+/// tests and reports. [`log_stats`] swaps them to zero at every frame
+/// report, so a reading is since the last report or the start.
+#[cfg(all(test, windows))]
+pub(crate) fn stats() -> [u64; 4] {
+    STATS.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
 pub(crate) fn log_stats(frames: f64) {
     let s = STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if s[0] == 0 && s[2] == 0 {

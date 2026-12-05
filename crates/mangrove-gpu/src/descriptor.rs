@@ -2709,6 +2709,101 @@ pub(crate) mod tests {
         crate::watch::tests::free(memory);
     }
 
+    /// `MANGROVE_GPU_HEAPS=1` (`descriptor::gpu`, Tier A): a constant buffer
+    /// view named whole whose bytes lie in an aliased region is translated
+    /// on the GPU at the heap sync (`MangroveTranslateHeapAhead`, queued for
+    /// the next submission's head) instead of being made on the CPU; with
+    /// the switch off the same record is made on the CPU and nothing is
+    /// queued. The d3d12 side of it (the queue, the head, the copies after
+    /// it) is `mangrove-d3d12`'s `patches` tests' own; this pins the sync's
+    /// half of the wiring. Under Wine on our D3D12, once without the switch
+    /// and once with it:
+    /// `tools/macos/test-metal.sh mangrove-gpu --lib --
+    /// descriptor::tests::constants_named_whole_in_an_aliased_region_go_to_the_gpu_at_the_sync`.
+    #[cfg(windows)]
+    #[test]
+    fn constants_named_whole_in_an_aliased_region_go_to_the_gpu_at_the_sync() {
+        use crate::alias::{alias_region, unalias_region};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // The constants' home: a region aliased zero-copy, as the title's
+        // in-place memory is, so the record's address lies in an aliased
+        // range and the translation can read the bytes through it.
+        const LEN: usize = 64 << 10;
+        // SAFETY: a fresh allocation, freed at the end of the test.
+        let home = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                LEN,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!home.is_null());
+        if !alias_region(home as usize, LEN, false) {
+            // No host device to alias over (or the aliasing refused): the
+            // test has nothing to translate through.
+            eprintln!("aliasing failed (no host device?): skipped");
+            // SAFETY: our allocation.
+            unsafe { VirtualFree(home.cast(), 0, MEM_RELEASE) };
+            return;
+        }
+        let gpu_on = crate::descriptor::gpu::enabled();
+        let before = crate::descriptor::gpu::stats();
+        // A title heap over watched memory, as GTA's are: the title copies
+        // its records into it as bytes, and only a sync shows them.
+        let memory = crate::watch::tests::pool(1);
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: 64,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let mut h = std::ptr::null();
+        let placement = Placement {
+            address: memory as u64,
+            size: 64 * 32,
+        };
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        if let Some(host) = heap(h).host() {
+            // The record, as the title's memcpy writes it (no call makes
+            // the slot): a constant of 256 bytes at `home + 0x100`, whole
+            // inside the aliased region.
+            let slot = memory as u64 + 5 * 32;
+            let Some([view, generation]) = constant_words(home as u64 + 0x100, 256) else {
+                panic!("the record words of a 256-byte constant");
+            };
+            // SAFETY: the 12 bytes of slot 5, ours; the heap's page is
+            // guarded (our handler opens it).
+            unsafe {
+                (slot as *mut [u32; 3]).write_unaligned([VIEW_TAG, view, generation]);
+            }
+            // `sync_heaps` is global; another test may sync this record
+            // after the write.
+            sync_heaps();
+            assert!(host.made(5), "the slot is made at the sync, either way");
+            let after = crate::descriptor::gpu::stats();
+            if gpu_on {
+                assert!(
+                    after[0] > before[0] && after[2] > before[2],
+                    "the record went to the GPU translation: {before:?} -> {after:?}"
+                );
+            } else {
+                assert_eq!(
+                    after, before,
+                    "with the switch off the CPU makes every slot"
+                );
+            }
+        }
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        unalias_region(home as usize);
+        crate::watch::title_memory_remapped(home as usize, LEN);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(home.cast(), 0, MEM_RELEASE) };
+        crate::watch::tests::free(memory);
+    }
+
     #[cfg(windows)]
     #[test]
     fn sync_heaps_reads_partial_64k_pages_and_small_heaps() {
