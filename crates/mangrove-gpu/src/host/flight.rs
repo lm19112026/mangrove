@@ -1053,6 +1053,7 @@ impl Writes {
         // (`MANGROVE_SPEC_PREP=1`) asks again all it passed by once it has
         // landed; without the settle it lands first (`Host::execute_flight1_on`).
         if w.unknown == 0
+            && copy_shown_enabled()
             && let Some((copy, from, to)) = w.copy_shown()
         {
             w.unknown_for(Unknown::CopyShown);
@@ -1082,6 +1083,59 @@ impl Writes {
                     .then_some((copy, from, to))
             })
         })
+    }
+}
+
+/// `MANGROVE_COPY_SHOWN` (on unless `0`): flights whose written pages a host
+/// copy shows count, for the preparation behind them, as writing at
+/// addresses known only at their landing ([`Writes::behind`]): it settles
+/// with `MANGROVE_SPEC_PREP=1`, else they land first. `0` passes such copies
+/// by as clean, as before (to measure what the rule costs). Marking flights
+/// count every copy with mark bits as written, so with direct title memory
+/// (its spans take marks) a typed view's own copy over it keeps them all
+/// from going ahead.
+pub(crate) fn copy_shown_enabled() -> bool {
+    #[cfg(test)]
+    match TEST_COPY_SHOWN.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on_by_default("MANGROVE_COPY_SHOWN");
+        if !on {
+            tracing::warn!(
+                "MANGROVE_COPY_SHOWN=0: host copies showing pages a flight writes are passed by as clean behind it"
+            );
+        }
+        on
+    })
+}
+
+/// Tests: [`copy_shown_enabled`] (0 as the environment says, 1 off, 2 on).
+#[cfg(test)]
+static TEST_COPY_SHOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Tests: [`copy_shown_enabled`] off while it lives. Process-wide: for tests
+/// that hold [`ModeGuard`], so no other flight test runs meanwhile. Tests of
+/// other rules use it: every copy with mark bits that other tests leave
+/// alive (direct title memory's spans, and copies of its pages) is one a
+/// marking flight may write.
+#[cfg(test)]
+pub(crate) struct CopyShownOff(u8);
+
+#[cfg(test)]
+impl CopyShownOff {
+    pub(crate) fn new() -> Self {
+        Self(TEST_COPY_SHOWN.swap(1, Ordering::AcqRel))
+    }
+}
+
+#[cfg(test)]
+impl Drop for CopyShownOff {
+    fn drop(&mut self) {
+        TEST_COPY_SHOWN.store(self.0, Ordering::Release);
     }
 }
 

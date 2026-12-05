@@ -162,6 +162,7 @@ fn a_marking_flight_reads_what_the_one_ahead_wrote_and_marks_are_taken_once() {
     for on in [false, true] {
         let _mode = ModeGuard::with_prep_ranges();
         let _rules = KnownGuard::with_marks(&[], on, on);
+        let _shown = CopyShownOff::new();
         let Some((span, start)) = in_place_pages(host) else {
             eprintln!("in-place buffers take no mark bits here: skipped");
             return;
@@ -235,6 +236,7 @@ fn a_flight_ahead_marking_a_host_copy_still_lands_first() {
     };
     let _mode = ModeGuard::with_prep_ranges();
     let _rules = KnownGuard::with_marks(&[], true, true);
+    let _shown = CopyShownOff::new();
     let Some((span, start)) = in_place_pages(host) else {
         eprintln!("in-place buffers take no mark bits here: skipped");
         return;
@@ -285,6 +287,7 @@ fn a_slot_left_null_since_the_last_take_lands_the_flight_ahead() {
     };
     let _mode = ModeGuard::with_prep_ranges();
     let _rules = KnownGuard::with_marks(&[], true, true);
+    let _shown = CopyShownOff::new();
     let Some((span, start)) = in_place_pages(host) else {
         eprintln!("in-place buffers take no mark bits here: skipped");
         return;
@@ -364,6 +367,7 @@ fn a_flight_indexing_an_owing_heap_flies_behind_only_flights_marking_no_heap_rea
         (false, false, false),
     ] {
         let _rules = KnownGuard::with_marks(&[], true, exact);
+        let _shown = CopyShownOff::new();
         with_max_flights(4, || {
             until_taken(|| {
                 crate::resource::evict_unused();
