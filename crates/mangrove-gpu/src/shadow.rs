@@ -3317,9 +3317,7 @@ pub(crate) fn log_held() {
             .collect(),
     );
     let loose = held(
-        LOOSE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        loose_read()
             .values()
             .map(size)
             .collect(),
@@ -3521,7 +3519,26 @@ fn alias_loose() -> bool {
 }
 
 /// Copies of title memory outside buffers, by (start, length).
-static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
+///
+/// A read-write lock (Agy's 2e88a3206, via Zebeast): every lookup reads it
+/// and only a new window or a release writes it. As a mutex, held across
+/// `texture::committed` (VirtualQuery, dear under Wine), it held every other
+/// lookup behind it: on an M1 Max, Metal route, the submit worker spent 15 %
+/// and the heap sync 18 % of their samples waiting for it.
+static LOOSE: RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = RwLock::new(BTreeMap::new());
+
+fn loose_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, u64), Arc<Shadow>>> {
+    LOOSE.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn loose_write() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, u64), Arc<Shadow>>> {
+    LOOSE.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The window made already that holds `[address, end)`, under the read lock.
+fn loose_made(address: u64, end: u64) -> Option<Arc<Shadow>> {
+    enclosing_window(&loose_read(), LOOSE_SPAN.load(Ordering::Relaxed), address, end).cloned()
+}
 
 /// The longest window in `LOOSE`. Changed under its lock.
 static LOOSE_SPAN: AtomicU64 = AtomicU64::new(0);
@@ -3558,24 +3575,23 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
         return None;
     }
     let len = rounded_end - start;
-    let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(shadow) = enclosing_window(&map, LOOSE_SPAN.load(Ordering::Relaxed), address, end) {
-        return Some(shadow.clone());
+    if let Some(shadow) = loose_made(address, end) {
+        return Some(shadow);
     }
+    // Asked with no lock held: other lookups go on meanwhile.
     if !crate::texture::committed(address as *const u8, 1) {
         return None;
     }
     // `MANGROVE_PHYSICAL_TILES=1`: loose windows over physical GPU heap pages
     // read and write those pages in place without remapping title memory (and
     // `physical_retiled` -> `drop_copy` removes the `LOOSE` entry if the title
-    // unmaps or remaps any page). Drop `LOOSE` before calling into the runtime
-    // lookup to preserve lock order (`xmem` -> `LOOSE`).
+    // unmaps or remaps any page). No `LOOSE` lock is held while the runtime
+    // lookup runs, to keep the lock order (`xmem` -> `LOOSE`).
     if crate::alias::physical_tiles() {
-        drop(map);
         if let Some((phys_start, phys_len, shadow)) =
             crate::tiled::make_loose(start, len, address, end)
         {
-            let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = loose_write();
             if let Some(existing) =
                 enclosing_window(&map, LOOSE_SPAN.load(Ordering::Relaxed), address, end)
             {
@@ -3587,11 +3603,8 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
             changed();
             return Some(shadow);
         }
-        map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) =
-            enclosing_window(&map, LOOSE_SPAN.load(Ordering::Relaxed), address, end)
-        {
-            return Some(shadow.clone());
+        if let Some(shadow) = loose_made(address, end) {
+            return Some(shadow);
         }
     }
     // Zero-copy instead of a copy per submission, where the whole window is
@@ -3599,7 +3612,6 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
     // page of it first, so one uncommitted page would fault. The check above
     // only vouches for the address asked about.
     if alias_loose() && crate::texture::committed(start as *const u8, len as usize) {
-        drop(map);
         if crate::alias::alias_region(start as usize, len as usize, true) {
             tracing::debug!(
                 start = format_args!("{start:#x}"),
@@ -3612,12 +3624,12 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
         if let Some(shadow) = find_aliased(address, end) {
             return Some(shadow);
         }
-        map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) =
-            enclosing_window(&map, LOOSE_SPAN.load(Ordering::Relaxed), address, end)
-        {
-            return Some(shadow.clone());
-        }
+    }
+    // Made under the write lock, after a second look: another thread may
+    // have made it since the first.
+    let mut map = loose_write();
+    if let Some(shadow) = enclosing_window(&map, LOOSE_SPAN.load(Ordering::Relaxed), address, end) {
+        return Some(shadow.clone());
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
@@ -4128,7 +4140,7 @@ pub(crate) fn forget_range(at: usize, len: usize) {
         }
     }
     {
-        let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let map = loose_read();
         let lowest = from.saturating_sub(LOOSE_SPAN.load(Ordering::Relaxed));
         for (&(start, slen), shadow) in map.range((lowest, 0)..(to, 0)) {
             if start.saturating_add(slen) > from && shadow.has_sums.load(Ordering::Acquire) {
@@ -4308,7 +4320,7 @@ pub(crate) fn over(from: usize, to: usize) -> Vec<Arc<Shadow>> {
         }
     }
     {
-        let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let map = loose_read();
         let lowest = from.saturating_sub(LOOSE_SPAN.load(Ordering::Relaxed));
         for (&(start, slen), shadow) in map.range((lowest, 0)..(to, 0)) {
             if start.saturating_add(slen) > from {
@@ -4478,7 +4490,7 @@ fn take_idle(
 ) -> Vec<Arc<Shadow>> {
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     let mut map = buffers();
-    let mut loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut loose = loose_write();
     /// Where a candidate is kept: a title buffer's entry or a loose window.
     enum Held {
         Buffer((u64, usize)),
@@ -4527,7 +4539,7 @@ pub(crate) fn drop_copy(copy: &Arc<Shadow>) -> bool {
         }
     }
     if !gone {
-        let mut loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut loose = loose_write();
         let key = (copy.start, copy.len);
         if loose.get(&key).is_some_and(|s| Arc::ptr_eq(s, copy)) {
             loose.remove(&key);
@@ -4619,12 +4631,7 @@ fn release_stale_at(
         .values()
         .filter_map(|e| e.shadow.as_ref())
         .any(&pick);
-    let any = any
-        || LOOSE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .any(&pick);
+    let any = any || loose_read().values().any(&pick);
     if !any {
         return (0, 0);
     }
@@ -4650,7 +4657,7 @@ pub(crate) fn all() -> Vec<Arc<Shadow>> {
         .cloned()
         .collect();
     all.extend(buffers_read().values().filter_map(|e| e.shadow.clone()));
-    all.extend(LOOSE.lock().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    all.extend(loose_read().values().cloned());
     all
 }
 
@@ -4668,13 +4675,7 @@ pub(crate) fn near(va: u64) -> String {
             .values()
             .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len))),
     );
-    all.extend(
-        LOOSE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .map(|s| (s.gpu, s.start, s.len)),
-    );
+    all.extend(loose_read().values().map(|s| (s.gpu, s.start, s.len)));
     let below = all.iter().filter(|c| c.0 <= va).max();
     let above = all.iter().filter(|c| c.0 > va).min();
     let mut text = match below {
@@ -4701,7 +4702,7 @@ pub(crate) fn note_refresh_batch(work: &[(Arc<Shadow>, crate::ranges::Ranges)]) 
         return;
     }
     let items: Vec<Refresh> = {
-        let windows = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let windows = loose_read();
         work.iter()
             .map(|(s, ranges)| {
                 let loose = windows
@@ -6404,7 +6405,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         first.update(b + w - 64, 64);
         assert_eq!(byte(&first, w - 40), 0x33, "and in the first copy");
         {
-            let mut loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut loose = loose_write();
             loose.retain(|&(s, _), _| s != b as u64);
             lookup_changed();
         }
@@ -6778,7 +6779,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         // A missed submission (`memory::drop_withheld` retakes at once), the
         // frame not noted: later tests do not withhold.
         let missed = crate::memory::set_submission_missed(true);
-        let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let loose = loose_write();
         let worker = std::thread::spawn(|| {
             let _keep = KeepGuard::enable();
             copy_back_marks(&[], true);
