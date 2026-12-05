@@ -10,6 +10,13 @@
 //! With `MANGROVE_QUIT_FILE` set, a thread of ours looks for that file five
 //! times a second (`Z:\...`, or a Mac path starting with `/`). Once it is
 //! there:
+//! 0. no thread is left in the middle of encoding Metal work
+//!    (`mangrove_metal::encoding`): new submissions and presents wait at the
+//!    gate, those under way finish, and the flights in the air land. A
+//!    thread ended while it encodes leaves an encoder that was never ended
+//!    in its autorelease pool; Metal then asserts on the dying thread, the
+//!    process hangs holding a drawable, and the WindowServer's watchdog
+//!    killed the whole GUI session over it (open-bugs H, 5 Dec 2026);
 //! 1. every other thread of the process is ended, as `ExitProcess` ends
 //!    them, so that nothing uses the audio clients any more;
 //! 2. every audio client of MMDevAPI's in this process (the title's own,
@@ -68,6 +75,11 @@ const POLL: Duration = Duration::from_millis(200);
 
 /// How long closing the streams may take before the process ends without.
 pub const DEADLINE: Duration = Duration::from_secs(5);
+
+/// How long the Metal work being encoded may take to finish, and the flights
+/// in the air to land, before threads are ended anyway.
+const ENCODING_LIMIT: Duration = Duration::from_secs(3);
+const LANDING_LIMIT: Duration = Duration::from_secs(3);
 
 // Slots of the `IAudioClient3` method table.
 const RELEASE: usize = 2;
@@ -499,6 +511,27 @@ fn end_other_threads(keep: &[u32]) -> usize {
     ended
 }
 
+/// Before any thread is ended: closes the encoding gate and waits for the
+/// Metal work being encoded, then lands the flights in the air
+/// (`mangrove_metal::encoding`). How many threads were still encoding, and
+/// how many command buffers were still in flight (`None`: no module
+/// submits Metal work). Before the log and the heap are held, which a
+/// thread finishing its encoding may need.
+fn settle_metal() -> (u32, Option<u32>) {
+    let encoding = mangrove_metal::encoding::close(ENCODING_LIMIT);
+    let flights = mangrove_metal::encoding::land(LANDING_LIMIT);
+    if encoding != 0 {
+        tracing::warn!(
+            encoding,
+            "quit: threads still encoding Metal work after {ENCODING_LIMIT:?}; ending them anyway"
+        );
+    }
+    if flights.is_some_and(|n| n != 0) {
+        tracing::warn!(flights, "quit: command buffers still in flight after {LANDING_LIMIT:?}");
+    }
+    (encoding, flights)
+}
+
 /// Releases `client` until it is gone; how many references that took.
 fn release_all(client: usize) -> u32 {
     let release = originals().release;
@@ -523,6 +556,7 @@ fn quit(path: &[u16]) -> ! {
         DeleteFileW(path.as_ptr());
         GetCurrentThreadId()
     };
+    let (encoding, flights) = settle_metal();
     let mut keep = vec![me];
     let (sender, started) = mpsc::channel();
     let watchdog = std::thread::Builder::new()
@@ -570,7 +604,8 @@ fn quit(path: &[u16]) -> ! {
         }
     }
     raw_line(&format!(
-        "Mangrove: quit: {} audio stream(s) closed ({capture} capture), {ended} threads ended, {} ms; exiting with 0\n",
+        "Mangrove: quit: {encoding} thread(s) still encoding Metal work, {} flight(s) in the air; {} audio stream(s) closed ({capture} capture), {ended} threads ended, {} ms; exiting with 0\n",
+        flights.map_or_else(|| "no".to_owned(), |n| n.to_string()),
         streams.len(),
         at.elapsed().as_millis()
     ));
@@ -768,6 +803,192 @@ mod tests {
         std::thread::sleep(Duration::from_secs(30));
         println!("quit child: still running");
         std::process::exit(3);
+    }
+
+    /// A process of its own for the quit tests that end a process while it
+    /// encodes Metal work (open-bugs H): arms the quit file and keeps a
+    /// thread encoding, each compute encoder open for 300 ms as a long
+    /// submission's is, inside the encoding gate (`mangrove_metal::encoding`)
+    /// or, with `MANGROVE_TEST_UNGATED`, without it. With
+    /// `MANGROVE_TEST_END_THREADS` it does not wait for the quit file but
+    /// ends its other threads itself, mid-encoder, as the quit does where
+    /// audio streams are open (the game's case): the gate settled first
+    /// ([`settle_metal`]) unless ungated, then [`end_other_threads`].
+    #[test]
+    #[ignore = "run by the quit tests that end a process while it encodes, in a process of its own"]
+    fn encoding_child() {
+        start();
+        let gated = std::env::var_os("MANGROVE_TEST_UNGATED").is_none();
+        let Some((wm, device)) =
+            mangrove_metal::Winemetal::get().and_then(|wm| Some((wm, wm.default_device()?)))
+        else {
+            println!("encoding child: no Metal");
+            std::process::exit(4);
+        };
+        // SAFETY: a winemetal call on the device.
+        let queue = unsafe { (wm.MTLDevice_newCommandQueue)(device, 4) };
+        let (open, opened) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            loop {
+                let scope = gated.then(|| mangrove_metal::encoding::Encoding::begin(wm));
+                // SAFETY: winemetal calls on our queue, its command buffer and
+                // encoder; ungated, a pool of our own holds them.
+                unsafe {
+                    let pool = if gated { 0 } else { (wm.NSAutoreleasePool_alloc_init)() };
+                    let cmdbuf = (wm.MTLCommandQueue_commandBuffer)(queue);
+                    let encoder = (wm.MTLCommandBuffer_computeCommandEncoder)(cmdbuf, false);
+                    let _ = open.send(());
+                    std::thread::sleep(Duration::from_millis(300));
+                    (wm.MTLCommandEncoder_endEncoding)(encoder);
+                    (wm.MTLCommandBuffer_commit)(cmdbuf);
+                    if pool != 0 {
+                        (wm.NSObject_release)(pool);
+                    }
+                }
+                drop(scope);
+            }
+        });
+        opened.recv().unwrap();
+        println!("encoding child ready (gated {gated})");
+        if std::env::var_os("MANGROVE_TEST_END_THREADS").is_some() {
+            // Mid-way through an encoder held open.
+            std::thread::sleep(Duration::from_millis(100));
+            // SAFETY: plain query.
+            let me = unsafe { GetCurrentThreadId() };
+            let (encoding, _) = if gated { settle_metal() } else { (0, None) };
+            let ended = end_other_threads(&[me]);
+            // Whether the encoding thread is gone. (Ended with an encoder
+            // open, it aborts in its TLS cleanup on Metal's assertion, which
+            // goes to the process's unix standard error, not to this one;
+            // Wine counts the thread ended either way.)
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: the thread's own handle, kept open by `worker`.
+            let gone = unsafe { WaitForSingleObject(worker.as_raw_handle() as HANDLE, 3000) }
+                == WAIT_OBJECT_0;
+            raw_line(&format!(
+                "encoding child: {encoding} thread(s) still encoding, {ended} threads ended, the encoding thread gone {gone}; exiting with 0\n"
+            ));
+            // SAFETY: ends this process.
+            unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+        }
+        std::thread::sleep(Duration::from_secs(30));
+        println!("encoding child: still running");
+        std::process::exit(3);
+    }
+
+    /// Runs [`encoding_child`] (gated or not), asks it to quit while its
+    /// thread has an encoder open (by the quit file, or `end_threads`: it ends
+    /// its threads itself), and gives back its exit code (`None`: no exit
+    /// within 10 s, so it was ended), its output and its errors.
+    fn quit_while_encoding(gated: bool, end_threads: bool) -> (Option<i32>, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("quit");
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "modules::audio::quit::tests::encoding_child", "--ignored", "--nocapture"])
+            .env(VARIABLE, &file)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if !gated {
+            command.env("MANGROVE_TEST_UNGATED", "1");
+        }
+        if end_threads {
+            command.env("MANGROVE_TEST_END_THREADS", "1");
+        }
+        let mut child = command.spawn().unwrap();
+        let (lines, received) = mpsc::channel();
+        let stdout = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = lines.send(line);
+            }
+        });
+        let mut stderr = child.stderr.take().unwrap();
+        let errors = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        });
+        let mut seen = Vec::new();
+        while !seen.iter().any(|l: &String| l.contains("encoding child ready") || l.contains("no Metal")) {
+            match received.recv_timeout(Duration::from_secs(120)) {
+                Ok(line) => seen.push(line),
+                Err(_) => {
+                    let _ = child.kill();
+                    panic!("the child never got ready: {seen:?}");
+                }
+            }
+        }
+        // Mid-way through an encoder held open.
+        std::thread::sleep(Duration::from_millis(100));
+        let asked = Instant::now();
+        if !end_threads {
+            std::fs::write(&file, b"").unwrap();
+        }
+        let code = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status.code();
+            }
+            if asked.elapsed() > Duration::from_secs(10) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        seen.extend(received.try_iter());
+        (code, seen.join("\n"), errors.join().unwrap())
+    }
+
+    /// The quit file ends a process whose thread is encoding Metal work
+    /// cleanly: the encoding under way finishes, the thread waits at the
+    /// gate, and the process exits with 0 and no Metal assertion
+    /// ("Command encoder released without endEncoding", open-bugs H).
+    #[test]
+    fn the_quit_waits_for_metal_encoding_and_exits_cleanly() {
+        let (code, out, errors) = quit_while_encoding(true, false);
+        println!("{out}\n{errors}");
+        if out.contains("no Metal") {
+            return;
+        }
+        assert_eq!(code, Some(0), "{out}\n{errors}");
+        assert!(errors.contains("Mangrove: quit: 0 thread(s) still encoding Metal work"), "{errors}");
+    }
+
+    /// Ending the other threads, as the quit does where audio streams are
+    /// open (the game's case: `TerminateThread`, which Wine carries out
+    /// through `pthread_exit` and the thread's TLS cleanup), with one of them
+    /// mid-encoder: the gate settled first, the encoder under way is ended,
+    /// the thread waits at the gate, and the process exits with 0 and no
+    /// Metal assertion.
+    #[test]
+    fn threads_ended_after_the_gate_settles_leave_no_open_encoder() {
+        let (code, out, errors) = quit_while_encoding(true, true);
+        println!("{out}\n{errors}");
+        if out.contains("no Metal") {
+            return;
+        }
+        assert_eq!(code, Some(0), "{out}\n{errors}");
+        assert!(errors.contains("encoding child: 0 thread(s) still encoding"), "{errors}");
+        assert!(errors.contains("the encoding thread gone true"), "{errors}");
+    }
+
+    /// The same without the gate reproduces open-bugs H, for the eye: the
+    /// thread is ended with an encoder open, and Metal asserts on the dying
+    /// thread ("-[_MTLCommandEncoder dealloc]:134: failed assertion `Command
+    /// encoder released without endEncoding'", then `abort()` there). The
+    /// assertion goes to the process's unix standard error, which Wine does
+    /// not hand to the pipe this test reads: look for it in the test run's
+    /// output (`tools/macos/test-wine.sh`), and for its absence in the runs
+    /// of the two tests above. Here the child's own `TerminateProcess` still
+    /// ends the process; in the game the aborting thread spun in Wine's
+    /// signal handler and the process hung. Run by name.
+    #[test]
+    #[ignore = "shows open-bugs H's assertion in the run's output: run by name"]
+    fn an_encoder_open_at_quit_without_the_gate_asserts() {
+        let (code, out, errors) = quit_while_encoding(false, true);
+        println!("{out}\n{errors}\nexit {code:?}");
+        println!("Metal's assertion, if any, is above in the run's output (unix standard error)");
     }
 
     /// The quit file ends a process playing audio with exit code 0 within

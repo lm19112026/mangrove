@@ -85,6 +85,9 @@ pub(crate) fn gpu() -> Option<&'static Gpu> {
         let device = wm.default_device()?;
         // SAFETY: a winemetal call on our device.
         let queue = unsafe { (wm.MTLDevice_newCommandQueue)(device, 64) };
+        // How the end of the process lands our flights in the air
+        // (`mangrove_metal::encoding::land`, open-bugs H).
+        mangrove_metal::encoding::register_landing(submit::land_for_exit);
         (queue != 0).then_some(Gpu {
             wm,
             device,

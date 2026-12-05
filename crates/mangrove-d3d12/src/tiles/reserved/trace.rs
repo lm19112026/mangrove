@@ -363,6 +363,7 @@ fn probed() -> Option<(Duration, Duration, bool)> {
             .map(|(b, _, _)| b)?;
         (queue != 0).then_some((queue, buffer))
     }))?;
+    let _encoding = mangrove_metal::encoding::enter();
     // SAFETY: winemetal calls on our own queue, its new command buffer and
     // encoder; the chain lives until `encodeCommands` returns; the pool
     // holds the autoreleased command buffer until it is done.

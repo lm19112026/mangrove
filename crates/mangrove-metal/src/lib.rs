@@ -21,6 +21,7 @@
 
 use std::ffi::{c_char, c_void};
 
+pub mod encoding;
 pub mod external;
 #[cfg(windows)]
 pub mod framegen;
@@ -762,6 +763,7 @@ impl Winemetal {
             },
         };
         set_pso.base.next.ptr = (&raw const set_buffer).cast();
+        let _encoding = crate::encoding::enter();
         // SAFETY: winemetal calls on objects of ours; the command chain lives
         // on this stack until `encodeCommands` returns. The command buffer
         // and its encoder come back autoreleased: a pool of this thread's
@@ -902,6 +904,7 @@ impl Winemetal {
         }
         // SAFETY: as above; the chain's last command before the dispatch.
         unsafe { (**chain.last().expect("the pipeline at least")).next.ptr = last };
+        let _encoding = crate::encoding::enter();
         // SAFETY: winemetal calls on objects of ours; the chain lives on
         // this stack until `encodeCommands` returns; the command buffer and
         // encoder are held by this thread's autorelease pool until the end.
