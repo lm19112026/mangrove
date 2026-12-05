@@ -38,7 +38,7 @@
 //! the stores Rosetta cannot resume rewritten at load time: see
 //! [`fault_tracking`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
 
@@ -1207,10 +1207,9 @@ impl Tracked {
             .collect();
         drop(pages_t);
         let mut unmapped = Vec::new();
-        let mut taken: BTreeSet<usize> = BTreeSet::new();
         let mut out: Vec<(Runs, Runs)> = Vec::with_capacity(ranges.len());
         // Pages already guarded, committed without the guard lock (MANGROVE_GUARD_FAST).
-        let (fast, whole) = if crate::guard_fast::on() {
+        let (mut committed, whole) = if crate::guard_fast::on() {
             self.commit_ready(&whole)
         } else {
             (Vec::new(), whole)
@@ -1232,13 +1231,15 @@ impl Tracked {
         };
         #[cfg(feature = "diagnostics")]
         drop(waited);
-        let mut committed: BTreeSet<usize> = fast.into_iter().collect();
+        // A sorted list, not a set: one allocation instead of a node a page
+        // (VIne 665f4ead5c).
+        committed.reserve(whole.len());
         protect_with_aliases(&mut g, &whole, &[], true, Some(&mut unmapped), |pages| {
             let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Commit);
             let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
             for &page in pages {
                 changed.remove(&page);
-                committed.insert(page);
+                committed.push(page);
             }
             set_dirty(self.changed.2, !changed.is_empty());
             drop(changed);
@@ -1251,22 +1252,33 @@ impl Tracked {
         let _runs = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Runs);
         unmapped.sort_unstable();
         unmapped.dedup();
+        committed.sort_unstable();
+        committed.dedup();
+        // Pages a range took whole, which later ranges leave out: nothing
+        // is allocated until a range takes one, and the last range takes
+        // none for nobody after it (VIne 665f4ead5c).
+        let mut taken: HashSet<usize> = HashSet::new();
+        let last = clipped.len().saturating_sub(1);
         for (i, &(from, to)) in clipped.iter().enumerate() {
-            let range_pages: Vec<usize> = pages[i]
-                .iter()
-                .copied()
-                .filter(|p| !taken.contains(p))
-                .collect();
+            let left: Vec<usize>;
+            let range_pages: &[usize] = if taken.is_empty() {
+                &pages[i]
+            } else {
+                left = pages[i].iter().copied().filter(|p| !taken.contains(p)).collect();
+                &left
+            };
             // Partial pages are copied but stay dirty for a later request.
-            for &p in &range_pages {
-                if (p * PAGE).max(self.start) >= from
-                    && ((p + 1) * PAGE).min(self.end) <= to
-                    && committed.contains(&p)
-                {
-                    taken.insert(p);
+            if i < last && !committed.is_empty() {
+                for &p in range_pages {
+                    if (p * PAGE).max(self.start) >= from
+                        && ((p + 1) * PAGE).min(self.end) <= to
+                        && committed.binary_search(&p).is_ok()
+                    {
+                        taken.insert(p);
+                    }
                 }
             }
-            out.push(split_runs(&range_pages, from, to, &unmapped));
+            out.push(split_runs(range_pages, from, to, &unmapped));
         }
         out
     }
