@@ -35,6 +35,7 @@ use super::{Batch, Holding, Host, HostList, Mark};
 use crate::object::This;
 
 pub(crate) mod split;
+pub(crate) mod sync_lands;
 
 /// Whether asynchronous submission launching (`ExecuteCommandLists` + `Signal`
 /// on the dedicated `mangrove-launch` worker thread) is enabled (`MANGROVE_ASYNC_LAUNCH=1`).
@@ -2228,6 +2229,16 @@ pub(crate) fn log_frame(frames: f64) {
     }
     if let Some(line) = settle_why_line(frames) {
         tracing::info!("{line}");
+    }
+    let [beside, landed, again] = sync_lands::take_counts();
+    if sync_lands::enabled() {
+        tracing::info!(
+            "heap syncs behind a flight on mangrove-sync-lands per frame (MANGROVE_SYNC_LANDS=1): {:.1}, \
+             flights landed during them {:.1}, synced again for the views a landing made {:.1}",
+            beside as f64 / frames,
+            landed as f64 / frames,
+            again as f64 / frames,
+        );
     }
     let elsewhere = ELSEWHERE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if prep_ahead_enabled() {
@@ -6014,5 +6025,53 @@ void main() {
         ] {
             assert!(line.contains(part), "{part:?} in {line:?}");
         }
+    }
+
+    /// `MANGROVE_SYNC_LANDS=1`: behind a flight whose landing writes title
+    /// memory (a bottom-of-pipe write into a host copy), the next
+    /// preparation's heap sync runs on `mangrove-sync-lands` while this
+    /// thread lands the flight once the GPU is done. The next submission
+    /// still reads what the landing wrote, and the fence attached to the
+    /// first moves.
+    #[test]
+    fn sync_lands_lands_the_flight_beside_the_heap_sync() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_spec_prep();
+        sync_lands::TEST_SYNC_LANDS.store(2, Ordering::Release);
+        until_taken(|| {
+            crate::resource::evict_unused();
+            let (b_ptr, b, b_copy) = spec_page(true);
+            let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+            let (_q, f) = make_queue_and_fence();
+            let value = 0x5A5A_0001;
+            let _ = sync_lands::take_counts();
+            TEST_PAUSE_LANDING.store(true, Ordering::Release);
+            host.execute_flight1(vec![writes_at_landing(host, b, value, true)], vec![]);
+            assert!(host.attach_signal(f, 7, false));
+            let in_air = flights_in_air(host) == 1;
+            host.execute_flight1(vec![reads(host, &b_copy, b, &out)], vec![]);
+            let [beside, ..] = sync_lands::take_counts();
+            TEST_PAUSE_LANDING.store(false, Ordering::Release);
+            host.finish_flight_now();
+            assert_eq!(crate::fence::value(f), 7, "the first flight's fence");
+            // SAFETY: both flights have landed; valid title memory.
+            unsafe {
+                assert_eq!(
+                    b_ptr.cast::<u32>().read_volatile(),
+                    value,
+                    "the landing's write"
+                );
+                assert_eq!(
+                    out_ptr.cast::<u32>().read_volatile(),
+                    value,
+                    "the next submission saw it"
+                );
+            }
+            crate::shadow::unregister(b_ptr as usize, b);
+            in_air && beside >= 1
+        });
+        sync_lands::TEST_SYNC_LANDS.store(0, Ordering::Release);
     }
 }

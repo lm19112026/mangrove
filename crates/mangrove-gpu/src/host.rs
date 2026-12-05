@@ -3956,7 +3956,9 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let syncing = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::SyncHeapsUs);
-        crate::descriptor::sync_heaps();
+        // `MANGROVE_SYNC_LANDS=1`: behind flights, on a thread of its own
+        // while this one lands those the GPU has run.
+        flight::sync_lands::sync_heaps();
         // Slots left as they were while the last submission ran, because
         // the texture they now view was made meanwhile (`MANGROVE_SHOW_AFTER`).
         crate::descriptor::show_held();
