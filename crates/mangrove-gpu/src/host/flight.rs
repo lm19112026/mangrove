@@ -966,6 +966,21 @@ impl Writes {
         spans_overlap(&self.spans, from, to)
     }
 
+    /// Adds `[from, to)` to the sealed spans, kept sorted and merged.
+    fn hold(&mut self, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        let first = self.spans.partition_point(|&(_, end)| end < from);
+        let last = self.spans.partition_point(|&(start, _)| start <= to);
+        let (mut a, mut b) = (from, to);
+        if first < last {
+            a = a.min(self.spans[first].0);
+            b = b.max(self.spans[last - 1].1);
+        }
+        self.spans.splice(first..last, [(a, b)]);
+    }
+
     /// Expands `self.spans` with any symmetric alias pages from
     /// [`crate::watch::alias_pages`] into a sorted, merged span list so many
     /// textures can be checked with binary search instead of taking the alias
@@ -1235,6 +1250,72 @@ pub(crate) fn land_ahead(why: Early) {
         AHEAD_OF.with(|w| w.borrow_mut().take());
         host.finish_flight_locked_for(submitted, None, None, Some(why));
     }
+}
+
+/// Before a preparation's title copies (buffer copies the title recorded,
+/// done on the CPU while preparing): the flights in the air land first.
+/// With `MANGROVE_SPEC_PREP=1` behind flights whose writes are known, each
+/// copy asks instead ([`before_title_copy`]).
+pub(crate) fn before_title_copies() {
+    let known =
+        spec_prep_enabled() && AHEAD_OF.with(|w| w.borrow().as_ref().is_some_and(|w| w.unknown == 0));
+    if !known {
+        land_ahead(Early::TitleCopy);
+    }
+}
+
+/// `MANGROVE_SPEC_PREP=1`, before a title copy of `len` bytes from `src` to
+/// `dst` behind flights in the air whose writes are known: they land first
+/// if the copy reads or writes what they write, writes memory the GPU
+/// reads in place (zero-copy buffers, direct title memory), or touches
+/// memory shown at two addresses. Otherwise the copy runs while they are in
+/// the air: its source is not what their landing writes, and they read
+/// host copies, not title memory. Returns whether they are still in the
+/// air, when the copy's destination must be held ([`title_copied_ahead`]).
+pub(crate) fn before_title_copy(dst: usize, src: usize, len: usize) -> bool {
+    use crate::spec_prep::Count;
+    let (dst_end, src_end) = (dst.saturating_add(len), src.saturating_add(len));
+    let hit = AHEAD_OF.with(|w| {
+        w.borrow().as_ref().map(|w| {
+            if w.unknown != 0 {
+                Some(Count::CopiesLandedUnknown)
+            } else if w.overlaps(dst, dst_end) || w.overlaps(src, src_end) {
+                Some(Count::CopiesLandedWrites)
+            } else if crate::shadow::has_aliased_overlap(dst as u64, dst_end as u64) {
+                Some(Count::CopiesLandedInPlace)
+            } else if crate::watch::aliased(dst, len) || crate::watch::aliased(src, len) {
+                Some(Count::CopiesLandedShown)
+            } else {
+                None
+            }
+        })
+    });
+    match hit {
+        None => false,
+        Some(Some(why)) => {
+            crate::spec_prep::add(Count::CopiesLanded, 1);
+            crate::spec_prep::add(why, 1);
+            land_ahead(Early::TitleCopy);
+            false
+        }
+        Some(None) => {
+            crate::spec_prep::add(Count::CopiesAhead, 1);
+            true
+        }
+    }
+}
+
+/// A title copy into `[dst, dst + len)` ran while flights are in the air
+/// ([`before_title_copy`]): its bytes are for after them, and they may read
+/// the host copies of that memory, so none of them is refreshed, and
+/// nothing else reads it on the CPU, before they land (held as what they
+/// write).
+pub(crate) fn title_copied_ahead(dst: usize, len: usize) {
+    AHEAD_OF.with(|w| {
+        if let Some(w) = w.borrow_mut().as_mut() {
+            w.hold(dst, dst.saturating_add(len));
+        }
+    });
 }
 
 /// The settle (`MANGROVE_SPEC_PREP=1`): the flights the lists' steps ran
@@ -5632,6 +5713,68 @@ void main() {
     #[test]
     fn spec_prep_reads_a_bottom_of_pipe_write_into_a_copy() {
         spec_prep_reads_what_the_landing_wrote(true, true);
+    }
+
+    /// `MANGROVE_SPEC_PREP=1`: behind a flight whose writes are known, a
+    /// title copy that touches none of them runs while it is in the air; the
+    /// copy's destination is held, so the next list's refresh of it lands
+    /// the flight first and reads the copied bytes. A title copy into what
+    /// the flight writes lands it first, and goes over the GPU's bytes, as
+    /// in the normal order. Needs the host GPU (Wine).
+    fn spec_prep_title_copy(into_what_it_writes: bool) {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_spec_prep();
+        until_taken(|| {
+            crate::resource::evict_unused();
+            let (a_ptr, a, a_copy) = title_page();
+            let (b_ptr, b, b_copy) = title_page();
+            let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+            let from = [0x5EED_0001u32 + u32::from(into_what_it_writes); 4];
+            let (dst_ptr, dst, dst_copy) = if into_what_it_writes { (a_ptr, a, &a_copy) } else { (b_ptr, b, &b_copy) };
+            let before = (ahead_counts(), crate::spec_prep::peek());
+
+            TEST_PAUSE_LANDING.store(true, Ordering::Release);
+            host.execute_flight1(vec![writes_back(host, &a_copy, a, 0xCAFE_BABE)], vec![]);
+            let in_air = flights_in_air(host) == 1;
+            let copies = Arc::new(host.new_list().expect("copies"));
+            copies.defer_copy(dst_ptr, from.as_ptr().cast(), 16);
+            copies.close();
+            host.execute_flight1(vec![copies, reads(host, dst_copy, dst, &out)], vec![false, false]);
+            let after = (ahead_counts(), crate::spec_prep::peek());
+            let spec = |c: crate::spec_prep::Count| after.1[c as usize] - before.1[c as usize];
+            let early = |e: Early| after.0[2 + e as usize] - before.0[2 + e as usize];
+            let taken = in_air
+                && after.0[0] - before.0[0] == 1
+                && if into_what_it_writes {
+                    spec(crate::spec_prep::Count::CopiesLanded) == 1 && early(Early::TitleCopy) == 1
+                } else {
+                    spec(crate::spec_prep::Count::CopiesAhead) == 1 && early(Early::TitleCopy) == 0
+                };
+
+            TEST_PAUSE_LANDING.store(false, Ordering::Release);
+            host.finish_flight_now();
+            // SAFETY: both flights have landed; valid title memory.
+            unsafe {
+                assert_eq!(dst_ptr.cast::<u32>().read_volatile(), from[0], "the title copy's bytes");
+                assert_eq!(out_ptr.cast::<u32>().read_volatile(), from[0], "the next list read them");
+                if !into_what_it_writes {
+                    assert_eq!(a_ptr.cast::<u32>().read_volatile(), 0xCAFE_BABE, "the GPU's write went back");
+                }
+            }
+            taken
+        });
+    }
+
+    #[test]
+    fn spec_prep_runs_a_title_copy_clear_of_the_flight_while_it_is_in_the_air() {
+        spec_prep_title_copy(false);
+    }
+
+    #[test]
+    fn spec_prep_lands_the_flight_before_a_title_copy_into_what_it_writes() {
+        spec_prep_title_copy(true);
     }
 
     /// Without `MANGROVE_SPEC_PREP=1` (`MANGROVE_PREP_AHEAD=ranges` alone) a

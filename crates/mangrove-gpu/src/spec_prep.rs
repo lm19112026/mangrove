@@ -34,7 +34,7 @@ pub(crate) enum Count {
     Polled,
     /// Settles that found a copy asked meanwhile written since.
     Redone,
-    /// The asks (copy and range) brought up to date again so.
+    /// The copies brought up to date again so.
     ReAsked,
     /// Refreshes of copies with no write tracking left for the settle.
     Deferred,
@@ -46,10 +46,23 @@ pub(crate) enum Count {
     SettleUs,
     /// Of them, waiting for the GPU and the landing.
     WaitUs,
+    /// Title copies (done on the CPU while preparing) run behind a flight
+    /// whose writes are known, as they touch none of them.
+    CopiesAhead,
+    /// Title copies behind such a flight that landed it first.
+    CopiesLanded,
+    /// Of them, by the first reason that held: the flight writes at
+    /// addresses known only at its landing; the copy reads or writes what
+    /// it writes; it writes title memory read in place, which the flight's
+    /// shaders may read; it touches memory shown at several addresses.
+    CopiesLandedUnknown,
+    CopiesLandedWrites,
+    CopiesLandedInPlace,
+    CopiesLandedShown,
 }
 
 /// [`Count`]'s slots.
-pub(crate) const COUNTS: usize = Count::WaitUs as usize + 1;
+pub(crate) const COUNTS: usize = Count::CopiesLandedShown as usize + 1;
 
 static COUNTERS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -73,7 +86,15 @@ pub(crate) fn peek() -> [u64; COUNTS] {
 /// submission was prepared so and no flight landed early.
 pub(crate) fn report(counts: &[u64; COUNTS], frames: f64) -> Option<String> {
     let at = |c: Count| counts[c as usize];
-    if at(Count::Prepared) == 0 && at(Count::Polled) == 0 {
+    if [
+        Count::Prepared,
+        Count::Polled,
+        Count::CopiesAhead,
+        Count::CopiesLanded,
+    ]
+    .into_iter()
+    .all(|c| at(c) == 0)
+    {
         return None;
     }
     let frames = frames.max(f64::MIN_POSITIVE);
@@ -83,7 +104,9 @@ pub(crate) fn report(counts: &[u64; COUNTS], frames: f64) -> Option<String> {
         "host submissions prepared behind a flight writing at unknown addresses per frame \
          (MANGROVE_SPEC_PREP=1): {:.1} ({:.1} saw it land before the settle), flights landed once run {:.1}; \
          ms per frame: lists' steps ahead {:.1}, settling {:.1} (waiting for the landing {:.1}); settles \
-         redone {:.1} ({:.1} asks again), refreshes left for the settle {:.1}, heap syncs again {:.1}",
+         redone {:.1} ({:.1} copies asked again), refreshes left for the settle {:.1}, heap syncs again {:.1}; \
+         title copies run behind a flight {:.1}, landed it {:.1} (behind unknown writes {:.1}, over its \
+         writes {:.1}, into in-place memory {:.1}, shown at several addresses {:.1})",
         per(Count::Prepared),
         per(Count::LandedAhead),
         per(Count::Polled),
@@ -94,6 +117,12 @@ pub(crate) fn report(counts: &[u64; COUNTS], frames: f64) -> Option<String> {
         per(Count::ReAsked),
         per(Count::Deferred),
         per(Count::Resynced),
+        per(Count::CopiesAhead),
+        per(Count::CopiesLanded),
+        per(Count::CopiesLandedUnknown),
+        per(Count::CopiesLandedWrites),
+        per(Count::CopiesLandedInPlace),
+        per(Count::CopiesLandedShown),
     ))
 }
 
@@ -117,6 +146,12 @@ mod tests {
             report(&counts, 10.0).is_some(),
             "early landings alone are reported"
         );
+        let mut counts = [0; COUNTS];
+        counts[Count::CopiesAhead as usize] = 1;
+        assert!(
+            report(&counts, 1.0).is_some(),
+            "title copies run ahead alone are reported"
+        );
     }
 
     #[test]
@@ -131,14 +166,20 @@ mod tests {
         counts[Count::Redone as usize] = 2;
         counts[Count::ReAsked as usize] = 8;
         counts[Count::Deferred as usize] = 20;
+        counts[Count::CopiesAhead as usize] = 34;
+        counts[Count::CopiesLanded as usize] = 6;
+        counts[Count::CopiesLandedInPlace as usize] = 4;
+        counts[Count::CopiesLandedShown as usize] = 2;
         let line = report(&counts, 2.0).expect("a line");
         for part in [
             "(MANGROVE_SPEC_PREP=1): 30.0 (3.0 saw it land before the settle)",
             "flights landed once run 2.0",
             "lists' steps ahead 45.0, settling 20.5 (waiting for the landing 1.5)",
-            "settles redone 1.0 (4.0 asks again)",
+            "settles redone 1.0 (4.0 copies asked again)",
             "refreshes left for the settle 10.0",
             "heap syncs again 0.0",
+            "title copies run behind a flight 17.0, landed it 3.0 (behind unknown writes 0.0, over its \
+             writes 0.0, into in-place memory 2.0, shown at several addresses 1.0)",
         ] {
             assert!(line.contains(part), "{part:?} in {line:?}");
         }

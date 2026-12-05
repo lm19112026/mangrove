@@ -3996,7 +3996,7 @@ impl Host {
             // Apply its ordered CPU copy prefix before staging the textures
             // these lists read, including cached heap texture walks.
             clock.lap(Phase::Other);
-            flight::land_ahead(flight::Early::TitleCopy);
+            flight::before_title_copies();
             clock.lap(Phase::LandingEarly);
             for list in runs {
                 copy_prefixes.push(list.run_title_copy_prefix(&mut batch));
@@ -4132,7 +4132,7 @@ impl Host {
         // title memory.
         if has_title_copies && !copies_before_uploads {
             clock.lap(Phase::Other);
-            flight::land_ahead(flight::Early::TitleCopy);
+            flight::before_title_copies();
             clock.lap(Phase::LandingEarly);
         }
         clock.lap(Phase::Other);
@@ -7102,6 +7102,9 @@ impl HostList {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
                     }
+                    // `MANGROVE_SPEC_PREP=1` behind flights with known
+                    // writes: they land first only if the copy meets them.
+                    let ahead = flight::before_title_copy(dst, src, len);
                     batch.title_copied(dst, len);
                     // The passes before it that read these bytes as
                     // constants run after it all the same.
@@ -7110,6 +7113,9 @@ impl HostList {
                         move_mapped(dst as *mut u8, src as *const u8, len);
                     } else {
                         copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    }
+                    if ahead {
+                        flight::title_copied_ahead(dst, len);
                     }
                     if crate::shadow::shadow_keep_enabled() {
                         crate::shadow::forget_range(dst, len);
@@ -7576,9 +7582,12 @@ struct Batch {
 /// at addresses known only then.
 #[derive(Default)]
 struct SettleLog {
-    /// Every ask through [`Batch::add`] (copy, address, bytes), clean or
-    /// not.
+    /// Asks through [`Batch::add`] of copies that were clean (copy,
+    /// address, bytes).
     asked: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Refreshes done before the landing. Those still pending at the settle
+    /// are done after it, and need nothing again.
+    flushed: Vec<(std::sync::Arc<crate::shadow::Shadow>, crate::ranges::Ranges)>,
     /// Table slots asked (`Step::Slot`): the refresh passes clean copies by.
     slots: Vec<(std::sync::Arc<crate::bindless::Viewed>, u32)>,
     /// Heaps scanned (`Step::Heap`): the scan passes clean copies by.
@@ -7667,13 +7676,13 @@ impl Batch {
         self.settle.is_some() && flight::ahead_of_unknown()
     }
 
-    /// `MANGROVE_SPEC_PREP=1`, once the flight the lists' steps ran behind
-    /// has landed: what was asked meanwhile is asked again where it is not
-    /// clean now (the landing, or the title, wrote it since), clean copies
-    /// the heaps' and page tables' scans passed by are looked at again, and
-    /// the refreshes of copies with no write tracking left for now are
-    /// done. Returns the asks found written since and the refreshes done
-    /// here.
+    /// `MANGROVE_SPEC_PREP=1`, once the flights the lists' steps ran behind
+    /// have landed: the clean copies asked and the refreshes done meanwhile
+    /// are asked again where they are not clean now (the landing, or the
+    /// title, wrote them since), the slots, heaps and page tables scanned
+    /// are looked at again (their scans pass clean copies by), and the
+    /// refreshes of copies with no write tracking left for now are done.
+    /// Returns the copies found written since and the refreshes done here.
     fn settle(&mut self) -> (u64, u64) {
         let Some(log) = self.settle.take() else {
             return (0, 0);
@@ -7681,13 +7690,24 @@ impl Batch {
         // Never clean (no write tracking): their refreshes are all done
         // after the landing, below or at the flush.
         let tracked = |s: &crate::shadow::Shadow| s.dirty_bit().is_some();
-        let mut again = 0;
+        // Counted by copy: a world submission's lists ask the same copies
+        // again and again.
+        let mut again: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for (shadow, address, len) in &log.asked {
             if tracked(shadow) && !shadow.clean() {
                 self.ask_again(shadow, *address, *len);
-                again += 1;
+                again.insert(std::sync::Arc::as_ptr(shadow) as usize);
             }
         }
+        for (shadow, ranges) in &log.flushed {
+            if tracked(shadow) && !shadow.clean() {
+                for (from, to) in ranges.iter() {
+                    self.ask_again(shadow, from, to - from);
+                }
+                again.insert(std::sync::Arc::as_ptr(shadow) as usize);
+            }
+        }
+        let again = again.len() as u64;
         // The slots, a run of one heap's at a time (one take of its lock).
         let mut slots = log.slots.as_slice();
         while let Some((viewed, _)) = slots.first() {
@@ -7786,13 +7806,6 @@ impl Batch {
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
-        // Behind a flight writing at unknown addresses: every ask is noted,
-        // clean or not, for the settle to ask again.
-        if self.settling()
-            && let Some(log) = self.settle.as_mut()
-        {
-            log.asked.push((shadow.clone(), address, len));
-        }
         let _timed = crate::direct::time_ask();
         // A copy over direct title memory shown at two addresses (kept off
         // the arena, `crate::direct::refuses`): the flight in the air may
@@ -7809,6 +7822,13 @@ impl Batch {
         // Nothing to copy: a world submission asks for every copy its heaps'
         // views and page tables reach (~9,000), a few of them written.
         if shadow.clean() {
+            // Behind flights writing at unknown addresses: noted for the
+            // settle to ask again if they wrote it meanwhile.
+            if self.settling()
+                && let Some(log) = self.settle.as_mut()
+            {
+                log.asked.push((shadow.clone(), address, len));
+            }
             return;
         }
         let (key, end) = (std::sync::Arc::as_ptr(shadow) as usize, address + len);
@@ -8005,6 +8025,13 @@ impl Batch {
             } else {
                 safe.push(item);
             }
+        }
+        // Behind flights writing at unknown addresses, what is refreshed
+        // before they landed is noted for the settle, as the clean asks are.
+        if self.settling()
+            && let Some(log) = self.settle.as_mut()
+        {
+            log.flushed.extend(safe.iter().cloned());
         }
         let mut total = self.flush_work_now(safe);
         if !conflicting.is_empty() {
