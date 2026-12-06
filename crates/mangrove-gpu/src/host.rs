@@ -1199,6 +1199,55 @@ pub(crate) mod tests {
         }
     }
 
+    /// A packed budget (MANGROVE_BUDGET_PACK) is a slot of a shared slab:
+    /// budgets of two lists come from one slab, at slots of their own, and a
+    /// given-back slot returns behind the submissions running then.
+    #[test]
+    fn packed_budgets_come_from_shared_slabs_at_slots_of_their_own() {
+        use super::{BUDGET_SLOT, BUDGET_SLABS, Budget, BudgetFree};
+        let Some(_host) = super::host() else { return };
+        let a = Budget::new(true).expect("a packed budget");
+        let b = Budget::new(true).expect("another packed budget");
+        let (Budget::Packed(slot_a), Budget::Packed(slot_b)) = (a, b) else {
+            panic!("packed budgets");
+        };
+        assert_eq!(slot_a.slab, slot_b.slab, "one slab serves both");
+        assert_ne!(slot_a.offset, slot_b.offset, "slots of their own");
+        assert_eq!(slot_b.offset - slot_a.offset, BUDGET_SLOT, "taken from the front");
+        assert_eq!(slot_b.data - slot_a.data, (slot_b.offset - slot_a.offset) as usize, "the slot's mapped address");
+        assert_eq!(slot_b.gpu - slot_a.gpu, slot_b.offset - slot_a.offset, "the slot's GPU address");
+        let free_before = BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner()).1.len();
+        drop(BudgetFree(slot_a.slab, slot_a.offset));
+        assert_eq!(
+            BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner()).1.len(),
+            free_before + 1,
+            "a given-back slot returns"
+        );
+        assert!(!BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner()).0.is_empty(), "a slab was made");
+    }
+
+    /// A pooled prelude (MANGROVE_PRELUDE_POOL) is made when the pool has
+    /// none whose submission ran, and comes back once one has: an unsent
+    /// prelude (`u64::MAX`) is not reusable.
+    #[test]
+    fn pooled_preludes_come_back_once_their_submission_ran() {
+        use super::{PRELUDE_POOL, PRELUDE_POOL_STATS, take_prelude};
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(_host) = super::host() else { return };
+        let made0 = PRELUDE_POOL_STATS[1].load(Relaxed);
+        let (allocator, list, list7, made) = take_prelude();
+        assert!(made, "a new prelude: the pool had none");
+        assert_eq!(PRELUDE_POOL_STATS[1].load(Relaxed), made0 + 1, "counted made");
+        PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner()).push((allocator, list, list7, u64::MAX));
+        let (allocator, list, list7, made) = take_prelude();
+        assert!(made, "an unsent prelude is not reusable");
+        assert_eq!(PRELUDE_POOL_STATS[1].load(Relaxed), made0 + 2, "made again");
+        PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner()).push((allocator, list, list7, 0));
+        let (_allocator, _list, _list7, made) = take_prelude();
+        assert!(!made, "a prelude whose submission ran comes back");
+        assert_eq!(PRELUDE_POOL_STATS[1].load(Relaxed), made0 + 2, "not made again");
+    }
+
     /// Exercise the real swap chain with no cap or MANGROVE_PRESENT_MAX=1280x720.
     #[test]
     #[ignore = "requires DXGI and exclusive access to the test presenter"]
@@ -2317,7 +2366,11 @@ fn empty_widened<T>(v: &mut Vec<T>, used: usize) {
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    /// Its command allocator and when it was made: with [`allocator_trim`] a
+    /// reset now and then takes a new one, and the old one, which keeps the
+    /// most memory its list ever recorded into it, goes behind the
+    /// submissions running then ([`retire`]).
+    allocator: Mutex<(ID3D12CommandAllocator, std::time::Instant)>,
     pub(crate) list: ID3D12GraphicsCommandList,
     pub(crate) depth_bounds: Option<ID3D12GraphicsCommandList1>,
     /// Cached `ID3D12GraphicsCommandList7` for `list` when the host supports
@@ -2325,7 +2378,8 @@ pub(crate) struct HostList {
     /// `QueryInterface`.
     pub(crate) list7: Option<ID3D12GraphicsCommandList7>,
     /// Cached `ID3D12GraphicsCommandList7` for `prelude.1` when Enhanced
-    /// Barriers are supported.
+    /// Barriers are supported. `None` with [`prelude_pool`]: a pooled prelude
+    /// carries its own cast in the pool.
     pub(crate) prelude7: Option<ID3D12GraphicsCommandList7>,
     /// Monotonic epoch bumped whenever texture state, twin state, deferred
     /// dedup sets, or the list itself resets ([`HostList::changed_something`]).
@@ -2376,8 +2430,10 @@ pub(crate) struct HostList {
     memory_writer: std::sync::atomic::AtomicBool,
     /// A marker group for the bound pipeline is open ([`markers`]).
     marked: std::sync::atomic::AtomicBool,
-    /// The list that runs those transitions just before this one.
-    prelude: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
+    /// The list that runs those transitions just before this one. Made with
+    /// the list unless [`prelude_pool`]: with it, the preludes come from one
+    /// shared pool ([`HostList::prelude`]) and this is `None`.
+    prelude: Option<(Mutex<(ID3D12CommandAllocator, std::time::Instant)>, ID3D12GraphicsCommandList)>,
     /// The pipelines the list binds, for reports of slow submissions: shared
     /// with the hang note ([`WAITING_ON`]), which names them only if the
     /// GPU hangs, so a submission takes the sets, not copies of the names.
@@ -2386,8 +2442,10 @@ pub(crate) struct HostList {
     /// data (see [`HostList::is_node`]).
     id: u64,
     /// The work its indirect executions may still do (`indirect`): a
-    /// shader-writable word, zeroed when the list is submitted.
-    budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    /// shader-writable word, zeroed when the list is submitted. A buffer of
+    /// its own, or — with [`budget_pack`] — a 256-byte slot of a shared one
+    /// ([`Budget`]).
+    budget: OnceLock<Option<Budget>>,
     /// What the last draw or dispatch recorded was ([`HostList::note_work`]):
     /// 0 nothing yet, 1 a draw, 2 compute.
     work: std::sync::atomic::AtomicU8,
@@ -2427,6 +2485,303 @@ pub(crate) struct HostList {
 unsafe impl Send for HostList {}
 // SAFETY: as above.
 unsafe impl Sync for HostList {}
+
+/// A list's prelude: an allocator and a closed list (and its Enhanced
+/// Barriers cast, when the host has them). Made with the list without
+/// [`prelude_pool`]; from [`PRELUDE_POOL`] with it ([`take_prelude`]).
+fn make_prelude(
+    host: &Host,
+) -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, Option<ID3D12GraphicsCommandList7>)>
+{
+    // SAFETY: plain object creation.
+    unsafe {
+        let prelude_allocator: ID3D12CommandAllocator = host
+            .device
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+        let prelude: ID3D12GraphicsCommandList = host.device.CreateCommandList(
+            0,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            &prelude_allocator,
+            None,
+        )?;
+        prelude.Close()?;
+        PRELUDES_MADE.fetch_add(1, Ordering::Relaxed);
+        let prelude7 = host
+            .enhanced_barriers()
+            .then(|| prelude.cast::<ID3D12GraphicsCommandList7>().ok())
+            .flatten();
+        Ok((prelude_allocator, prelude, prelude7))
+    }
+}
+
+/// Whether host command allocators are taken anew now and then
+/// (`MANGROVE_ALLOCATOR_TRIM=1`; off by default). A D3D12 command allocator
+/// never gives back the memory of the most its list ever recorded into it: a
+/// list that once took a loading frame's commands keeps that for the run,
+/// and a list's preludes made for as long as it lived. With the switch a
+/// list's reset (and a prelude's, before it records again: the only moments
+/// its allocator holds nothing that runs) takes a new allocator when the one
+/// it has is `MANGROVE_ALLOCATOR_TRIM_S` seconds old (30), and the old one
+/// goes behind the submissions running then ([`retire`]), never while a list
+/// could run from it. A title list executed again without a reset keeps its
+/// allocator: only resets swap.
+pub(crate) fn allocator_trim() -> Option<u64> {
+    static S: OnceLock<Option<u64>> = OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var_os("MANGROVE_ALLOCATOR_TRIM")
+            .is_some_and(|v| v == "1")
+            .then(|| {
+                std::env::var("MANGROVE_ALLOCATOR_TRIM_S")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(30u64)
+                    .clamp(5, 3600)
+            })
+    })
+}
+
+/// Since the start: host list allocators and prelude allocators taken anew
+/// ([`allocator_trim`]).
+pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// With [`allocator_trim`]: `slot` (an allocator and when it was made) takes
+/// a new allocator if its own is old enough; the old one is retired. Whether
+/// it did (the new one needs no reset). To be called only where the
+/// allocator's last commands have run.
+fn allocator_refresh(slot: &mut (ID3D12CommandAllocator, std::time::Instant), count: &std::sync::atomic::AtomicU64) -> bool {
+    let Some(secs) = allocator_trim() else {
+        return false;
+    };
+    if slot.1.elapsed().as_secs() < secs {
+        return false;
+    }
+    let Some(host) = host() else {
+        return false;
+    };
+    // SAFETY: plain object creation.
+    let made: windows::core::Result<ID3D12CommandAllocator> =
+        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+    match made {
+        Ok(fresh) => {
+            let old = std::mem::replace(slot, (fresh, std::time::Instant::now()));
+            retire_any(old.0);
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            true
+        }
+        Err(_) => {
+            // No new one now: the old one serves on, and is asked again later.
+            slot.1 = std::time::Instant::now();
+            false
+        }
+    }
+}
+
+/// Since the start: preludes made, per list and from [`PRELUDE_POOL`] alike.
+pub(crate) static PRELUDES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether host lists' preludes come from one shared pool
+/// (`MANGROVE_PRELUDE_POOL=1`; off by default). A prelude runs in one
+/// submission only: the transitions and twin copies its list needs before
+/// it, recorded again at each submission of the list. Each host list kept a
+/// prelude of its own (an allocator and a list) for as long as it lived, and
+/// an allocator with a list that recorded anything costs private memory
+/// however little it holds (`memtel`'s card test). With the switch a prelude
+/// is taken from the pool when a submission records one, and goes back to it
+/// once that submission has passed its fence ([`prelude_pool_sent`]); idle
+/// ones past [`PRELUDE_POOL_IDLE`] are let go. A list's own prelude is not
+/// made.
+pub(crate) fn prelude_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MANGROVE_PRELUDE_POOL").is_some_and(|v| v == "1"))
+}
+
+/// The most idle preludes the pool keeps.
+const PRELUDE_POOL_IDLE: usize = 64;
+
+/// A prelude of the pool: allocator, list, its Enhanced Barriers cast, and
+/// the fence value of the submission that last ran it (0: never sent;
+/// `u64::MAX`: recorded for the submission being made, not sent yet).
+type PooledPrelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList, Option<ID3D12GraphicsCommandList7>, u64);
+
+static PRELUDE_POOL: Mutex<Vec<PooledPrelude>> = Mutex::new(Vec::new());
+
+/// Preludes of the pool alive, and made so far.
+pub(crate) static PRELUDE_POOL_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A prelude of the pool whose last submission has run, or a new one: taken
+/// out of the pool until recorded. Whether it is new.
+fn take_prelude() -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList, Option<ID3D12GraphicsCommandList7>, bool) {
+    let completed = submissions_done();
+    {
+        let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = pool.iter().position(|p| p.3 != u64::MAX && p.3 <= completed) {
+            let (allocator, list, list7, _) = pool.swap_remove(at);
+            return (allocator, list, list7, false);
+        }
+    }
+    let Some((allocator, list, list7)) = host().and_then(|h| make_prelude(h).ok()) else {
+        fail(format_args!("no host list for a state prelude (MANGROVE_PRELUDE_POOL=1)"));
+    };
+    PRELUDE_POOL_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PRELUDE_POOL_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    (allocator, list, list7, true)
+}
+
+/// After a submission is sent with fence value `fence`: the preludes recorded
+/// for it run under that value; idle ones past [`PRELUDE_POOL_IDLE`] are let
+/// go (their submissions have run).
+pub(crate) fn prelude_pool_sent(fence: u64) {
+    if !prelude_pool() {
+        return;
+    }
+    let completed = submissions_done();
+    let gone = {
+        let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        for p in pool.iter_mut().filter(|p| p.3 == u64::MAX) {
+            p.3 = fence;
+        }
+        let idle = pool.iter().filter(|p| p.3 <= completed).count();
+        let mut extra = idle.saturating_sub(PRELUDE_POOL_IDLE);
+        let mut gone = Vec::new();
+        let mut i = 0;
+        while extra > 0 && i < pool.len() {
+            if pool[i].3 <= completed {
+                gone.push(pool.swap_remove(i));
+                extra -= 1;
+            } else {
+                i += 1;
+            }
+        }
+        gone
+    };
+    PRELUDE_POOL_STATS[0].fetch_sub(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    // Let go outside the lock; their submissions have run.
+    drop(gone);
+}
+
+/// Whether host lists' indirect-work budgets share buffers
+/// (`MANGROVE_BUDGET_PACK=1`; off by default). A budget is the 512 bytes a
+/// list's indirect executions write through its address (a root view; no
+/// barrier names its buffer: the budget word and the 64-lane clamp's scratch
+/// dwords), and each list made a shared buffer of its own for it; a committed
+/// buffer takes 64 KiB. With the switch a budget is a 512-byte slot of a
+/// 64 KiB buffer of [`BUDGET_SLABS`], zeroed when taken; its slot goes back
+/// behind the submissions running when its list goes ([`retire`]).
+fn budget_pack() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MANGROVE_BUDGET_PACK").is_some_and(|v| v == "1"))
+}
+
+const BUDGET_SLOT: u64 = 512;
+const BUDGET_SLAB: u64 = 64 << 10;
+
+/// The budgets' buffers (buffer, mapping, GPU address) and the free slots
+/// (buffer, offset).
+type BudgetSlabs = (Vec<(ID3D12Resource, usize, u64)>, Vec<(usize, u64)>);
+
+static BUDGET_SLABS: Mutex<BudgetSlabs> = Mutex::new((Vec::new(), Vec::new()));
+
+/// A host list's indirect-work budget: a buffer of its own, or a slot of a
+/// shared one.
+enum Budget {
+    Own(ID3D12Resource, usize, u64),
+    Packed(BudgetSlot),
+}
+
+/// A slot of [`BUDGET_SLABS`]: given back when dropped, behind the
+/// submissions running then.
+struct BudgetSlot {
+    slab: usize,
+    offset: u64,
+    data: usize,
+    gpu: u64,
+}
+
+/// Gives a slot back when dropped ([`retire`] drops it once the submissions
+/// running at the list's end have finished).
+struct BudgetFree(usize, u64);
+
+impl Drop for BudgetFree {
+    fn drop(&mut self) {
+        BUDGET_SLABS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .push((self.0, self.1));
+    }
+}
+
+impl Drop for BudgetSlot {
+    fn drop(&mut self) {
+        retire_any(BudgetFree(self.slab, self.offset));
+    }
+}
+
+impl Budget {
+    /// A new budget: with [`budget_pack`] a zeroed slot of a shared slab,
+    /// else a buffer of its own. `pack` is passed, not read, so the tests
+    /// take both paths without the environment.
+    fn new(pack: bool) -> Option<Budget> {
+        if !pack {
+            let (buffer, data) = host()?.shared_buffer(BUDGET_SLOT)?;
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            return Some(Budget::Own(buffer, data as usize, gpu));
+        }
+        let mut slabs = BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        if slabs.1.is_empty() {
+            let (buffer, data) = host()?.shared_buffer(BUDGET_SLAB)?;
+            name(&buffer, || "indirect budgets".into());
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let at = slabs.0.len();
+            slabs.0.push((buffer, data as usize, gpu));
+            // Taken from the front: the slab's first slot first.
+            slabs
+                .1
+                .extend((0..BUDGET_SLAB / BUDGET_SLOT).rev().map(|k| (at, k * BUDGET_SLOT)));
+        }
+        let (slab, offset) = slabs.1.pop()?;
+        let (_, data, gpu) = &slabs.0[slab];
+        let (data, gpu) = (data + offset as usize, gpu + offset);
+        // A slot given back holds its last list's words: zeroed, as a new
+        // buffer is.
+        // SAFETY: the slot's 512 mapped bytes, ours alone now (its last
+        // list's submissions ran).
+        unsafe { std::ptr::write_bytes(data as *mut u8, 0, BUDGET_SLOT as usize) };
+        Some(Budget::Packed(BudgetSlot { slab, offset, data, gpu }))
+    }
+
+    fn data(&self) -> usize {
+        match self {
+            Budget::Own(_, data, _) => *data,
+            Budget::Packed(slot) => slot.data,
+        }
+    }
+
+    fn gpu(&self) -> u64 {
+        match self {
+            Budget::Own(_, _, gpu) => *gpu,
+            Budget::Packed(slot) => slot.gpu,
+        }
+    }
+
+    /// The buffer the budget's words live in: its own, or the slab a packed
+    /// budget's slot comes from (a group pass's barrier may name it).
+    fn buffer(&self) -> Option<ID3D12Resource> {
+        match self {
+            Budget::Own(buffer, _, _) => Some(buffer.clone()),
+            Budget::Packed(slot) => BUDGET_SLABS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+                .get(slot.slab)
+                .map(|(buffer, _, _)| buffer.clone()),
+        }
+    }
+}
 
 pub(crate) fn warn_depth_bounds() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -3547,28 +3902,25 @@ impl HostGpu for Host {
                 &allocator,
                 None,
             )?;
-            let prelude_allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let prelude: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &prelude_allocator,
-                None,
-            )?;
-            prelude.Close()?;
+            // With the prelude pool a list keeps no prelude of its own: the
+            // preludes come from the pool ([`HostList::prelude`]).
+            let (prelude, prelude7) = if prelude_pool() {
+                (None, None)
+            } else {
+                let (prelude_allocator, prelude, prelude7) = make_prelude(self)?;
+                (
+                    Some((Mutex::new((prelude_allocator, std::time::Instant::now())), prelude)),
+                    prelude7,
+                )
+            };
             let id = NEXT_LIST.fetch_add(1, Ordering::Relaxed);
             name(&list, || list_name(id));
             let list7 = self
                 .enhanced_barriers()
                 .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
                 .flatten();
-            let prelude7 = self
-                .enhanced_barriers()
-                .then(|| prelude.cast::<ID3D12GraphicsCommandList7>().ok())
-                .flatten();
             Ok(HostList {
-                allocator,
+                allocator: Mutex::new((allocator, std::time::Instant::now())),
                 depth_bounds: self.depth_bounds_supported.then(|| list.cast()).transpose()?,
                 list7,
                 prelude7,
@@ -3588,7 +3940,7 @@ impl HostGpu for Host {
                 widened_states: Mutex::default(),
                 ours: false.into(),
                 memory_writer: false.into(),
-                prelude: (prelude_allocator, prelude),
+                prelude,
                 pipelines: Mutex::default(),
                 id,
                 budget: OnceLock::new(),
@@ -3787,6 +4139,9 @@ impl Host {
             };
             #[cfg(test)]
             tests::native_call_group(waited);
+            // The preludes recorded for this submission run under its fence;
+            // the pool's idle ones past their most come back ([`prelude_pool`]).
+            prelude_pool_sent(*submitted);
             if waited
                 && let Some(mark) = mark
                 && (!mark.saw(*submitted)
@@ -5150,12 +5505,14 @@ impl HostList {
         self.reset_inline_arguments();
         self.marked.store(false, Ordering::Relaxed);
         self.work.store(0, Ordering::Relaxed);
-        // SAFETY: the list is not executing.
+        let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = allocator_refresh(&mut allocator, &ALLOCATOR_TRIMS[0]);
+        // SAFETY: the list is not executing; a fresh allocator is new and
+        // empty.
         let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
+            (if fresh { Ok(()) } else { allocator.0.Reset() }).and_then(|()| self.list.Reset(&allocator.0, None))
         };
+        drop(allocator);
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -5693,12 +6050,17 @@ impl HostList {
             left();
             return None;
         }
-        let (allocator, list) = &self.prelude;
-        let raw = RawList(list);
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
-        let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
+        // The two kinds of prelude below record through this one closure.
+        let mut record = |allocator: &ID3D12CommandAllocator,
+                          list: &ID3D12GraphicsCommandList,
+                          list7: Option<&ID3D12GraphicsCommandList7>,
+                          fresh: bool| unsafe {
+            // SAFETY: the allocator's last list has run (a pooled one's
+            // submission passed its fence; a list's own one ran before the
+            // list's reset, and every submission is waited for); the
+            // textures are live.
+            let raw = RawList(list);
+            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
                 for (depth, to_depth) in &copies {
                     let Some(Some(twin)) = depth.twin.get() else { continue };
@@ -5724,7 +6086,7 @@ impl HostList {
                 if !pending_clamps.is_empty() {
                     crate::indirect::record_batch(
                         list,
-                        self.narrow_clamp_sync_prelude(),
+                        list7,
                         clamp_budget,
                         &clamp_buffers,
                         &pending_clamps,
@@ -5734,6 +6096,31 @@ impl HostList {
                 list.Close()
             })
         };
+        // With `MANGROVE_PRELUDE_POOL=1`: a prelude of the shared pool,
+        // given back when this submission has run ([`prelude_pool_sent`]).
+        if prelude_pool() {
+            let (allocator, list, list7, made) = take_prelude();
+            let prelude7 = self.narrow_clamp_sync().then_some(list7.as_ref()).flatten();
+            let recorded = record(&allocator, &list, prelude7, made);
+            left();
+            if let Err(e) = recorded {
+                fail(format_args!("a host state prelude did not record ({e})"));
+            }
+            let out = list.cast::<ID3D12CommandList>().ok();
+            PRELUDE_POOL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((allocator, list, list7, u64::MAX));
+            return out.map(|list| (list, uav_to_srv));
+        }
+        let Some((allocator, list)) = self.prelude.as_ref() else {
+            fail(format_args!("no host list for a state prelude"));
+        };
+        let mut allocator = allocator.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = allocator_refresh(&mut allocator, &ALLOCATOR_TRIMS[1]);
+        let prelude7 = self.narrow_clamp_sync_prelude();
+        let recorded = record(&allocator.0, list, prelude7, fresh);
+        drop(allocator);
         left();
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
@@ -6157,7 +6544,12 @@ impl HostList {
     /// Whether scoped Enhanced Barriers (`MANGROVE_CLAMP_SYNC=1`) are active
     /// for indirect clamps on this list.
     pub(crate) fn narrow_clamp_sync(&self) -> bool {
-        crate::indirect::clamp_sync_enabled() && self.list7.is_some() && self.prelude7.is_some()
+        crate::indirect::clamp_sync_enabled()
+            && self.list7.is_some()
+            // With the prelude pool the list keeps no `prelude7`: a pooled
+            // prelude carries its own cast, and the record path takes it
+            // from the pool.
+            && (self.prelude7.is_some() || prelude_pool())
     }
 
     /// Cached `ID3D12GraphicsCommandList7` for `self.list` when narrow clamp
@@ -6222,11 +6614,12 @@ impl HostList {
     /// Resets hoisted clamp tracking after the list finishes running. Returns
     /// opt-in group output buffers for recycling once the command list resets.
     fn reset_hoisted_clamps(&self) -> Vec<GroupChunk> {
-        if let Some(Some((_, data))) = self.budget.get() {
+        if let Some(Some(budget)) = self.budget.get() {
+            let data = budget.data();
             // SAFETY: the list's own mapped budget word; the list is not
             // running. Cleared so a list reset unsubmitted counts nothing.
             let spent = unsafe {
-                let word = *data as *mut u32;
+                let word = data as *mut u32;
                 let spent = word.read_volatile();
                 word.write_volatile(0);
                 u64::from(spent)
@@ -6302,11 +6695,12 @@ impl HostList {
     /// an overflow list about to be dropped on the release thread instead of
     /// reset.
     pub(crate) fn take_overflow_cleanup(&self) -> OverflowCleanup {
-        if let Some(Some((_, data))) = self.budget.get() {
+        if let Some(Some(budget)) = self.budget.get() {
+            let data = budget.data();
             // SAFETY: the list's own mapped budget word; the list is not
             // running and is uniquely owned before drop.
             let spent = unsafe {
-                let word = *data as *mut u32;
+                let word = data as *mut u32;
                 let spent = word.read_volatile();
                 word.write_volatile(0);
                 u64::from(spent)
@@ -6630,32 +7024,27 @@ impl HostList {
     /// dwords at bytes 64..320 for the 64-lane clamp), zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        let (buffer, data) = self
-            .budget
-            .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(512)?;
-                Some((b, d as usize))
-            })
-            .as_ref()?;
+        let budget = self.budget.get_or_init(|| Budget::new(budget_pack())).as_ref()?;
+        let (data, gpu) = (budget.data(), budget.gpu());
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
-            let at = *data;
+            let at = data;
             // SAFETY: the list's own mapped word, written before it runs.
             deferred.copies.push(Step::Host(Box::new(move || unsafe {
                 (at as *mut u32).write_volatile(0)
             })));
         }
-        // SAFETY: a live buffer.
-        Some(unsafe { buffer.GetGPUVirtualAddress() })
+        Some(gpu)
     }
 
     /// The indirect-work budget word consumed by the list's last execution.
     #[cfg(test)]
     pub(crate) fn budget_used(&self) -> Option<u32> {
-        let (_, data) = self.budget.get()?.as_ref()?;
+        let budget = self.budget.get()?.as_ref()?;
+        let data = budget.data();
         // SAFETY: the list's own mapped budget word, read after execution finishes.
-        Some(unsafe { (*data as *const u32).read_volatile() })
+        Some(unsafe { (data as *const u32).read_volatile() })
     }
 
     /// A draw (`compute` false) or compute work was recorded: a draw after

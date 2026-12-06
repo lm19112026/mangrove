@@ -24,13 +24,14 @@
 //! `host_window_cpu`/`texture_staging` (our staging buffers come from
 //! `upload_buffer` and the host copies from `shared_buffer`, so `d3d12_*`
 //! already names them), `snapshot_pool` (no counter yet), the host lists,
-//! preludes, idle lists and list scratch (the memory stack's next commits
-//! source them), the texture registry and the detile rings (later ports of
-//! the memory stack), and `vram_commit_backing`/`residual_private` (they
-//! answer an NVIDIA charge — the card's memory cost the process commit
-//! about 1:1 — that a unified memory does not have; the card's segments
-//! carry the card's memory). Theirs measured the charge on the RTX 5080
-//! (`memtel`'s card test); ours says what it costs here.
+//! idle lists and list scratch (no list pool and no global scratch counter
+//! here; `preludes_made`, the allocators renewed and the prelude pool's
+//! counts come with the host.rs wins commit), the texture registry and the
+//! detile rings (later ports of the memory stack), and `vram_commit_backing`
+//! /`residual_private` (they answer an NVIDIA charge — the card's memory
+//! cost the process commit about 1:1 — that a unified memory does not have;
+//! the card's segments carry the card's memory). Theirs measured the charge
+//! on the RTX 5080 (`memtel`'s card test); ours says what it costs here.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -101,7 +102,8 @@ pub fn start() {
 const COLUMNS: &str = "unix_s,frame,\
 proc_private,proc_peak_private,proc_working_set,sys_avail_phys,sys_commit,sys_commit_limit,\
 vram_budget,vram_used,sysmem_gpu_budget,sysmem_gpu_used,mac_pressure,\
-rust_heap,d3d12_upload,d3d12_readback,d3d12_shared,sysmem_gpu_untracked,unattributed_private";
+rust_heap,d3d12_upload,d3d12_readback,d3d12_shared,sysmem_gpu_untracked,unattributed_private,\
+preludes_made,alloc_renewed,prelude_alloc_renewed,prelude_pool_alive,prelude_pool_made";
 
 /// The two derived counts: what the system counts of the process's memory
 /// shared with the card beyond our buffers, and the private memory no
@@ -184,12 +186,18 @@ fn minute() {
         mb(d3d[2]),
         mb(untracked),
         mb(unattributed),
+        crate::host::PRELUDES_MADE.load(std::sync::atomic::Ordering::Relaxed),
+        crate::host::ALLOCATOR_TRIMS[0].load(std::sync::atomic::Ordering::Relaxed),
+        crate::host::ALLOCATOR_TRIMS[1].load(std::sync::atomic::Ordering::Relaxed),
+        crate::host::PRELUDE_POOL_STATS[0].load(std::sync::atomic::Ordering::Relaxed),
+        crate::host::PRELUDE_POOL_STATS[1].load(std::sync::atomic::Ordering::Relaxed),
     ];
     tracing::info!(
         "memory minute: private {} MB (peak {} MB), working set {} MB, PC free {} MB, system commit {} of {} MB; \
          card {} of {} MB, shared with the card {} MB; the kernel says memory pressure {}; \
          rust heap {} MB; our D3D12 buffers {} MB upload + {} MB readback + {} MB shared; \
-         not ours in the shared count {} MB; unattributed private {} MB",
+         not ours in the shared count {} MB; unattributed private {} MB; \
+         preludes made {}; allocators renewed {} (+ {} in preludes); the prelude pool holds {} of {} made;",
         row[2],
         row[3],
         row[4],
@@ -206,6 +214,11 @@ fn minute() {
         row[16],
         row[17],
         row[18],
+        row[19],
+        row[20],
+        row[21],
+        row[22],
+        row[23],
     );
     write_row(&row);
 }

@@ -79,7 +79,8 @@ impl HostList {
         let cmd7 = self.narrow_clamp_sync_list();
         // `MANGROVE_CLAMP_NAMED_BARRIERS` (`clamp_named`): its opening barrier
         // may name the budget's buffer alone.
-        let budget = (budget, self.budget_named(unwritten));
+        let named = self.budget_named(unwritten);
+        let budget = (budget, named.as_ref());
         if !crate::indirect::record_group(
             &self.list, cmd7, pass, budget, table_gpu, &sources, opening,
         ) {
