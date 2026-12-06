@@ -14,6 +14,13 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 mod quick;
 mod slot_keys;
+mod view_cache;
+
+/// The heap sync line's part for the view cache (`MANGROVE_VIEW_CACHE`),
+/// per frame over `frames`; `None` while off.
+pub(crate) fn view_cache_line(frames: f64) -> Option<String> {
+    view_cache::frame_line(frames)
+}
 use slot_keys::SlotKeys;
 #[cfg(test)]
 mod sync_acceptance;
@@ -2816,17 +2823,53 @@ impl HostHeap {
         lap(S::KeyUs, &mut clock);
         let at_once = placed_at_once();
         let pins = views_at_batch(&unique_keys);
+        // Initialize the staging heap before acquiring `self.made`.
+        let staging = self.staging();
+        let host = host();
+        // `MANGROVE_VIEW_CACHE`: descriptors kept across syncs by record
+        // (`view_cache`); a hit takes a template slot here, before preparing.
+        let cache = view_cache::Cache::of(self.sampler);
+        let mut templates: Vec<Option<CachedTemplate>> =
+            (0..unique_keys.len()).map(|_| None).collect();
+        // `MANGROVE_SYNC_PARALLEL`: a part's templates in its own lane.
+        let (mut next_template, templates_end) = crate::sync_parallel::templates(
+            staging.map_or(
+                if self.sampler { 1 } else { STAGING_NULL_SLOTS } + STAGING_NULL_RUN,
+                StagingHeap::templates_start,
+            ),
+            staging.map_or(0, |st| st.count),
+        );
+        let mut cached: Vec<bool> = vec![false; unique_keys.len()];
+        let mut stamps: Vec<Option<view_cache::Stamp>> = Vec::with_capacity(unique_keys.len());
         let mut resolved_bufs: Vec<Option<quick::ResolvedBuffer>> =
             Vec::with_capacity(if QUICK { unique_keys.len() } else { 0 });
         let mut defer: Vec<bool> = Vec::with_capacity(unique_keys.len());
         let mut is_tex: Vec<bool> = Vec::with_capacity(unique_keys.len());
         let mut strides: Vec<u32> = Vec::with_capacity(unique_keys.len());
-        for pin in &pins {
+        for (kidx, pin) in pins.iter().enumerate() {
             if let Some(view) = pin.as_deref() {
+                if let (Some(c), Some(st)) = (cache, staging)
+                    && next_template < templates_end
+                    && let Some(hit) = c.take(unique_keys[kidx], view, st.cpu(next_template))
+                {
+                    let src = st.cpu(next_template);
+                    next_template += 1;
+                    strides.push(hit.stride);
+                    defer.push(false);
+                    is_tex.push(hit.is_tex);
+                    if QUICK {
+                        resolved_bufs.push(None);
+                    }
+                    templates[kidx] = Some(CachedTemplate { src, kept: hit.kept, mark: hit.mark, quick: false });
+                    cached[kidx] = true;
+                    stamps.push(None);
+                    continue;
+                }
                 if QUICK && let Some(resolved_buf) = quick::resolve(view) {
                     strides.push(resolved_buf.stride);
                     defer.push(false);
                     is_tex.push(false);
+                    stamps.push(cache.map(|_| view_cache::Stamp::Epoch(resolved_buf.epoch)));
                     resolved_bufs.push(Some(resolved_buf));
                     continue;
                 }
@@ -2837,6 +2880,11 @@ impl HostHeap {
                 if !later {
                     prepare(view);
                 }
+                // Taken after preparing and before making: an epoch only
+                // grows, and a texture made again is another one, so a stamp
+                // that still holds once the view is made is what it was
+                // made from.
+                stamps.push(if cache.is_some() && !later { view_cache::stamp_now(view) } else { None });
                 defer.push(later);
                 is_tex.push(is_texture(view));
                 strides.push(stride_word(view));
@@ -2844,6 +2892,7 @@ impl HostHeap {
                 if QUICK {
                     resolved_bufs.push(None);
                 }
+                stamps.push(None);
                 defer.push(false);
                 is_tex.push(false);
                 strides.push(0);
@@ -2855,9 +2904,6 @@ impl HostHeap {
             quick::run_topology_hook(false);
         }
         lap(S::PrepareUs, &mut clock);
-        // Initialize the staging heap before acquiring `self.made`.
-        let staging = self.staging();
-        let host = host();
 
         let mut again: Vec<u32> = Vec::new();
         let mut retired = Vec::with_capacity(stale.len());
@@ -2915,16 +2961,6 @@ impl HostHeap {
             }
             // `MANGROVE_SYNC_PARALLEL`: a part holds its own slots' stripes.
             let _slots = self.made.for_batch();
-            let mut templates: Vec<Option<CachedTemplate>> =
-                (0..unique_keys.len()).map(|_| None).collect();
-            // `MANGROVE_SYNC_PARALLEL`: a part's templates in its own lane.
-            let (mut next_template, templates_end) = crate::sync_parallel::templates(
-                staging.map_or(
-                    if self.sampler { 1 } else { STAGING_NULL_SLOTS } + STAGING_NULL_RUN,
-                    StagingHeap::templates_start,
-                ),
-                staging.map_or(0, |st| st.count),
-            );
             let mut kept_updates: Vec<(u32, Kept)> = Vec::with_capacity(stale.len());
             let mut copies = CopyQueue::with_capacity(stale.len());
             let mut viewed_updates: Vec<(u32, crate::bindless::BatchUpdate<'_>)> = if self.sampler
@@ -3111,7 +3147,7 @@ impl HostHeap {
                     }
                     (None, None)
                 } else if let Some(resolved_buf) = resolved_buf {
-                    if key_counts[kidx] >= 2
+                    if (key_counts[kidx] >= 2 || cache.is_some())
                         && let (Some(h), Some(st)) = (host, staging)
                     {
                         if let Some(tpl) = &templates[kidx] {
@@ -3132,6 +3168,9 @@ impl HostHeap {
                             );
                             let k = Some(Some((resolved_buf.buffer.clone(), resolved_buf.held())));
                             let src = st.cpu(t);
+                            if let (Some(c), Some(stamp)) = (cache, &stamps[kidx]) {
+                                c.keep(key, view, stamp, src, k.clone(), None, strides[kidx], is_tex[kidx]);
+                            }
                             copies.push_one(self.cpu(index), src);
                             templates[kidx] = Some(CachedTemplate {
                                 src,
@@ -3172,11 +3211,14 @@ impl HostHeap {
                     } else {
                         (None, None)
                     }
-                } else if key_counts[kidx] >= 2
+                } else if (key_counts[kidx] >= 2 || cache.is_some())
                     && let (Some(_), Some(st)) = (host, staging)
                 {
                     if let Some(tpl) = &templates[kidx] {
                         from_template += 1;
+                        if cached[kidx] {
+                            view_cache::stat(view_cache::SERVED, 1);
+                        }
                         copies.push_one(self.cpu(index), tpl.src);
                         (tpl.kept.clone(), tpl.mark)
                     } else if next_template < templates_end {
@@ -3195,6 +3237,11 @@ impl HostHeap {
                         } else {
                             st.cpu(t)
                         };
+                        if k.is_some()
+                            && let (Some(c), Some(stamp)) = (cache, &stamps[kidx])
+                        {
+                            c.keep(key, view, stamp, src, k.clone(), m, strides[kidx], is_tex[kidx]);
+                        }
                         copies.push_one(self.cpu(index), src);
                         templates[kidx] = Some(CachedTemplate {
                             src,
@@ -7459,6 +7506,160 @@ mod tests {
             assert!(!heap.kept(i), "slot {i} must release its held resource");
             assert_eq!(heap.viewed.range_at(i), None, "slot {i} must clear bindless");
         }
+    }
+
+    /// The view cache's tests take turns: its counters are process-wide.
+    static VIEW_CACHE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// `MANGROVE_VIEW_CACHE` on for this thread while held.
+    struct ViewCacheOn;
+    impl ViewCacheOn {
+        fn new(slots: u32) -> Self {
+            view_cache::set_test_slots(Some(slots));
+            ViewCacheOn
+        }
+    }
+    impl Drop for ViewCacheOn {
+        fn drop(&mut self) {
+            view_cache::set_test_slots(None);
+        }
+    }
+
+    fn view_cache_stat(i: usize) -> u64 {
+        view_cache::STATS[i].load(Ordering::Relaxed)
+    }
+
+    /// A constant buffer view record over `len` bytes at `at`.
+    fn cbv_record(at: u64, len: u32) -> [u32; 3] {
+        let mut rec = [0u32; 8];
+        let desc = [at as u32, (at >> 32) as u32, len, 0];
+        crate::descriptor::create_cbv(std::ptr::null(), &desc, rec.as_mut_ptr() as u64);
+        [rec[0], rec[1], rec[2]]
+    }
+
+    fn write_record(mem: &mut [u8], i: u32, r: [u32; 3]) {
+        for (k, w) in r.iter().enumerate() {
+            mem[i as usize * 32 + 4 * k..i as usize * 32 + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    /// Syncs slots `0..count` of `heap` from `mem` and makes what is stale.
+    fn sync_all(heap: &HostHeap, mem: &[u8], count: u32) {
+        let start = mem.as_ptr() as u64;
+        let mut gathered = Vec::new();
+        heap.sync_slots_bytes_gathered(0, count, start, 32, start, mem, &mut gathered);
+        heap.make_gathered(&mut gathered, start, 32);
+    }
+
+    /// A record made by one sync is copied from the view cache by a later
+    /// sync that finds it in another slot, and that slot holds what a
+    /// fresh make holds (the same host buffer). Retried a few times: other
+    /// tests move the shadow epoch, which (rightly) makes a miss.
+    #[test]
+    fn the_view_cache_copies_a_record_an_earlier_sync_made() {
+        let _turn = VIEW_CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _on = ViewCacheOn::new(64);
+        let Some(heap) = HostHeap::new(false, 16) else {
+            return;
+        };
+        if view_cache::Cache::of(false).is_none() {
+            return; // no host GPU
+        }
+        let ring = private_memory(65_536);
+        let ring_at = ring.as_ptr() as u64;
+        let _ = crate::shadow::find(ring_at, 65_536);
+        let r = cbv_record(ring_at, 256);
+        let mem = private_memory(16 * 32);
+        let mut hit = false;
+        for i in 0..8u32 {
+            write_record(mem, 2 * i, r);
+            sync_all(&heap, mem, 16);
+            assert!(heap.made(2 * i), "slot {}", 2 * i);
+            let hits = view_cache_stat(view_cache::HITS);
+            write_record(mem, 2 * i + 1, r);
+            sync_all(&heap, mem, 16);
+            assert!(heap.made(2 * i + 1), "slot {}", 2 * i + 1);
+            assert_eq!(
+                heap.kept_raw.get(2 * i as usize + 1),
+                heap.kept_raw.get(2 * i as usize),
+                "the cached copy holds what a fresh make holds"
+            );
+            if view_cache_stat(view_cache::HITS) > hits {
+                hit = true;
+                break;
+            }
+        }
+        assert!(hit, "a record made by an earlier sync is copied from the cache");
+    }
+
+    /// Once the shadow topology moves (a new loose window here), a kept
+    /// buffer view is stale: the next sync makes the slot afresh.
+    #[test]
+    fn the_view_cache_misses_once_buffer_memory_moved() {
+        let _turn = VIEW_CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _on = ViewCacheOn::new(64);
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        if view_cache::Cache::of(false).is_none() {
+            return;
+        }
+        let ring = private_memory(65_536);
+        let ring_at = ring.as_ptr() as u64;
+        let _ = crate::shadow::find(ring_at, 65_536);
+        let r = cbv_record(ring_at, 512);
+        let mem = private_memory(8 * 32);
+        write_record(mem, 0, r);
+        sync_all(&heap, mem, 8);
+        assert!(heap.made(0));
+        // Another window of title memory: the epoch moves.
+        let other = private_memory(65_536);
+        let _ = crate::shadow::find(other.as_ptr() as u64, 64);
+        let stale = view_cache_stat(view_cache::STALE);
+        let hits = view_cache_stat(view_cache::HITS);
+        write_record(mem, 1, r);
+        sync_all(&heap, mem, 8);
+        assert!(heap.made(1));
+        assert_eq!(heap.kept_raw.get(1), heap.kept_raw.get(0), "made afresh, the same buffer");
+        assert!(view_cache_stat(view_cache::STALE) > stale, "a stale stamp is a miss");
+        assert_eq!(view_cache_stat(view_cache::HITS), hits, "and no hit");
+    }
+
+    /// A full cache lets its oldest go: each key copies back what was kept
+    /// for it, an evicted one is absent.
+    #[test]
+    fn the_view_cache_evicts_its_oldest_and_keeps_keys_apart() {
+        let _turn = VIEW_CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(host) = host() else {
+            return;
+        };
+        let Some(cache) = view_cache::Cache::new(false, 2) else {
+            return;
+        };
+        let Some(staging) = StagingHeap::new(false, host.descriptor_increment(DescriptorHeapKind::Resource))
+        else {
+            return;
+        };
+        let view = View::Sampler([0; 13]);
+        let samplers = view_cache::Stamp::None;
+        // Three keys, told apart by their stride; samplers stamp nothing.
+        for (key, stride) in [(1u64, 10u32), (2, 20), (3, 30)] {
+            cache.keep(key, &view, &samplers, staging.cpu(0), None, None, stride, false);
+        }
+        assert_eq!(cache.len(), 2);
+        assert!(cache.take(1, &view, staging.cpu(1)).is_none(), "the oldest went");
+        assert_eq!(cache.take(2, &view, staging.cpu(1)).map(|h| h.stride), Some(20));
+        assert_eq!(cache.take(3, &view, staging.cpu(1)).map(|h| h.stride), Some(30));
+        // Kept again under a key: the new one counts.
+        cache.keep(3, &view, &samplers, staging.cpu(0), None, None, 31, true);
+        let hit = cache.take(3, &view, staging.cpu(1)).expect("kept");
+        assert_eq!((hit.stride, hit.is_tex), (31, true));
+        assert_eq!(cache.len(), 2);
+        // A frame on, keys whose view is not current (generation 0 here: a
+        // released view) are dropped.
+        cache.sweep_now();
+        assert_eq!(cache.len(), 0, "released keys go once a frame");
+        assert!(cache.take(3, &view, staging.cpu(1)).is_none());
     }
 
     #[test]

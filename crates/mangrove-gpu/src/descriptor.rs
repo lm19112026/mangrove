@@ -519,6 +519,11 @@ pub(crate) fn log_sync(frames: f64) {
     if crate::records::on() {
         crate::records::line(frames);
     }
+    // The view cache's line (`MANGROVE_VIEW_CACHE`).
+    #[cfg(windows)]
+    if let Some(line) = host::view_cache_line(frames) {
+        tracing::info!("{line}");
+    }
 }
 
 /// `MANGROVE_VIEW_PROBE=1` (off by default): counts views a heap sync
