@@ -84,6 +84,10 @@ pub mod frame;
 #[cfg(windows)]
 mod framegen;
 mod mvfg;
+// A fork-join pool for the heap sync's parts (`MANGROVE_POOL_WAITS`,
+// `MANGROVE_SYNC_PARTS`); plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod fork;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod fresh;
