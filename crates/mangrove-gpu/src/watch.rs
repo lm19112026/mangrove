@@ -377,6 +377,16 @@ struct Guards {
     /// with no question to the runtime (whose lock its page mappings hold
     /// for long).
     alias_of: BTreeMap<usize, Vec<usize>>,
+    /// Hot pages ([`hot_heap_pages`]): written again so soon after they
+    /// were guarded that they are left open, changed in every tracker
+    /// holding them, so every heap sync checks their slots; by the frame
+    /// they went hot, and cooled [`hot_cool`] frames after
+    /// ([`frame_end`]).
+    hot: BTreeMap<usize, u32>,
+    /// The frame ([`frame_end`]) each guarded page was last opened by a
+    /// write ([`hot_heap_pages`]): a second within a frame or in two frames
+    /// running makes it hot.
+    opened_in: BTreeMap<usize, u32>,
     /// The frame ([`frame_end`]) each guarded page was last opened by the
     /// title's stores, with [`gpu_writes_guarded`]: shaders' writes open
     /// such a page as before ([`notify_written`]).
@@ -396,6 +406,8 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     holders: BTreeMap::new(),
     busy: Vec::new(),
     alias_of: BTreeMap::new(),
+    hot: BTreeMap::new(),
+    opened_in: BTreeMap::new(),
     stored_in: BTreeMap::new(),
     #[cfg(feature = "diagnostics")]
     written: BTreeSet::new(),
@@ -638,6 +650,9 @@ impl Held {
                     for alias in others {
                         mark_changed(self, alias, alias + 1, false);
                     }
+                    // A re-entrant fault is a write opening the page: it
+                    // counts toward going hot ([`note_opened`]).
+                    note_opened(self, &[page]);
                 }
             }
         }
@@ -905,6 +920,14 @@ fn track_as(
     for &page in &pages {
         g.holders.entry(page).or_default().push(changed.clone());
     }
+    // A texture over a hot page would be uploaded at each use; a heap's
+    // takes over one re-check its slots at each sync, which
+    // `MANGROVE_HOT_HEAP_PAGES=1` accepts.
+    if !copy && !(heap && heap_hot_allowed(pages[0])) && !g.hot.is_empty() {
+        for &page in &pages {
+            cool(&mut g, page, page + 1);
+        }
+    }
     drop(g);
     Some(Tracked {
         start,
@@ -1012,6 +1035,8 @@ impl Drop for Tracked {
                 .get(&page)
                 .is_some_and(|o| o.iter().any(|p| g.holders.contains_key(p)));
             if !watched_elsewhere {
+                g.hot.remove(&page);
+                g.opened_in.remove(&page);
                 g.stored_in.remove(&page);
                 if g.protected.remove(&page) {
                     to_open.push(page);
@@ -1596,6 +1621,11 @@ fn protect_with_aliases(
         if is_busy(g, p) || is_opening(g, p) || g.guarding.contains_key(&p) {
             continue;
         }
+        // Hot, or shown hot elsewhere: left open and changed
+        // ([`hot_heap_pages`]).
+        if hot_blocked(g, p) {
+            continue;
+        }
         let mut alias_blocked = false;
         let mut all_aliases_protected = true;
         if check_aliases && let Some(links) = g.alias_of.get(&p) {
@@ -2064,6 +2094,13 @@ fn changed(g: &mut Held, first: usize, last: usize, save: bool, why: Open) -> bo
     for page in others {
         mark_changed(g, page, page + 1, save);
     }
+    // A mapping is no write: only writes can make a page hot. Nor do the
+    // shaders' writes going back into title memory: they land in place
+    // whatever the guards (GTA run 86: pages shaders wrote every frame went
+    // hot and were copied by every submission asking for them).
+    if !to_open.is_empty() && !matches!(why, Open::Remap | Open::Own(Own::CopyBack)) {
+        note_opened(g, &to_open);
+    }
     open_sorted_pages(g, &to_open);
     guarded
 }
@@ -2485,14 +2522,136 @@ fn gpu_writes_guarded_at(page: usize) -> bool {
 static FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
 /// After each presented frame: counts it, and every eighth frame forgets
-/// the title's stores older than the frame before ([`Guards::stored_in`]).
+/// the title's stores older than the frame before ([`Guards::stored_in`])
+/// and cools the pages hot for [`hot_cool`] frames ([`hot_heap_pages`]).
 pub(crate) fn frame_end() {
     let now = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
-    if !(gpu_writes_guarded() || cfg!(test)) || !now.is_multiple_of(8) {
+    if !(gpu_writes_guarded() || hot_heap_pages() || cfg!(test)) || !now.is_multiple_of(8) {
         return;
     }
+    let cool = hot_cool();
     let mut g = guards();
     g.stored_in.retain(|_, f| f.saturating_add(1) >= now);
+    g.hot.retain(|_, since| since.saturating_add(cool) > now);
+    g.opened_in.retain(|_, f| f.saturating_add(1) >= now);
+}
+
+/// Frames after which a hot page is guarded again.
+fn hot_cool() -> u32 {
+    static COOL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *COOL.get_or_init(|| {
+        std::env::var("MANGROVE_HOT_PAGES_COOL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n: &u32| n > 0)
+            .unwrap_or(30)
+    })
+}
+
+/// Whether pages written again soon after they were guarded go hot where a
+/// shader-visible descriptor heap's tracker holds them, with host buffer
+/// copies or alone (`MANGROVE_HOT_HEAP_PAGES=1`, off by default; textures'
+/// staging still keeps a page guarded). Grand Theft Auto VI's title
+/// threads write its descriptor tables into 64 KiB chunks of the heap every
+/// frame (run mt98: a footer node at the end of each chunk, +0x18849c and
+/// +0x2474afc, and the tables' own stores and copies): each first write of a
+/// frame faulted. A hot heap page stays open and changed, so every heap
+/// sync checks its slots (about 5 us a page) instead of the title thread
+/// taking a fault (25-90 us).
+pub(crate) fn hot_heap_pages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = fault_tracking() && crate::switch::on("MANGROVE_HOT_HEAP_PAGES");
+        if on {
+            tracing::info!(
+                cool = hot_cool(),
+                "descriptor heap pages written again soon after they were guarded are left open and checked at \
+                 each heap sync (MANGROVE_HOT_HEAP_PAGES=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Page ranges `[first, last)` where tests let heap pages go hot.
+#[cfg(test)]
+pub(crate) static HOT_HEAP_TEST_PAGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// [`hot_heap_pages`] for page `page`.
+fn heap_hot_allowed(page: usize) -> bool {
+    #[cfg(test)]
+    {
+        HOT_HEAP_TEST_PAGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|&(a, b)| (a..b).contains(&page))
+    }
+    #[cfg(not(test))]
+    {
+        let _ = page;
+        hot_heap_pages()
+    }
+}
+
+/// Whether a take must leave page `page` changed for [`hot_heap_pages`]: it,
+/// or a page showing its memory elsewhere, is hot (a write there would go
+/// unseen here).
+fn hot_blocked(g: &Guards, page: usize) -> bool {
+    !g.hot.is_empty()
+        && (g.hot.contains_key(&page)
+            || g.alias_of.get(&page).is_some_and(|o| o.iter().any(|a| g.hot.contains_key(a))))
+}
+
+/// Whether only host buffer copies hold page `page` and the pages showing
+/// its memory elsewhere.
+fn only_copies(g: &Guards, page: usize) -> bool {
+    let copies = |p: &usize| g.holders.get(p).is_none_or(|h| h.iter().all(|c| c.3));
+    copies(&page) && g.alias_of.get(&page).is_none_or(|o| o.iter().all(copies))
+}
+
+/// Whether page `page` may go hot by who holds it and the pages showing its
+/// memory elsewhere: host buffer copies and descriptor heaps, with a heap
+/// among them ([`hot_heap_pages`]).
+fn hot_holders(g: &Guards, page: usize) -> bool {
+    if !heap_hot_allowed(page) {
+        return false;
+    }
+    let pages = || {
+        std::iter::once(page)
+            .chain(g.alias_of.get(&page).into_iter().flatten().copied())
+    };
+    let holders = || pages().flat_map(|p| g.holders.get(&p).into_iter().flatten());
+    holders().all(|c| c.3 || c.7) && holders().any(|c| c.7)
+}
+
+/// Guarded pages `pages` are being opened by a write: a page opened twice
+/// within a frame or in two frames running goes hot ([`hot_heap_pages`]).
+fn note_opened(g: &mut Guards, pages: &[usize]) {
+    let now = FRAME.load(Ordering::Relaxed);
+    for &page in pages {
+        if !heap_hot_allowed(page) {
+            continue;
+        }
+        let again = g.opened_in.insert(page, now).is_some_and(|f| f.saturating_add(1) >= now);
+        if again && !g.hot.contains_key(&page) && hot_holders(g, page) {
+            g.hot.insert(page, now);
+        }
+    }
+}
+
+/// Pages `[first, last)` and those showing their memory elsewhere are no
+/// longer hot: a tracker other than a host copy's holds one, or they show
+/// other memory now.
+fn cool(g: &mut Guards, first: usize, last: usize) {
+    if g.hot.is_empty() {
+        return;
+    }
+    let mut pages: Vec<usize> = g.hot.range(first..last).map(|(&p, _)| p).collect();
+    pages.extend(g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()));
+    for page in pages {
+        g.hot.remove(&page);
+    }
 }
 
 /// What shaders wrote into host copies of `[at, at + len)` is dropped:
@@ -2574,6 +2733,10 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
             }
         }
         ALIAS_COUNT.store(mirror.map.len(), Ordering::Release);
+    }
+    // Hot pages stay hot only while host buffer copies alone hold them.
+    if !g.hot.is_empty() && !only_copies(&g, page) {
+        cool(&mut g, page, page + 1);
     }
     // If the new mapping cannot be guarded (a write the guards do not see is
     // under way through it), the page is changed; its bytes now may hold that
@@ -2873,6 +3036,9 @@ impl Drop for Timed {
 
 #[cfg(test)]
 mod gpu_mark_tests;
+
+#[cfg(test)]
+mod hot_heap_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
