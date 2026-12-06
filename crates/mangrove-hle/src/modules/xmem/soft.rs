@@ -620,6 +620,256 @@ fn before_kernel(at: usize, len: usize, counted: usize) {
     }
 }
 
+/// Whether what DirectStorage writes to an address goes straight into the
+/// pages the table shows there (`MANGROVE_SOFT_WRITE_PAGES`, on with the
+/// table, `0` turns it off), instead of having each page mapped first
+/// ([`before_kernel_write`]). In ReVIctory's play-20261128-205700 that mapped
+/// 300 to 3,000 pages a second, each a system call or two and an unmapping
+/// later; nobody had touched them and, as far as the faults say, hardly
+/// anybody did after. (Only the environment's choice is remembered: the
+/// default follows [`level`], which the tests put of their own.)
+fn writes_pages() -> bool {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let override_ = ENV.get_or_init(|| std::env::var_os("MANGROVE_SOFT_WRITE_PAGES").map(|v| v != "0"));
+    override_.unwrap_or(level() > 0)
+}
+
+/// The pages behind a destination ([`behind`]), held.
+pub(crate) struct Behind {
+    at: usize,
+    slices: Vec<Slice>,
+    within: usize,
+    len: usize,
+}
+
+/// The pages the table shows at `[at, at + len)`, if it shows all of them
+/// and none is mapped (nor being mapped) at its address.
+pub(crate) fn behind(at: usize, len: usize) -> Option<Behind> {
+    if len == 0 || !writes_pages() {
+        return None;
+    }
+    behind_now(at, len)
+}
+
+fn behind_now(at: usize, len: usize) -> Option<Behind> {
+    let first = at - at % PAGE;
+    let end = at.checked_add(len)?;
+    let table = table();
+    let mut slices = Vec::with_capacity(end.div_ceil(PAGE) - first / PAGE);
+    for page in (first..end).step_by(PAGE) {
+        slices.push(table.get(&page).filter(|e| !e.mapped && !e.busy)?.slice.clone());
+    }
+    Some(Behind {
+        at,
+        slices,
+        within: at - first,
+        len,
+    })
+}
+
+impl Behind {
+    /// Whether the address shows the same pages still (mapped there by now
+    /// or not): what was written is where the title looks for it. (By its
+    /// protocol it leaves a destination alone until the request is done;
+    /// said aloud and written again at the address if not, as for a page
+    /// list that changes.)
+    pub(crate) fn still(&self) -> bool {
+        let first = self.at - self.within;
+        let table = table();
+        let same = self.slices.iter().enumerate().all(|(k, slice)| {
+            table
+                .get(&(first + k * PAGE))
+                .is_some_and(|e| {
+                    Arc::ptr_eq(&e.slice.section, &slice.section) && e.slice.index == slice.index
+                })
+        });
+        drop(table);
+        if !same {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 16 || n.is_power_of_two() {
+                tracing::warn!(
+                    n,
+                    at = format_args!("{:#x}", self.at),
+                    len = self.len,
+                    "dstorage: what an address shows changed while the pages behind it were \
+                     written; written at the address too"
+                );
+            }
+        }
+        same
+    }
+
+    /// Runs `fill` on the bytes, in place if the pages are consecutive ones,
+    /// else on a buffer that is copied into them; tells who looks at the
+    /// addresses that show them. `None`: the host failed (nothing was told).
+    pub(crate) fn write<E>(
+        &self,
+        fill: impl FnOnce(&mut [u8]) -> Result<usize, E>,
+    ) -> Option<Result<(), E>> {
+        let runs = runs_of(self.slices.iter());
+        let slices: Vec<Option<Slice>> = self.slices.iter().cloned().map(Some).collect();
+        let _coming = coming(&slices, self.within, self.len);
+        let filled = match window_of(&runs, self.within, self.len) {
+            Some(mut window) => fill(window.bytes()).map(drop),
+            None => {
+                let mut data = vec![0; self.len];
+                match fill(&mut data) {
+                    Ok(n) => {
+                        if !write_runs(&runs, self.within, &data[..n]) {
+                            return None;
+                        }
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        tell_written(&shown_of(&slices, self.within, self.len));
+        count(13, self.slices.len() as u64);
+        Some(filled)
+    }
+}
+
+/// A window on the bytes of one run, in place.
+struct Window {
+    view: View,
+    within: usize,
+    len: usize,
+}
+
+impl Window {
+    fn bytes(&mut self) -> &mut [u8] {
+        let (within, len) = (self.within, self.len);
+        &mut self.view.bytes()[within..within + len]
+    }
+}
+
+/// [`Behind::write`]'s in-place window, if the runs are one run.
+fn window_of(runs: &[(Slice, usize)], within: usize, len: usize) -> Option<Window> {
+    let [(slice, n)] = runs else {
+        return None;
+    };
+    Some(Window {
+        view: View::map(slice, *n)?,
+        within,
+        len,
+    })
+}
+
+/// Writes `data` (from `within` on) into the runs' pages through views of
+/// the sections: false if a view could not be mapped.
+fn write_runs(runs: &[(Slice, usize)], mut within: usize, data: &[u8]) -> bool {
+    let mut done = 0;
+    for (slice, n) in runs {
+        let Some(mut view) = View::map(slice, *n) else {
+            return false;
+        };
+        let k = (n * PAGE - within).min(data.len() - done);
+        view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
+        (within, done) = (0, done + k);
+    }
+    true
+}
+
+/// `slices` as runs of consecutive ones of one section: each run's first
+/// and its length in pages.
+fn runs_of<'a>(slices: impl Iterator<Item = &'a Slice>) -> Vec<(Slice, usize)> {
+    let mut runs: Vec<(Slice, usize)> = Vec::new();
+    for slice in slices {
+        match runs.last_mut() {
+            Some((first, n))
+                if Arc::ptr_eq(&first.section, &slice.section)
+                    && slice.index == first.index + *n =>
+            {
+                *n += 1;
+            }
+            _ => runs.push((slice.clone(), 1)),
+        }
+    }
+    runs
+}
+
+/// The title addresses that show bytes `[offset, offset + len)` of
+/// `slices`, byte for byte, as runs (address, bytes) in address order: a
+/// write to the pages through a view of our own ([`window_of`],
+/// [`write_runs`]) lands there too, and nothing that watches those addresses
+/// sees it.
+fn shown_of(slices: &[Option<Slice>], offset: usize, len: usize) -> Vec<(usize, usize)> {
+    let end = offset + len;
+    let mut pieces: Vec<(usize, usize)> = Vec::new();
+    let shown = super::shown();
+    for (i, slice) in slices.iter().enumerate() {
+        let Some(slice) = slice else { continue };
+        // The bytes of this page that the write covers.
+        let lo = if i == 0 { offset } else { 0 };
+        let Some(hi) = end.checked_sub(i * PAGE).map(|hi| hi.min(PAGE)) else {
+            continue;
+        };
+        if hi <= lo {
+            continue;
+        }
+        let mut at = Vec::new();
+        shown.push_at(Arc::as_ptr(&slice.section) as usize, slice.index, &mut at);
+        pieces.extend(at.into_iter().map(|at| (at + lo, hi - lo)));
+    }
+    drop(shown);
+    pieces.sort_unstable();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (at, bytes) in pieces {
+        match runs.last_mut() {
+            Some((start, n)) if *start + *n == at => *n += bytes,
+            _ => runs.push((at, bytes)),
+        }
+    }
+    runs
+}
+
+/// Tells who looks at the addresses that show the written bytes, as the page
+/// list's write tells ([`super::report_written`]).
+fn tell_written(shown: &[(usize, usize)]) {
+    for &(at, bytes) in shown {
+        drop(mangrove_gpu::kernel_will_write(at, bytes));
+    }
+}
+
+/// The addresses `slices` show at (from `within` on, `len` bytes) marked as
+/// memory bytes come into ([`mangrove_gpu::title_memory_coming`]), for as
+/// long as what is returned lives. (ReVIctory gates this on its
+/// `VICTORY_SOFT_TOLD`; this port has no stamps, and the marking stands on
+/// the table alone.)
+fn coming(slices: &[Option<Slice>], within: usize, len: usize) -> Option<mangrove_gpu::Coming> {
+    if level() == 0 {
+        return None;
+    }
+    let began = std::time::Instant::now();
+    let coming = mangrove_gpu::title_memory_coming(&shown_of(slices, within, len));
+    count(15, began.elapsed().as_nanos() as u64);
+    Some(coming)
+}
+
+/// [`coming`], of a page list's bytes: the addresses that show `pages`
+/// marked as memory bytes come into, for as long as what is returned lives.
+/// (`offset` goes unused: the mark is per page, and every page the list
+/// names gets at least one byte of the write.)
+pub(crate) fn coming_into(
+    pages: &[usize],
+    _offset: usize,
+    len: usize,
+) -> Option<mangrove_gpu::Coming> {
+    if level() == 0 || len == 0 {
+        return None;
+    }
+    let began = std::time::Instant::now();
+    let shown: Vec<(usize, usize)> = super::shown_at(pages)
+        .into_iter()
+        .map(|at| (at, PAGE))
+        .collect();
+    let coming = mangrove_gpu::title_memory_coming(&shown);
+    count(15, began.elapsed().as_nanos() as u64);
+    Some(coming)
+}
+
 /// An access to `at` faulted (`write`: a write): whether the table's page
 /// there is mapped now, so that the access can be made again.
 fn fault(at: usize, write: bool, pc: usize) -> bool {
@@ -863,7 +1113,8 @@ pub(super) fn line(secs: f64) -> Option<String> {
         "soft pages per {secs:.0} s: {:.1} pages changed, {:.1} copies in the table, \
          {:.1} touched pages mapped ({:.2} ms), {:.1} pages unmapped after a fault, \
          {:.1} views of before taken away, {:.1} handed back to ordinary mapping, \
-         {:.1} pages read through the GPU side, {:.1} written through it",
+         {:.1} pages read through the GPU side, {:.1} written through it, \
+         {:.1} pages written straight into ({:.2} ms marking the pages bytes come into)",
         n[0] / secs,
         n[2] / secs,
         n[4] / secs,
@@ -873,6 +1124,8 @@ pub(super) fn line(secs: f64) -> Option<String> {
         n[8] / secs,
         gpu[0] as f64 / secs,
         gpu[1] as f64 / secs,
+        n[13] / secs,
+        n[15] / 1e6 / secs,
     ))
 }
 
@@ -1052,5 +1305,114 @@ mod tests {
         assert_eq!(copies(dest as usize, 0, 2 * PAGE), Some(true));
         assert!(slice_at(dest as usize).is_none());
         assert_eq!(query(dest as usize).State, MEM_RESERVE);
+    }
+
+    /// The pages behind a destination are written in place through the
+    /// section's view (`MANGROVE_SOFT_WRITE_PAGES`): the bytes land where
+    /// the title looks for them, and a page mapped there or one the table
+    /// does not show is no longer behind.
+    #[test]
+    fn behind_writes_the_pages_in_place() {
+        let _soft = Soft::new();
+        let (_pages, pool, dest) = setup();
+        assert_eq!(copies(dest as usize, pool as usize, 2 * PAGE), Some(true));
+        let pages = behind(dest as usize, 2 * PAGE).expect("the table shows them");
+        assert!(pages.still());
+        let filled = pages
+            .write(|out| -> Result<usize, crate::modules::xgameruntime::HRESULT> {
+                assert_eq!(out.len(), 2 * PAGE);
+                out[0] = 5;
+                out[PAGE] = 6;
+                Ok(out.len())
+            })
+            .expect("the pages were written");
+        assert!(filled.is_ok());
+        assert!(pages.still());
+        // A read through the table sees them: the section's view holds the
+        // bytes the write put there.
+        let mut out = [0u8; PAGE];
+        assert!(read_write(dest as usize, out.as_mut_ptr(), PAGE, false));
+        assert_eq!(out[0], 5);
+        assert!(read_write(dest as usize + PAGE, out.as_mut_ptr(), PAGE, false));
+        assert_eq!(out[0], 6);
+        // Consecutive slices of one section are one run (the in-place path).
+        let first = slice_at(dest as usize).expect("shown");
+        let second = slice_at(dest as usize + PAGE).expect("shown");
+        let grouped = runs_of([first, second].iter());
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].1, 2);
+        // A page mapped there is no longer behind (a fault maps it).
+        assert!(fault(dest as usize, false, 0));
+        assert!(behind(dest as usize, PAGE).is_none());
+        // Nor is a page the table does not show.
+        assert!(behind(dest as usize + 2 * PAGE, PAGE).is_none());
+    }
+
+    /// Pages behind a destination of two sections: not one run, so they are
+    /// written through a buffer, run by run, and land where the title looks
+    /// for them.
+    #[test]
+    fn behind_writes_the_runs_of_several_sections() {
+        let _soft = Soft::new();
+        let alloc = || {
+            let mut page = [0usize; 1];
+            let mut n = 1;
+            assert_eq!(XMemAllocatePhysicalPages(0, &mut n, page.as_mut_ptr()), 1);
+            page[0]
+        };
+        let (a, b) = (alloc(), alloc());
+        let reserve = || {
+            XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                PAGE,
+                MEM_RESERVE | PAGES_64K,
+                0,
+                PAGE_READWRITE,
+            )
+        };
+        let (pool, pool2, dest) = (reserve(), reserve(), reserve());
+        assert!(!pool.is_null() && !pool2.is_null() && !dest.is_null());
+        assert_eq!(XMemMapPhysicalPages(pool, 1, [a].as_ptr()), pool);
+        assert_eq!(XMemMapPhysicalPages(pool2, 1, [b].as_ptr()), pool2);
+        assert_eq!(copies(dest as usize, pool as usize, PAGE), Some(true));
+        assert_eq!(copies(dest as usize + PAGE, pool2 as usize, PAGE), Some(true));
+        let behind = behind(dest as usize, 2 * PAGE).expect("the table shows them");
+        let filled = behind
+            .write(|out| -> Result<usize, crate::modules::xgameruntime::HRESULT> {
+                out[0] = 5;
+                out[PAGE] = 6;
+                Ok(out.len())
+            })
+            .expect("the runs were written");
+        assert!(filled.is_ok());
+        let mut out = [0u8; PAGE];
+        assert!(read_write(dest as usize, out.as_mut_ptr(), PAGE, false));
+        assert_eq!(out[0], 5);
+        assert!(read_write(dest as usize + PAGE, out.as_mut_ptr(), PAGE, false));
+        assert_eq!(out[0], 6);
+    }
+
+    /// [`coming_into`] marks the pages bytes come into while it lives
+    /// (`MANGROVE_COMING_WAITS`), of a page list as well as of a
+    /// destination's own slices.
+    #[test]
+    fn coming_marks_what_is_written() {
+        let _soft = Soft::new();
+        let (pages, pool, dest) = setup();
+        assert_eq!(copies(dest as usize, pool as usize, PAGE), Some(true));
+        assert!(coming_into(&pages, 0, PAGE).is_some());
+        let behind = behind(dest as usize, PAGE).expect("the table shows it");
+        let filled = behind
+            .write(|out| -> Result<usize, crate::modules::xgameruntime::HRESULT> {
+                out[0] = 1;
+                Ok(out.len())
+            })
+            .expect("written");
+        assert!(filled.is_ok());
+        // The write told the addresses that show them: a read there is not
+        // what was there before (the guard's copy reads the new bytes).
+        let mut out = [0u8; PAGE];
+        assert!(read_write(dest as usize, out.as_mut_ptr(), PAGE, false));
+        assert_eq!(out[0], 1);
     }
 }

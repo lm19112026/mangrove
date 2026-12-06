@@ -18,10 +18,12 @@
 //! - [`title_memory_soft`] is told of each change of the table, as of a
 //!   mapping.
 //!
-//! The policy on top of the table (the stamps of the texture refreshes, the
-//! coming waits of the uploads, the quiet proofs) is not ported yet: with
-//! them off, [`soft_told`] is false and the runtime tells nothing more than
-//! the mapping changes.
+//! The policy on top of the table: [`title_memory_coming`] marks the pages
+//! DirectStorage writes into (the runtime's writes through its own views),
+//! and the texture refreshes defer a texture whose bytes are coming in
+//! (`MANGROVE_COMING_WAITS`, on by default). The stamps and the quiet proofs
+//! are not ported yet: with them off, [`soft_told`] is false and the runtime
+//! tells nothing more than the mapping changes.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
@@ -170,13 +172,19 @@ static SOFT: Bits = Bits::new();
 static ANY: AtomicBool = AtomicBool::new(false);
 
 /// Read through the table, written through it, faulted pages, pages taken
-/// out of it, nanoseconds in mapping touched pages. For the 5 s line.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// out of it, nanoseconds in mapping touched pages, uploads that read while
+/// bytes were coming in, uploads deferred for bytes coming in. For the 5 s
+/// line.
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// What the table did since the last asking (read, written, faulted pages,
-/// pages taken out, time spent mapping touched pages).
-pub fn soft_counts() -> [u64; 5] {
-    std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed))
+/// pages taken out, time spent mapping touched pages, the two coming
+/// counts of [`COMING_READ`]).
+pub fn soft_counts() -> [u64; 7] {
+    let mut out = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    out[5] = COMING_READ[0].swap(0, Ordering::Relaxed);
+    out[6] = COMING_READ[1].swap(0, Ordering::Relaxed);
+    out
 }
 
 /// Whether `[at, at + len)` holds any page the table shows.
@@ -272,6 +280,127 @@ pub fn title_memory_soft_mapped(at: usize, len: usize) {
     crate::watch::title_memory_remapped(at, len);
 }
 
+/// The pages bytes are coming into ([`title_memory_coming`]), each with how
+/// many writes are under way, and their bits.
+static COMING: std::sync::Mutex<std::collections::BTreeMap<usize, u32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static COMING_BITS: Bits = Bits::new();
+/// Monotonic counter incremented on every [`title_memory_coming`], so texture
+/// readers detect a write that started and finished during a read without
+/// taking a lock on the common path.
+static COMING_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Recent `(first_page, last_page, seq)` spans started by
+/// [`title_memory_coming`], and where the next one goes.
+type Recent = ([(usize, usize, u64); 64], usize);
+static COMING_RECENT: std::sync::Mutex<Recent> = std::sync::Mutex::new(([(0, 0, 0); 64], 0));
+
+/// Bytes are being written into title memory until this goes
+/// ([`title_memory_coming`]).
+pub struct Coming(Vec<(usize, usize)>);
+
+/// The runtime is about to write the bytes of the ranges `ranges` (address,
+/// bytes: every address that shows them) through a view of its own, which no
+/// guard sees, and tells of them once they are there. Until what this returns
+/// is dropped (after that telling) a copy read there is not known to be what
+/// is there: it may hold half of them.
+pub fn title_memory_coming(ranges: &[(usize, usize)]) -> Coming {
+    let ranges: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.1 > 0)
+        .map(|&(at, len)| (at / PAGE, at.saturating_add(len).div_ceil(PAGE)))
+        .collect();
+    if !ranges.is_empty() {
+        let mut coming = COMING.lock().unwrap_or_else(|e| e.into_inner());
+        for &(first, last) in &ranges {
+            for page in first..last {
+                *coming.entry(page).or_default() += 1;
+                COMING_BITS.set(page, true);
+            }
+        }
+        let seq = COMING_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut recent = COMING_RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        for &(first, last) in &ranges {
+            let slot = recent.1;
+            recent.0[slot] = (first, last, seq);
+            recent.1 = (slot + 1) & 63;
+        }
+    }
+    Coming(ranges)
+}
+
+impl Drop for Coming {
+    fn drop(&mut self) {
+        let mut coming = COMING.lock().unwrap_or_else(|e| e.into_inner());
+        for &(first, last) in &self.0 {
+            for page in first..last {
+                if let Some(n) = coming.get_mut(&page) {
+                    *n -= 1;
+                    if *n == 0 {
+                        coming.remove(&page);
+                        COMING_BITS.set(page, false);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether bytes are coming into a page of `[start, end)`.
+pub(crate) fn coming(start: usize, end: usize) -> bool {
+    COMING_BITS.any_in(start / PAGE, end.div_ceil(PAGE))
+}
+
+/// Snapshot of [`COMING_SEQ`] before reading title memory for a texture
+/// upload.
+pub(crate) fn coming_seq() -> u64 {
+    COMING_SEQ.load(Ordering::Acquire)
+}
+
+/// Whether bytes are currently coming into `[start, end)` or began coming
+/// into any page of `[start, end)` after `before` ([`coming_seq`]).
+pub(crate) fn coming_since(start: usize, end: usize, before: u64) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if COMING_BITS.any_in(first, last) {
+        return true;
+    }
+    let now = COMING_SEQ.load(Ordering::Acquire);
+    if now == before {
+        return false;
+    }
+    if now.saturating_sub(before) > 64 {
+        return true;
+    }
+    let recent = COMING_RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    recent.0.iter().any(|&(f, l, seq)| seq > before && f < last && l > first)
+}
+
+/// Since the start: uploads of textures that read their memory while bytes
+/// were coming into pages of it, and looks of the texture pass that waited
+/// for that (`MANGROVE_COMING_WAITS`).
+pub(crate) static COMING_READ: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// An upload reads `[at, at + len)`: counted if bytes are coming there.
+pub(crate) fn read_coming(at: usize, len: usize) {
+    if coming(at, at.saturating_add(len)) {
+        let n = COMING_READ[0].fetch_add(1, Ordering::Relaxed);
+        if n < 24 {
+            tracing::info!(
+                at = format_args!("{at:#x}"),
+                bytes = len,
+                "a texture read for its upload while bytes were coming into pages of its memory (MANGROVE_COMING_WAITS)"
+            );
+        }
+    }
+}
+
+/// Whether the texture pass and upload refresh defer a texture whose memory
+/// bytes are actively coming in from DirectStorage (`MANGROVE_COMING_WAITS`;
+/// on by default, `0` turns it off).
+pub(crate) fn coming_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MANGROVE_COMING_WAITS").is_none_or(|v| v != "0"))
+}
+
 /// Whether the table's changes are told so that nothing read of a page
 /// before all was told counts as what was there. The stamps that make it so
 /// are not ported yet, so nothing is told: as at the runtime's first build
@@ -286,10 +415,11 @@ pub fn line(secs: f64) -> Option<String> {
     if soft_pages_level() == 0 && !ANY.load(Ordering::Acquire) {
         return None;
     }
-    let [read, written, faulted, taken, fault_ns] = soft_counts();
+    let [read, written, faulted, taken, fault_ns, coming_reads, deferred] = soft_counts();
     Some(format!(
         "soft pages: {read} pages read through the table, {written} written through it, \
-         {faulted} touched pages mapped, {taken} taken out of it, {:.1} ms mapping touched pages",
+         {faulted} touched pages mapped, {taken} taken out of it, {:.1} ms mapping touched pages, \
+         {coming_reads} uploads read while bytes were coming in, {deferred} deferred for them",
         fault_ns as f64 / 1e6 / secs.max(1e-9),
     ))
 }

@@ -243,8 +243,9 @@ pub use watch::{
 };
 #[cfg(windows)]
 pub use soft::{
-    SoftHooks, any as soft_any, fault as soft_fault, soft_counts, soft_pages_level, soft_told,
-    through as soft_through, title_memory_soft, title_memory_soft_mapped, use_soft_pages,
+    Coming, SoftHooks, any as soft_any, fault as soft_fault, soft_counts, soft_pages_level,
+    soft_told, title_memory_coming, through as soft_through, title_memory_soft,
+    title_memory_soft_mapped, use_soft_pages,
 };
 #[cfg(windows)]
 pub use soft::line as soft_line;

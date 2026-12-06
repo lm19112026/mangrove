@@ -1028,6 +1028,16 @@ impl Staging {
         if guard.snapshot_retired {
             return WorkerRefresh::Unchanged;
         }
+        // A texture whose memory bytes are coming in from DirectStorage
+        // waits for them (MANGROVE_COMING_WAITS): a read now could hold
+        // half of them.
+        let end = start.saturating_add(size);
+        if crate::soft::coming_waits() && crate::soft::coming(start, end) {
+            crate::soft::COMING_READ[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return WorkerRefresh::Unchanged;
+        }
+        crate::soft::read_coming(start, size);
+        let coming_before = crate::soft::coming_seq();
         let forced = self
             .force_refresh
             .swap(false, std::sync::atomic::Ordering::AcqRel);
@@ -1080,6 +1090,13 @@ impl Staging {
                         );
                     });
                 }
+            }
+            // Bytes started coming in while the read ran: what was read
+            // may hold half of them; the write's telling marks the pages
+            // again, and the next refresh uploads them.
+            if crate::soft::coming_waits() && crate::soft::coming_since(start, end, coming_before) {
+                crate::soft::COMING_READ[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return WorkerRefresh::Unchanged;
             }
             let mut classifier = SpanClassifier::new();
             let fresh: Vec<Sub> = touched
@@ -1134,6 +1151,12 @@ impl Staging {
         let Some(runs) = runs else {
             return WorkerRefresh::Unreadable;
         };
+        // Bytes started coming in while the read ran (as above): the next
+        // refresh uploads them.
+        if crate::soft::coming_waits() && crate::soft::coming_since(start, end, coming_before) {
+            crate::soft::COMING_READ[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return WorkerRefresh::Unchanged;
+        }
         if runs.is_empty() {
             return WorkerRefresh::Unchanged;
         }
@@ -1184,6 +1207,16 @@ impl Staging {
         if guard.snapshot_retired {
             return (0, None);
         }
+        // A texture whose memory bytes are coming in from DirectStorage
+        // waits for them (MANGROVE_COMING_WAITS): a read now could hold
+        // half of them.
+        let end = start.saturating_add(size);
+        if crate::soft::coming_waits() && crate::soft::coming(start, end) {
+            crate::soft::COMING_READ[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return (0, None);
+        }
+        crate::soft::read_coming(start, size);
+        let coming_before = crate::soft::coming_seq();
         let forced = self
             .force_refresh
             .swap(false, std::sync::atomic::Ordering::AcqRel);
@@ -1335,6 +1368,15 @@ impl Staging {
             }
             #[cfg(not(feature = "diagnostics"))]
             let _ = zeroed_bytes;
+            // Bytes started coming in while the read ran: what was read may
+            // hold half of them; the write's telling marks the pages again,
+            // and the next refresh uploads them.
+            if crate::soft::coming_waits()
+                && crate::soft::coming_since(start, end, coming_before)
+            {
+                crate::soft::COMING_READ[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return (bytes, None);
+            }
             #[cfg(feature = "diagnostics")]
             let classifying = time_texture_upload(C::TextureClassifyUs);
             let mut classifier = SpanClassifier::new();
@@ -1436,6 +1478,12 @@ impl Staging {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         bytes::compared(size, self.in_place, !runs.is_empty());
+        // Bytes started coming in while the read ran (as above): the next
+        // refresh uploads them.
+        if crate::soft::coming_waits() && crate::soft::coming_since(start, end, coming_before) {
+            crate::soft::COMING_READ[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return (size, None);
+        }
         if runs.is_empty() {
             return (size, None);
         }

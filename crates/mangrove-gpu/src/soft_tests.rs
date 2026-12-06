@@ -164,3 +164,33 @@ fn soft_counts_count_what_the_table_did() {
     assert_eq!(read, 1, "the read went through the table");
     title_memory_soft(base, PAGE, false);
 }
+
+#[test]
+fn coming_marks_the_pages_bytes_come_into() {
+    hooks();
+    // Far from the other tests' addresses.
+    let base = 0x7c40_0000_0000usize;
+    assert!(!coming(base, base + 2 * PAGE));
+    let seq0 = coming_seq();
+    let guard = title_memory_coming(&[(base, 2 * PAGE)]);
+    assert!(coming(base, base + 2 * PAGE));
+    assert!(!coming(base + 2 * PAGE, base + 3 * PAGE), "a page beside it");
+    assert!(coming_seq() > seq0);
+    // While it lives, a read of a coming page counts as one.
+    soft_counts();
+    read_coming(base, PAGE);
+    read_coming(base + 2 * PAGE, PAGE);
+    let [_, _, _, _, _, coming_reads, ..] = soft_counts();
+    assert_eq!(coming_reads, 1, "only the coming page counts");
+    drop(guard);
+    assert!(!coming(base, base + 2 * PAGE));
+    // A span that began while a read ran is seen by `coming_since` even
+    // after it is done: the ring of recent spans remembers it, so a texture
+    // that read half of it uploads it again.
+    let before = coming_seq();
+    let guard = title_memory_coming(&[(base, PAGE)]);
+    assert!(coming_since(base, base + PAGE, before));
+    drop(guard);
+    assert!(coming_since(base, base + PAGE, before), "the ring remembers");
+    assert!(!coming_since(base + PAGE, base + 2 * PAGE, before));
+}
