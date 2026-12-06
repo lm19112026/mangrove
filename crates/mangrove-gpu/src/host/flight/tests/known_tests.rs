@@ -201,11 +201,16 @@ fn a_list_only_reading_title_memory_writes_nothing_unknown() {
     let _one = crate::memory::tests::gpu_test_lock();
     // The arena of direct memory is up or not while this runs: a direct test
     // on another thread would make the copy-backs known (direct memory's
-    // rule), and the unknown this test asserts would not be.
+    // rule), and the unknown this test asserts would not be. The rule rides
+    // crate::direct::enabled() (the switch), not the arena's having mirrored:
+    // with direct memory on, the title-memory programs' copy-backs count as
+    // known writes and every case's landing is known, its marks going whole
+    // with the copies the page tables name -- so the test asserts both worlds.
     let _serial = crate::host::direct_tests::SERIAL
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let _mode = ModeGuard::with_prep_ranges();
+    let direct = crate::direct::enabled();
     for (on, stores) in [(false, false), (true, false), (true, true)] {
         let _known = KnownGuard::set(&[Known::MemoryReads][..usize::from(on)]);
         let a = host.new_list().expect("a list");
@@ -217,12 +222,21 @@ fn a_list_only_reading_title_memory_writes_nothing_unknown() {
         let mut w = Writes::default();
         match a.ahead_writes(&mut w) {
             Ok(()) => {
-                assert!(reads_only, "on {on}, stores {stores}: known");
+                assert!(reads_only || direct, "on {on}, stores {stores}: known");
                 let w = w.behind();
-                assert!(w.tables && !w.marks && w.spans.is_empty() && w.written.is_empty());
+                assert!(w.tables, "the page tables go with it");
+                assert_eq!(w.marks, a.marks_writes());
+                if !direct {
+                    // Without direct memory only a reading list's landing
+                    // is known, and it writes nothing: the clean w is the
+                    // point. With direct memory a storing list's marks go
+                    // whole behind() (the copies the page tables name, the
+                    // marked extents of the process), so the w carries them.
+                    assert!(w.spans.is_empty() && w.written.is_empty());
+                }
             }
             Err(why) => {
-                assert!(!reads_only, "a reading list unknown");
+                assert!(!reads_only && !direct, "a reading list unknown");
                 assert_eq!(why, Unknown::MemoryStores);
             }
         }
@@ -234,10 +248,21 @@ fn a_list_only_reading_title_memory_writes_nothing_unknown() {
     let _map = crate::memory::bind(&a, crate::memory::OURS).expect("a page table");
     a.close();
     assert!(a.marks_writes());
-    assert_eq!(
-        a.ahead_writes(&mut Writes::default()),
-        Err(Unknown::MemoryStores)
-    );
+    let mut w = Writes::default();
+    match a.ahead_writes(&mut w) {
+        Ok(()) => {
+            // With direct memory the table's copy-backs count as known: the
+            // no-pipeline marks go with the copies the table names, and
+            // behind() carries the marked extents of the process.
+            assert!(direct, "a no-pipeline table known");
+            let w = w.behind();
+            assert!(w.tables && w.marks);
+        }
+        Err(why) => {
+            assert!(!direct, "a no-pipeline table unknown");
+            assert_eq!(why, Unknown::MemoryStores);
+        }
+    }
     a.reset();
 }
 
