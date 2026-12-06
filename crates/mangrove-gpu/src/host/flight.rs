@@ -2977,6 +2977,9 @@ impl Host {
             (launched - landed).saturating_sub(prep_wait),
         );
         add_step(Step::Launching, sent - launched);
+        if crate::timeline::enabled() {
+            crate::timeline::flight(fence_value, segments.len(), is_async, asked, landed, launched, sent);
+        }
         FLIGHTS.fetch_add(1, Ordering::Relaxed);
         crate::watch::causes::flight();
 

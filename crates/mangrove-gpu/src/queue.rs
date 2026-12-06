@@ -141,11 +141,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         title_submits();
+        let arrived = std::time::Instant::now();
         // Lists recorded for a later translation are translated before the
         // queues' lock is taken: the translation may want it.
         for &l in lists {
             crate::list::settle(l);
         }
+        let settled = std::time::Instant::now();
         let mut held = held_for(Why::Submission);
         let entered = std::time::Instant::now();
         // Direct title memory: the lookups made for these lists see the
@@ -164,6 +166,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             }
         }
         account().submissions += 1;
+        if crate::timeline::enabled() {
+            crate::timeline::title(count, arrived, settled, entered, std::time::Instant::now());
+        }
         if crate::host::async_submit_enabled() {
             drop(held);
             ensure_submit_worker();
@@ -1725,6 +1730,9 @@ fn account_frame(frame: u64, drained: bool) {
     let mut by = [0u32; 8];
     for r in &a.released {
         by[r.2 as usize] += 1;
+    }
+    if crate::timeline::enabled() {
+        crate::timeline::report(frame);
     }
     tracing::info!(
         frame,
