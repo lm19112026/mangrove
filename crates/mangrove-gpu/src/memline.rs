@@ -44,6 +44,12 @@
 //! belong to their table-stamp rule, which this tree does not have (shader
 //! read marks stamp every frame, so an on-screen texture is never idle-
 //! looking; the commit body says why).
+//!
+//! Of the bindless feedback's columns (patches 09-12): their copies-landed
+//! and read-back counters belong to a GPU feedback buffer copied down for
+//! read-back, which this tree does not have (the read-mark sweep is the read
+//! evidence); `slots_parked` and `slots_unparked` are ours over
+//! [`crate::descriptor::host::PARKED_SLOTS`].
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -116,7 +122,7 @@ proc_private,proc_peak_private,proc_working_set,sys_avail_phys,sys_commit,sys_co
 vram_budget,vram_used,sysmem_gpu_budget,sysmem_gpu_used,mac_pressure,\
 rust_heap,d3d12_upload,d3d12_readback,d3d12_shared,sysmem_gpu_untracked,unattributed_private,\
 preludes_made,alloc_renewed,prelude_alloc_renewed,prelude_pool_alive,prelude_pool_made,\\\
-evictions,evicted_mb,remade,remade_soon,evicting";
+evictions,evicted_mb,remade,remade_soon,evicting,slots_parked,slots_unparked";
 
 /// The two derived counts: what the system counts of the process's memory
 /// shared with the card beyond our buffers, and the private memory no
@@ -165,6 +171,7 @@ fn minute() {
     // the GPU reads (non-local), as the system's memory manager sees them.
     let card = crate::host::video_memory_bytes().unwrap_or([(0, 0), (0, 0)]);
     let ev = crate::resource::evictions_for_minute();
+    let pk = crate::descriptor::host::parking_for_minute();
     let heap = mangrove_core::heapcount::sample();
     let d3d = crate::memtel::alive();
     let pressure = match crate::mac_pressure::now() {
@@ -210,6 +217,8 @@ fn minute() {
         ev[2],
         ev[3],
         ev[4],
+        pk[0],
+        pk[1],
     ];
     tracing::info!(
         "memory minute: private {} MB (peak {} MB), working set {} MB, PC free {} MB, system commit {} of {} MB; \
@@ -217,7 +226,7 @@ fn minute() {
          rust heap {} MB; our D3D12 buffers {} MB upload + {} MB readback + {} MB shared; \
          not ours in the shared count {} MB; unattributed private {} MB; \
          preludes made {}; allocators renewed {} (+ {} in preludes); the prelude pool holds {} of {} made; \
-         host textures given up {} ({} MB), made again {} ({} within {} frames); the capped sweep evicting {};",
+         host textures given up {} ({} MB), made again {} ({} within {} frames); the capped sweep evicting {}; slots parked {}; brought back {};",
         row[2],
         row[3],
         row[4],
@@ -245,6 +254,8 @@ fn minute() {
         row[27],
         crate::resource::SOON_FRAMES,
         row[28],
+        pk[0],
+        pk[1],
     );
     write_row(&row);
 }

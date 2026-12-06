@@ -5,7 +5,7 @@
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -99,14 +99,43 @@ struct QueuedSlot {
 /// retried slots (`again`, newest write first) 1:1 with never-looked-at slots
 /// (`fresh`, alternating newest/oldest write) so streaming backlogs never
 /// starve newly visible textures.
+/// `MANGROVE_BINDLESS_FEEDBACK=1` counters, read by the memory minute
+/// ([`crate::memline`]) as `slots_parked` and `slots_unparked`: slots parked
+/// (their texture let go unread, the queue stopped serving them) and brought
+/// back (a shader read the slot or another view was written into it).
+pub(crate) static PARKED_SLOTS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`PARKED_SLOTS`] for the memory minute: parked, brought back. Off
+/// windows, where the queue does not park: all zero.
+#[cfg(windows)]
+pub(crate) fn parking_for_minute() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [PARKED_SLOTS[0].load(Relaxed), PARKED_SLOTS[1].load(Relaxed)]
+}
+
+#[cfg(not(windows))]
+pub(crate) fn parking_for_minute() -> [u64; 2] {
+    [0, 0]
+}
+
 #[derive(Default)]
 pub(crate) struct UploadQueue {
     next_write: u64,
     slots: HashMap<u32, QueuedSlot>,
+    /// `MANGROVE_BINDLESS_FEEDBACK=1`: a slot let go unread parks with the
+    /// view key it showed; [`UploadQueue::due_with`] never serves a parked
+    /// slot, and only a write of another view ([`UploadQueue::written`]) or
+    /// a shader read ([`UploadQueue::prioritize`]) brings it back.
+    parked: BTreeMap<u32, u64>,
 }
 
 impl UploadQueue {
     pub(crate) fn written(&mut self, index: u32, frame: u64) {
+        // A write of another view brings a parked slot back: `HostHeap::mirror`
+        // already answered a write of the parked record with null, so a slot
+        // still parked here is being written with a different view.
+        self.unpark(index);
         self.next_write += 1;
         self.slots.insert(
             index,
@@ -121,6 +150,9 @@ impl UploadQueue {
 
     pub(crate) fn prioritize(&mut self, indices: &[u32], frame: u64) {
         for &index in indices {
+            // The read sweep's evidence: a shader read the slot, so a parked
+            // slot comes back to be served.
+            self.unpark(index);
             match self.slots.get_mut(&index) {
                 Some(entry) => {
                     entry.urgent = true;
@@ -164,12 +196,41 @@ impl UploadQueue {
     pub(crate) fn queued(&self, indices: &[u32]) -> Vec<(u32, u64)> {
         indices
             .iter()
+            .filter(|&&index| !self.parked.contains_key(&index))
             .filter_map(|&index| self.slots.get(&index).map(|w| (index, w.write)))
             .collect()
     }
 
     pub(crate) fn remove(&mut self, index: u32) {
         self.slots.remove(&index);
+    }
+
+    /// Parks slot `index` with the view key `key` it showed when parked: the
+    /// queue stops serving it ([`UploadQueue::due_with`]) until a write of
+    /// another view ([`UploadQueue::written`]) or a shader read
+    /// ([`UploadQueue::prioritize`]) brings it back.
+    /// `MANGROVE_BINDLESS_FEEDBACK=1`.
+    pub(crate) fn park(&mut self, index: u32, key: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.parked.insert(index, key).is_none() {
+            PARKED_SLOTS[0].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Brings a parked slot back (a shader read it, or another view was
+    /// written into it): true when it was parked.
+    pub(crate) fn unpark(&mut self, index: u32) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let was = self.parked.remove(&index).is_some();
+        if was {
+            PARKED_SLOTS[1].fetch_add(1, Relaxed);
+        }
+        was
+    }
+
+    /// The view key slot `index` is parked with, if it is parked.
+    pub(crate) fn parked_key(&self, index: u32) -> Option<u64> {
+        self.parked.get(&index).copied()
     }
 
     pub(crate) fn done(&mut self, index: u32, write: u64) {
@@ -201,6 +262,9 @@ impl UploadQueue {
         let mut again: Vec<(u32, u64)> = Vec::new();
         let mut fresh: Vec<(u32, u64)> = Vec::new();
         for (&index, w) in &self.slots {
+            if !self.parked.is_empty() && self.parked.contains_key(&index) {
+                continue;
+            }
             if w.due_frame > frame {
                 continue;
             }
@@ -3458,6 +3522,15 @@ impl HostHeap {
         if self.made.get(index) == Some(key) && !needs_remake() {
             return Some(view);
         }
+        // `MANGROVE_BINDLESS_FEEDBACK=1`: the title writing the record the
+        // slot was parked with leaves it parked and null (no make, no
+        // upload); only a shader read (the sweep's prioritize) or a write of
+        // another view brings the slot back.
+        if crate::resource::bindless_feedback()
+            && self.uploads.lock().unwrap_or_else(|e| e.into_inner()).parked_key(index) == Some(key)
+        {
+            return None;
+        }
         // Shaders index the heap itself (`crate::bindless`): buffer views
         // are made when written.
         // shortcut: views of textures the title placed itself are made
@@ -3784,6 +3857,16 @@ impl HostHeap {
             }
             let key = self.made.get(index).unwrap_or(0);
             let view = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten();
+            // `MANGROVE_BINDLESS_FEEDBACK=1`: a texture slot let go unread
+            // parks with the record it showed, so the queue stops serving it
+            // and a write of that same record leaves it null; the slot comes
+            // back only on a shader read or a write of another view.
+            if key != 0
+                && view.as_ref().is_some_and(|v| is_texture_view(v))
+                && crate::resource::bindless_feedback()
+            {
+                self.uploads.lock().unwrap_or_else(|e| e.into_inner()).park(index, key);
+            }
             match &view {
                 Some(v) => null_for(v, self.cpu(index)),
                 None => null_view(self.cpu(index)),
@@ -7911,6 +7994,30 @@ mod tests {
     /// PR #1246 fair queue: previously retried slots and never-looked-at fresh
     /// slots alternate 1:1 (a retried slot first), so a large retry backlog
     /// cannot starve fresh slots; `fair = false` restores retries-first order.
+    /// A parked slot is not served; a write of another view or a shader read
+    /// brings it back, once (`MANGROVE_BINDLESS_FEEDBACK=1`).
+    #[test]
+    fn a_parked_slot_waits_until_a_shader_reads_it() {
+        let mut q = UploadQueue::default();
+        q.park(9, 7);
+        assert!(q.due(1_000, 99).is_empty(), "parked: not served");
+        assert!(!q.unpark(8), "not parked");
+        assert!(q.unpark(9), "a shader read it");
+        assert!(q.due(1_001, 99).is_empty(), "unparked but never queued");
+        // A queued slot parked again is held out of the due list until read.
+        q.written(9, 2);
+        q.park(9, 7);
+        assert!(
+            q.due(3, 99).iter().all(|&(i, _)| i != 9),
+            "parked while queued: not served"
+        );
+        assert!(q.unpark(9), "the read sweep brings it back");
+        let due = q.due(4, 99);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0, 9);
+        assert!(!q.unpark(9), "once");
+    }
+
     #[test]
     fn upload_queue_interleaves_retries_and_fresh_slots() {
         let mut q = UploadQueue::default();

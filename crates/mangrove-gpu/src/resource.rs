@@ -2314,6 +2314,19 @@ pub(crate) fn evict_mb() -> Option<u64> {
     })
 }
 
+/// `MANGROVE_BINDLESS_FEEDBACK=1`: a texture slot whose texture was let go
+/// unread parks (the queue stops serving it, and a write of the record it
+/// showed leaves it null) until a shader reads the slot or another view is
+/// written into it. Ported from the memory stack (patches 09-12); theirs keep
+/// a GPU feedback buffer the shaders store into and copy down for read-back,
+/// ours take the read evidence from the read-mark sweep this tree already
+/// runs, so there is no buffer and no copy-down (the commit body says why).
+/// Off by default.
+pub(crate) fn bindless_feedback() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MANGROVE_BINDLESS_FEEDBACK").is_some())
+}
+
 /// Whether the last capped sweep evicted ([`evict_plan`]'s state; the
 /// memory minute's `evicting` column). Off the switch: never set.
 #[cfg(windows)]
