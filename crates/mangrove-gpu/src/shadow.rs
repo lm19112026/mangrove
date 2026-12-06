@@ -120,6 +120,7 @@ fn piece_hash(bytes: &[u8]) -> u64 {
     h ^= h >> 31;
     h | 1
 }
+mod negative;
 mod snapshot;
 use snapshot::Snapshot;
 
@@ -513,6 +514,7 @@ pub(crate) fn trim_pools() {
 fn trim_pools_at(now: Instant) {
     let freed = POOL.lock().unwrap_or_else(|e| e.into_inner()).trim(now);
     drop(freed);
+    negative::prune_expired();
 
     // A recording thread may be making a D3D12 buffer under this lock.
     // A later present can retry instead of waiting for it.
@@ -2902,16 +2904,14 @@ static MAX_SPAN: AtomicU64 = AtomicU64::new(0);
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    let mut map = buffers();
-    MAX_SPAN.fetch_max(len, Ordering::Relaxed);
-    map.insert(
-        (start, resource),
-        Entry {
-            end: start.saturating_add(len),
-            shadow: None,
-        },
-    );
-    lookup_changed();
+    let end = start.saturating_add(len);
+    {
+        let mut map = buffers();
+        MAX_SPAN.fetch_max(len, Ordering::Relaxed);
+        map.insert((start, resource), Entry { end, shadow: None });
+        lookup_changed();
+    }
+    negative::punch_covered(start, end);
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
@@ -3029,12 +3029,16 @@ pub(crate) fn aliased_heap_ranges() -> Vec<(u64, u64, u64)> {
     out
 }
 pub(crate) fn register_aliased(shadow: Arc<Shadow>) {
-    ALIASED_SPAN.fetch_max(shadow.len, Ordering::Relaxed);
-    let mut map = ALIASED.write().unwrap_or_else(|e| e.into_inner());
-    if map.insert(shadow.start, shadow).is_none() {
-        ALIASED_COUNT.fetch_add(1, Ordering::Release);
+    let (start, end) = (shadow.start, shadow.start.saturating_add(shadow.len));
+    {
+        ALIASED_SPAN.fetch_max(shadow.len, Ordering::Relaxed);
+        let mut map = ALIASED.write().unwrap_or_else(|e| e.into_inner());
+        if map.insert(shadow.start, shadow).is_none() {
+            ALIASED_COUNT.fetch_add(1, Ordering::Release);
+        }
+        changed();
     }
-    changed();
+    negative::punch_covered(start, end);
 }
 
 pub(crate) fn unregister_aliased(start: u64) -> bool {
@@ -3336,9 +3340,7 @@ pub(crate) fn log_held() {
             .collect(),
     );
     let loose = held(
-        LOOSE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        loose_read()
             .values()
             .map(size)
             .collect(),
@@ -3369,6 +3371,43 @@ pub(crate) fn log_held() {
 /// [`LOWEST_MAPPED`] are the unmapped null guard region.
 const USER_SPACE_END: u64 = 1 << 47;
 
+
+/// The negative lookups' line (`MANGROVE_NEGATIVE_LOOKUP`), per frame over
+/// `frames`; nothing while off.
+pub(crate) fn log_negative(frames: f64) {
+    let [exact, region, queries, invalidations] = negative::take_stats();
+    if negative::ttl_ms().is_some() && exact + region + queries + invalidations > 0 {
+        tracing::info!(
+            "negative lookups (MANGROVE_NEGATIVE_LOOKUP) per frame: {:.0} exact misses and {:.0} reserved regions \
+             answered without VirtualQuery, {:.0} VirtualQuery calls, {:.0} invalidations",
+            exact as f64 / frames,
+            region as f64 / frames,
+            queries as f64 / frames,
+            invalidations as f64 / frames,
+        );
+    }
+}
+
+/// The title committed `[at, at + len)` (`XMemVirtualAlloc` with
+/// `MEM_COMMIT`): no uncommitted region known there stays known
+/// (`MANGROVE_NEGATIVE_LOOKUP`, `negative`).
+pub fn title_memory_committed(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    negative::invalidate_memory(at as u64, (at as u64).saturating_add(len as u64));
+}
+
+/// Why [`find_uncached_checked`] found nothing.
+enum FindMiss {
+    /// The address lies in a private reservation not committed, known so
+    /// until `expires_ms` (`negative`).
+    Cacheable { expires_ms: u64 },
+    /// Anything else (free memory, a guard or no-access page, a buffer the
+    /// host would not make, an invalidation meanwhile, the cache off).
+    Uncacheable,
+}
+
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use.
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
@@ -3380,7 +3419,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return None;
     }
     if !lookup_cache_enabled() {
-        let shadow = find_uncached(address, end)?;
+        let shadow = find_uncached_checked(address, end).ok()?;
         shadow.touch();
         return Some(shadow);
     }
@@ -3395,9 +3434,22 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
         shadow.touch();
         return Some(shadow);
     }
+    // This thread asked the same and found an uncommitted reservation
+    // there, with nothing registered since (`negative`).
+    if negative::exact_get(epoch, address, end) {
+        return None;
+    }
     #[cfg(feature = "diagnostics")]
     LOOKUP_STATS[1].fetch_add(1, Ordering::Relaxed);
-    let shadow = find_uncached(address, end)?;
+    let neg_epoch = negative::epoch();
+    let shadow = match find_uncached_checked(address, end) {
+        Ok(shadow) => shadow,
+        Err(FindMiss::Cacheable { expires_ms }) => {
+            negative::exact_insert(epoch, neg_epoch, address, end, expires_ms);
+            return None;
+        }
+        Err(FindMiss::Uncacheable) => return None,
+    };
     shadow.touch();
     LOOKUP_CACHE.with(|cell| {
         let mut guard = cell.borrow_mut();
@@ -3407,30 +3459,30 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
-fn find_uncached(address: u64, end: u64) -> Option<Arc<Shadow>> {
+fn find_uncached_checked(address: u64, end: u64) -> Result<Arc<Shadow>, FindMiss> {
     // Direct title memory over pages shown at two addresses keeps its
     // copies (`crate::direct::refuses`).
     if let Some(shadow) = find_aliased(address, end)
         && !crate::direct::refuses(address, end)
     {
-        return Some(shadow);
+        return Ok(shadow);
     }
     // Direct title memory in windows (`MANGROVE_DIRECT_WINDOWS=1`): a range
     // over spans side by side in one window reads the window's buffer.
     if let Some(window) = crate::direct::window_over(address, end)
         && !crate::direct::refuses(address, end)
     {
-        return Some(window);
+        return Ok(window);
     }
     let found = {
         let map = buffers_read();
         let Some(key) = enclosing(&map, MAX_SPAN.load(Ordering::Relaxed), address, end) else {
             drop(map);
-            return loose(address, end);
+            return loose_checked(address, end);
         };
         match map.get(&key) {
             Some(entry) => match &entry.shadow {
-                Some(shadow) => return Some(shadow.clone()),
+                Some(shadow) => return Ok(shadow.clone()),
                 None => Some((key, entry.end - key.0)),
             },
             None => None,
@@ -3445,9 +3497,9 @@ fn find_uncached(address: u64, end: u64) -> Option<Arc<Shadow>> {
     let key = enclosing(&map, MAX_SPAN.load(Ordering::Relaxed), address, end);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end);
+        return loose_checked(address, end);
     };
-    let entry = map.get_mut(&key)?;
+    let entry = map.get_mut(&key).ok_or(FindMiss::Uncacheable)?;
     if entry.shadow.is_none()
         && let Some((_, copy)) = tiled.take().filter(|(k, _)| *k == key)
     {
@@ -3459,7 +3511,10 @@ fn find_uncached(address: u64, end: u64) -> Option<Arc<Shadow>> {
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
-        let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(1 << 16))?;
+        let (buffer, data) = host()
+            .ok_or(FindMiss::Uncacheable)?
+            .shared_buffer(len.next_multiple_of(1 << 16))
+            .ok_or(FindMiss::Uncacheable)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -3483,7 +3538,7 @@ fn find_uncached(address: u64, end: u64) -> Option<Arc<Shadow>> {
         // holds it (a window line across it): said in the log.
         crate::direct::copied_over_spans(key.0, len);
     }
-    entry.shadow.clone()
+    entry.shadow.clone().ok_or(FindMiss::Uncacheable)
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (Grand
@@ -3540,7 +3595,26 @@ fn alias_loose() -> bool {
 }
 
 /// Copies of title memory outside buffers, by (start, length).
-static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
+///
+/// A read-write lock (Agy's 2e88a3206, via Zebeast): every lookup reads it
+/// and only a new window or a release writes it. As a mutex, held across
+/// `texture::committed` (VirtualQuery, dear under Wine), it held every other
+/// lookup behind it: on an M1 Max, Metal route, the submit worker spent 15 %
+/// and the heap sync 18 % of their samples waiting for it.
+static LOOSE: RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = RwLock::new(BTreeMap::new());
+
+fn loose_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, u64), Arc<Shadow>>> {
+    LOOSE.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn loose_write() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, u64), Arc<Shadow>>> {
+    LOOSE.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The window made already that holds `[address, end)`, under the read lock.
+fn loose_made(address: u64, end: u64) -> Option<Arc<Shadow>> {
+    enclosing_window(&loose_read(), LOOSE_SPAN.load(Ordering::Relaxed), address, end).cloned()
+}
 
 /// The longest window in `LOOSE`. Changed under its lock.
 static LOOSE_SPAN: AtomicU64 = AtomicU64::new(0);
@@ -3566,51 +3640,62 @@ fn enclosing_window<V>(windows: &BTreeMap<(u64, u64), V>, span: u64, address: u6
 /// that holds it (a range spanning two windows has one of its own, which
 /// later ranges in it share), else a new one. None for memory that is not
 /// committed (a stale or null address): 4 MiB of zeros would not help.
+/// [`loose_checked`], as an option (the tests').
+#[cfg(test)]
 fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
+    loose_checked(address, end).ok()
+}
+
+fn loose_checked(address: u64, end: u64) -> Result<Arc<Shadow>, FindMiss> {
     if address < LOWEST_MAPPED {
-        return None;
+        return Err(FindMiss::Uncacheable);
     }
     let window = loose_window_bytes();
     let start = address & !(window - 1);
-    let rounded_end = end.checked_next_multiple_of(window)?;
+    let rounded_end = end.checked_next_multiple_of(window).ok_or(FindMiss::Uncacheable)?;
     if rounded_end > USER_SPACE_END {
-        return None;
+        return Err(FindMiss::Uncacheable);
     }
     let len = rounded_end - start;
-    let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(shadow) = enclosing_window(&map, LOOSE_SPAN.load(Ordering::Relaxed), address, end) {
-        return Some(shadow.clone());
+    if let Some(shadow) = loose_made(address, end) {
+        return Ok(shadow);
     }
-    if !crate::texture::committed(address as *const u8, 1) {
-        return None;
+    // Asked with no lock held: other lookups go on meanwhile. A private
+    // reservation known to be uncommitted is answered without asking again
+    // (`MANGROVE_NEGATIVE_LOOKUP`, `negative`; after BUFFERS, ALIASED and
+    // LOOSE missed, so a registered copy over such memory always wins).
+    match negative::check_loose_committed(address) {
+        negative::LooseCommit::Committed => {}
+        negative::LooseCommit::UncommittedCacheable { expires_ms } => {
+            return Err(FindMiss::Cacheable { expires_ms });
+        }
+        negative::LooseCommit::UncommittedUncacheable => return Err(FindMiss::Uncacheable),
     }
     // `MANGROVE_PHYSICAL_TILES=1`: loose windows over physical GPU heap pages
     // read and write those pages in place without remapping title memory (and
     // `physical_retiled` -> `drop_copy` removes the `LOOSE` entry if the title
-    // unmaps or remaps any page). Drop `LOOSE` before calling into the runtime
-    // lookup to preserve lock order (`xmem` -> `LOOSE`).
+    // unmaps or remaps any page). No `LOOSE` lock is held while the runtime
+    // lookup runs, to keep the lock order (`xmem` -> `LOOSE`).
     if crate::alias::physical_tiles() {
-        drop(map);
         if let Some((phys_start, phys_len, shadow)) =
             crate::tiled::make_loose(start, len, address, end)
         {
-            let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = loose_write();
             if let Some(existing) =
                 enclosing_window(&map, LOOSE_SPAN.load(Ordering::Relaxed), address, end)
             {
-                return Some(existing.clone());
+                return Ok(existing.clone());
             }
             released().remade(phys_start);
             LOOSE_SPAN.fetch_max(phys_len, Ordering::Relaxed);
             map.insert((phys_start, phys_len), shadow.clone());
             changed();
-            return Some(shadow);
+            drop(map);
+            negative::punch_covered(phys_start, phys_start.saturating_add(phys_len));
+            return Ok(shadow);
         }
-        map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) =
-            enclosing_window(&map, LOOSE_SPAN.load(Ordering::Relaxed), address, end)
-        {
-            return Some(shadow.clone());
+        if let Some(shadow) = loose_made(address, end) {
+            return Ok(shadow);
         }
     }
     // Zero-copy instead of a copy per submission, where the whole window is
@@ -3618,27 +3703,29 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
     // page of it first, so one uncommitted page would fault. The check above
     // only vouches for the address asked about.
     if alias_loose() && crate::texture::committed(start as *const u8, len as usize) {
-        drop(map);
         if crate::alias::alias_region(start as usize, len as usize, true) {
             tracing::debug!(
                 start = format_args!("{start:#x}"),
                 len,
                 "loose memory aliased zero-copy"
             );
-            return find_aliased(address, end);
+            return find_aliased(address, end).ok_or(FindMiss::Uncacheable);
         }
         // Refused: another window aliased over it first, or the remap failed.
         if let Some(shadow) = find_aliased(address, end) {
-            return Some(shadow);
-        }
-        map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) =
-            enclosing_window(&map, LOOSE_SPAN.load(Ordering::Relaxed), address, end)
-        {
-            return Some(shadow.clone());
+            return Ok(shadow);
         }
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
+    // Made under the write lock, after a second look: another thread may
+    // have made it since the first.
+    let mut map = loose_write();
+    if let Some(shadow) = enclosing_window(&map, LOOSE_SPAN.load(Ordering::Relaxed), address, end) {
+        return Ok(shadow.clone());
+    }
+    let (buffer, data) = host()
+        .ok_or(FindMiss::Uncacheable)?
+        .shared_buffer(len)
+        .ok_or(FindMiss::Uncacheable)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -3652,7 +3739,9 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
     LOOSE_SPAN.fetch_max(len, Ordering::Relaxed);
     map.insert((start, len), shadow.clone());
     changed();
-    Some(shadow)
+    drop(map);
+    negative::punch_covered(start, start.saturating_add(len));
+    Ok(shadow)
 }
 
 /// The copy a buffer view of `len` bytes at `address`, whose elements are
@@ -4128,11 +4217,17 @@ impl Arena {
 /// unconditionally there (used on remap, explicit title copies, and
 /// withheld-write retakes).
 pub(crate) fn forget_range(at: usize, len: usize) {
-    if len == 0 || !shadow_keep_enabled() {
+    if len == 0 {
         return;
     }
     let from = at as u64;
     let to = from.saturating_add(len as u64);
+    // Unmapped, remapped or freed: no uncommitted region known there stays
+    // known (`negative`).
+    negative::invalidate_memory(from, to);
+    if !shadow_keep_enabled() {
+        return;
+    }
     let mut targets: Vec<Arc<Shadow>> = Vec::new();
     {
         let map = buffers_read();
@@ -4147,7 +4242,7 @@ pub(crate) fn forget_range(at: usize, len: usize) {
         }
     }
     {
-        let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let map = loose_read();
         let lowest = from.saturating_sub(LOOSE_SPAN.load(Ordering::Relaxed));
         for (&(start, slen), shadow) in map.range((lowest, 0)..(to, 0)) {
             if start.saturating_add(slen) > from && shadow.has_sums.load(Ordering::Acquire) {
@@ -4327,7 +4422,7 @@ pub(crate) fn over(from: usize, to: usize) -> Vec<Arc<Shadow>> {
         }
     }
     {
-        let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let map = loose_read();
         let lowest = from.saturating_sub(LOOSE_SPAN.load(Ordering::Relaxed));
         for (&(start, slen), shadow) in map.range((lowest, 0)..(to, 0)) {
             if start.saturating_add(slen) > from {
@@ -4497,7 +4592,7 @@ fn take_idle(
 ) -> Vec<Arc<Shadow>> {
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     let mut map = buffers();
-    let mut loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut loose = loose_write();
     /// Where a candidate is kept: a title buffer's entry or a loose window.
     enum Held {
         Buffer((u64, usize)),
@@ -4546,7 +4641,7 @@ pub(crate) fn drop_copy(copy: &Arc<Shadow>) -> bool {
         }
     }
     if !gone {
-        let mut loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut loose = loose_write();
         let key = (copy.start, copy.len);
         if loose.get(&key).is_some_and(|s| Arc::ptr_eq(s, copy)) {
             loose.remove(&key);
@@ -4638,12 +4733,7 @@ fn release_stale_at(
         .values()
         .filter_map(|e| e.shadow.as_ref())
         .any(&pick);
-    let any = any
-        || LOOSE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .any(&pick);
+    let any = any || loose_read().values().any(&pick);
     if !any {
         return (0, 0);
     }
@@ -4669,7 +4759,7 @@ pub(crate) fn all() -> Vec<Arc<Shadow>> {
         .cloned()
         .collect();
     all.extend(buffers_read().values().filter_map(|e| e.shadow.clone()));
-    all.extend(LOOSE.lock().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    all.extend(loose_read().values().cloned());
     all
 }
 
@@ -4687,13 +4777,7 @@ pub(crate) fn near(va: u64) -> String {
             .values()
             .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len))),
     );
-    all.extend(
-        LOOSE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .map(|s| (s.gpu, s.start, s.len)),
-    );
+    all.extend(loose_read().values().map(|s| (s.gpu, s.start, s.len)));
     let below = all.iter().filter(|c| c.0 <= va).max();
     let above = all.iter().filter(|c| c.0 > va).min();
     let mut text = match below {
@@ -4720,7 +4804,7 @@ pub(crate) fn note_refresh_batch(work: &[(Arc<Shadow>, crate::ranges::Ranges)]) 
         return;
     }
     let items: Vec<Refresh> = {
-        let windows = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let windows = loose_read();
         work.iter()
             .map(|(s, ranges)| {
                 let loose = windows
@@ -6423,7 +6507,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         first.update(b + w - 64, 64);
         assert_eq!(byte(&first, w - 40), 0x33, "and in the first copy");
         {
-            let mut loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut loose = loose_write();
             loose.retain(|&(s, _), _| s != b as u64);
             lookup_changed();
         }
@@ -6460,6 +6544,169 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         // Too close to the top to round up to a window.
         assert!(loose(u64::MAX - 8, u64::MAX).is_none());
+    }
+
+    /// A `MEM_RESERVE` allocation over which no buffer, alias, loose window
+    /// or cached miss of an earlier test lies, invalidated and released on
+    /// drop (from Agy's 07be33b8e via Zebeast).
+    struct UnshadowedReserve {
+        base: u64,
+        len: usize,
+        held: Vec<u64>,
+    }
+
+    impl UnshadowedReserve {
+        fn new(len: usize) -> Self {
+            use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+            let mut held = Vec::new();
+            let base = loop {
+                // SAFETY: a fresh reservation, released in Drop.
+                let p = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_READWRITE) } as u64;
+                assert_ne!(p, 0);
+                let end = p + len as u64;
+                let buffers_clear = {
+                    let map = buffers_read();
+                    let lowest = p.saturating_sub(MAX_SPAN.load(Ordering::Relaxed));
+                    !map.range((lowest, 0)..(end, 0)).any(|(_, e)| e.end > p)
+                };
+                if buffers_clear && over(p as usize, p as usize + len).is_empty() && !has_aliased_overlap(p, end) {
+                    break p;
+                }
+                // Other tests' 4 MiB loose windows may cover fresh reservations.
+                assert!(held.len() < 64, "no reservation without a copy over it");
+                held.push(p);
+            };
+            forget_range(base as usize, len);
+            Self { base, len, held }
+        }
+    }
+
+    impl Drop for UnshadowedReserve {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            for p in self.held.iter().copied().chain([self.base]) {
+                forget_range(p as usize, self.len);
+                // SAFETY: reservations of this guard.
+                unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+            }
+        }
+    }
+
+    /// A title buffer registered over an uncommitted reservation is found
+    /// whether it was registered before the reservation's miss was cached
+    /// or after: the negative cache never shadows a registered copy.
+    #[test]
+    fn a_registered_buffer_over_a_cached_uncommitted_reserve_is_found() {
+        let _ttl = negative::TtlGuard::set(Some(5_000));
+        let len = 2 * PAGE;
+        let res = UnshadowedReserve::new(len);
+        let base = res.base;
+        let (pre_id, post_id) = ((base + PAGE as u64) as usize, base as usize);
+        register(pre_id, base + PAGE as u64, PAGE as u64);
+        assert!(find(base + 0x100, 64).is_none());
+        if host().is_some() {
+            let found = find(base + PAGE as u64 + 0x40, 64).expect("a registered buffer is never shadowed");
+            assert_eq!(found.range(), (base + PAGE as u64, PAGE as u64));
+            register(post_id, base, PAGE as u64);
+            let found = find(base + 0x100, 64).expect("a buffer registered after the miss overrides it");
+            assert_eq!(found.range(), (base, PAGE as u64));
+            unregister(post_id, base);
+        }
+        unregister(pre_id, base + PAGE as u64);
+    }
+
+    /// Repeated misses in an uncommitted reservation are answered without
+    /// VirtualQuery, sibling addresses too, and lookups and invalidations on
+    /// several threads at once neither deadlock nor panic.
+    #[test]
+    fn misses_in_an_uncommitted_reserve_are_cached_and_scale_across_threads() {
+        let _ttl = negative::TtlGuard::set(Some(5_000));
+        let len = 4 * PAGE;
+        let res = UnshadowedReserve::new(len);
+        let base = res.base;
+        let mut warmed = false;
+        for _ in 0..8 {
+            assert!(find(base + 0x100, 64).is_none());
+            let q = negative::test_queries();
+            assert!(find(base + 0x100, 64).is_none());
+            if negative::test_queries() == q {
+                warmed = true;
+                break;
+            }
+        }
+        assert!(warmed, "a repeated miss in a reservation is answered from the cache");
+        let after = negative::test_queries();
+        for offset in [0x100u64, 0x200, PAGE as u64 + 0x40, 3 * PAGE as u64 + 0x80] {
+            assert!(find(base + offset, 64).is_none());
+        }
+        assert_eq!(negative::test_queries(), after, "sibling addresses ask VirtualQuery no more");
+        let workers: Vec<_> = (0..4)
+            .map(|tid| {
+                std::thread::spawn(move || {
+                    for iter in 0..64u64 {
+                        let off = ((tid as u64 * 64 + iter) % (len as u64 - 64)) & !15;
+                        assert!(find(base + off, 64).is_none());
+                    }
+                })
+            })
+            .collect();
+        for i in 0..16 {
+            title_memory_committed(base as usize + (i % 4) * PAGE, PAGE);
+        }
+        for w in workers {
+            w.join().expect("a worker");
+        }
+    }
+
+    /// The per-thread exact-miss cache answers a repeated failing lookup,
+    /// warms for a sibling address without VirtualQuery, and a title commit
+    /// there invalidates it.
+    #[test]
+    fn the_exact_miss_cache_hits_and_a_commit_invalidates_it() {
+        let _ttl = negative::TtlGuard::set(Some(5_000));
+        let len = 2 * PAGE;
+        let res = UnshadowedReserve::new(len);
+        let base = res.base;
+        let mut hit = false;
+        for _ in 0..8 {
+            assert!(find(base + 0x100, 64).is_none());
+            let (hits, queries) = (negative::test_exact_hits(), negative::test_queries());
+            assert!(find(base + 0x100, 64).is_none());
+            if negative::test_exact_hits() == hits + 1 && negative::test_queries() == queries {
+                hit = true;
+                break;
+            }
+        }
+        assert!(hit, "a repeated failing lookup hits the exact-miss cache");
+        let queries = negative::test_queries();
+        let mut sibling = false;
+        for _ in 0..8 {
+            assert!(find(base + PAGE as u64 + 0x20, 64).is_none());
+            let hits = negative::test_exact_hits();
+            assert!(find(base + PAGE as u64 + 0x20, 64).is_none());
+            if negative::test_exact_hits() == hits + 1 {
+                sibling = true;
+                break;
+            }
+        }
+        assert!(sibling, "a sibling address warms and hits too");
+        assert_eq!(negative::test_queries(), queries, "with no VirtualQuery");
+        title_memory_committed(base as usize, PAGE);
+        let hits = negative::test_exact_hits();
+        assert!(find(base + 0x100, 64).is_none());
+        assert_eq!(negative::test_exact_hits(), hits, "a commit invalidates the exact misses");
+    }
+
+    /// Off unless asked for: without `MANGROVE_NEGATIVE_LOOKUP=1` every miss
+    /// asks VirtualQuery.
+    #[test]
+    fn negative_lookups_are_off_unless_asked_for() {
+        let _ttl = negative::TtlGuard::set(None);
+        let res = UnshadowedReserve::new(PAGE);
+        let q = negative::test_queries();
+        assert!(find(res.base + 0x100, 64).is_none());
+        assert!(find(res.base + 0x100, 64).is_none());
+        assert!(negative::test_queries() >= q + 2, "each miss asks again");
     }
 
     #[test]
@@ -6797,7 +7044,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         // A missed submission (`memory::drop_withheld` retakes at once), the
         // frame not noted: later tests do not withhold.
         let missed = crate::memory::set_submission_missed(true);
-        let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let loose = loose_write();
         let worker = std::thread::spawn(|| {
             let _keep = KeepGuard::enable();
             copy_back_marks(&[], true);

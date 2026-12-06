@@ -1959,35 +1959,65 @@ fn subresource_len(offset: u64, pitch: usize, rows: u32, depth: u32, total: u64)
 /// Whether `[at, at + len)` is committed, readable memory (streamed textures
 /// may be unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
+    matches!(check_committed(at, len), CommittedCheck::Committed)
+}
+
+/// What [`check_committed`] found of `[at, at + len)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommittedCheck {
+    /// Every page is `MEM_COMMIT` and readable.
+    Committed,
+    /// The region `[start, end)` `VirtualQuery` reported is not. `cacheable`
+    /// only for a private `MEM_RESERVE` region: never `MEM_FREE` (a fresh
+    /// `VirtualAlloc(null, ...)` or heap allocation lands in free space
+    /// without our hooks hearing of it), nor `PAGE_GUARD` or `MEM_COMMIT`
+    /// with `PAGE_NOACCESS` (which `VirtualProtect` makes readable without a
+    /// commit). Ported from Agy's commits via Zebeast (6ff8be575, 2f9e629b6).
+    Uncommitted { start: u64, end: u64, cacheable: bool },
+    /// The address overflowed, or `VirtualQuery` gave no region.
+    Invalid,
+}
+
+/// Whether `[at, at + len)` is committed, readable memory, and if not, the
+/// region `VirtualQuery` reported where it is not ([`CommittedCheck`]).
+pub(crate) fn check_committed(at: *const u8, len: usize) -> CommittedCheck {
     // A page the runtime's table shows (MANGROVE_SOFT_PAGES) has its bytes
     // (the section's own view reads them, a touch maps them there).
     if crate::soft::any(at as usize, (at as usize).saturating_add(len)) {
-        return true;
+        return CommittedCheck::Committed;
     }
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+        MEM_COMMIT, MEM_PRIVATE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS,
+        VirtualQuery,
     };
     let mut p = at as usize;
     let Some(end) = p.checked_add(len) else {
-        return false;
+        return CommittedCheck::Invalid;
     };
     while p < end {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
-        let unreadable = info.Protect == 0
-            || info.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0;
-        if n == 0 || info.State != MEM_COMMIT || unreadable {
-            return false;
+        if n == 0 {
+            return CommittedCheck::Invalid;
         }
-        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        let region_start = info.BaseAddress as usize;
+        let next = region_start.saturating_add(info.RegionSize);
+        let unreadable = info.Protect == 0 || info.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0;
+        if info.State != MEM_COMMIT || unreadable {
+            if region_start > p || next <= p {
+                return CommittedCheck::Invalid;
+            }
+            let cacheable = info.State == MEM_RESERVE && info.Type == MEM_PRIVATE;
+            return CommittedCheck::Uncommitted { start: region_start as u64, end: next as u64, cacheable };
+        }
         if next <= p {
-            return false;
+            return CommittedCheck::Invalid;
         }
         p = next;
     }
-    true
+    CommittedCheck::Committed
 }
 
 /// The staging state of a title texture's host texture, made on first use
@@ -3322,4 +3352,46 @@ pub(crate) mod tests {
     }
 
     mod mip_padding;
+
+    /// What `check_committed` tells apart: a private reservation (the one
+    /// kind the negative lookups may keep), committed memory without access
+    /// and free memory (never kept), readable committed memory, and an
+    /// overflowing range.
+    #[test]
+    fn check_committed_tells_reserved_no_access_free_and_committed_apart() {
+        use super::{CommittedCheck, check_committed, committed};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree,
+        };
+        assert_eq!(check_committed(usize::MAX as *const u8, 16), CommittedCheck::Invalid);
+        // SAFETY: fresh allocations of ours, released at the end.
+        unsafe {
+            let reserved = VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE, PAGE_READWRITE);
+            let no_access = VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+            let rw = VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!reserved.is_null() && !no_access.is_null() && !rw.is_null());
+            match check_committed(reserved.cast::<u8>().add(0x40), 1) {
+                CommittedCheck::Uncommitted { start, end, cacheable } => {
+                    assert!(cacheable, "a private reservation may be kept");
+                    assert!(start <= reserved as u64 && end >= reserved as u64 + (1 << 16));
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(matches!(
+                check_committed(no_access.cast(), 1),
+                CommittedCheck::Uncommitted { cacheable: false, .. }
+            ));
+            assert_eq!(check_committed(rw.cast(), 4096), CommittedCheck::Committed);
+            assert!(committed(rw.cast(), 4096) && !committed(reserved.cast(), 1));
+            VirtualFree(no_access, 0, MEM_RELEASE);
+            // Free memory now: never kept.
+            assert!(!matches!(
+                check_committed(no_access.cast(), 1),
+                CommittedCheck::Uncommitted { cacheable: true, .. }
+            ));
+            VirtualFree(reserved, 0, MEM_RELEASE);
+            VirtualFree(rw, 0, MEM_RELEASE);
+        }
+    }
 }

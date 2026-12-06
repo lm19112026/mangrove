@@ -260,6 +260,11 @@ pub extern "system" fn XMemVirtualAlloc(
             mangrove_gpu::note_unaliased(size, why);
         }
     }
+    // Committed: no uncommitted region the GPU side's lookups know there
+    // stays known (`MANGROVE_NEGATIVE_LOOKUP`).
+    if !at.is_null() && kind & MEM_COMMIT != 0 {
+        mangrove_gpu::title_memory_committed(at as usize, size);
+    }
     // A reservation for physical pages: the arena mirrors it, zeros until
     // pages are mapped there.
     if placeholder && !at.is_null() && mangrove_gpu::direct_memory() {

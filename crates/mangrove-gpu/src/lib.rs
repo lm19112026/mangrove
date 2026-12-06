@@ -249,6 +249,8 @@ pub use shadow::on_physical_runs;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use shadow::{PhysicalCopyExtent, on_physical_copy_extents};
 #[cfg(windows)]
+pub use shadow::title_memory_committed;
+#[cfg(windows)]
 pub use watch::{
     Writing as KernelWrite, fault_tracking, rosetta, stores_need_patching, title_memory_aliased,
     title_memory_remapped, title_memory_unmapping, writing as kernel_will_write,
