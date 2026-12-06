@@ -10373,8 +10373,9 @@ impl Meter {
                     unreached as f64 / 1e6,
                     never as f64 / 1e6,
                 );
-                let [given, given_bytes, remade, soon] =
-                    [0, 1, 2, 3].map(|i| crate::resource::EVICTIONS[i].swap(0, Ordering::Relaxed));
+                // The memory minute reads the totals; this line logs what
+                // changed since the last report, as before.
+                let [given, given_bytes, remade, soon] = crate::resource::evictions_reported();
                 tracing::info!(
                     "host textures given up: {given} ({:.0} MB); made again after being given up: {remade}, {soon} of them within {} frames",
                     given_bytes as f64 / 1e6,

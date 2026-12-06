@@ -32,6 +32,18 @@
 //! cost the process commit about 1:1 — that a unified memory does not have;
 //! the card's segments carry the card's memory). Theirs measured the charge
 //! on the RTX 5080 (`memtel`'s card test); ours says what it costs here.
+//!
+//! Of the slot eviction's columns (patch 06): `slot_evicted`,
+//! `slot_evicted_mb`, `slot_came_back`, `slot_came_back_2s` and
+//! `slot_evicting` are ours as `evictions`, `evicted_mb`, `remade`,
+//! `remade_soon` and `evicting` over this tree's own counters (a made again
+//! within `SOON_FRAMES` frames instead of within 2 s), and the frame report
+//! already logged them; `slot_given_up` is `evictions` (one counter here,
+//! not two); `slot_slots_reset` has no column (the frame report's `GIVE_UPS`
+//! counts the work); `slot_candidates`, `slot_kept_seen` and `slot_blocked`
+//! belong to their table-stamp rule, which this tree does not have (shader
+//! read marks stamp every frame, so an on-screen texture is never idle-
+//! looking; the commit body says why).
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -103,7 +115,8 @@ const COLUMNS: &str = "unix_s,frame,\
 proc_private,proc_peak_private,proc_working_set,sys_avail_phys,sys_commit,sys_commit_limit,\
 vram_budget,vram_used,sysmem_gpu_budget,sysmem_gpu_used,mac_pressure,\
 rust_heap,d3d12_upload,d3d12_readback,d3d12_shared,sysmem_gpu_untracked,unattributed_private,\
-preludes_made,alloc_renewed,prelude_alloc_renewed,prelude_pool_alive,prelude_pool_made";
+preludes_made,alloc_renewed,prelude_alloc_renewed,prelude_pool_alive,prelude_pool_made,\\\
+evictions,evicted_mb,remade,remade_soon,evicting";
 
 /// The two derived counts: what the system counts of the process's memory
 /// shared with the card beyond our buffers, and the private memory no
@@ -151,6 +164,7 @@ fn minute() {
     // [(use, budget)]: the card's segment (local), then the system memory
     // the GPU reads (non-local), as the system's memory manager sees them.
     let card = crate::host::video_memory_bytes().unwrap_or([(0, 0), (0, 0)]);
+    let ev = crate::resource::evictions_for_minute();
     let heap = mangrove_core::heapcount::sample();
     let d3d = crate::memtel::alive();
     let pressure = match crate::mac_pressure::now() {
@@ -191,13 +205,19 @@ fn minute() {
         crate::host::ALLOCATOR_TRIMS[1].load(std::sync::atomic::Ordering::Relaxed),
         crate::host::PRELUDE_POOL_STATS[0].load(std::sync::atomic::Ordering::Relaxed),
         crate::host::PRELUDE_POOL_STATS[1].load(std::sync::atomic::Ordering::Relaxed),
+        ev[0],
+        mb(ev[1]),
+        ev[2],
+        ev[3],
+        ev[4],
     ];
     tracing::info!(
         "memory minute: private {} MB (peak {} MB), working set {} MB, PC free {} MB, system commit {} of {} MB; \
          card {} of {} MB, shared with the card {} MB; the kernel says memory pressure {}; \
          rust heap {} MB; our D3D12 buffers {} MB upload + {} MB readback + {} MB shared; \
          not ours in the shared count {} MB; unattributed private {} MB; \
-         preludes made {}; allocators renewed {} (+ {} in preludes); the prelude pool holds {} of {} made;",
+         preludes made {}; allocators renewed {} (+ {} in preludes); the prelude pool holds {} of {} made; \
+         host textures given up {} ({} MB), made again {} ({} within {} frames); the capped sweep evicting {};",
         row[2],
         row[3],
         row[4],
@@ -219,6 +239,12 @@ fn minute() {
         row[21],
         row[22],
         row[23],
+        row[24],
+        row[25],
+        row[26],
+        row[27],
+        crate::resource::SOON_FRAMES,
+        row[28],
     );
     write_row(&row);
 }

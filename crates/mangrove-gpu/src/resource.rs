@@ -2264,8 +2264,9 @@ const BUDGET_HIGH: f64 = 0.90;
 #[cfg(windows)]
 const BUDGET_LOW: f64 = 0.85;
 /// A texture made again within this many frames of being given up counts
-/// as remade soon ([`EVICTIONS`]): too eager an [`IDLE_MS`].
-#[cfg(windows)]
+/// as remade soon ([`EVICTIONS`]): too eager an [`IDLE_MS`]. Not windows-
+/// gated like the rest of the family: the memory minute's log line names
+/// it, and the minute compiles everywhere.
 pub(crate) const SOON_FRAMES: u64 = 10;
 
 /// Host textures given up, their bytes, those made again since, and those
@@ -2288,6 +2289,95 @@ fn remade(k: &MemoryKey) {
             EVICTIONS[3].fetch_add(1, Relaxed);
         }
     }
+}
+
+/// Whether one eviction sweep is capped (`MANGROVE_EVICT_MB=<mb>`; unset,
+/// off). A sweep gives up every byte the card is over [`BUDGET_LOW`] at
+/// once; under a spike that is many frames' worth of host textures in one
+/// frame. With the switch one sweep gives up at most the cap's bytes, and
+/// eviction keeps going (the state of [`evict_plan`]) until the card is
+/// under [`BUDGET_LOW`]: the card does not sit on one line, freeing and
+/// making copies again every second. Ported from the memory stack (patch
+/// 06's `slot_plan`); theirs are 85/75 percent, ours are [`BUDGET_HIGH`]
+/// and [`BUDGET_LOW`].
+#[cfg(windows)]
+pub(crate) fn evict_mb() -> Option<u64> {
+    static S: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var_os("MANGROVE_EVICT_MB").map(|_| {
+            std::env::var("MANGROVE_EVICT_MB")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(256u64)
+                .clamp(16, 2048)
+        })
+    })
+}
+
+/// Whether the last capped sweep evicted ([`evict_plan`]'s state; the
+/// memory minute's `evicting` column). Off the switch: never set.
+#[cfg(windows)]
+static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn evicting() -> bool {
+    EVICTING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What one eviction sweep does with the card's `used` MB of `budget` MB
+/// under [`evict_mb`]'s cap: whether eviction is on from here (`evicting`:
+/// it was on after the last sweep) and how many bytes to let go now. It
+/// starts once the card is over [`BUDGET_HIGH`], then lets go of the excess
+/// over [`BUDGET_LOW`], at most the cap's bytes a sweep, until the card is
+/// under [`BUDGET_LOW`], and stops. Without the cap [`evict_unused`] takes
+/// the same two lines without the state, every byte at once.
+#[cfg(windows)]
+fn evict_plan(evicting: bool, budget: f64, used: f64, cap: u64) -> (bool, u64) {
+    if !evicting && used <= BUDGET_HIGH * budget {
+        return (false, 0);
+    }
+    let need = if used > BUDGET_LOW * budget { ((used - BUDGET_LOW * budget) * 1e6) as u64 } else { 0 };
+    (need > 0, need.min(cap))
+}
+
+/// What [`EVICTIONS`] had reached at the last frame report: the report logs
+/// the difference since then; the memory minute the totals. Gated like the
+/// frame report's line itself.
+#[cfg(all(windows, feature = "diagnostics"))]
+static EVICTIONS_REPORTED: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`EVICTIONS`] since the last call: the frame report's eviction line (as
+/// before, what changed since the last report).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn evictions_reported() -> [u64; 4] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut out = [0u64; 4];
+    for (i, (count, seen)) in EVICTIONS.iter().zip(EVICTIONS_REPORTED.iter()).enumerate() {
+        let now = count.load(Relaxed);
+        out[i] = now - seen.swap(now, Relaxed);
+    }
+    out
+}
+
+/// The eviction counts and the sweep's state for the memory minute
+/// ([`EVICTIONS`], [`evicting`]): given up, their bytes, made again, made
+/// again within [`SOON_FRAMES`], evicting. Off windows, where the eviction
+/// family does not run: all zero.
+#[cfg(windows)]
+pub(crate) fn evictions_for_minute() -> [u64; 5] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut out = [0u64; 5];
+    for (i, count) in EVICTIONS.iter().enumerate() {
+        out[i] = count.load(Relaxed);
+    }
+    out[4] = u64::from(evicting());
+    out
+}
+
+#[cfg(not(windows))]
+pub(crate) fn evictions_for_minute() -> [u64; 5] {
+    [0; 5]
 }
 
 /// Whether host texture `t` may be given up: nothing on the host wrote it
@@ -2344,7 +2434,16 @@ pub(crate) fn evict_unused() {
         // Free space in the heaps of textures takes the card's memory but
         // is not in use: new textures go there first.
         let used = used - crate::placement::free_bytes() as f64 / 1e6;
-        if used > BUDGET_HIGH * budget { ((used - BUDGET_LOW * budget) * 1e6) as u64 } else { 0 }
+        match evict_mb() {
+            Some(cap) => {
+                let (on, need) = evict_plan(evicting(), budget, used, cap);
+                EVICTING.store(on, Relaxed);
+                need
+            }
+            None => {
+                if used > BUDGET_HIGH * budget { ((used - BUDGET_LOW * budget) * 1e6) as u64 } else { 0 }
+            }
+        }
     });
     let ram = ram_over();
     let mut part = EvictClock(std::time::Instant::now());
@@ -4324,6 +4423,29 @@ mod tests {
         assert!(whole_pass_after(10, 40, 30), "30 frames later");
         assert!(whole_pass_after(10, 11, 1), "every frame");
         assert!(whole_pass_after(10, 5, 30), "a frame count gone back");
+    }
+
+    /// Between the lines nothing starts; over the high one eviction starts
+    /// and takes the excess over the low one, a capped step at a time,
+    /// until the card is under the low one (their `slot_plan`, patch 06).
+    #[cfg(windows)]
+    #[test]
+    fn evict_plan_starts_high_and_stops_low() {
+        use super::evict_plan;
+        let budget = 1000.0;
+        // Between the lines nothing starts; at the high one is not over it.
+        assert_eq!(evict_plan(false, budget, 800.0, u64::MAX), (false, 0));
+        assert_eq!(evict_plan(false, budget, 900.0, u64::MAX), (false, 0));
+        // Over the high line: on, down toward the low one.
+        assert_eq!(evict_plan(false, budget, 950.0, u64::MAX), (true, 100_000_000));
+        // On, between the lines: it goes on (the line it stops at is the low one).
+        assert_eq!(evict_plan(true, budget, 880.0, u64::MAX), (true, 30_000_000));
+        // Under the low line: off, and it stays off until the high one again.
+        assert_eq!(evict_plan(true, budget, 850.0, u64::MAX), (false, 0));
+        assert_eq!(evict_plan(false, budget, 890.0, u64::MAX), (false, 0));
+        // The cap: a capped step, not the whole excess.
+        assert_eq!(evict_plan(false, budget, 950.0, 50), (true, 50));
+        assert_eq!(evict_plan(true, budget, 880.0, 30_000_000), (true, 30_000_000));
     }
 
     /// Textures idle for the idle time and frames are given up; past the
