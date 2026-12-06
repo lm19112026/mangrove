@@ -460,7 +460,7 @@ unsafe extern "system" fn run_mvfg(ctx: *mut c_void, cmdbuf: Handle, fence: Hand
         // The title's UI over every generated frame, as with the
         // interpolator's: the mask of the two pictures and the snapshot,
         // then the current picture wherever the title drew over the scene.
-        for k in 0..w.count {
+        for (made_k, out_k) in made.iter().zip(&w.out_mtl) {
             framegen::encode_ui_over(
                 w.wm,
                 w.kernels,
@@ -470,8 +470,8 @@ unsafe extern "system" fn run_mvfg(ctx: *mut c_void, cmdbuf: Handle, fence: Hand
                 w.prev_mtl,
                 w.snapshot.0,
                 w.context.mask.0,
-                made[k],
-                w.out_mtl[k],
+                *made_k,
+                *out_k,
                 &w.fg_args,
             );
         }

@@ -9961,7 +9961,12 @@ const BUFFERS: u32 = 2;
 /// (`MANGROVE_FRAMEGEN=1`) is enabled so an interpolated frame and a real frame
 /// can be paced smoothly without stalling, 2 otherwise.
 fn swap_buffers() -> u32 {
-    if crate::external::framegen_enabled() {
+    if crate::external::mvfg_enabled() {
+        // Every generated picture (`MANGROVE_MVFG_FRAMES`) plus the real
+        // one, and one spare, as FrameGen's three are for its interpolated
+        // and real pair.
+        2 + crate::mvfg::count() as u32
+    } else if crate::external::framegen_enabled() {
         3
     } else {
         BUFFERS
@@ -10019,6 +10024,9 @@ struct Presenter {
     copy_real: Option<HostList>,
     /// MetalFX Frame Generation presenter state, once tried.
     framegen: Option<std::result::Result<crate::framegen::FrameGenPresenter, ()>>,
+    /// MVFG frame generation presenter state, once tried; checked before
+    /// `framegen`'s, so with both switches set it takes the pair.
+    mvfg: Option<std::result::Result<crate::mvfg::MvfgPresenter, ()>>,
 }
 
 #[derive(Clone, Copy)]
@@ -10678,7 +10686,170 @@ impl Host {
             let mut real_before = state;
             let mut mark_fg_present = false;
             let fg_source_compatible = can_sample && desc.MipLevels == 1 && desc.DepthOrArraySize == 1;
-            if crate::external::framegen_enabled() && fg_source_compatible {
+            if crate::external::mvfg_enabled() && fg_source_compatible {
+                if p.mvfg.is_none()
+                    && let Some(mt) = crate::external::metal_texture(texture)
+                {
+                    p.mvfg = Some(
+                        crate::mvfg::MvfgPresenter::new(mt.device).map_err(|why| {
+                            tracing::warn!(%why, "MVFG disabled for this presenter");
+                        }),
+                    );
+                }
+                if p.copy_real.is_none()
+                    && p.mvfg.as_ref().is_some_and(Result::is_ok)
+                    && let Ok(list_real) = self.new_list()
+                {
+                    list_real.close();
+                    p.copy_real = Some(list_real);
+                }
+                let viewport = crate::framegen::Viewport {
+                    picture: (native.0, native.1, desc.Format.0, picture_format),
+                    canvas: (width, height, format),
+                    render: fg_snap.as_ref().map(|snap| snap.render),
+                    sdr_alternate,
+                };
+                if let Some(Ok(mv)) = &mut p.mvfg
+                    && let Some((prev_pic, gen_out)) = mv.ensure_surfaces(&self.device, viewport)
+                {
+                    let snap = fg_snap;
+                    let can_gen =
+                        mv.has_prev() && snap.as_ref().is_some_and(|s| !s.reset) && p.copy_real.is_some();
+                    if can_gen
+                        && let (Some(snap), Some(copy_real)) = (snap, &mut p.copy_real)
+                    {
+                        if state != READ {
+                            list.ResourceBarrier(&[transition(texture, state, READ)]);
+                        }
+                        list.ResourceBarrier(&[transition(&prev_pic, D3D12_RESOURCE_STATE_COPY_DEST, READ)]);
+                        let recorded = mv.record_generate(list, texture, &prev_pic, &gen_out, snap);
+                        list.ResourceBarrier(&[transition(&prev_pic, READ, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        if state != READ {
+                            list.ResourceBarrier(&[transition(texture, READ, state)]);
+                        }
+                        if recorded {
+                            // Every generated picture on its own back buffer
+                            // (the swap chain's index only moves at a
+                            // `Present`), all copied on the one list.
+                            let count_gen = gen_out.len();
+                            let buffer_count = p.swap_chain.GetDesc().map_or(0, |d| d.BufferCount);
+                            let mut backs = Vec::with_capacity(count_gen);
+                            for k in 0..count_gen {
+                                let Ok(back) = p.swap_chain
+                                    .GetBuffer::<ID3D12Resource>((index + k as u32) % buffer_count.max(1))
+                                else {
+                                    mv.reset_pacing();
+                                    return None;
+                                };
+                                backs.push(back);
+                            }
+                            for (k, back) in backs.iter().enumerate() {
+                                let (generated, generated_after) =
+                                    prepare_source(&p.copy, &gen_out[k], UAV, UAV);
+                                list.ResourceBarrier(&[transition(
+                                    back,
+                                    D3D12_RESOURCE_STATE_PRESENT,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                )]);
+                                list.CopyResource(back, &generated);
+                                list.ResourceBarrier(&[
+                                    transition(
+                                        back,
+                                        D3D12_RESOURCE_STATE_COPY_DEST,
+                                        D3D12_RESOURCE_STATE_PRESENT,
+                                    ),
+                                    transition(&generated, COPY, generated_after),
+                                ]);
+                            }
+                            p.copy.close();
+                            if async_submit_enabled() || flight1_enabled() {
+                                self.execute_sync(&[&p.copy], &[]);
+                            } else {
+                                self.execute(&[&p.copy]);
+                            }
+                            mv.note_frame_ready();
+                            // Show the first generated picture on the next
+                            // vsync with no minimum-duration delay after the
+                            // previous real frame (as the interpolator's),
+                            // each picture beyond it paced evenly.
+                            for k in 0..count_gen {
+                                let pace = if k == 0 { 0.0 } else { mv.picture_pace_secs() };
+                                crate::external::present_pace(&p.swap_chain, pace);
+                                let _ = p.swap_chain.Present(u32::from(k == 0), DXGI_PRESENT(0));
+                                crate::external::note_framegen_presented(true);
+                            }
+
+                            // Pass 2: real frame on the next back buffer + update prev_pic.
+                            let index2 = p.swap_chain.GetCurrentBackBufferIndex();
+                            let Ok(back2) = p.swap_chain.GetBuffer::<ID3D12Resource>(index2) else {
+                                mv.reset_pacing();
+                                return None;
+                            };
+                            copy_real.reset();
+                            let list2 = &copy_real.list;
+                            if state != COPY {
+                                list2.ResourceBarrier(&[transition(texture, state, COPY)]);
+                            }
+                            list2.CopyResource(&prev_pic, texture);
+                            // The generated list completed before this compositor heap is reused.
+                            let (source, after) = prepare_source(copy_real, texture, COPY, state);
+                            list2.ResourceBarrier(&[transition(
+                                &back2,
+                                D3D12_RESOURCE_STATE_PRESENT,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                            )]);
+                            list2.CopyResource(&back2, &source);
+                            #[cfg(feature = "diagnostics")]
+                            let capture = crate::capture::wanted(frame)
+                                .then(|| crate::capture::read_back(&self.device, copy_real, &source))
+                                .flatten();
+                            #[cfg(feature = "diagnostics")]
+                            let probe = crate::capture::probe(&self.device, copy_real, &source);
+                            #[cfg(not(feature = "diagnostics"))]
+                            let _ = frame;
+                            list2.ResourceBarrier(&[
+                                transition(&source, COPY, after),
+                                transition(
+                                    &back2,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                    D3D12_RESOURCE_STATE_PRESENT,
+                                ),
+                            ]);
+                            copy_real.close();
+                            if async_submit_enabled() || flight1_enabled() {
+                                self.execute_sync(&[copy_real], &[]);
+                            } else {
+                                self.execute(&[copy_real]);
+                            }
+                            #[cfg(feature = "diagnostics")]
+                            if let Some((buffer, footprint)) = capture {
+                                crate::capture::save_read_back(frame, &buffer, &footprint);
+                            }
+                            let pace = mv.picture_pace_secs();
+                            crate::external::present_pace(&p.swap_chain, pace);
+                            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                            mv.mark_real_presented();
+                            crate::external::note_framegen_presented(false);
+                            p.meter.frame(p.hwnd);
+                            #[cfg(feature = "diagnostics")]
+                            return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+                            #[cfg(not(feature = "diagnostics"))]
+                            return Some(false);
+                        }
+                    }
+                    // No generated frames this turn (first frame, reset, or no upscaler snapshot):
+                    // Seed history from the active picture before scaling or blending the UI.
+                    if state != COPY {
+                        list.ResourceBarrier(&[transition(texture, state, COPY)]);
+                    }
+                    list.CopyResource(&prev_pic, texture);
+                    real_before = COPY;
+                    crate::external::present_pace(&p.swap_chain, 0.0);
+                    mv.reset_pacing();
+                    mark_fg_present = true;
+                    crate::external::note_framegen_presented(false);
+                }
+            } else if crate::external::framegen_enabled() && fg_source_compatible {
                 if p.framegen.is_none()
                     && let Some(mt) = crate::external::metal_texture(texture)
                 {
@@ -10817,6 +10988,8 @@ impl Host {
                 }
             } else if let Some(Ok(fg)) = &mut p.framegen {
                 fg.reset_pacing();
+            } else if let Some(Ok(mv)) = &mut p.mvfg {
+                mv.reset_pacing();
             }
             let (source, after) = prepare_source(&p.copy, texture, real_before, state);
             list.ResourceBarrier(&[transition(
@@ -10861,10 +11034,12 @@ impl Host {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
-            if mark_fg_present
-                && let Some(Ok(fg)) = &mut p.framegen
-            {
-                fg.mark_real_presented();
+            if mark_fg_present {
+                if let Some(Ok(fg)) = &mut p.framegen {
+                    fg.mark_real_presented();
+                } else if let Some(Ok(mv)) = &mut p.mvfg {
+                    mv.mark_real_presented();
+                }
             }
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
@@ -10945,6 +11120,7 @@ impl Host {
                 blended: None,
                 copy_real: None,
                 framegen: None,
+                mvfg: None,
             })
         }
     }

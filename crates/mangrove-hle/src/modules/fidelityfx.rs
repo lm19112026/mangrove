@@ -956,7 +956,7 @@ fn dispatch_metalfx(ctx_ptr: *mut *mut c_void, desc: *mut Header) -> u32 {
     // Prepare FrameGen depth+motion snapshot packing if MANGROVE_FRAMEGEN=1.
     let mut fg_pack = None;
     let mut fg_handoff = None;
-    if mangrove_gpu::external::framegen_enabled()
+    if (mangrove_gpu::external::framegen_enabled() || mangrove_gpu::external::mvfg_enabled())
         && let (Some(d_mt), Some(m_mt)) = (depth_mt, motion_mt)
     {
         match Kernels::get(mctx.wm, color_mt.device) {
