@@ -268,7 +268,11 @@ fn mirror(handle: u64) {
     #[cfg(feature = "diagnostics")]
     let waited = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::MirrorWaitUs);
     let waited_split = crate::title_split::wait(crate::title_split::Wait::Heaps);
+    // The stall note: this thread waits for the heaps' lock
+    // (`MANGROVE_STALL_S`).
+    let _note = crate::stall::doing(crate::stall::Doing::HeapsLock, 0);
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    drop(_note);
     drop(waited_split);
     #[cfg(feature = "diagnostics")]
     drop(waited);

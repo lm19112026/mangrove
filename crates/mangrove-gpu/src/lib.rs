@@ -50,6 +50,8 @@ mod slot_set;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod slot_table;
+#[cfg(windows)]
+mod stall;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 // Plain std, so its tests run everywhere.

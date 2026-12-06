@@ -185,6 +185,9 @@ pub(crate) extern "system" fn wait(
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
         }
+        // The stall watcher starts with the first frame begun
+        // (`MANGROVE_STALL_S`; no watcher and no notes with it 0).
+        crate::stall::start();
     }
     #[cfg(feature = "diagnostics")]
     tracing::debug!(

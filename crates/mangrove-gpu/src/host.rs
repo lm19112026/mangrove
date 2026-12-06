@@ -10232,6 +10232,7 @@ impl Meter {
             // submit worker did instead, and how long the host GPU waited.
             flight::log_frame(report_frames);
             crate::queue::log_drains(report_frames);
+            crate::queue::log_title_lock(report_frames);
             crate::queue::log_title_gap();
             crate::title_split::log(report_frames);
             crate::cores::log();
