@@ -682,7 +682,7 @@ fn metalfx_interpolates_the_scene_too() {
                                 pictures[k].0,
                                 pictures[k - 1].0,
                                 snapshots[k].0,
-                                &scratch,
+                                scratch.mask.0,
                                 made.0,
                                 shown.0,
                                 &args,

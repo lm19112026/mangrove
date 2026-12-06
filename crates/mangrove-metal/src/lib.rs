@@ -27,6 +27,7 @@ pub mod external;
 pub mod framegen;
 pub mod fx;
 pub mod interpolator;
+pub mod mvfg;
 pub mod present;
 pub mod render;
 

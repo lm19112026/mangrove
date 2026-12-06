@@ -513,7 +513,7 @@ unsafe extern "system" fn run_framegen(ctx: *mut c_void, cmdbuf: Handle, fence: 
             w.curr_mtl,
             w.prev_mtl,
             w.snapshot.0,
-            &w.scratch,
+            w.scratch.mask.0,
             w.made.0,
             w.out_mtl,
             &w.args,
