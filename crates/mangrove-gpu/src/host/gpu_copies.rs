@@ -395,7 +395,7 @@ impl HostList {
     /// host (D3DMetal) also gets a global barrier where the list has
     /// enhanced barriers: there a UAV barrier does not order a copy with
     /// the dispatches around it.
-    fn copy_barrier(&self) {
+    pub(crate) fn copy_barrier(&self) {
         // SAFETY: an open list.
         unsafe { self.list.ResourceBarrier(&[uav_barrier()]) };
         if !ours()

@@ -899,6 +899,7 @@ fn indirect_records_in_direct_memory_follow_their_lists_writes() {
 #[test]
 fn what_a_copy_over_direct_memory_is_written_reaches_direct_readers_after_it() {
     let Some(_on) = On::new() else { return };
+    crate::direct::TEST_COPY_SYNC.with(|c| c.set(Some(true)));
     let host = crate::host::host().unwrap();
     let pass = Pass::new();
     let m = Backed::new(2);

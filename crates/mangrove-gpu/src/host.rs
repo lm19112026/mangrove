@@ -6031,8 +6031,10 @@ impl HostList {
             }
             std::mem::take(&mut d.direct_backs)
         };
-        // SAFETY: an open list.
-        unsafe { self.list.ResourceBarrier(&[uav_barrier()]) };
+        // The copies ordered with the list's dispatches around them: a UAV
+        // barrier alone does not order them on D3DMetal
+        // ([`HostList::copy_barrier`]).
+        self.copy_barrier();
         for (copy, address, len) in backs {
             let (at, end) = (address as u64, (address + len) as u64);
             let Some(span) = crate::shadow::find_aliased_covering(at, end)
@@ -6055,8 +6057,7 @@ impl HostList {
             self.keep(&copy.buffer);
             crate::direct::note_copy_back(true, len);
         }
-        // SAFETY: an open list.
-        unsafe { self.list.ResourceBarrier(&[uav_barrier()]) };
+        self.copy_barrier();
     }
 
     /// `[at, at + len)` of host copy `copy` over direct title memory takes
@@ -6079,9 +6080,9 @@ impl HostList {
         if len == 0 {
             return;
         }
+        self.copy_barrier();
         // SAFETY: an open list; live buffers holding both ranges.
         unsafe {
-            self.list.ResourceBarrier(&[uav_barrier()]);
             self.list.CopyBufferRegion(
                 &copy.buffer,
                 copy.offset(a),
@@ -6089,8 +6090,8 @@ impl HostList {
                 span.offset(a),
                 len,
             );
-            self.list.ResourceBarrier(&[uav_barrier()]);
         }
+        self.copy_barrier();
         self.keep(&copy.buffer);
         self.keep(&span.buffer);
         crate::direct::note_copy_from_span(len);
