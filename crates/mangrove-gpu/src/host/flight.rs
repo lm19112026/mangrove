@@ -35,6 +35,7 @@ use super::{Batch, Holding, Host, HostList, Mark};
 use crate::object::This;
 
 pub(crate) mod split;
+pub(crate) mod sync_lands;
 
 /// Whether asynchronous submission launching (`ExecuteCommandLists` + `Signal`
 /// on the dedicated `mangrove-launch` worker thread) is enabled (`MANGROVE_ASYNC_LAUNCH=1`).
@@ -277,6 +278,14 @@ thread_local! {
     static FINISHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether `fence_value` has completed `ExecuteCommandLists` and `Signal`
+/// ([`wait_until_launched`] without the wait).
+fn launched(fence_value: u64) -> bool {
+    !async_launch_enabled()
+        || LAUNCHED_FENCE.load(Ordering::Acquire) >= fence_value
+        || LAUNCHED_COUNT.load(Ordering::Acquire) >= ENQUEUED_LAUNCHES.load(Ordering::Acquire)
+}
+
 /// Blocks until `fence_value` has completed `ExecuteCommandLists` and `Signal`.
 pub(crate) fn wait_until_launched(fence_value: u64) {
     if !async_launch_enabled() || LAUNCHED_FENCE.load(Ordering::Acquire) >= fence_value {
@@ -472,6 +481,8 @@ static TEST_ASYNC_SUBMIT: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomi
 static TEST_PREP_AHEAD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 #[cfg(test)]
 static TEST_MODE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(test)]
+static TEST_SPEC_PREP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 #[cfg(test)]
 pub(crate) struct ModeGuard {
@@ -479,6 +490,7 @@ pub(crate) struct ModeGuard {
     prev_flight1: u8,
     prev_async: u8,
     prev_ahead: u8,
+    prev_spec: u8,
 }
 
 #[cfg(test)]
@@ -488,21 +500,26 @@ impl ModeGuard {
     }
 
     pub(crate) fn with_prep_ahead(flight1: bool, async_submit: bool, ahead: bool) -> Self {
-        Self::with_mode(flight1, async_submit, if ahead { 2 } else { 1 })
+        Self::with_mode(flight1, async_submit, if ahead { 2 } else { 1 }, false)
     }
 
     /// Flight-1 with `MANGROVE_PREP_AHEAD=ranges`.
     pub(crate) fn with_prep_ranges() -> Self {
-        Self::with_mode(true, false, 3)
+        Self::with_mode(true, false, 3, false)
     }
 
     /// [`Self::with_prep_ranges`] with `MANGROVE_ASYNC_SUBMIT=1`: the title's
     /// queues pumped on `mangrove-submit`.
     pub(crate) fn with_prep_ranges_async() -> Self {
-        Self::with_mode(true, true, 3)
+        Self::with_mode(true, true, 3, false)
     }
 
-    fn with_mode(flight1: bool, async_submit: bool, ahead: u8) -> Self {
+    /// Flight-1 with `MANGROVE_PREP_AHEAD=ranges` and `MANGROVE_SPEC_PREP=1`.
+    pub(crate) fn with_spec_prep() -> Self {
+        Self::with_mode(true, false, 3, true)
+    }
+
+    fn with_mode(flight1: bool, async_submit: bool, ahead: u8, spec: bool) -> Self {
         let lock = TEST_MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::queue::drain_submit(crate::queue::Why::Present);
         if let Some(h) = super::host() {
@@ -511,11 +528,13 @@ impl ModeGuard {
         let prev_flight1 = TEST_FLIGHT1.swap(if flight1 { 2 } else { 1 }, Ordering::AcqRel);
         let prev_async = TEST_ASYNC_SUBMIT.swap(if async_submit { 2 } else { 1 }, Ordering::AcqRel);
         let prev_ahead = TEST_PREP_AHEAD.swap(ahead, Ordering::AcqRel);
+        let prev_spec = TEST_SPEC_PREP.swap(if spec { 2 } else { 1 }, Ordering::AcqRel);
         Self {
             _lock: lock,
             prev_flight1,
             prev_async,
             prev_ahead,
+            prev_spec,
         }
     }
 }
@@ -535,6 +554,7 @@ impl Drop for ModeGuard {
         TEST_FLIGHT1.store(self.prev_flight1, Ordering::Release);
         TEST_ASYNC_SUBMIT.store(self.prev_async, Ordering::Release);
         TEST_PREP_AHEAD.store(self.prev_ahead, Ordering::Release);
+        TEST_SPEC_PREP.store(self.prev_spec, Ordering::Release);
     }
 }
 
@@ -786,11 +806,18 @@ pub(crate) enum Early {
     /// `MANGROVE_MARKS_BEHIND`: the new flight indexes a heap owing first
     /// reads, which a landing ahead of it could make ([`owing_blocks`]).
     Owing,
+    /// `MANGROVE_SPEC_PREP=1`: the GPU had run the flight in the air, which
+    /// lands at once for what waits on its fences ([`land_if_done`]).
+    Done,
+    /// `MANGROVE_SPEC_PREP=1`: the settle of a preparation behind a flight
+    /// writing title memory at addresses known only at its landing
+    /// ([`Writes::unknown`]).
+    Settle,
 }
 
 /// [`AHEAD`]'s slots: flights prepared while one was in the air, of them
 /// launched while it still was, then one per [`Early`].
-const AHEAD_SLOTS: usize = 2 + Early::Owing as usize + 1;
+const AHEAD_SLOTS: usize = 2 + Early::Settle as usize + 1;
 
 /// Fence-wait microseconds incurred by preparation, indexed by the early
 /// landing reason. Copy-back and callbacks after the fence are excluded.
@@ -842,9 +869,38 @@ pub(crate) struct Writes {
     /// (`MANGROVE_MEMORY_READS_KNOWN`): a preparation behind it rewrites none
     /// of them before it lands ([`before_table_rewrite`]).
     tables: bool,
+    /// `MANGROVE_SPEC_PREP=1`: its landing also writes title memory at
+    /// addresses known only then, for these [`Unknown`] (bits `1 << why`):
+    /// work after it, read-backs, bottom-of-pipe writes into host copies. A
+    /// preparation behind it reads no title memory on the CPU before it
+    /// lands, stages no texture, rewrites no page table, and lands it before
+    /// launching, then asks again for what it asked meanwhile (the settle,
+    /// `Batch::settle`).
+    unknown: u8,
 }
 
 impl Writes {
+    /// Its landing writes title memory at addresses known only then, for
+    /// `why` (`MANGROVE_SPEC_PREP=1`).
+    pub(crate) fn unknown_for(&mut self, why: Unknown) {
+        self.unknown |= 1 << why as u8;
+    }
+
+    /// The first [`Unknown`] its landing writes at unknown addresses for,
+    /// if any (`MANGROVE_SPEC_PREP=1`).
+    pub(crate) fn first_unknown(&self) -> Option<Unknown> {
+        Unknown::ALL
+            .into_iter()
+            .find(|&why| self.unknown & (1 << why as u8) != 0)
+    }
+
+    /// Adds host copy `copy` whole, by address only: shaders write it at
+    /// addresses known only at the landing (a title-memory program's page
+    /// table names it), and what they wrote goes back to title memory then.
+    pub(crate) fn copy_whole(&mut self, copy: usize) {
+        self.whole.insert(copy);
+    }
+
     /// Adds title range `[from, to)` (unsorted until [`Self::seal`]).
     pub(crate) fn span(&mut self, from: usize, to: usize) {
         if from < to {
@@ -890,6 +946,7 @@ impl Writes {
         self.written.extend(&other.written);
         self.marks |= other.marks;
         self.tables |= other.tables;
+        self.unknown |= other.unknown;
     }
 
     /// Sorts and merges the spans.
@@ -908,6 +965,21 @@ impl Writes {
     /// Whether `[from, to)` shares a byte with the spans (sealed).
     fn overlaps(&self, from: usize, to: usize) -> bool {
         spans_overlap(&self.spans, from, to)
+    }
+
+    /// Adds `[from, to)` to the sealed spans, kept sorted and merged.
+    fn hold(&mut self, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        let first = self.spans.partition_point(|&(_, end)| end < from);
+        let last = self.spans.partition_point(|&(start, _)| start <= to);
+        let (mut a, mut b) = (from, to);
+        if first < last {
+            a = a.min(self.spans[first].0);
+            b = b.max(self.spans[last - 1].1);
+        }
+        self.spans.splice(first..last, [(a, b)]);
     }
 
     /// Expands `self.spans` with any symmetric alias pages from
@@ -952,9 +1024,126 @@ impl Writes {
             }
         }
         w.seal();
+        // What it writes is the title's physical memory: the pages that show
+        // the same memory at other addresses (`crate::watch::alias_pages`)
+        // are written with it, and a preparation behind it keeps off those
+        // too.
+        let page = crate::watch::PAGE;
+        let mut elsewhere: Vec<usize> = Vec::new();
+        for &(from, to) in &w.spans {
+            elsewhere.extend(crate::watch::alias_pages(from, to - from));
+        }
+        if !elsewhere.is_empty() {
+            elsewhere.sort_unstable();
+            elsewhere.dedup();
+            ELSEWHERE[0].fetch_add(elsewhere.len() as u64, Ordering::Relaxed);
+            for p in elsewhere {
+                w.spans.push((p * page, (p + 1) * page));
+            }
+            w.seal();
+        }
+        // A host copy lying over a page it writes (in place under the copy,
+        // or through another address) is not written by its shaders: its
+        // tracker hears of the write at the landing, and until then the copy
+        // counts as clean. A preparation passes clean copies by wherever it
+        // meets them (a refresh ask, a heap scan, a page table), so a
+        // submission run before that landing would read the copy without
+        // what the shaders wrote. Such a flight writes, for the preparation
+        // behind it, at addresses known only at its landing: the settle
+        // (`MANGROVE_SPEC_PREP=1`) asks again all it passed by once it has
+        // landed; without the settle it lands first (`Host::execute_flight1_on`).
+        if w.unknown == 0
+            && copy_shown_enabled()
+            && let Some((copy, from, to)) = w.copy_shown()
+        {
+            w.unknown_for(Unknown::CopyShown);
+            ELSEWHERE[1].fetch_add(1, Ordering::Relaxed);
+            static NAMED: AtomicU64 = AtomicU64::new(0);
+            if NAMED.fetch_add(1, Ordering::Relaxed) < 24 {
+                let (start, size) = copy.range();
+                tracing::info!(
+                    copy = format_args!("{start:#x}+{size:#x}"),
+                    written = format_args!("{from:#x}..{to:#x}"),
+                    "a host copy shows pages the flights in the air write: the preparation behind them settles, or \
+                     they land first (the first 24 are named)"
+                );
+            }
+        }
         w
     }
+
+    /// The first host copy, neither read in place nor written by the flight
+    /// itself, that holds a byte of what the flight writes (sealed spans,
+    /// other addresses included), with the written range it meets.
+    fn copy_shown(&self) -> Option<(Arc<crate::shadow::Shadow>, usize, usize)> {
+        self.spans.iter().find_map(|&(from, to)| {
+            crate::shadow::over(from, to).into_iter().find_map(|copy| {
+                let key = Arc::as_ptr(&copy) as usize;
+                (!copy.is_aliased() && !self.whole.contains(&key) && !self.written.contains(&key))
+                    .then_some((copy, from, to))
+            })
+        })
+    }
 }
+
+/// `MANGROVE_COPY_SHOWN` (on unless `0`): flights whose written pages a host
+/// copy shows count, for the preparation behind them, as writing at
+/// addresses known only at their landing ([`Writes::behind`]): it settles
+/// with `MANGROVE_SPEC_PREP=1`, else they land first. `0` passes such copies
+/// by as clean, as before (to measure what the rule costs). Marking flights
+/// count every copy with mark bits as written, so with direct title memory
+/// (its spans take marks) a typed view's own copy over it keeps them all
+/// from going ahead.
+pub(crate) fn copy_shown_enabled() -> bool {
+    #[cfg(test)]
+    match TEST_COPY_SHOWN.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on_by_default("MANGROVE_COPY_SHOWN");
+        if !on {
+            tracing::warn!(
+                "MANGROVE_COPY_SHOWN=0: host copies showing pages a flight writes are passed by as clean behind it"
+            );
+        }
+        on
+    })
+}
+
+/// Tests: [`copy_shown_enabled`] (0 as the environment says, 1 off, 2 on).
+#[cfg(test)]
+static TEST_COPY_SHOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Tests: [`copy_shown_enabled`] off while it lives. Process-wide: for tests
+/// that hold [`ModeGuard`], so no other flight test runs meanwhile. Tests of
+/// other rules use it: every copy with mark bits that other tests leave
+/// alive (direct title memory's spans, and copies of its pages) is one a
+/// marking flight may write.
+#[cfg(test)]
+pub(crate) struct CopyShownOff(u8);
+
+#[cfg(test)]
+impl CopyShownOff {
+    pub(crate) fn new() -> Self {
+        Self(TEST_COPY_SHOWN.swap(1, Ordering::AcqRel))
+    }
+}
+
+#[cfg(test)]
+impl Drop for CopyShownOff {
+    fn drop(&mut self) {
+        TEST_COPY_SHOWN.store(self.0, Ordering::Release);
+    }
+}
+
+/// Since the last frame report: pages added to flights' footprints for
+/// showing, at another address, memory the flight writes, and footprints
+/// taken as writing at unknown addresses because a host copy shows pages
+/// they write ([`Writes::behind`]).
+static ELSEWHERE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether the current preparation has an in-flight footprint to check.
 pub(crate) fn has_ahead_footprint() -> bool {
@@ -965,8 +1154,12 @@ pub(crate) fn has_ahead_footprint() -> bool {
 /// read title memory through page tables (`MANGROVE_MEMORY_READS_KNOWN`):
 /// then no page table is rewritten before it lands
 /// ([`before_table_rewrite`]).
+///
+/// So too behind flights writing title memory at addresses known only at
+/// their landing (`MANGROVE_SPEC_PREP=1`): their programs may read the
+/// tables, and their copy-back reads the layout they ran with.
 pub(crate) fn ahead_reads_tables() -> bool {
-    AHEAD_OF.with(|w| w.borrow().as_ref().is_some_and(|w| w.tables))
+    AHEAD_OF.with(|w| w.borrow().as_ref().is_some_and(|w| w.tables || w.unknown != 0))
 }
 
 /// Before a preparation rewrites a page table (`crate::memory::prepare`):
@@ -1025,7 +1218,9 @@ pub(crate) fn before_gpu_write(copy: usize, address: usize, len: usize) {
 pub(crate) fn before_cpu_read(range: Option<(usize, usize)>) {
     let hit = AHEAD_OF.with(|w| {
         w.borrow().as_ref().is_some_and(|w| {
-            range.is_none_or(|(address, len)| w.overlaps(address, address.saturating_add(len)))
+            w.unknown != 0
+                || range
+                    .is_none_or(|(address, len)| w.overlaps(address, address.saturating_add(len)))
         })
     });
     if hit {
@@ -1052,6 +1247,13 @@ pub(super) fn before_texture_uploads(
     heaps: &[Arc<crate::bindless::Viewed>],
     textures: &[crate::bindless::UploadItem],
 ) -> (bool, Option<Vec<crate::bindless::UploadItem>>) {
+    // `MANGROVE_SPEC_PREP=1`: what a landing writes at unknown addresses
+    // may be a texture's.
+    let unknown = AHEAD_OF.with(|w| w.borrow().as_ref().is_some_and(|w| w.unknown != 0));
+    if unknown && (!heaps.is_empty() || !textures.is_empty()) {
+        land_ahead(Early::CpuRead);
+        return (true, None);
+    }
     let expanded = AHEAD_OF.with(|w| {
         w.borrow()
             .as_ref()
@@ -1103,6 +1305,207 @@ pub(crate) fn land_ahead(why: Early) {
         AHEAD_OF.with(|w| w.borrow_mut().take());
         host.finish_flight_locked_for(submitted, None, None, Some(why));
     }
+}
+
+/// Before a preparation's title copies (buffer copies the title recorded,
+/// done on the CPU while preparing): the flights in the air land first.
+/// With `MANGROVE_SPEC_PREP=1` behind flights whose writes are known, each
+/// copy asks instead ([`before_title_copy`]).
+pub(crate) fn before_title_copies() {
+    let known =
+        spec_prep_enabled() && AHEAD_OF.with(|w| w.borrow().as_ref().is_some_and(|w| w.unknown == 0));
+    if !known {
+        land_ahead(Early::TitleCopy);
+    }
+}
+
+/// `MANGROVE_SPEC_PREP=1`, before a title copy of `len` bytes from `src` to
+/// `dst` behind flights in the air whose writes are known: they land first
+/// if the copy reads or writes what they write, writes memory the GPU
+/// reads in place (zero-copy buffers, direct title memory), or touches
+/// memory shown at two addresses. Otherwise the copy runs while they are in
+/// the air: its source is not what their landing writes, and they read
+/// host copies, not title memory. Returns whether they are still in the
+/// air, when the copy's destination must be held ([`title_copied_ahead`]).
+pub(crate) fn before_title_copy(dst: usize, src: usize, len: usize) -> bool {
+    use crate::spec_prep::Count;
+    let (dst_end, src_end) = (dst.saturating_add(len), src.saturating_add(len));
+    let hit = AHEAD_OF.with(|w| {
+        w.borrow().as_ref().map(|w| {
+            if w.unknown != 0 {
+                Some(Count::CopiesLandedUnknown)
+            } else if w.overlaps(dst, dst_end) || w.overlaps(src, src_end) {
+                Some(Count::CopiesLandedWrites)
+            } else if crate::shadow::has_aliased_overlap(dst as u64, dst_end as u64) {
+                Some(Count::CopiesLandedInPlace)
+            } else if crate::watch::aliased(dst, len) || crate::watch::aliased(src, len) {
+                Some(Count::CopiesLandedShown)
+            } else {
+                None
+            }
+        })
+    });
+    match hit {
+        None => false,
+        Some(Some(why)) => {
+            crate::spec_prep::add(Count::CopiesLanded, 1);
+            crate::spec_prep::add(why, 1);
+            land_ahead(Early::TitleCopy);
+            false
+        }
+        Some(None) => {
+            crate::spec_prep::add(Count::CopiesAhead, 1);
+            true
+        }
+    }
+}
+
+/// A title copy into `[dst, dst + len)` ran while flights are in the air
+/// ([`before_title_copy`]): its bytes are for after them, and they may read
+/// the host copies of that memory, so none of them is refreshed, and
+/// nothing else reads it on the CPU, before they land (held as what they
+/// write).
+pub(crate) fn title_copied_ahead(dst: usize, len: usize) {
+    AHEAD_OF.with(|w| {
+        if let Some(w) = w.borrow_mut().as_mut() {
+            w.hold(dst, dst.saturating_add(len));
+        }
+    });
+}
+
+/// The settle (`MANGROVE_SPEC_PREP=1`): the flights the lists' steps ran
+/// behind land, if they did not already, and nothing is kept off after.
+pub(super) fn settle_landing() {
+    land_ahead(Early::Settle);
+    PREPARING_AHEAD.with(|c| c.set(None));
+    AHEAD_OF.with(|w| w.borrow_mut().take());
+}
+
+/// Whether this thread prepares a flight behind one in the air whose
+/// landing writes title memory at addresses known only then
+/// (`MANGROVE_SPEC_PREP=1`, [`Writes::unknown`]).
+pub(crate) fn ahead_of_unknown() -> bool {
+    AHEAD_OF.with(|w| w.borrow().as_ref().is_some_and(|w| w.unknown != 0))
+}
+
+/// `MANGROVE_SPEC_PREP=1`, between two lists of a preparation behind a
+/// flight in the air: it lands at once if the GPU is done with it. The
+/// preparing thread holds the submission lock, so `mangrove-flight` cannot
+/// land it meanwhile, and what waits on its fences or bottom-of-pipe writes
+/// would wait for the rest of the preparation.
+pub(crate) fn land_if_done() {
+    if !spec_prep_enabled() {
+        return;
+    }
+    let Some((host, _)) = PREPARING_AHEAD.with(std::cell::Cell::get) else {
+        return;
+    };
+    // At most every 200 µs: a fence query is a call into the host's driver,
+    // and a submission joins up to 64 lists.
+    thread_local! {
+        static ASKED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    }
+    let now = std::time::Instant::now();
+    if ASKED.with(|a| {
+        a.get()
+            .is_some_and(|at| now.duration_since(at) < std::time::Duration::from_micros(200))
+    }) {
+        return;
+    }
+    ASKED.with(|a| a.set(Some(now)));
+    // SAFETY: set by `execute_flight1_on` around its preparation, on this
+    // thread; the host lives for the process.
+    let host = unsafe { &*host };
+    if host.front_flight_ran().is_some() {
+        crate::spec_prep::add(crate::spec_prep::Count::Polled, 1);
+        land_ran(Early::Done);
+    }
+}
+
+/// Lands the flights in the air that the GPU has run, oldest first, if this
+/// thread prepares one behind them; those still running stay in the air,
+/// and what the preparation keeps off stays as it is (what the landed ones
+/// write is in it). With none left in the air, as [`land_ahead`].
+fn land_ran(why: Early) {
+    let Some((host, submitted)) = PREPARING_AHEAD.with(std::cell::Cell::get) else {
+        return;
+    };
+    // SAFETY: as in `land_ahead`.
+    let (host, submitted) = unsafe { (&*host, &mut *submitted) };
+    let mut landed = false;
+    while let Some(v) = host.front_flight_ran() {
+        landed |= host.finish_flight_locked_for(submitted, Some(v), None, Some(why));
+    }
+    if landed {
+        AHEAD[2 + why as usize].fetch_add(1, Ordering::Relaxed);
+    }
+    if !host.has_in_flight() {
+        if landed {
+            LANDED_FOR.with(|c| c.set(Some(why)));
+        }
+        PREPARING_AHEAD.with(|c| c.set(None));
+        AHEAD_OF.with(|w| w.borrow_mut().take());
+    }
+}
+
+/// `MANGROVE_SPEC_PREP=1` (off by default; with `MANGROVE_PREP_AHEAD=ranges`):
+/// a submission is also prepared behind a flight whose landing writes title
+/// memory at addresses known only then: work after it (texture read-backs
+/// into buffers, the page write-back of title-memory programs), texture
+/// read-backs, bottom-of-pipe writes into host copies ([`Writes::unknown`]).
+/// The copies its title-memory programs write through their page tables
+/// count whole, as marked copies do.
+///
+/// Behind such a flight the preparation runs the lists' steps first (asks,
+/// refreshes of copies it does not write, declared shader writes), noting
+/// every copy, slot, heap and page table it asks; title memory read on the
+/// CPU (fills, host work), a page-table rewrite or texture staging land it
+/// first. Refreshes of copies with no write tracking (never clean) wait
+/// for the landing. Then it lands (the settle, before the uploads), and
+/// every copy asked meanwhile that is not clean now is brought up to date
+/// again, as the normal order would have seen it. Launched after that,
+/// with nothing in flight before it.
+///
+/// Also, behind any flight, that flight lands as soon as the GPU ran it
+/// ([`land_if_done`]).
+pub(crate) fn spec_prep_enabled() -> bool {
+    #[cfg(test)]
+    match TEST_SPEC_PREP.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return prep_ranges_enabled(),
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MANGROVE_SPEC_PREP");
+        if on && !prep_ranges_enabled() {
+            tracing::warn!("MANGROVE_SPEC_PREP=1 needs MANGROVE_PREP_AHEAD=ranges, and is off without it");
+        }
+        let on = on && prep_ranges_enabled();
+        if on {
+            tracing::info!(
+                "host submissions also prepared behind flights writing title memory at addresses known at landing (MANGROVE_SPEC_PREP=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether a landing since the last [`take_made_read`] made views shaders
+/// read ([`note_made_read`]).
+static MADE_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A landing made the views shaders read and found null
+/// (`descriptor::make_read`): a settle syncs the heaps again.
+pub(crate) fn note_made_read() {
+    if spec_prep_enabled() {
+        MADE_READ.store(true, Ordering::Release);
+    }
+}
+
+/// Whether a landing made views since the last call, cleared.
+pub(crate) fn take_made_read() -> bool {
+    MADE_READ.swap(false, Ordering::AcqRel)
 }
 
 /// Whether a submission may be prepared while the one before it is in
@@ -1641,6 +2044,66 @@ pub(crate) enum Unknown {
     /// A bottom-of-pipe write into a host copy, or one into memory read in
     /// place.
     BottomOfPipe,
+    /// A host copy, neither read in place nor written by the flights, shows
+    /// a page they write, at the same address or at another one showing
+    /// the same memory: its tracker hears of the write only at the landing,
+    /// and a preparation passes clean copies by ([`Writes::behind`]; for
+    /// the flights in the air together, not one of them).
+    CopyShown,
+}
+
+impl Unknown {
+    /// Every one, in order.
+    pub(crate) const ALL: [Self; 6] = [
+        Self::MemoryStores,
+        Self::ReadBack,
+        Self::After,
+        Self::TextureBacks,
+        Self::BottomOfPipe,
+        Self::CopyShown,
+    ];
+}
+
+/// [`Unknown`]'s count.
+const UNKNOWNS: usize = Unknown::ALL.len();
+
+/// Since the last frame report (`MANGROVE_SPEC_PREP=1`): preparations
+/// behind flights writing at addresses known only at their landing (each
+/// settles), then by [`Unknown`] (one may have several).
+static SETTLE_WHY: [AtomicU64; 1 + UNKNOWNS] = [const { AtomicU64::new(0) }; 1 + UNKNOWNS];
+
+/// Counts a preparation that settles behind flights writing at unknown
+/// addresses for `why` ([`Writes::unknown_for`]'s bits).
+fn note_settle_why(why: u8) {
+    SETTLE_WHY[0].fetch_add(1, Ordering::Relaxed);
+    for u in Unknown::ALL {
+        if why & (1 << u as u8) != 0 {
+            SETTLE_WHY[1 + u as usize].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The frame report's line of [`SETTLE_WHY`], cleared; none without
+/// `MANGROVE_SPEC_PREP=1`.
+fn settle_why_line(frames: f64) -> Option<String> {
+    let n = SETTLE_WHY.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if !spec_prep_enabled() {
+        return None;
+    }
+    let per = |i: usize| n[i] as f64 / frames.max(f64::MIN_POSITIVE);
+    Some(format!(
+        "preparations that settle behind flights writing at addresses known only at their landing per frame: \
+         {:.2}; by why (one may have several): title-memory stores {:.2}, a texture read into a buffer {:.2}, \
+         other work after a list {:.2}, texture read-backs {:.2}, a bottom-of-pipe write into a host copy {:.2}, \
+         a host copy showing pages they write {:.2}",
+        per(0),
+        per(1 + Unknown::MemoryStores as usize),
+        per(1 + Unknown::ReadBack as usize),
+        per(1 + Unknown::After as usize),
+        per(1 + Unknown::TextureBacks as usize),
+        per(1 + Unknown::BottomOfPipe as usize),
+        per(1 + Unknown::CopyShown as usize),
+    ))
 }
 
 /// What kept a flight from launching behind the one in the air, the first
@@ -1655,7 +2118,7 @@ enum Blocked {
     /// this one launched.
     Ran,
     /// The one in the air: not quiet with its landing's writes unknown,
-    /// for [`Unknown`] (the next four after this one).
+    /// for [`Unknown`] (the next [`UNKNOWNS`] from this one).
     Unknown,
 }
 
@@ -1663,8 +2126,8 @@ enum Blocked {
 /// [`Unknown`] ones each), then by [`Early`] (landed first while prepared
 /// behind, as [`AHEAD`] counts them but only for flights that did not end
 /// up behind one).
-static BLOCKED: [AtomicU64; Blocked::Unknown as usize + 5 + Early::Owing as usize + 1] =
-    [const { AtomicU64::new(0) }; Blocked::Unknown as usize + 5 + Early::Owing as usize + 1];
+static BLOCKED: [AtomicU64; Blocked::Unknown as usize + UNKNOWNS + Early::Settle as usize + 1] =
+    [const { AtomicU64::new(0) }; Blocked::Unknown as usize + UNKNOWNS + Early::Settle as usize + 1];
 
 fn note_blocked(slot: usize) {
     BLOCKED[slot].fetch_add(1, Ordering::Relaxed);
@@ -1679,7 +2142,7 @@ fn blocked_line(frames: f64) -> Option<String> {
     }
     let per = |i: usize| n[i] as f64 / frames.max(f64::MIN_POSITIVE);
     let u = Blocked::Unknown as usize;
-    let e = u + 5;
+    let e = u + UNKNOWNS;
     let early = |x: Early| per(e + x as usize);
     let on = |b: bool| if b { "on" } else { "off" };
     let rules = Known::ALL
@@ -1695,10 +2158,12 @@ fn blocked_line(frames: f64) -> Option<String> {
         "flights launched per frame {:.1}: behind one in the air {:.1}; none in the air {:.1}; prepared behind one \
          that landed by itself first {:.1}; kept off by the one in \
          the air's landing writes not known before it ran: title-memory stores {:.1}, a texture read into a buffer \
-         {:.1}, other work after it {:.1}, texture read-backs {:.1}, a bottom-of-pipe write into a host copy {:.1}; \
+         {:.1}, other work after it {:.1}, texture read-backs {:.1}, a bottom-of-pipe write into a host copy {:.1}, \
+         a host copy showing pages they write {:.1}; \
          prepared behind it, then landed it for: eviction {:.1}, view remake {:.1}, barrier lists {:.1}, heap fill \
          {:.1}, title copies {:.1}, write marks of the new one {:.1}, no second mark {:.1}, what it writes {:.1}, CPU \
-         reads {:.1}, page tables it reads {:.1}, first reads it may make {:.1} (MANGROVE_FLY_BEHIND: {rules})",
+         reads {:.1}, page tables it reads {:.1}, first reads it may make {:.1}, its run done {:.1}, the settle of \
+         its writes at unknown addresses {:.1} (MANGROVE_FLY_BEHIND: {rules}; MANGROVE_SPEC_PREP {})",
         n.iter().sum::<u64>() as f64 / frames.max(f64::MIN_POSITIVE),
         per(Blocked::Behind as usize),
         per(Blocked::NoneInAir as usize),
@@ -1708,6 +2173,7 @@ fn blocked_line(frames: f64) -> Option<String> {
         per(u + 2),
         per(u + 3),
         per(u + 4),
+        per(u + 5),
         early(Early::Eviction),
         early(Early::Remake),
         early(Early::Barriers),
@@ -1719,6 +2185,9 @@ fn blocked_line(frames: f64) -> Option<String> {
         early(Early::CpuRead),
         early(Early::Tables),
         early(Early::Owing),
+        early(Early::Done),
+        early(Early::Settle),
+        on(spec_prep_enabled()),
     ))
 }
 
@@ -1806,6 +2275,26 @@ pub(crate) fn log_frame(frames: f64) {
             early_us as f64 / 1e3 / frames,
         );
     }
+    let spec = crate::spec_prep::take();
+    if spec_prep_enabled()
+        && let Some(line) = crate::spec_prep::report(&spec, frames)
+    {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = settle_why_line(frames) {
+        tracing::info!("{line}");
+    }
+    let [beside, landed, again] = sync_lands::take_counts();
+    if sync_lands::enabled() {
+        tracing::info!(
+            "heap syncs behind a flight on mangrove-sync-lands per frame (MANGROVE_SYNC_LANDS=1): {:.1}, \
+             flights landed during them {:.1}, synced again for the views a landing made {:.1}",
+            beside as f64 / frames,
+            landed as f64 / frames,
+            again as f64 / frames,
+        );
+    }
+    let elsewhere = ELSEWHERE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if prep_ahead_enabled() {
         let per = |n: u64| n as f64 / frames;
         let p = PROBE.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
@@ -1830,7 +2319,10 @@ pub(crate) fn log_frame(frames: f64) {
              was {:.1}; landed it first for: not quiet at landing {:.1}, eviction {:.1}, view remake {:.1}, \
              barrier lists {:.1}, heap fill {:.1}, title copies {:.1}, marks of the new one {:.1}, no second \
              mark {:.1}; behind one not quiet by ranges {:.1} (MANGROVE_PREP_AHEAD=ranges), landed it first for \
-             what it writes {:.1}, CPU reads {:.1}, page tables it reads {:.1}, first reads it may make {:.1}",
+             what it writes {:.1}, CPU reads {:.1}, page tables it reads {:.1}, first reads it may make {:.1}, \
+             its run done {:.1}, the settle of its writes at unknown addresses {:.1} (MANGROVE_SPEC_PREP); pages \
+             at other addresses added to flights' writes {:.0}, preparations behind flights whose written pages a \
+             host copy shows {:.1} (settled with MANGROVE_SPEC_PREP, else landed first)",
             per(ahead[0]),
             per(ahead[1]),
             per(ahead[2]),
@@ -1846,6 +2338,10 @@ pub(crate) fn log_frame(frames: f64) {
             per(ahead[11]),
             per(ahead[12]),
             per(ahead[13]),
+            per(ahead[2 + Early::Done as usize]),
+            per(ahead[2 + Early::Settle as usize]),
+            per(elsewhere[0]),
+            per(elsewhere[1]),
         );
         #[cfg(feature = "diagnostics")]
         {
@@ -2153,6 +2649,7 @@ impl Host {
         // Behind all flights in the air when every one is quiet at landing or
         // (`MANGROVE_PREP_AHEAD=ranges`) has known writes: union what the
         // preparation must keep off.
+        let mut shown = false;
         let (behind, ahead_of) = if ahead {
             let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
             if state.flights.is_empty() {
@@ -2166,7 +2663,19 @@ impl Host {
                         combined.merge(w);
                     }
                 }
-                (true, Some(combined.behind()))
+                let all = combined.behind();
+                // A host copy shows what they write and nothing settles
+                // (`Writes::behind`): they land first, as flights whose
+                // writes are not known.
+                if all.unknown != 0 && !spec_prep_enabled() {
+                    shown = true;
+                    (false, None)
+                } else {
+                    if all.unknown != 0 {
+                        note_settle_why(all.unknown);
+                    }
+                    (true, Some(all))
+                }
             } else {
                 (false, None)
             }
@@ -2183,7 +2692,8 @@ impl Host {
                     None
                 } else {
                     let first = state.flights.iter().find_map(|f| f.unknown);
-                    Some(first.unwrap_or(Unknown::After))
+                    let other = if shown { Unknown::CopyShown } else { Unknown::After };
+                    Some(first.unwrap_or(other))
                 }
             };
             note_blocked(match first_unknown {
@@ -2224,6 +2734,19 @@ impl Host {
             let run_refs: Vec<&HostList> = segments.iter().map(|s| &**s).collect();
             self.prepare_submission(next, slot, &run_refs, &barrier_before, false)
         };
+        // `MANGROVE_SPEC_PREP=1`: a flight whose landing writes title memory
+        // at unknown addresses lands before the next is launched (its
+        // settle, in `prepare_submission`, did that already).
+        let left_unknown = ahead_of_unknown();
+        debug_assert!(
+            !(left_unknown && self.has_in_flight()),
+            "a preparation behind a flight with unknown writes did not settle"
+        );
+        if left_unknown {
+            settle_landing();
+        }
+        // Of the preparing, the wait for that landing: counted as landing.
+        let prep_wait = prep.landing_wait;
         if probing {
             let asked = PROBE_ASKED.with(|p| p.borrow_mut().take()).unwrap_or_default();
             let landed = LAST_LANDED.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -2273,7 +2796,7 @@ impl Host {
             let landed_for = LANDED_FOR.with(std::cell::Cell::take);
             note_blocked(match (still_behind, landed_for) {
                 (true, _) => Blocked::Behind as usize,
-                (false, Some(why)) => Blocked::Unknown as usize + 5 + why as usize,
+                (false, Some(why)) => Blocked::Unknown as usize + UNKNOWNS + why as usize,
                 (false, None) => Blocked::Ran as usize,
             });
         }
@@ -2448,17 +2971,27 @@ impl Host {
         };
         drop(split_pool);
         let sent = std::time::Instant::now();
-        add_step(Step::Landing, landed - asked);
-        add_step(Step::Preparing, launched - landed);
+        add_step(Step::Landing, (landed - asked) + prep_wait);
+        add_step(
+            Step::Preparing,
+            (launched - landed).saturating_sub(prep_wait),
+        );
         add_step(Step::Launching, sent - launched);
         FLIGHTS.fetch_add(1, Ordering::Relaxed);
         crate::watch::causes::flight();
 
         let quiet = prep.uploads.is_none() && segments.iter().all(|s| s.quiet_at_landing());
+        // `MANGROVE_SPEC_PREP=1`: writes at addresses known only at its
+        // landing are taken too (`Writes::unknown`); the preparation behind
+        // it settles.
         let (writes, unknown) = if !quiet && prep_ranges_enabled() {
             let mut w = Writes::default();
-            match segments.iter().try_for_each(|s| s.ahead_writes(&mut w)) {
-                Ok(()) => (Some(w), None),
+            let spec = spec_prep_enabled();
+            match segments.iter().try_for_each(|s| s.ahead_writes(&mut w, spec)) {
+                Ok(()) => {
+                    let first = w.first_unknown();
+                    (Some(w), first)
+                }
                 Err(why) => (None, Some(why)),
             }
         } else {
@@ -2708,6 +3241,41 @@ impl Host {
             super::held::Count::GapUs,
             ahead_done.elapsed().as_micros() as u64,
         );
+    }
+
+    /// The fence value of the oldest flight in the air if the GPU has run
+    /// it (its queue fence reached); `None` with none, or while it is not
+    /// launched yet (`MANGROVE_ASYNC_LAUNCH`) or held (`MANGROVE_LAUNCH_HELD`).
+    fn front_flight_ran(&self) -> Option<u64> {
+        let front = {
+            let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+            if state.landing {
+                return None;
+            }
+            state.flights.front().map(|f| {
+                (
+                    f.fence_value,
+                    f.is_async,
+                    f.queue_fence_value,
+                    f.waited,
+                    f.held.is_some(),
+                )
+            })
+        };
+        let (fence_value, is_async, value, waited, held) = front?;
+        if held || !launched(fence_value) {
+            return None;
+        }
+        if !waited {
+            return Some(fence_value);
+        }
+        let fence = if is_async {
+            self.async_fence().unwrap_or(&self.fence)
+        } else {
+            &self.fence
+        };
+        // SAFETY: plain fence completion query.
+        (unsafe { fence.GetCompletedValue() } >= value).then_some(fence_value)
     }
 
     /// Whether a flight is currently in the air or landing.
@@ -5145,5 +5713,419 @@ void main() {
         ENQUEUED_LAUNCHES.store(base_enqueued, Ordering::Release);
         LAUNCHED_COUNT.store(base_launched_seq, Ordering::Release);
         LAUNCHED_FENCE.store(orig_fence, Ordering::Release);
+    }
+
+    /// `MANGROVE_SPEC_PREP=1` tests: a title page in write-tracked memory
+    /// (taken by its copy, so clean until written), or in plain memory
+    /// (never clean: its refreshes wait for the settle).
+    fn spec_page(tracked: bool) -> (*mut u8, u64, Arc<crate::shadow::Shadow>) {
+        if !tracked {
+            return title_page();
+        }
+        let page = crate::watch::PAGE;
+        let p = crate::watch::tests::pool(1);
+        crate::shadow::register(p, p as u64, page as u64);
+        let copy = crate::shadow::find(p as u64, page as u64).expect("a copy of tracked memory");
+        copy.update(p, page);
+        (p as *mut u8, p as u64, copy)
+    }
+
+    /// A list whose only effect is what its landing writes into title memory
+    /// at `at`: work after it (as a texture read-back into a buffer does)
+    /// or a bottom-of-pipe write.
+    fn writes_at_landing(host: &Host, at: u64, value: u32, bottom_of_pipe: bool) -> Arc<HostList> {
+        let seg = Arc::new(host.new_list().expect("host list"));
+        if bottom_of_pipe {
+            seg.defer_write(at as *mut u8, Written::Value(u64::from(value)), 4);
+        } else {
+            let at = at as usize;
+            seg.defer_after(move || {
+                let bytes = value.to_le_bytes();
+                let _writing = crate::watch::writing(at, 4);
+                crate::host::write_mapped(at as *mut u8, bytes.as_ptr(), 4);
+            });
+        }
+        seg.close();
+        seg
+    }
+
+    /// Behind a flight whose landing writes title memory at an address
+    /// known only then, the next submission is prepared while it is in the
+    /// air, launched once it landed, and reads what the landing wrote: the
+    /// copy it refreshes is brought up to date at the settle (asked again
+    /// if it was clean when first asked, refreshed only then if it is never
+    /// clean). Needs the host GPU (Wine), as the other flight tests.
+    fn spec_prep_reads_what_the_landing_wrote(tracked: bool, bottom_of_pipe: bool) {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_spec_prep();
+        until_taken(|| {
+            crate::resource::evict_unused();
+            let (b_ptr, b, b_copy) = spec_page(tracked);
+            let clean = b_copy.clean();
+            let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+            let value = 0x7A7A_0001 + u32::from(tracked) + 2 * u32::from(bottom_of_pipe);
+            let before = (ahead_counts(), crate::spec_prep::peek());
+
+            TEST_PAUSE_LANDING.store(true, Ordering::Release);
+            host.execute_flight1(
+                vec![writes_at_landing(host, b, value, bottom_of_pipe)],
+                vec![],
+            );
+            let in_air = flights_in_air(host) == 1;
+            host.execute_flight1(vec![reads(host, &b_copy, b, &out)], vec![]);
+            let after = (ahead_counts(), crate::spec_prep::peek());
+            let spec = |c: crate::spec_prep::Count| after.1[c as usize] - before.1[c as usize];
+            // Prepared behind it, and launched only once it landed.
+            let taken = in_air
+                && after.0[0] - before.0[0] == 1
+                && after.0[1] == before.0[1]
+                && spec(crate::spec_prep::Count::Prepared) == 1
+                && (!tracked || !clean || spec(crate::spec_prep::Count::ReAsked) >= 1);
+            assert!(
+                flights_in_air(host) <= 1,
+                "launched behind a flight with unknown writes"
+            );
+
+            TEST_PAUSE_LANDING.store(false, Ordering::Release);
+            host.finish_flight_now();
+            // SAFETY: both flights have landed; valid title memory.
+            unsafe {
+                assert_eq!(
+                    b_ptr.cast::<u32>().read_volatile(),
+                    value,
+                    "the landing's write"
+                );
+                assert_eq!(
+                    out_ptr.cast::<u32>().read_volatile(),
+                    value,
+                    "the next submission saw it"
+                );
+            }
+            if tracked {
+                crate::shadow::unregister(b_ptr as usize, b);
+            }
+            taken
+        });
+    }
+
+    #[test]
+    fn spec_prep_reads_what_work_after_wrote_into_a_clean_copy() {
+        spec_prep_reads_what_the_landing_wrote(true, false);
+    }
+
+    #[test]
+    fn spec_prep_reads_what_work_after_wrote_into_a_copy_never_clean() {
+        spec_prep_reads_what_the_landing_wrote(false, false);
+    }
+
+    #[test]
+    fn spec_prep_reads_a_bottom_of_pipe_write_into_a_copy() {
+        spec_prep_reads_what_the_landing_wrote(true, true);
+    }
+
+    /// `MANGROVE_SPEC_PREP=1`: behind a flight whose writes are known, a
+    /// title copy that touches none of them runs while it is in the air; the
+    /// copy's destination is held, so the next list's refresh of it lands
+    /// the flight first and reads the copied bytes. A title copy into what
+    /// the flight writes lands it first, and goes over the GPU's bytes, as
+    /// in the normal order. Needs the host GPU (Wine).
+    fn spec_prep_title_copy(into_what_it_writes: bool) {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_spec_prep();
+        until_taken(|| {
+            crate::resource::evict_unused();
+            let (a_ptr, a, a_copy) = title_page();
+            let (b_ptr, b, b_copy) = title_page();
+            let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+            let from = [0x5EED_0001u32 + u32::from(into_what_it_writes); 4];
+            let (dst_ptr, dst, dst_copy) = if into_what_it_writes { (a_ptr, a, &a_copy) } else { (b_ptr, b, &b_copy) };
+            let before = (ahead_counts(), crate::spec_prep::peek());
+
+            TEST_PAUSE_LANDING.store(true, Ordering::Release);
+            host.execute_flight1(vec![writes_back(host, &a_copy, a, 0xCAFE_BABE)], vec![]);
+            let in_air = flights_in_air(host) == 1;
+            let copies = Arc::new(host.new_list().expect("copies"));
+            copies.defer_copy(dst_ptr, from.as_ptr().cast(), 16);
+            copies.close();
+            host.execute_flight1(vec![copies, reads(host, dst_copy, dst, &out)], vec![false, false]);
+            let after = (ahead_counts(), crate::spec_prep::peek());
+            let spec = |c: crate::spec_prep::Count| after.1[c as usize] - before.1[c as usize];
+            let early = |e: Early| after.0[2 + e as usize] - before.0[2 + e as usize];
+            let taken = in_air
+                && after.0[0] - before.0[0] == 1
+                && if into_what_it_writes {
+                    spec(crate::spec_prep::Count::CopiesLanded) == 1 && early(Early::TitleCopy) == 1
+                } else {
+                    spec(crate::spec_prep::Count::CopiesAhead) == 1 && early(Early::TitleCopy) == 0
+                };
+
+            TEST_PAUSE_LANDING.store(false, Ordering::Release);
+            host.finish_flight_now();
+            // SAFETY: both flights have landed; valid title memory.
+            unsafe {
+                assert_eq!(dst_ptr.cast::<u32>().read_volatile(), from[0], "the title copy's bytes");
+                assert_eq!(out_ptr.cast::<u32>().read_volatile(), from[0], "the next list read them");
+                if !into_what_it_writes {
+                    assert_eq!(a_ptr.cast::<u32>().read_volatile(), 0xCAFE_BABE, "the GPU's write went back");
+                }
+            }
+            taken
+        });
+    }
+
+    #[test]
+    fn spec_prep_runs_a_title_copy_clear_of_the_flight_while_it_is_in_the_air() {
+        spec_prep_title_copy(false);
+    }
+
+    #[test]
+    fn spec_prep_lands_the_flight_before_a_title_copy_into_what_it_writes() {
+        spec_prep_title_copy(true);
+    }
+
+    /// Without `MANGROVE_SPEC_PREP=1` (`MANGROVE_PREP_AHEAD=ranges` alone) a
+    /// flight with work after it still lands before the next is prepared.
+    #[test]
+    fn prep_ranges_alone_lands_a_flight_with_work_after_first() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        until_taken(|| {
+            crate::resource::evict_unused();
+            let (b_ptr, b, b_copy) = title_page();
+            let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+            let before = ahead_counts();
+            TEST_PAUSE_LANDING.store(true, Ordering::Release);
+            host.execute_flight1(vec![writes_at_landing(host, b, 0x7B7B_0001, false)], vec![]);
+            let in_air = flights_in_air(host) == 1;
+            host.execute_flight1(vec![reads(host, &b_copy, b, &out)], vec![]);
+            let after = ahead_counts();
+            let taken = in_air && after[0] == before[0];
+            TEST_PAUSE_LANDING.store(false, Ordering::Release);
+            host.finish_flight_now();
+            // SAFETY: both flights have landed; valid title memory.
+            unsafe {
+                assert_eq!(b_ptr.cast::<u32>().read_volatile(), 0x7B7B_0001);
+                assert_eq!(out_ptr.cast::<u32>().read_volatile(), 0x7B7B_0001);
+            }
+            taken
+        });
+    }
+
+    /// Behind a flight whose writes are known (`MANGROVE_PREP_AHEAD=ranges`),
+    /// a submission that reads a host copy showing, at another address, the
+    /// physical page that flight's shaders write reads what they wrote, as
+    /// the console's order gives it: the copy was clean when the
+    /// preparation asked for it, and goes dirty only at the landing.
+    #[test]
+    fn a_copy_at_another_address_reads_what_the_known_flight_ahead_wrote() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        let page = crate::watch::PAGE;
+        let mut round = 0u32;
+        until_taken(|| {
+            round += 1;
+            crate::resource::evict_unused();
+            let (a, b) = crate::watch::tests::twin_views(1);
+            // SAFETY: our fresh views of one page.
+            unsafe { (a as *mut u32).write_volatile(0x1111_0000) };
+            crate::shadow::register(a, a as u64, page as u64);
+            crate::shadow::register(b, b as u64, page as u64);
+            let a_copy =
+                crate::shadow::find(a as u64, page as u64).expect("a copy at the first address");
+            let b_copy =
+                crate::shadow::find(b as u64, page as u64).expect("a copy at the second address");
+            a_copy.update(a, page);
+            b_copy.update(b, page);
+            let tracked = b_copy.dirty_bit().is_some() && b_copy.clean();
+            let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+            let value = 0xC0DE_0000 + round;
+            TEST_PAUSE_LANDING.store(true, Ordering::Release);
+            host.execute_flight1(vec![writes_back(host, &a_copy, a as u64, value)], vec![]);
+            let in_air = flights_in_air(host) == 1;
+            let clean_at_the_ask = b_copy.clean();
+            host.execute_flight1(vec![reads(host, &b_copy, b as u64, &out)], vec![]);
+            TEST_PAUSE_LANDING.store(false, Ordering::Release);
+            host.finish_flight_now();
+            // SAFETY: both flights have landed; our views and mapped output.
+            let (title, read) = unsafe {
+                (
+                    (b as *const u32).read_volatile(),
+                    out_ptr.cast::<u32>().read_volatile(),
+                )
+            };
+            crate::shadow::unregister(a, a as u64);
+            crate::shadow::unregister(b, b as u64);
+            assert_eq!(
+                title, value,
+                "the flight's write reached the page, seen at the other address"
+            );
+            if !tracked {
+                crate::skipped_gpu_test("the second view's copy has no write tracking here");
+                return true;
+            }
+            if in_air && clean_at_the_ask {
+                assert_eq!(
+                    read, value,
+                    "the submission behind read the copy at the other address without the flight's write"
+                );
+            }
+            in_air && clean_at_the_ask
+        });
+    }
+
+    /// As [`a_copy_at_another_address_reads_what_the_known_flight_ahead_wrote`],
+    /// the copy reached through a page table: the table's step passes clean
+    /// copies by without asking for them, so only the flight's footprint
+    /// can tell that the copy shows what it writes (`Writes::behind`: the
+    /// preparation settles, and the table is looked at again after the
+    /// landing).
+    #[test]
+    fn a_page_table_copy_at_another_address_reads_what_the_known_flight_ahead_wrote() {
+        let _guard = crate::memory::tests::gpu_test_lock();
+        let (Some(host), Some(_views)) = (host(), crate::memory::heap()) else {
+            return;
+        };
+        let _mode = ModeGuard::with_spec_prep();
+        let page = crate::watch::PAGE;
+        let mut round = 0u32;
+        until_taken(|| {
+            round += 1;
+            crate::resource::evict_unused();
+            let (a, b) = crate::watch::tests::twin_views(1);
+            assert!(
+                b < 1 << 40,
+                "the second view at {b:#x}, above what a page table names"
+            );
+            // SAFETY: our fresh views of one page.
+            unsafe { (a as *mut u32).write_volatile(0x2222_0000) };
+            crate::shadow::register(a, a as u64, page as u64);
+            crate::shadow::register(b, b as u64, page as u64);
+            let a_copy =
+                crate::shadow::find(a as u64, page as u64).expect("a copy at the first address");
+            let b_copy =
+                crate::shadow::find(b as u64, page as u64).expect("a copy at the second address");
+            // A submission with the table: it names both copies from here on.
+            let warm = host.new_list().unwrap();
+            let _map = crate::memory::bind(&warm, crate::memory::OURS).expect("a page table");
+            warm.close();
+            host.execute(&[&warm]);
+            a_copy.update(a, page);
+            b_copy.update(b, page);
+            let tracked = b_copy.dirty_bit().is_some() && b_copy.clean();
+            let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+            let value = 0xFACE_0000 + round;
+            TEST_PAUSE_LANDING.store(true, Ordering::Release);
+            host.execute_flight1(vec![writes_back(host, &a_copy, a as u64, value)], vec![]);
+            let in_air = flights_in_air(host) == 1;
+            let clean_at_the_ask = b_copy.clean();
+            // The reader: its page table's step brings the copies it names
+            // up to date; it copies the copy's first word out.
+            let seg = Arc::new(host.new_list().expect("host list"));
+            let _map = crate::memory::bind(&seg, crate::memory::OURS).expect("a page table");
+            seg.copy_buffer(&out, 0, &b_copy.buffer, b_copy.offset(b as u64), 4);
+            seg.keep(&out);
+            seg.close();
+            host.execute_flight1(vec![seg], vec![]);
+            TEST_PAUSE_LANDING.store(false, Ordering::Release);
+            host.finish_flight_now();
+            // SAFETY: both flights have landed; our view and mapped output.
+            let (title, read) = unsafe {
+                (
+                    (b as *const u32).read_volatile(),
+                    out_ptr.cast::<u32>().read_volatile(),
+                )
+            };
+            crate::shadow::unregister(a, a as u64);
+            crate::shadow::unregister(b, b as u64);
+            assert_eq!(
+                title, value,
+                "the flight's write reached the page, seen at the other address"
+            );
+            if !tracked {
+                crate::skipped_gpu_test("the second view's copy has no write tracking here");
+                return true;
+            }
+            if in_air && clean_at_the_ask {
+                assert_eq!(
+                    read, value,
+                    "the submission behind read the page table's copy at the other address without the flight's write"
+                );
+            }
+            in_air && clean_at_the_ask
+        });
+    }
+
+    /// `MANGROVE_SPEC_PREP=1`: the frame report counts the preparations that
+    /// settle by each reason their flights' writes are not known.
+    #[test]
+    fn settles_are_counted_by_why() {
+        let _mode = ModeGuard::with_spec_prep();
+        let _ = settle_why_line(1.0);
+        note_settle_why((1 << Unknown::BottomOfPipe as u8) | (1 << Unknown::CopyShown as u8));
+        let line = settle_why_line(1.0).expect("a line with MANGROVE_SPEC_PREP=1");
+        for part in [
+            "per frame: 1.00;",
+            "a bottom-of-pipe write into a host copy 1.00",
+            "a host copy showing pages they write 1.00",
+            "title-memory stores 0.00",
+        ] {
+            assert!(line.contains(part), "{part:?} in {line:?}");
+        }
+    }
+
+    /// `MANGROVE_SYNC_LANDS=1`: behind a flight whose landing writes title
+    /// memory (a bottom-of-pipe write into a host copy), the next
+    /// preparation's heap sync runs on `mangrove-sync-lands` while this
+    /// thread lands the flight once the GPU is done. The next submission
+    /// still reads what the landing wrote, and the fence attached to the
+    /// first moves.
+    #[test]
+    fn sync_lands_lands_the_flight_beside_the_heap_sync() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_spec_prep();
+        sync_lands::TEST_SYNC_LANDS.store(2, Ordering::Release);
+        until_taken(|| {
+            crate::resource::evict_unused();
+            let (b_ptr, b, b_copy) = spec_page(true);
+            let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+            let (_q, f) = make_queue_and_fence();
+            let value = 0x5A5A_0001;
+            let _ = sync_lands::take_counts();
+            TEST_PAUSE_LANDING.store(true, Ordering::Release);
+            host.execute_flight1(vec![writes_at_landing(host, b, value, true)], vec![]);
+            assert!(host.attach_signal(f, 7, false));
+            let in_air = flights_in_air(host) == 1;
+            host.execute_flight1(vec![reads(host, &b_copy, b, &out)], vec![]);
+            let [beside, ..] = sync_lands::take_counts();
+            TEST_PAUSE_LANDING.store(false, Ordering::Release);
+            host.finish_flight_now();
+            assert_eq!(crate::fence::value(f), 7, "the first flight's fence");
+            // SAFETY: both flights have landed; valid title memory.
+            unsafe {
+                assert_eq!(
+                    b_ptr.cast::<u32>().read_volatile(),
+                    value,
+                    "the landing's write"
+                );
+                assert_eq!(
+                    out_ptr.cast::<u32>().read_volatile(),
+                    value,
+                    "the next submission saw it"
+                );
+            }
+            crate::shadow::unregister(b_ptr as usize, b);
+            in_air && beside >= 1
+        });
+        sync_lands::TEST_SYNC_LANDS.store(0, Ordering::Release);
     }
 }

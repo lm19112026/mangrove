@@ -171,6 +171,9 @@ mod tiled;
 #[cfg(windows)]
 mod direct;
 pub mod signature;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod spec_prep;
 mod switch;
 // `MANGROVE_SYNC_PARALLEL=<n>`: a heap sync's slots made on several threads.
 #[cfg(windows)]

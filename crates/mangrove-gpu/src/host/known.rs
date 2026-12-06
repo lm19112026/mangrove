@@ -68,13 +68,32 @@ impl HostList {
     /// bottom-of-pipe write into a host copy (`MANGROVE_BOTTOM_OF_PIPE_KNOWN`):
     /// writes of known bytes the landing makes on the CPU
     /// ([`Self::known_landing_write`]).
-    pub(crate) fn ahead_writes(&self, w: &mut flight::Writes) -> Result<(), flight::Unknown> {
+    ///
+    /// With `spec` (`MANGROVE_SPEC_PREP=1`) none is: what is not known is
+    /// taken as writes at addresses known only at the landing
+    /// ([`flight::Writes::unknown_for`]), and the copies the page tables of
+    /// its storing title-memory programs name count whole (their shaders
+    /// write them; the copy-back after it puts them back).
+    pub(crate) fn ahead_writes(
+        &self,
+        w: &mut flight::Writes,
+        spec: bool,
+    ) -> Result<(), flight::Unknown> {
         use flight::{Known, NotQuiet as N, Unknown};
         let reasons = self.not_quiet_reasons();
         let marks = self.marks_writes();
         let mut d = self.deferred();
+        // What is not known: taken as unknown with `spec`, else the reason.
+        let unknown = |why: Unknown, w: &mut flight::Writes| {
+            if spec {
+                w.unknown_for(why);
+                Ok(())
+            } else {
+                Err(why)
+            }
+        };
         if reasons & (1 << N::ReadBack as u8) != 0 {
-            return Err(Unknown::TextureBacks);
+            unknown(Unknown::TextureBacks, w)?;
         }
         if reasons & (1 << N::After as u8) != 0 {
             let copy_backs = if Self::memory_reads_only(&d) {
@@ -88,13 +107,24 @@ impl HostList {
                 0
             };
             if copy_backs + backs < d.after.len() {
-                return Err(if copy_backs < d.after_copy_back {
-                    Unknown::MemoryStores
-                } else if backs < d.footprint_backs.len() {
-                    Unknown::ReadBack
-                } else {
-                    Unknown::After
-                });
+                let stores = copy_backs < d.after_copy_back;
+                unknown(
+                    if stores {
+                        Unknown::MemoryStores
+                    } else if backs < d.footprint_backs.len() {
+                        Unknown::ReadBack
+                    } else {
+                        Unknown::After
+                    },
+                    w,
+                )?;
+                if stores {
+                    for &key in &d.memory_keys {
+                        crate::memory::copies(key, |copy| {
+                            w.copy_whole(std::sync::Arc::as_ptr(copy) as usize);
+                        });
+                    }
+                }
             }
         }
         if marks {
@@ -111,7 +141,7 @@ impl HostList {
                 .all(|&(from, to)| Self::known_landing_write(&mut d.landing_holds, from, to, w));
             d.footprint_backs = backs;
             if !known {
-                return Err(Unknown::ReadBack);
+                unknown(Unknown::ReadBack, w)?;
             }
         }
         let bottom_of_pipe = Known::BottomOfPipe.on();
@@ -119,12 +149,13 @@ impl HostList {
             let to = at.saturating_add(bytes);
             if bottom_of_pipe {
                 if !Self::known_landing_write(&mut d.landing_holds, at, to, w) {
-                    return Err(Unknown::BottomOfPipe);
+                    unknown(Unknown::BottomOfPipe, w)?;
+                    w.span(at, to);
                 }
                 continue;
             }
             if crate::shadow::find(at as u64, bytes as u64).is_some() {
-                return Err(Unknown::BottomOfPipe);
+                unknown(Unknown::BottomOfPipe, w)?;
             }
             w.span(at, to);
         }
