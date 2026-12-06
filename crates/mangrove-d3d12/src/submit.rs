@@ -508,6 +508,11 @@ impl Batch {
         (queue, submission, tag, lane): (usize, u64, u8, usize),
         part: Part,
     ) -> Batch {
+        // The worker thread's own encoding scope, as `on_lane`'s is for the
+        // caller's: nothing else enters one on these threads (`parallel`'s
+        // worker runs bare), so the batch takes it here, before anything
+        // else, and the field drops it last (open-bugs H).
+        let encoding = mangrove_metal::encoding::enter();
         // SAFETY: as in `on_lane`, on this thread.
         let pool = unsafe { (gpu.wm.NSAutoreleasePool_alloc_init)() };
         Batch {
@@ -556,6 +561,7 @@ impl Batch {
             _lock: None,
             tag,
             lane,
+            _encoding: encoding,
         }
     }
 
