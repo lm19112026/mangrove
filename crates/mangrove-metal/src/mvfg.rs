@@ -160,7 +160,9 @@ pub struct Generate<'a> {
     pub dilated: Handle,
     pub keys: Handle,
     pub levels: &'a [Handle; 7],
-    pub out: Handle,
+    /// One output per generated frame (`count` entries), resolved in order
+    /// (larp's `Frame::outputs`).
+    pub out: &'a [Handle],
     /// `rsz`, `rsz_a`, `osz`, the flags and the plane distances; `t` and
     /// `level` are set per generated frame and per pass.
     pub base: MvfgArgs,
@@ -180,9 +182,9 @@ pub struct Generate<'a> {
 /// # Safety
 /// `cmdbuf` has no encoder open and lives in a pool of the caller's; `fence`
 /// is 0 or a live `MTLFence`; the pictures and the snapshots are live and
-/// readable, `out` writable, the generator's textures live (the keys buffer
-/// at least `rsz` pixels, the levels at their sizes); `count` 1 to
-/// [`MOST`].
+/// readable, each of `out`'s `count` entries writable in turn, the
+/// generator's textures live (the keys buffer at least `rsz` pixels, the
+/// levels at their sizes); `count` 1 to [`MOST`].
 pub unsafe fn encode_generate(
     wm: &Winemetal,
     k: &MvfgKernels,
@@ -204,7 +206,6 @@ pub unsafe fn encode_generate(
     for (l, level) in g.levels.iter().enumerate() {
         e.texture(5 + l as u8, *level);
     }
-    e.texture(12, g.out);
     let mut base = g.base;
     if !g.show_b {
         // Prep: B's motion dilated by nearest depth, once before the frames
@@ -248,6 +249,9 @@ pub unsafe fn encode_generate(
             }
             c.level = 0;
         }
+        // Each generated frame resolves into its own output (larp's
+        // per-frame descriptor table); the binding goes with the dispatch.
+        e.texture(12, g.out[frame]);
         e.pipeline(k.resolve, GROUP);
         args(&e, &c);
         e.dispatch(g.base.osz);

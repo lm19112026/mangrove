@@ -83,6 +83,7 @@ pub mod fence;
 pub mod frame;
 #[cfg(windows)]
 mod framegen;
+mod mvfg;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod fresh;

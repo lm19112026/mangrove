@@ -219,6 +219,25 @@ pub unsafe fn encode_blit_copy(
     let _ = &mut update;
 }
 
+/// Whether MVFG frame generation (`MANGROVE_MVFG=1`) is requested and
+/// supported by the active Metal host. It is checked first: with both it and
+/// `MANGROVE_FRAMEGEN` set, MVFG's own generation takes the pair (the host
+/// logs that once).
+pub fn mvfg_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = crate::switch::on("MANGROVE_MVFG");
+        if asked && !metal_record_supported() {
+            tracing::warn!("MANGROVE_MVFG=1 requested, but native Metal host exports are unavailable");
+            return false;
+        }
+        if asked {
+            tracing::info!("MVFG frame generation enabled (MANGROVE_MVFG=1)");
+        }
+        asked
+    })
+}
+
 /// Whether MetalFX Frame Generation (`MANGROVE_FRAMEGEN=1`) is requested and
 /// supported by the active Metal host.
 pub fn framegen_enabled() -> bool {

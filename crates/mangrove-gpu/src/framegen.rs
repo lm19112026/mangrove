@@ -60,7 +60,7 @@ struct Pipeline {
 ///   never feed back into the interval estimate.
 /// - **Compile spikes**: a one- or two-frame pipeline compilation hitch does
 ///   not inflate the median or stall subsequent fast frames.
-struct FramePacer {
+pub(crate) struct FramePacer {
     recent_work: [f64; Self::WINDOW],
     len: usize,
     next: usize,
@@ -78,7 +78,7 @@ impl FramePacer {
     const MAX_PACE_SECS: f64 = 0.25;
     const DEFAULT_WORK_SECS: f64 = 1.0 / 30.0;
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             recent_work: [0.0; Self::WINDOW],
             len: 0,
@@ -89,14 +89,14 @@ impl FramePacer {
 
     /// Clears collected work-time samples across resize, menu/world
     /// transitions, or interpolation resets while keeping `last_present_end`.
-    fn reset_window(&mut self) {
+    pub(crate) fn reset_window(&mut self) {
         self.len = 0;
         self.next = 0;
     }
 
     /// Records the pure work time elapsed since the end of the previous
     /// real-frame `Present()`, before the current pair's `Present()` calls.
-    fn note_frame_ready(&mut self, now: Instant) {
+    pub(crate) fn note_frame_ready(&mut self, now: Instant) {
         if let Some(prev_end) = self.last_present_end {
             let dt = now.saturating_duration_since(prev_end).as_secs_f64();
             self.push_work_sample(dt);
@@ -105,7 +105,7 @@ impl FramePacer {
 
     /// Records when the real frame's `Present()` returned so the next frame's
     /// work time excludes all swap-chain / CoreAnimation wait time.
-    fn mark_present_finished(&mut self, now: Instant) {
+    pub(crate) fn mark_present_finished(&mut self, now: Instant) {
         self.last_present_end = Some(now);
     }
 
@@ -131,6 +131,17 @@ impl FramePacer {
         (self.median_work_secs() * Self::HALF_FRAME_RATIO)
             .clamp(Self::MIN_PACE_SECS, Self::MAX_PACE_SECS)
     }
+
+    /// The hold for each picture after the first generated one: the tuned
+    /// half-frame ratio for a generated/real pair, an even split of the
+    /// median work across the `count` pictures beyond the first for more
+    /// generated frames than one.
+    pub(crate) fn picture_pace_secs(&self, count: usize) -> f64 {
+        if count <= 1 {
+            return self.half_frame_pace_secs();
+        }
+        (self.median_work_secs() / count as f64).clamp(Self::MIN_PACE_SECS, Self::MAX_PACE_SECS)
+    }
 }
 
 /// The dimensions of the active picture and the presentation context it
@@ -144,19 +155,19 @@ pub(crate) struct Viewport {
 }
 
 impl Viewport {
-    fn active_size(self) -> [u32; 2] {
+    pub(crate) fn active_size(self) -> [u32; 2] {
         [self.picture.0, self.picture.1]
     }
 }
 
 #[derive(Default)]
-struct History {
-    viewport: Option<Viewport>,
-    valid: bool,
+pub(crate) struct History {
+    pub(crate) viewport: Option<Viewport>,
+    pub(crate) valid: bool,
 }
 
 impl History {
-    fn update(&mut self, viewport: Viewport) -> bool {
+    pub(crate) fn update(&mut self, viewport: Viewport) -> bool {
         if self.viewport.replace(viewport) == Some(viewport) {
             return false;
         }
@@ -528,7 +539,7 @@ unsafe extern "system" fn release_framegen(ctx: *mut c_void) {
     }
 }
 
-fn create_texture(
+pub(crate) fn create_texture(
     device: &ID3D12Device,
     width: u32,
     height: u32,
