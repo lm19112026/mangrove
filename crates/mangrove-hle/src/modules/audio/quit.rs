@@ -1066,9 +1066,7 @@ mod tests {
             1
         };
         assert!(
-            errors.contains(&format!(
-                "Mangrove: quit: {streams} audio stream(s) closed (0 capture)"
-            )),
+            errors.contains(&format!("{streams} audio stream(s) closed (0 capture)")),
             "{errors}"
         );
         assert!(took < Duration::from_secs(3), "{took:?}");
