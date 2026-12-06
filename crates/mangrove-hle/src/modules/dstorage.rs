@@ -1116,14 +1116,22 @@ impl Lanes {
     }
 
     /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
+    /// its lane that has started the fewest bytes (with [`order_oldest`]:
+    /// its lane with the oldest submitted batch), if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
+        // A lane's first read is of its oldest batch, whose reads all lie
+        // between that batch's submit and the next ([`Lanes::submit_as`]),
+        // so the first reads' numbers order the lanes' oldest batches.
+        let oldest = order_oldest();
         let (_, _, id) = busy()
             .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
+            .filter_map(|(&id, l)| {
+                let first = l.reads.front()?.0;
+                Some(if oldest { (first, 0, id) } else { (l.clock, first, id) })
+            })
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
         let &(seq, request) = lane.reads.front()?;
@@ -1260,6 +1268,20 @@ impl Lanes {
             (seq, command)
         });
         let hold_page_reads = by == By::Auto && hold_delay() > std::time::Duration::ZERO;
+        // With [`order_oldest`], the reads between two status entries (a
+        // batch) are started costliest first: the lane's reads stay grouped
+        // by batch, batches in order, so its first read is still of its
+        // oldest batch and numbered below that batch's status entry
+        // ([`Lanes::start`], [`Lane::flush`]).
+        let oldest = order_oldest();
+        // Where the reads of the batch being added start in `reads`.
+        let mut batch = lane.reads.len();
+        let costliest_first = |reads: &mut VecDeque<(u64, Request)>, from: usize| {
+            if oldest && reads.len() - from > 1 {
+                reads.make_contiguous();
+                reads.as_mut_slices().0[from..].sort_by_key(|(_, r)| std::cmp::Reverse(cost(r)));
+            }
+        };
         for (seq, command) in commands.into_iter().chain(new) {
             let hold = hold_page_reads
                 && match &command {
@@ -1274,11 +1296,18 @@ impl Lanes {
             }
             match command {
                 Command::Read(request) => lane.reads.push_back((seq, request)),
-                Command::Status(status) => lane.statuses.push_back((seq, status)),
+                Command::Status(status) => {
+                    costliest_first(&mut lane.reads, batch);
+                    batch = lane.reads.len();
+                    lane.statuses.push_back((seq, status));
+                }
             }
         }
+        costliest_first(&mut lane.reads, batch);
         // Released page reads can be older than the ready reads they join.
         // Statuses already stay ordered because every later status was held.
+        // (The seq order wins over the cost order when both apply: it is
+        // what makes a released batch's reads runnable at all.)
         if reorder_reads {
             lane.reads.make_contiguous().sort_unstable_by_key(|(seq, _)| *seq);
         }
@@ -1355,8 +1384,10 @@ impl Lane {
 }
 
 /// Writes `data` into the title's physical pages (`MANGROVE_DSTORAGE_WAITS`
-/// times it).
+/// times it). Bytes coming into them from a read that runs beside this one
+/// (MANGROVE_COMING_WAITS).
 fn write_pages(pages: &[usize], offset: usize, data: &[u8]) -> bool {
+    let _coming = super::xmem::soft::coming_into(pages, offset, data.len());
     let writing = waits::on().then(std::time::Instant::now);
     let written = super::xmem::write_physical(pages, offset, data);
     if let Some(writing) = writing {
@@ -1381,6 +1412,59 @@ fn staging_bytes(request: &Request) -> u64 {
         0
     };
     input + intermediate
+}
+
+/// Whether a batch's reads are started costliest first (`oldest`), or in
+/// the queue's order as before (`fair`). The title retires a queue's batch
+/// ring in order: a batch done before an older one is not seen until that
+/// one is, and the next texture job list waits on the pages of a batch not
+/// seen done. Sharing the workers fairly between the batches in flight made
+/// every one of them finish late when the workers were all busy; oldest
+/// first finishes each in the ring's order, as soon as it can. The console
+/// says nothing of an order between queues of one priority (its round robin
+/// is between priorities, by bytes: kept). On by default with the soft
+/// pages ([`MANGROVE_SOFT_PAGES`]); `MANGROVE_DSTORAGE_ORDER` overrides.
+fn order_oldest() -> bool {
+    static OLDEST: OnceLock<bool> = OnceLock::new();
+    *OLDEST.get_or_init(|| {
+        match std::env::var("MANGROVE_DSTORAGE_ORDER").as_deref().map(str::trim) {
+            Ok("oldest") => true,
+            Ok("fair") => false,
+            _ => mangrove_gpu::soft_pages_level() > 0,
+        }
+    })
+}
+
+/// What a read is thought to cost a worker, in nanoseconds, for the order
+/// of a batch's reads ([`order_oldest`]): its read (about 2 ns a byte,
+/// between a read from the host's file cache and one from the disk) and
+/// its decoding, from one thread's rates on the title's own streams
+/// (release build: zlib 860 MB/s out; BCPack BC1 244, BC5 224, BC7 141,
+/// BC6 135 MB/s out). The few multi-megabyte BC7 levels (up to 4 MiB,
+/// about 30 ms) are what keep a batch running longest: started first, the
+/// batch's other reads run beside them instead of after.
+fn cost(request: &Request) -> u64 {
+    let options = request.options;
+    let read = if options & MEMORY_SOURCE != 0 {
+        0
+    } else {
+        2 * u64::from(request.source_size) + 50_000
+    };
+    // Picoseconds a byte out.
+    let per_byte = match ((options & BCPACK) >> 1, options & ZLIB != 0) {
+        (0, true) => 1_200,
+        (0, false) => 0,
+        (bc, zlib) => {
+            let bc = match bc {
+                1 | 4 => 4_100,
+                3 | 5 => 4_500,
+                _ => 7_400,
+            };
+            // The zlib stage inflates the packed stream, smaller than the blocks.
+            bc + if zlib { 800 } else { 0 }
+        }
+    };
+    read + u64::from(request.destination_size) * per_byte / 1000
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -1876,11 +1960,25 @@ fn read_exact_at(
 fn into_destination(
     request: &Request,
     len: usize,
-    fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
+    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        // Into the pages behind the address, if they are the table of streamed
+        // pages' and mapped nowhere there (MANGROVE_SOFT_WRITE_PAGES).
+        if let Some(behind) = super::xmem::soft::behind(request.destination as usize, len) {
+            match behind.write(&mut fill) {
+                Some(filled) if filled.is_err() || behind.still() => return filled,
+                Some(_) => {}
+                None => tracing::warn!(
+                    len,
+                    "dstorage: a destination's pages could not be written; written at its address"
+                ),
+            }
+        }
         // Raw reads land through the kernel, which does not fault into the
-        // GPU side's guard on title buffers; open them first.
+        // GPU side's guard on title buffers; open them first, and the pages
+        // of them the table shows before that.
+        super::xmem::soft::before_kernel_write(request.destination as usize, len);
         let _writing = mangrove_gpu::kernel_will_write(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
@@ -1898,8 +1996,11 @@ fn into_destination(
         unsafe { std::slice::from_raw_parts(request.destination.cast::<usize>(), count) }.to_vec()
     };
     // Consecutive pages of one allocation (the usual case): written in
-    // place through one view.
-    if let Some(mut window) = super::xmem::page_window(&list(), offset, len) {
+    // place through one view. Bytes coming into them from a read that runs
+    // beside this one (MANGROVE_COMING_WAITS).
+    let pages = list();
+    let _coming = super::xmem::soft::coming_into(&pages, offset, len);
+    if let Some(mut window) = super::xmem::page_window(&pages, offset, len) {
         return fill(window.bytes()).map(drop);
     }
     let mut data = vec![0; len];
@@ -2032,6 +2133,40 @@ mod tests {
         }), Ok(()));
         assert_eq!(&out, b"abcd");
         assert_eq!(calls, 3);
+    }
+
+    fn read_request(options: u64, source_size: u32, destination_size: u32) -> Request {
+        Request {
+            options,
+            destination: std::ptr::null_mut(),
+            page_offset: 0,
+            destination_size,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    /// The cost of a read orders the decodings the way a batch is started
+    /// costliest first ([`order_oldest`]): a BC7 level costs more than a
+    /// BC1 one, a BC1 one more than a zlib one, a zlib one more than a raw
+    /// copy, and a memory source costs no read at all.
+    #[test]
+    fn cost_orders_the_costliest_first() {
+        let mib = 1 << 20;
+        let raw = cost(&read_request(0, mib, mib));
+        let zlib = cost(&read_request(ZLIB, mib, mib));
+        let bc1 = cost(&read_request(1 << 1, mib, mib));
+        let bc7 = cost(&read_request(7 << 1, mib, mib));
+        let memory = cost(&read_request(ZLIB | MEMORY_SOURCE, 0, mib));
+        assert!(raw < zlib, "a raw copy reads, a zlib one also decodes");
+        assert!(zlib < bc1);
+        assert!(bc1 < bc7);
+        assert!(memory < zlib, "a memory source reads nothing");
+        assert_eq!(cost(&read_request(MEMORY_SOURCE, 0, 0)), 0);
     }
 
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {

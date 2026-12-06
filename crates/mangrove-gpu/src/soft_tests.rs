@@ -1,0 +1,196 @@
+use super::*;
+
+/// The tests share [`HOOKS`] (a `OnceLock`) and the address space, so they
+/// run one at a time and keep to addresses of their own.
+static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A table of our own: the page's bytes by its address.
+static FAKE: std::sync::Mutex<Option<std::collections::HashMap<usize, Vec<u8>>>> =
+    std::sync::Mutex::new(None);
+
+fn fake_read_write(title: usize, host: *mut u8, len: usize, write: bool) -> bool {
+    let mut fake = FAKE.lock().unwrap();
+    let Some(page) = fake
+        .get_or_insert_with(Default::default)
+        .get_mut(&(title - title % PAGE))
+    else {
+        return false;
+    };
+    let within = title % PAGE;
+    // SAFETY: the caller's `len` bytes.
+    let host = unsafe { std::slice::from_raw_parts_mut(host, len) };
+    if write {
+        page[within..within + len].copy_from_slice(host);
+    } else {
+        host.copy_from_slice(&page[within..within + len]);
+    }
+    true
+}
+
+fn fake_fault(_: usize, _: bool, _: usize) -> bool {
+    false
+}
+
+fn hooks() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = HOOKS.set(SoftHooks {
+        read_write: fake_read_write,
+        fault: fake_fault,
+    });
+}
+
+#[test]
+fn the_bits_follow_the_table() {
+    hooks();
+    // Far from the other tests' addresses.
+    let base = 0x7c00_0000_0000usize;
+    assert!(!any(base, base + 4 * PAGE));
+    title_memory_soft(base + PAGE, 2 * PAGE, true);
+    assert!(any(base, base + 2 * PAGE));
+    assert!(any(base + 2 * PAGE, base + 3 * PAGE));
+    assert!(!any(base + 3 * PAGE, base + 4 * PAGE));
+    title_memory_soft(base + PAGE, 2 * PAGE, false);
+    assert!(!any(base, base + 4 * PAGE));
+}
+
+#[test]
+fn through_copies_the_tables_pages_and_the_others_plain() {
+    hooks();
+    let base = 0x7c10_0000_0000usize;
+    for (k, byte) in [(1, 3u8), (2, 4u8)] {
+        FAKE.lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .insert(base + k * PAGE, vec![byte; PAGE]);
+        title_memory_soft(base + k * PAGE, PAGE, true);
+    }
+    // Page 0 and page 3 are not the table's: the plain copy fills them.
+    let mut plain_from = |at: usize, host: *mut u8, len: usize| -> bool {
+        // SAFETY: the caller's `len` bytes at `host`.
+        let host = unsafe { std::slice::from_raw_parts_mut(host, len) };
+        for b in host.iter_mut() {
+            *b = if at == base { 9 } else { 8 };
+        }
+        true
+    };
+    let mut out = vec![0xffu8; 4 * PAGE];
+    let ok = through(base, out.as_mut_ptr(), 4 * PAGE, false, &mut plain_from);
+    assert_eq!(ok, Some(true));
+    assert!(out[..PAGE].iter().all(|&b| b == 9));
+    assert!(out[PAGE..2 * PAGE].iter().all(|&b| b == 3));
+    assert!(out[2 * PAGE..3 * PAGE].iter().all(|&b| b == 4));
+    assert!(out[3 * PAGE..].iter().all(|&b| b == 8));
+    // Writes go through the table too.
+    let src = vec![7u8; PAGE];
+    let ok = through(
+        base + PAGE,
+        src.as_ptr() as *mut u8,
+        PAGE,
+        true,
+        |_, _, _| true,
+    );
+    assert_eq!(ok, Some(true));
+    assert!(
+        FAKE.lock().unwrap().as_ref().unwrap()[&(base + PAGE)]
+            .iter()
+            .all(|&b| b == 7)
+    );
+    for k in [1, 2] {
+        title_memory_soft(base + k * PAGE, PAGE, false);
+    }
+}
+
+#[test]
+fn through_is_none_where_no_page_is_the_tables() {
+    hooks();
+    let base = 0x7c20_0000_0000usize;
+    let mut out = vec![0u8; PAGE];
+    let ok = through(base, out.as_mut_ptr(), PAGE, false, |_, _, _| true);
+    assert_eq!(ok, None, "no page of the range is the table's");
+}
+
+#[test]
+fn a_copy_around_a_hole_reads_the_table_pages_beside_it() {
+    hooks();
+    use windows_sys::Win32::System::Memory::{
+        MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    // Four pages reserved: a hole, two the table shows, a hole. The table's
+    // pages lie in reserved memory too, and must be read through it, not
+    // taken for holes and filled with zeros.
+    // SAFETY: a plain reservation of our own.
+    let base =
+        unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+    assert_ne!(base, 0);
+    for (k, byte) in [(1, 3u8), (2, 4u8)] {
+        FAKE.lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .insert(base + k * PAGE, vec![byte; PAGE]);
+        title_memory_soft(base + k * PAGE, PAGE, true);
+    }
+    let mut out = vec![0xffu8; 4 * PAGE];
+    crate::host::copy_mapped(out.as_mut_ptr(), base as *const u8, 4 * PAGE, false);
+    assert!(
+        out[..PAGE].iter().all(|&b| b == 0),
+        "the hole reads as zeros"
+    );
+    assert!(
+        out[PAGE..2 * PAGE].iter().all(|&b| b == 3),
+        "a table page beside a hole is read through the table"
+    );
+    assert!(out[2 * PAGE..3 * PAGE].iter().all(|&b| b == 4));
+    assert!(out[3 * PAGE..].iter().all(|&b| b == 0));
+    for k in [1, 2] {
+        title_memory_soft(base + k * PAGE, PAGE, false);
+    }
+    // SAFETY: our reservation.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+}
+
+#[test]
+fn soft_counts_count_what_the_table_did() {
+    hooks();
+    let base = 0x7c30_0000_0000usize;
+    FAKE.lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .insert(base, vec![1u8; PAGE]);
+    title_memory_soft(base, PAGE, true);
+    let mut out = vec![0u8; PAGE];
+    soft_counts(); // what the other tests' copies did goes
+    through(base, out.as_mut_ptr(), PAGE, false, |_, _, _| true);
+    let [read, ..] = soft_counts();
+    assert_eq!(read, 1, "the read went through the table");
+    title_memory_soft(base, PAGE, false);
+}
+
+#[test]
+fn coming_marks_the_pages_bytes_come_into() {
+    hooks();
+    // Far from the other tests' addresses.
+    let base = 0x7c40_0000_0000usize;
+    assert!(!coming(base, base + 2 * PAGE));
+    let seq0 = coming_seq();
+    let guard = title_memory_coming(&[(base, 2 * PAGE)]);
+    assert!(coming(base, base + 2 * PAGE));
+    assert!(!coming(base + 2 * PAGE, base + 3 * PAGE), "a page beside it");
+    assert!(coming_seq() > seq0);
+    // While it lives, a read of a coming page counts as one.
+    soft_counts();
+    read_coming(base, PAGE);
+    read_coming(base + 2 * PAGE, PAGE);
+    let [_, _, _, _, _, coming_reads, ..] = soft_counts();
+    assert_eq!(coming_reads, 1, "only the coming page counts");
+    drop(guard);
+    assert!(!coming(base, base + 2 * PAGE));
+    // A span that began while a read ran is seen by `coming_since` even
+    // after it is done: the ring of recent spans remembers it, so a texture
+    // that read half of it uploads it again.
+    let before = coming_seq();
+    let guard = title_memory_coming(&[(base, PAGE)]);
+    assert!(coming_since(base, base + PAGE, before));
+    drop(guard);
+    assert!(coming_since(base, base + PAGE, before), "the ring remembers");
+    assert!(!coming_since(base + PAGE, base + 2 * PAGE, before));
+}

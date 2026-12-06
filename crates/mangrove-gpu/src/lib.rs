@@ -154,6 +154,11 @@ pub mod shader_cache;
 mod shadow;
 #[cfg(any(windows, test))]
 mod slow_frames;
+// The software page table of streamed memory (`MANGROVE_SOFT_PAGES`, off by
+// default): the queue's page-mapping copies go into a table of ours, pages
+// mapped when touched (ReVIctory, victory-hle xmem soft).
+#[cfg(windows)]
+mod soft;
 #[cfg(windows)]
 mod tiled;
 #[cfg(windows)]
@@ -236,6 +241,14 @@ pub use watch::{
     Writing as KernelWrite, fault_tracking, rosetta, stores_need_patching, title_memory_aliased,
     title_memory_remapped, title_memory_unmapping, writing as kernel_will_write,
 };
+#[cfg(windows)]
+pub use soft::{
+    Coming, SoftHooks, any as soft_any, fault as soft_fault, soft_counts, soft_pages_level,
+    soft_told, title_memory_coming, through as soft_through, title_memory_soft,
+    title_memory_soft_mapped, use_soft_pages,
+};
+#[cfg(windows)]
+pub use soft::line as soft_line;
 
 /// [`shader_cache::under_wine`], asked once: it looks `wine_get_version` up
 /// in ntdll, which takes Wine's loader lock, and draws ask it per descriptor,
