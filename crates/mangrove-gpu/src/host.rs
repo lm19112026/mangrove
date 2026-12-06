@@ -8030,6 +8030,42 @@ fn copy_mapped_inner(
     let _writing = title_dst.then(|| crate::watch::writing(dst as usize, len));
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
+    // The pages the runtime's table shows (MANGROVE_SOFT_PAGES) are read
+    // or written through it, each into the section's own view: the title's
+    // side is the source (`write` false, as a texture refresh reads) or
+    // the destination (`title_dst`, as a texback tiles in). `None` with
+    // the table off or no page of the range in it, and the copy goes as
+    // before.
+    let (title_at, host, write) = if title_dst {
+        (dst as usize, src as *mut u8, true)
+    } else {
+        (src as usize, dst, false)
+    };
+    if let Some(ok) = crate::soft::through(title_at, host, len, write, |at, to, n| {
+        if write {
+            // A title destination the kernel cannot write: the copy ends
+            // there, as the whole copy's would (no zeros over it).
+            read(to as *const u8, at as *mut u8, n)
+        } else {
+            copy_around_holes(at, to, n);
+            true
+        }
+    }) {
+        #[cfg(feature = "diagnostics")]
+        {
+            let elapsed_us = moved.elapsed().as_micros() as u64;
+            crate::copystat::add(crate::copystat::C::MoveUs, elapsed_us);
+            if _tracked_texture {
+                crate::copystat::texture_read(len, elapsed_us, ok);
+            }
+            if !ok {
+                crate::copystat::add(crate::copystat::C::Fallbacks, 1);
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = ok;
+        return;
+    }
     let whole = read(src, dst, len);
     #[cfg(feature = "diagnostics")]
     {
@@ -8055,14 +8091,22 @@ fn copy_mapped_inner(
     #[cfg(feature = "diagnostics")]
     let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::FallbackUs);
     // The whole copy failed. Copy each readable region in one call and
-    // zero the holes. In particular, a hole that starts inside a 64 KiB
-    // block does not require a faulting read of each remaining 4 KiB page.
-    let (start, end) = (src as usize, src as usize + len);
-    let mut at = start;
+    // zero the holes.
+    copy_around_holes(src as usize, dst, len);
+}
+
+/// Copies `[src, src + len)` with the kernel's [`read`], zeroing the pieces
+/// it refuses. The fallback of [`copy_mapped`], and the plain copy of the
+/// pieces [`crate::soft::through`] leaves outside the table: a hole that
+/// starts inside a 64 KiB block does not require a faulting read of each
+/// remaining 4 KiB page.
+fn copy_around_holes(src: usize, dst: *mut u8, len: usize) {
+    let end = src + len;
+    let mut at = src;
     while at < end {
         let (region_end, readable) = source_region(at);
         let next = region_end.min(end);
-        let to = dst.wrapping_add(at - start);
+        let to = dst.wrapping_add(at - src);
         if !readable {
             // Wine's view of memory can omit host mappings. Keep trying
             // the initial 64 KiB piece before treating the region as a hole.
@@ -8079,10 +8123,10 @@ fn copy_mapped_inner(
             // Protection can change after the query. Keep trying smaller
             // pieces and zero only the pages the kernel cannot read.
             for_pieces(at, next - at, 64 << 10, |block, len| {
-                let to = dst.wrapping_add(block - start);
+                let to = dst.wrapping_add(block - src);
                 if !read(block as *const u8, to, len) {
                     for_pieces(block, len, 4 << 10, |page, len| {
-                        let to = dst.wrapping_add(page - start);
+                        let to = dst.wrapping_add(page - src);
                         if !read(page as *const u8, to, len) {
                             #[cfg(feature = "diagnostics")]
                             crate::copystat::add(crate::copystat::C::Unmapped, len as u64);
@@ -8213,6 +8257,13 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     let write = |at: usize, n: usize| read(src.wrapping_add(at - dst as usize), at as *mut u8, n);
     if len == 0 || write(dst as usize, len) {
+        return;
+    }
+    // The pages the runtime's table shows (MANGROVE_SOFT_PAGES) take what
+    // the shaders wrote through it, each into the section's own view.
+    if crate::soft::through(dst as usize, src as *mut u8, len, true, |at, _, n| write(at, n))
+        .is_some()
+    {
         return;
     }
     for_pieces(dst as usize, len, 64 << 10, |at, n| {

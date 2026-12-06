@@ -2807,6 +2807,21 @@ fn install() {
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
         const WRITE: usize = 1;
+        // A page the runtime's table shows and nothing maps yet
+        // (`crate::soft`, MANGROVE_SOFT_PAGES): mapped now, and the access
+        // made again. A read fault included: the title and our own copies
+        // read streamed pages in place.
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && r.ExceptionInformation[0] <= WRITE
+            && crate::soft::fault(
+                r.ExceptionInformation[1],
+                r.ExceptionInformation[0] == WRITE,
+                r.ExceptionAddress as usize,
+            )
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             || r.NumberParameters < 2
             || r.ExceptionInformation[0] != WRITE

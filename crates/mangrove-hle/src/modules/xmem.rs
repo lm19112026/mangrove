@@ -52,6 +52,11 @@ pub(crate) fn on_wine() -> bool {
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
+/// The software page table of streamed memory (`MANGROVE_SOFT_PAGES`, off
+/// by default): the queue's page-mapping copies go into a table of ours,
+/// pages mapped when touched (ReVIctory, `victory-hle` xmem soft).
+pub(crate) mod soft;
+
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
 /// privilege.
@@ -259,6 +264,11 @@ pub extern "system" fn XMemVirtualAlloc(
     // pages are mapped there.
     if placeholder && !at.is_null() && mangrove_gpu::direct_memory() {
         mangrove_gpu::direct_span(at as usize, size.next_multiple_of(PAGE));
+    }
+    // The table of streamed pages knows the reservations that can take
+    // physical pages (`soft`; nothing kept with the table off).
+    if placeholder && !at.is_null() && constrained {
+        soft::reserved(at as usize, size);
     }
     if base.is_null() {
         tracing::debug!(
@@ -1347,6 +1357,9 @@ pub extern "system" fn XMemMapPhysicalPages(
             .collect()
     });
     let mut physical = physical();
+    // Pages shown by the table of streamed pages (`soft`) are shown by it
+    // no longer: the old path maps or unmaps them as before.
+    soft::take(&mut physical, base, n * PAGE);
     let (Some(pages), Some(slices)) = (pages, slices) else {
         unmap(&mut physical, base, n * PAGE);
         return address;
@@ -1467,6 +1480,12 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     map_count::add(map_count::ALIAS, len / PAGE);
+    // The copies of the table of streamed pages (`soft`): noted here, page
+    // by page, with no system call; `None` with the table off or a copy
+    // outside whole pages, done as before then.
+    if let Some(ok) = soft::copies(to, from, len) {
+        return ok;
+    }
     let mut physical = physical();
     if map_runs() {
         alias_in_runs(&mut physical, to, from, len)
@@ -1972,6 +1991,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     let going = (kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0).then(|| {
         // A release takes the whole allocation; its size argument is 0.
         let len = if kind & MEM_RELEASE != 0 { 0 } else { size };
+        // The table of streamed pages forgets it first (`soft`; nothing to
+        // forget with the table off).
+        soft::freed(address as usize, len);
         mangrove_gpu::title_memory_unmapping(address as usize, len)
     });
     let placeholder = kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0;

@@ -1911,6 +1911,11 @@ fn subresource_len(offset: u64, pitch: usize, rows: u32, depth: u32, total: u64)
 /// Whether `[at, at + len)` is committed, readable memory (streamed textures
 /// may be unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
+    // A page the runtime's table shows (MANGROVE_SOFT_PAGES) has its bytes
+    // (the section's own view reads them, a touch maps them there).
+    if crate::soft::any(at as usize, (at as usize).saturating_add(len)) {
+        return true;
+    }
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };

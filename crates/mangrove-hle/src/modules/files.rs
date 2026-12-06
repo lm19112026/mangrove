@@ -1049,6 +1049,9 @@ pub extern "system" fn ReadFile(
     overlapped: *mut c_void,
 ) -> i32 {
     use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
+    // The kernel's write into the destination does not fault: pages of it
+    // the table of streamed pages shows (`soft`) are mapped first.
+    super::xmem::soft::before_kernel_write(buffer as usize, len as usize);
     let writing = mangrove_gpu::kernel_will_write(buffer as usize, len as usize);
     let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
