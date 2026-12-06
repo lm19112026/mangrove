@@ -260,6 +260,62 @@ fn heap_at(heaps: &[Registration], handle: u64) -> Option<usize> {
     found
 }
 
+/// `MANGROVE_MIRROR_DEFER=1` (off by default): a title thread copying a
+/// descriptor into a slot whose publication lock another thread holds
+/// queues the copy instead of waiting; the heap's next sync (before its
+/// written ranges) or its release makes the queue first, in order, so
+/// every submission, sync and release still sees every descriptor written
+/// before it — after BareMetalVI's `BAREMETAL_MIRROR_DEFER` (#93 and its
+/// review). Theirs: title threads spent ~420 ms a world frame (summed) in
+/// mirrors, ~29 ms of it mirroring and the rest waiting for the lock.
+/// Ours waits on the slot's publication lock, which heap syncs hold per
+/// page (~100 ms a frame in the world before syncs went per page:
+/// [`sync_heaps_held`]). Creations (no slot made yet) mirror at once: a
+/// queued creation could read a slot the title reused meanwhile.
+#[cfg(windows)]
+pub(crate) fn mirror_defer() -> bool {
+    #[cfg(test)]
+    match TEST_MIRROR_DEFER.load(std::sync::atomic::Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MANGROVE_MIRROR_DEFER"))
+}
+
+/// Tests: [`mirror_defer`] (0 as the environment says, 1 off, 2 on).
+#[cfg(all(windows, test))]
+pub(crate) static TEST_MIRROR_DEFER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// [`DEFERRED_MIRRORS`]' counts since the last frame report: mirrors
+/// queued while the slot's publication lock was busy, and the queue's
+/// mirrors made at syncs and heap releases.
+#[cfg(windows)]
+static DEFERRED_MIRRORS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The frame report's line for [`DEFERRED_MIRRORS`], per frame over
+/// `frames`: nothing with the switch off and nothing queued.
+#[cfg(windows)]
+pub(crate) fn mirror_defer_line(frames: f64) -> Option<String> {
+    if !mirror_defer() {
+        return None;
+    }
+    let [queued, drained] = DEFERRED_MIRRORS
+        .each_ref()
+        .map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed));
+    if queued == 0 && drained == 0 {
+        return None;
+    }
+    Some(format!(
+        "descriptor mirrors queued while the slot's publication lock was busy {:.1}/frame, \
+         the queue's mirrors made at syncs and heap releases {:.1}/frame (MANGROVE_MIRROR_DEFER=1)",
+        queued as f64 / frames,
+        drained as f64 / frames
+    ))
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
@@ -592,6 +648,13 @@ pub(crate) fn sync_heaps_held() {
             .filter_map(|&(start, _, at)| {
                 // SAFETY: registered heaps are live (removed when dropped).
                 let heap = unsafe { &*(at as *const Heap) };
+                // `MANGROVE_MIRROR_DEFER`: the heap's queued mirrors, in
+                // order, before anything else this sync does for it.
+                if mirror_defer()
+                    && let Some(host) = heap.host.get().and_then(Option::as_ref)
+                {
+                    host.drain_deferred();
+                }
                 // As before: ranges are taken only once the heap has its
                 // host heap, so writes before that are not lost.
                 let (Some(Some(_)), Some(written), Some(_)) =
@@ -1068,6 +1131,15 @@ impl Drop for Heap {
         unregister_heap(&mut heaps, at);
         refresh_max_views_heap_count(&heaps);
         crate::title_split::set_heaps(&heaps);
+        // `MANGROVE_MIRROR_DEFER`: the heap's queued mirrors are made
+        // before it goes, so the release sees every descriptor written
+        // before it. The table's write lock is held; `drain_deferred`
+        // takes no lock that lock would wait for.
+        if mirror_defer()
+            && let Some(host) = self.host.get().and_then(Option::as_ref)
+        {
+            host.drain_deferred();
+        }
         // Nothing can find the heap by now. The table's lock is taken
         // inside the heaps' lock (`memory::bind`), never the other way
         // round, so it is taken here after the heaps' lock is let go.
@@ -2369,6 +2441,58 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    /// The `MANGROVE_MIRROR_DEFER` tests (here and in
+    /// `descriptor::host::tests`) set the global switch
+    /// ([`TEST_MIRROR_DEFER`]) to different values; they take this so one's
+    /// window is not the other's — under `--test-threads=4` the writes
+    /// otherwise race, and the switch is global.
+    pub(crate) static MIRROR_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// `MANGROVE_MIRROR_DEFER=1`: a heap's release makes its queued
+    /// mirrors before the heap goes, so the release sees every descriptor
+    /// written before it ([`HostHeap::drain_deferred`]).
+    #[test]
+    fn a_released_heap_makes_its_queued_mirrors() {
+        let _serialized = MIRROR_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        crate::descriptor::TEST_MIRROR_DEFER.store(2, std::sync::atomic::Ordering::Release);
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: 1000,
+            flags: SHADER_VISIBLE,
+            nodes: 0,
+        };
+        let none = Placement {
+            address: 0,
+            size: 0,
+        };
+        let mut h = std::ptr::null();
+        assert_eq!(create(desc, none, &mut h), S_OK);
+        assert!(heap(h).host().is_some(), "a host heap");
+        let [queued, drained] = DEFERRED_MIRRORS
+            .each_ref()
+            .map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed));
+        let _ = (queued, drained);
+        // A view index no test registers, so `view_at` is None and the
+        // drain takes the null path (the global views table holds other
+        // tests' views at their indices).
+        let record = [VIEW_TAG, 100_000, 1];
+        let handle = &raw const record as u64;
+        heap(h)
+            .host()
+            .expect("a host heap")
+            .deferred_for_test()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((0, handle));
+        // The release: `Heap::drop` makes the queue before the heap goes.
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(h, 0x10)(h), 0);
+        assert!(
+            DEFERRED_MIRRORS[1].load(std::sync::atomic::Ordering::Relaxed) >= 1,
+            "the release made the queue"
+        );
+        crate::descriptor::TEST_MIRROR_DEFER.store(0, std::sync::atomic::Ordering::Release);
+    }
 
     #[test]
     fn single_range_dispatch_preserves_complete_descriptor_bytes() {

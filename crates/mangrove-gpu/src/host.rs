@@ -10233,6 +10233,9 @@ impl Meter {
             flight::log_frame(report_frames);
             crate::queue::log_drains(report_frames);
             crate::queue::log_title_lock(report_frames);
+            if let Some(line) = crate::descriptor::mirror_defer_line(report_frames) {
+                tracing::info!("{line}");
+            }
             crate::queue::log_title_gap();
             crate::title_split::log(report_frames);
             crate::cores::log();

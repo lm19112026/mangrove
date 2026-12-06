@@ -738,6 +738,11 @@ pub(crate) struct HostHeap {
     /// (`MANGROVE_EVICT_HEAP_UAV`), made again by
     /// [`HostHeap::remake_unordered`] once shaders write through heaps.
     nulled_unordered: Mutex<Vec<u32>>,
+    /// `MANGROVE_MIRROR_DEFER=1`: mirrors [`HostHeap::mirror`] queued
+    /// while the slot's publication lock was busy, (index, handle) in the
+    /// order the title wrote them; the heap's next sync or its release
+    /// makes them ([`HostHeap::drain_deferred`]).
+    deferred: Mutex<Vec<(u32, u64)>>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset), a bit for each.
     next: Mutex<(u32, Vec<u64>)>,
@@ -971,6 +976,7 @@ impl HostHeap {
             kept: Mutex::new(Holds::new((count + extra) as usize, evict_index())),
             kept_raw: RawHolds::new((count + extra) as usize),
             nulled_unordered: Mutex::new(Vec::new()),
+            deferred: Mutex::new(Vec::new()),
             next: Mutex::new((0, vec![0; (extra as usize).div_ceil(64)])),
             pairs: Mutex::new((count + extra, Vec::new())),
             null_root_srv: None,
@@ -3434,6 +3440,34 @@ impl HostHeap {
         tag == VIEW_TAG && key != 0 && slot.load(Ordering::Acquire) == key
     }
 
+    /// `MANGROVE_MIRROR_DEFER=1`: the mirrors [`HostHeap::mirror`] queued
+    /// while the slot's publication lock was busy, in the order the title
+    /// wrote them, made now — the heap's next sync (before its written
+    /// ranges) or its release does this before anything else it does for
+    /// the heap. One pass: an entry whose lock is busy again (a title
+    /// thread took it meanwhile) goes back to the queue for the next
+    /// pass.
+    pub(crate) fn drain_deferred(&self) {
+        let queued: Vec<(u32, u64)> = {
+            let mut queue = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *queue)
+        };
+        crate::descriptor::DEFERRED_MIRRORS[1].fetch_add(queued.len() as u64, Ordering::Relaxed);
+        for (index, handle) in queued {
+            self.mirror(index, handle, false);
+        }
+    }
+
+    /// The `MANGROVE_MIRROR_DEFER` queue, for the descriptor module's test
+    /// of the release drain (the fields are private).
+    #[cfg(test)]
+    pub(crate) fn deferred_for_test(&self) -> &Mutex<Vec<(u32, u64)>> {
+        &self.deferred
+    }
+
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<ViewPin> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
@@ -3474,8 +3508,30 @@ impl HostHeap {
         {
             return None;
         }
+        // `MANGROVE_MIRROR_DEFER=1`: a copy into a slot already made,
+        // while another thread holds the slot's publication lock, is
+        // queued instead of waited for; the heap's next sync or release
+        // makes the queue first, in order ([`HostHeap::drain_deferred`]).
+        // A creation (no slot made yet) mirrors at once: a queued
+        // creation could read a slot the title reused meanwhile.
+        if crate::descriptor::mirror_defer()
+            && !for_draw
+            && matches!(self.made.get(index), Some(made) if made != 0)
+            && self.made.one_try(index).is_none()
+        {
+            self.deferred
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((index, handle));
+            crate::descriptor::DEFERRED_MIRRORS[0].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        // The stall note: this thread waits for the slot's publication
+        // lock (`MANGROVE_STALL_S`).
+        let _note = crate::stall::doing(crate::stall::Doing::SlotLock, u64::from(index));
         let waited = crate::title_split::wait(crate::title_split::Wait::Made);
         let mut slot = self.made.one(index);
+        drop(_note);
         drop(waited);
         // A second recorder may have replaced the slot while this thread waited.
         // SAFETY: the caller holds the heap alive until the update completes.
@@ -3555,8 +3611,10 @@ impl HostHeap {
             if !self.sampler && crate::list_copies::on() {
                 premade = scratch_view().map(|at| (make_marked(&view, at), at));
             }
+            let _note = crate::stall::doing(crate::stall::Doing::SlotLock, u64::from(index));
             let waited = crate::title_split::wait(crate::title_split::Wait::Made);
             slot = self.made.one(index);
+            drop(_note);
             drop(waited);
             // The title may have written another record there meanwhile (and
             // another thread made it): that one is the slot's.
@@ -6374,6 +6432,7 @@ impl HostHeap {
             kept: Mutex::new(Holds::new(count as usize, evict_index())),
             kept_raw: RawHolds::new(count as usize),
             nulled_unordered: Mutex::new(Vec::new()),
+            deferred: Mutex::new(Vec::new()),
             next: Mutex::new((0, Vec::new())),
             pairs: Mutex::new((count, Vec::new())),
             pairs_end: count,
@@ -6456,6 +6515,108 @@ mod recording_contention;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::descriptor::tests::MIRROR_TESTS;
+
+    /// `MANGROVE_MIRROR_DEFER=1`: a copy into a made slot whose
+    /// publication lock another thread holds is queued, in the order the
+    /// title wrote them, and [`HostHeap::drain_deferred`] makes the queue
+    /// once the lock is free.
+    #[test]
+    fn a_mirror_is_queued_while_the_slot_lock_is_busy() {
+        let _serialized = MIRROR_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        crate::descriptor::TEST_MIRROR_DEFER.store(2, std::sync::atomic::Ordering::Release);
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU here
+        };
+        let heap = std::sync::Arc::new(heap);
+        let [queued, drained] = crate::descriptor::DEFERRED_MIRRORS
+            .each_ref()
+            .map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed));
+        let _ = (queued, drained);
+        heap.made.set(0, 42);
+        heap.made.set(1, 42);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder_heap = std::sync::Arc::clone(&heap);
+        let holder = std::thread::spawn(move || {
+            let first = holder_heap.made.one(0);
+            ready_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(first);
+        });
+        ready_rx.recv().unwrap();
+        // A view index no test registers, so `view_at` is None and the
+        // drain takes the null path (the global views table holds other
+        // tests' views at their indices).
+        let record = [VIEW_TAG, 100_000, 1];
+        let handle = &raw const record as u64;
+        assert!(heap.mirror(0, handle, false).is_none());
+        assert!(heap.mirror(1, handle, false).is_none());
+        assert_eq!(
+            *heap.deferred.lock().unwrap_or_else(|e| e.into_inner()),
+            [(0, handle), (1, handle)],
+            "queued in order while the lock is busy"
+        );
+        assert!(
+            crate::descriptor::DEFERRED_MIRRORS[0].load(std::sync::atomic::Ordering::Relaxed) >= 2
+        );
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        heap.drain_deferred();
+        assert!(
+            heap.deferred.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "the queue is made at the drain"
+        );
+        assert!(
+            crate::descriptor::DEFERRED_MIRRORS[1].load(std::sync::atomic::Ordering::Relaxed) >= 2
+        );
+        crate::descriptor::TEST_MIRROR_DEFER.store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    /// With `MANGROVE_MIRROR_DEFER` off, a mirror waits for the slot's
+    /// publication lock as before and queues nothing.
+    #[test]
+    fn a_mirror_waits_and_queues_nothing_with_the_switch_off() {
+        let _serialized = MIRROR_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        crate::descriptor::TEST_MIRROR_DEFER.store(1, std::sync::atomic::Ordering::Release);
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU here
+        };
+        let heap = std::sync::Arc::new(heap);
+        heap.made.set(0, 42);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder_heap = std::sync::Arc::clone(&heap);
+        let holder = std::thread::spawn(move || {
+            let first = holder_heap.made.one(0);
+            ready_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(first);
+        });
+        ready_rx.recv().unwrap();
+        // A third thread releases the holder: this thread is about to
+        // block on the slot's lock, so it cannot release it itself.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            release_tx.send(()).unwrap();
+        });
+        let record = [VIEW_TAG, 100_000, 1];
+        let handle = &raw const record as u64;
+        let started = std::time::Instant::now();
+        assert!(heap.mirror(0, handle, false).is_none());
+        let waited = started.elapsed();
+        releaser.join().unwrap();
+        holder.join().unwrap();
+        assert!(
+            waited >= std::time::Duration::from_millis(25),
+            "waited for the lock as before: {waited:?}"
+        );
+        assert!(
+            heap.deferred.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "nothing queued with the switch off"
+        );
+        crate::descriptor::TEST_MIRROR_DEFER.store(0, std::sync::atomic::Ordering::Release);
+    }
 
     #[test]
     fn raw_views_hold_2_gib_under_wine_and_512_mib_elsewhere() {

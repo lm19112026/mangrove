@@ -91,6 +91,41 @@ impl SlotKeys {
         }
     }
 
+    /// [`SlotKeys::one`] without waiting: `None` when the writer over all
+    /// of them is under way, or the slot's stripe is taken by another
+    /// thread. `MANGROVE_MIRROR_DEFER` queues the mirror instead of
+    /// waiting ([`HostHeap::mirror`]'s queue).
+    pub(super) fn one_try(&self, index: u32) -> Option<SlotGuard<'_>> {
+        match &self.locks {
+            PublicationLocks::Single(lock) => {
+                let stripe = match lock.try_lock() {
+                    Ok(stripe) => stripe,
+                    Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => return None,
+                };
+                Some(SlotGuard::Single { _lock: stripe })
+            }
+            PublicationLocks::Striped(stripes) => {
+                // A batch's write over all of them is under way: every
+                // single-slot publication waits for it.
+                if stripes.bulk.writing() {
+                    return None;
+                }
+                let bulk = stripes.bulk.read().unwrap_or_else(|error| error.into_inner());
+                let stripe = &stripes.slots[crate::sync_parallel::stripe(index) as usize];
+                let stripe = match stripe.try_lock() {
+                    Ok(stripe) => stripe,
+                    Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => return None,
+                };
+                Some(SlotGuard::Striped {
+                    _stripe: stripe,
+                    _bulk: bulk,
+                })
+            }
+        }
+    }
+
     pub(super) fn all(&self) -> SlotGuard<'_> {
         match &self.locks {
             PublicationLocks::Single(lock) => SlotGuard::Single {

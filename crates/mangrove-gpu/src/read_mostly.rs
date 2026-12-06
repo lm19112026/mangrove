@@ -90,6 +90,13 @@ impl<T> ReadMostly<T> {
         }
     }
 
+    /// Whether a writer holds the lock or waits to: a reader that finds it
+    /// raised knows a write is under way without waiting for it
+    /// (`SlotKeys::one_try` for `MANGROVE_MIRROR_DEFER`).
+    pub(crate) fn writing(&self) -> bool {
+        self.writing.load(Relaxed)
+    }
+
     pub(crate) fn read(&self) -> Result<ReadGuard<'_, T>, Never<ReadGuard<'_, T>>> {
         let slot = slot();
         let count = &self.readers[slot].0;
