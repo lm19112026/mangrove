@@ -956,6 +956,10 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
                 submit::add(submit::S::Lists, 1);
             }
         }
+        // Taken first, then encoded: in parts on several threads where the
+        // submission is large enough (`parallel`, `MANGROVE_D3D12_ENCODE_THREADS`),
+        // else one list after another as before.
+        let mut all: Vec<std::sync::Arc<Recorded>> = Vec::with_capacity(lists.len());
         for list in lists.iter().flatten().filter(|_| !actions::counting()) {
             if let Ok(list) = list.cast_object_ref::<List>() {
                 // A closed list may be executed again, so it keeps its
@@ -972,9 +976,17 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
                 };
                 drop(copying);
                 repeat::executed(&recorded.cmds);
+                all.push(recorded);
+            }
+        }
+        submit::add(submit::S::Lists, all.len() as u64);
+        if let Some(cuts) = parallel::plan(&all, &batch) {
+            let _t = prof::time(prof::P::Run);
+            parallel::encode(&mut batch, all, &cuts);
+        } else {
+            for recorded in &all {
                 let _t = prof::time(prof::P::Run);
-                exec::run(&recorded, &mut exec_state, &mut batch);
-                submit::add(submit::S::Lists, 1);
+                exec::run(recorded, &mut exec_state, &mut batch);
             }
         }
         // Commits what is left.

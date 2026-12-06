@@ -35,7 +35,10 @@
 //! entries it likely reached.
 //!
 //! Encoding and committing hold one lock ([`lock`]), so the fence's updates
-//! reach Metal in the order its waits were encoded.
+//! reach Metal in the order its waits were encoded. A submission cut into
+//! parts encoded on several threads (`parallel`) keeps that order by
+//! committing each part's command buffers only after every part before it
+//! has committed all of its own ([`Part`]).
 //!
 //! A hold (`MangroveExecuteHeld`, [`execute_held`]) keeps a submission's
 //! command buffers, the signals after it and everything submitted after it
@@ -372,8 +375,14 @@ pub(crate) struct Batch {
     /// report.
     queue: usize,
     submission: u64,
-    _holding: Holding,
-    _lock: MutexGuard<'static, ()>,
+    /// Where the submission's lists are encoded on several threads
+    /// (`parallel`): this part's place among them, and its command buffers
+    /// held until the parts before it are committed.
+    part: Option<Part>,
+    /// The encoding's phase for the hang watch, and the encoder lock: the
+    /// submission's own batch holds them; a part after the first does not.
+    _holding: Option<Holding>,
+    _lock: Option<MutexGuard<'static, ()>>,
     /// The title queue type of the work being encoded (`queues`): its
     /// command buffers hold work of no other.
     pub tag: u8,
@@ -384,6 +393,32 @@ pub(crate) struct Batch {
     /// its pool is popped and its locks let go, so the process ends with no
     /// submission half encoded (open-bugs H). Last, so dropped last.
     _encoding: mangrove_metal::encoding::Scope,
+}
+
+/// A part of a submission encoded beside the others (`parallel`).
+pub(crate) struct Part {
+    pub gate: Arc<parallel::Gate>,
+    pub index: usize,
+    /// The submission's last part: its last command buffer is the
+    /// submission's (for the GPU timeline).
+    pub last: bool,
+    /// The parts before it are committed, so its command buffers go to
+    /// Metal as they are made.
+    turn: bool,
+    /// Its command buffers made before then, in order.
+    held: Vec<Done>,
+}
+
+impl Part {
+    pub(crate) fn new(gate: Arc<parallel::Gate>, index: usize, last: bool) -> Part {
+        Part {
+            gate,
+            index,
+            last,
+            turn: index == 0,
+            held: Vec::new(),
+        }
+    }
 }
 
 impl Batch {
@@ -454,11 +489,122 @@ impl Batch {
             started: Instant::now(),
             queue,
             submission,
-            _holding: holding,
-            _lock: lock,
+            part: None,
+            _holding: Some(holding),
+            _lock: Some(lock),
             tag: 0,
             lane,
             _encoding: encoding,
+        }
+    }
+
+    /// A part after the first of the submission `submission` on `queue`'s
+    /// lane `lane`, with the submission's queue type `tag`, encoded on a
+    /// thread of `parallel` while the caller of `ExecuteCommandLists` holds
+    /// the encoder lock: its command buffers are committed in its turn, after
+    /// those of the parts before it.
+    pub(crate) fn part(
+        gpu: &'static Gpu,
+        (queue, submission, tag, lane): (usize, u64, u8, usize),
+        part: Part,
+    ) -> Batch {
+        // The worker thread's own encoding scope, as `on_lane`'s is for the
+        // caller's: nothing else enters one on these threads (`parallel`'s
+        // worker runs bare), so the batch takes it here, before anything
+        // else, and the field drops it last (open-bugs H).
+        let encoding = mangrove_metal::encoding::enter();
+        // SAFETY: as in `on_lane`, on this thread.
+        let pool = unsafe { (gpu.wm.NSAutoreleasePool_alloc_init)() };
+        Batch {
+            gpu,
+            pool,
+            cmdbuf: 0,
+            open: Open::None,
+            pending_clears: Vec::new(),
+            kernel_of_ours: false,
+            last_pass: None,
+            since_pass: 0,
+            pass_clean: false,
+            run_ok: 0,
+            pass_beside: false,
+            run_beside: 0,
+            discarded: Vec::new(),
+            cursor: actions::Cursor::default(),
+            named: Named::default(),
+            arena: draw::Arena::default(),
+            keep: Vec::new(),
+            work: 0,
+            committed: 0,
+            notes: Vec::new(),
+            what: None,
+            helper_wrote: false,
+            args: [None; 2],
+            indirect_params: [None; 3],
+            compute_bound: [None; 3],
+            compute_pending: cmds::Cmds::default(),
+            compute_scratch: cmds::Cmds::default(),
+            render_pending: cmds::Cmds::default(),
+            render_scratch: cmds::Cmds::default(),
+            blit_pending: cmds::Cmds::default(),
+            waits_scratch: Vec::new(),
+            bound_pool: None,
+            generation: 1,
+            update: 0,
+            timed: None,
+            detail: false,
+            failure: None,
+            started: Instant::now(),
+            queue,
+            submission,
+            part: Some(part),
+            _holding: None,
+            _lock: None,
+            tag,
+            lane,
+            _encoding: encoding,
+        }
+    }
+
+    /// What a part of this submission is encoded for ([`Batch::part`]): the
+    /// queue, the submission's number, its queue type and its lane.
+    pub(crate) fn part_of(&self) -> (usize, u64, u8, usize) {
+        (self.queue, self.submission, self.tag, self.lane)
+    }
+
+    /// Makes this batch the first part of a submission encoded on several
+    /// threads (`parallel`).
+    pub(crate) fn begin_parts(&mut self, gate: Arc<parallel::Gate>, last: bool) {
+        self.part = Some(Part::new(gate, 0, last));
+    }
+
+    /// Waits until the parts before this one are committed, then commits
+    /// what it held: from then on its command buffers go to Metal as they
+    /// are made. Before work that needs everything before it committed (a
+    /// wait for the GPU, recorded Metal work).
+    fn take_turn(&mut self) {
+        let Some(part) = self.part.as_mut() else {
+            return;
+        };
+        if part.turn {
+            return;
+        }
+        part.gate.wait_for(part.index);
+        part.turn = true;
+        for done in std::mem::take(&mut part.held) {
+            self.release(done);
+        }
+    }
+
+    /// Ends this part: commits what is left in its turn and lets the next
+    /// part commit.
+    pub(crate) fn finish_part(&mut self) {
+        if self.part.is_none() {
+            return;
+        }
+        self.commit_as(true);
+        self.take_turn();
+        if let Some(part) = self.part.take() {
+            part.gate.done(part.index);
         }
     }
 
@@ -928,6 +1074,7 @@ impl Batch {
         // it all behind the one fence).
         self.join();
         self.commit();
+        self.take_turn();
         let cmdbuf = self.cmdbuf();
         if let (Some(m), Some(label)) = (debug::msc(self.gpu), label) {
             self.notes.push(format!("recorded Metal work: {label}"));
@@ -1370,8 +1517,9 @@ impl Batch {
     }
 
     fn after_encoder(&mut self) {
-        // The first one early, so the GPU starts while the rest is encoded.
-        let full = if self.committed == 0 {
+        // The first one early, so the GPU starts while the rest is encoded
+        // (not that of a later part, held until the parts before it are in).
+        let full = if self.committed == 0 && self.part.as_ref().is_none_or(|p| p.index == 0) {
             commit_first()
         } else {
             commit_every()
@@ -1416,7 +1564,7 @@ impl Batch {
         if self.cmdbuf == 0 && !holds {
             return;
         }
-        let mut done = Done {
+        let done = Done {
             cmdbuf: std::mem::take(&mut self.cmdbuf),
             chunks: if last {
                 self.arena.take_chunks()
@@ -1437,7 +1585,8 @@ impl Batch {
                 queue: self.queue,
                 committed_at: Instant::now(),
                 work: self.work,
-                last,
+                // Of a submission in parts, the last part's last.
+                last: last && self.part.as_ref().is_none_or(|p| p.last),
                 tag: self.tag,
                 lane: self.lane as u8,
             },
@@ -1456,8 +1605,28 @@ impl Batch {
             }
         }
         if done.cmdbuf != 0 {
-            done.meta.seq = COMMAND_BUFFERS.fetch_add(1, Ordering::Relaxed) + 1;
             self.committed += 1;
+        }
+        match self.part.as_mut() {
+            // Held until the parts before it are committed.
+            Some(part) if !part.turn => {
+                if !part.gate.reached(part.index) {
+                    part.held.push(done);
+                    return;
+                }
+                self.take_turn();
+                self.release(done);
+            }
+            _ => self.release(done),
+        }
+    }
+
+    /// Commits `done`'s command buffer (if any) and gives it to the
+    /// completion thread, or waits for it where [`sync`].
+    fn release(&mut self, mut done: Done) {
+        done.meta.committed_at = Instant::now();
+        if done.cmdbuf != 0 {
+            done.meta.seq = COMMAND_BUFFERS.fetch_add(1, Ordering::Relaxed) + 1;
             LAST_COMMIT_US.store(since_start_us(), Ordering::Relaxed);
             ENCODING_COMMITTED.store(u64::from(self.committed), Ordering::Relaxed);
             phase(Phase::Committing);
@@ -1484,6 +1653,8 @@ impl Batch {
     pub(crate) fn drain(&mut self, why: Drain) {
         let started = Instant::now();
         self.commit();
+        // A part's drain waits for the parts before it to be committed.
+        self.take_turn();
         wait_for_release();
         phase(Phase::Draining);
         // Its own lane's work (`lanes`; all of it with one lane). The
@@ -1674,10 +1845,18 @@ impl Drop for Batch {
     fn drop(&mut self) {
         // Where encoders overlap, the submission ends behind the one fence.
         self.join();
-        self.commit_as(true);
+        let first = self._lock.is_some();
+        if self.part.is_some() {
+            self.finish_part();
+        } else {
+            self.commit_as(true);
+        }
         // SAFETY: the pool this batch pushed, popped once, on its thread.
         unsafe { (self.gpu.wm.NSObject_release)(self.pool) };
-        add(S::EncodeUs, self.started.elapsed().as_micros() as u64);
+        add(
+            if first { S::EncodeUs } else { S::PartUs },
+            self.started.elapsed().as_micros() as u64,
+        );
     }
 }
 
@@ -2716,6 +2895,11 @@ pub(crate) enum S {
     Discards,
     DiscardsInPass,
     DiscardLoads,
+    /// Submissions encoded in parts on several threads (`parallel`), their
+    /// parts, and the microseconds the parts after the first took.
+    Parallel,
+    Parts,
+    PartUs,
     Errors,
 }
 
@@ -2920,6 +3104,17 @@ pub(crate) fn report() {
     .flatten()
     .collect();
     // Heaps written in GPU order (`patches`, `MANGROVE_HEAP_PATCHES=1`).
+    // Submissions encoded in parts (`parallel`).
+    let parted = if g(S::Parallel) > 0 {
+        format!(
+            "; encoded on several threads: {:.1} submissions in {:.1} parts, {:.1} ms in the parts after the first",
+            n(S::Parallel),
+            n(S::Parts),
+            ms(S::PartUs, 1e3)
+        )
+    } else {
+        String::new()
+    };
     // Committed buffers made and taken again (`recycle`).
     let buffers = crate::recycle::report(per) + &crate::queues::report(per);
     let paced = if g(S::PacedPresents) > 0 {
@@ -2978,7 +3173,7 @@ pub(crate) fn report() {
          ms: in ExecuteCommandLists {:.1}, GPU busy {:.1} (command buffers end to end {:.1}); CPU waits \
          for the GPU: {}; pipelines made at a draw {:.1} ({:.1} ms), made {:.1} ({:.1} ms: conversions {:.1}, \
          Metal functions {:.1}, Metal pipeline states {:.1}), shaders converted \
-         {:.1} and read from the cache {:.1}; {} failed{paced}{held}{patched}{buffers}",
+         {:.1} and read from the cache {:.1}; {} failed{parted}{paced}{held}{patched}{buffers}",
         n(S::Submissions),
         n(S::Lists),
         n(S::CommandBuffers),
