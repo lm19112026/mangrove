@@ -200,6 +200,10 @@ static ALLOC: mangrove_alloc::Alloc = mangrove_alloc::Alloc;
 
 fn main() -> Result<()> {
     mangrove_core::logging::init("info");
+    // The Rust heap's live bytes for the memory minute
+    // (`mangrove_core::heapcount`: striped, a cache line per thread).
+    // `MANGROVE_HEAP_COUNT=0`: not counted.
+    mangrove_core::heapcount::enable(std::env::var_os("MANGROVE_HEAP_COUNT").is_none_or(|v| v != "0"));
     #[cfg(all(windows, feature = "mimalloc"))]
     tracing::info!(allocator = mangrove_alloc::name(), "global allocator");
     // The audio recorder `run` starts for `MANGROVE_AUDIO_CAPTURE`.

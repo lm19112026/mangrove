@@ -432,6 +432,7 @@ pub(crate) fn create(
             api,
             map: Mutex::new(BTreeMap::new()),
         })),
+        destroyed: std::sync::OnceLock::new(),
     })
 }
 

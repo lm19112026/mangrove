@@ -570,7 +570,7 @@ impl Drop for Heap {
     }
 }
 
-#[implement(ID3D12Resource)]
+#[implement(ID3D12Resource, ID3DDestructionNotifier)]
 pub struct Resource {
     pub(crate) device: ID3D12Device2,
     pub(crate) desc: D3D12_RESOURCE_DESC,
@@ -594,6 +594,11 @@ pub struct Resource {
     /// A resource of [`tiles`] (a buffer placed in a heap, a reserved
     /// buffer): what it holds, released when it goes; `None` otherwise.
     pub(crate) tiles: Option<tiles::Held>,
+    /// The destruction callback a counted buffer (`mangrove-gpu`'s `memtel`)
+    /// registers, with its data; fired as the resource drops, whoever let it
+    /// go last. D3D12 registers one per resource; the first registration
+    /// stands.
+    pub(crate) destroyed: std::sync::OnceLock<(PFN_DESTRUCTION_CALLBACK, *const c_void)>,
 }
 
 #[implement(ID3D12RootSignature)]

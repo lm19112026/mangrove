@@ -24,6 +24,10 @@ mod back_split;
 mod refresh_split;
 mod mem_census;
 #[cfg(windows)]
+mod memline;
+#[cfg(windows)]
+mod memtel;
+#[cfg(windows)]
 mod backend;
 #[cfg(windows)]
 mod ambient;
@@ -232,6 +236,8 @@ pub fn direct_memory() -> bool {
 }
 #[cfg(windows)]
 pub use host::{MeshSupport, host_mesh_support, on_failure};
+#[cfg(windows)]
+pub use memline::use_memory_path;
 #[cfg(windows)]
 pub use shadow::on_physical_runs;
 #[cfg(all(windows, feature = "diagnostics"))]

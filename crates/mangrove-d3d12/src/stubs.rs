@@ -2138,6 +2138,25 @@ impl ID3D12DeviceChild_Impl for Resource_Impl {
 
 impl ID3D12Pageable_Impl for Resource_Impl {}
 
+impl ID3DDestructionNotifier_Impl for Resource_Impl {
+    /// A counted buffer (`mangrove-gpu`'s `memtel`) registers one callback
+    /// with its data; the first registration stands, and the resource fires
+    /// it as it drops ([`Resource::drop`]).
+    fn RegisterDestructionCallback(
+        &self,
+        callbackfn: PFN_DESTRUCTION_CALLBACK,
+        pdata: *const core::ffi::c_void,
+    ) -> windows_core::Result<u32> {
+        let _ = self.destroyed.set((callbackfn, pdata));
+        Ok(1)
+    }
+
+    /// Nothing unregisters: the count stands to the destruction.
+    fn UnregisterDestructionCallback(&self, _callbackid: u32) -> windows_core::Result<()> {
+        Ok(())
+    }
+}
+
 impl ID3D12Resource_Impl for Resource_Impl {
     fn Map(
         &self,

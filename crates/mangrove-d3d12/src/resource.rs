@@ -32,6 +32,7 @@ pub(crate) fn committed(
             wrapped: 0,
             base: 0,
             tiles: None,
+            destroyed: std::sync::OnceLock::new(),
         });
     }
     recycle::note_site(desc.Width);
@@ -78,6 +79,7 @@ pub(crate) fn committed(
         wrapped: 0,
         base: 0,
         tiles: None,
+        destroyed: std::sync::OnceLock::new(),
     })
 }
 
@@ -184,6 +186,11 @@ pub(crate) fn of(r: Option<&ID3D12Resource>) -> Option<&Resource> {
 impl Drop for Resource {
     fn drop(&mut self) {
         crate::private::drop_all(std::ptr::from_ref(self) as usize);
+        // A counted buffer tells when it goes, whoever let it go last.
+        if let Some((Some(callback), data)) = self.destroyed.get() {
+            // SAFETY: the callback takes the data it was registered with.
+            unsafe { callback(data.cast_mut()) };
+        }
         // A resource of `tiles`: what it holds releases it, as it drops.
         if self.tiles.is_some() {
             return;

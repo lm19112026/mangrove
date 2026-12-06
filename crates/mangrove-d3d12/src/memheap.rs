@@ -348,6 +348,7 @@ pub(crate) fn placed(
         wrapped: key,
         base,
         tiles: None,
+        destroyed: std::sync::OnceLock::new(),
     })
 }
 

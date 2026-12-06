@@ -90,30 +90,40 @@ mod imp {
 
     // SAFETY: every call goes unchanged to one of two allocators, the same
     // one for the life of the process, so each block is freed and resized by
-    // the allocator that made it.
+    // the allocator that made it. Counting (mangrove_core::heapcount, for the
+    // memory minute) counts the blocks that were made, on either allocator;
+    // a failed allocation is not counted.
     unsafe impl GlobalAlloc for Alloc {
         #[inline]
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             // SAFETY: the caller's layout, passed on.
-            unsafe {
+            let ptr = unsafe {
                 if mimalloc() {
                     MiMalloc.alloc(layout)
                 } else {
                     System.alloc(layout)
                 }
+            };
+            if !ptr.is_null() {
+                mangrove_core::heapcount::grow(layout.size());
             }
+            ptr
         }
 
         #[inline]
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
             // SAFETY: as above.
-            unsafe {
+            let ptr = unsafe {
                 if mimalloc() {
                     MiMalloc.alloc_zeroed(layout)
                 } else {
                     System.alloc_zeroed(layout)
                 }
+            };
+            if !ptr.is_null() {
+                mangrove_core::heapcount::grow(layout.size());
             }
+            ptr
         }
 
         #[inline]
@@ -127,18 +137,28 @@ mod imp {
                     System.dealloc(ptr, layout)
                 }
             }
+            if !ptr.is_null() {
+                mangrove_core::heapcount::shrink(layout.size());
+            }
         }
 
         #[inline]
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
             // SAFETY: as above.
-            unsafe {
+            let new_ptr = unsafe {
                 if mimalloc() {
                     MiMalloc.realloc(ptr, layout, new_size)
                 } else {
                     System.realloc(ptr, layout, new_size)
                 }
+            };
+            if !ptr.is_null() {
+                mangrove_core::heapcount::shrink(layout.size());
             }
+            if !new_ptr.is_null() {
+                mangrove_core::heapcount::grow(new_size);
+            }
+            new_ptr
         }
     }
 }

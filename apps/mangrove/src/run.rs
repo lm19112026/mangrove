@@ -118,6 +118,10 @@ pub fn run(
         mangrove_loader::wide::use_default_dir(cfg.cache_dir.join("wide"));
     }
     mangrove_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // The memory minute's rows, beside the rest of the cache
+    // (`MANGROVE_MEMORY_CSV` names another, `=0` writes none; unset, the
+    // minute does not run).
+    mangrove_gpu::use_memory_path(cfg.cache_dir.join("memory.csv"));
     let image = mangrove_loader::load(&prepared, &images)?;
     // Mapped: the patched bytes (the exe's size, 114 MB) are not needed.
     drop(prepared);

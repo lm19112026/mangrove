@@ -15,6 +15,7 @@ smallvec = { version = "1.16", features = ["const_new", "union"] }
 tracing.workspace = true
 anyhow.workspace = true
 mangrove-formats.workspace = true
+mangrove-core.workspace = true
 mangrove-shader = { workspace = true, features = ["host"] }
 mangrove-metal.workspace = true
 mangrove-alloc = { workspace = true, optional = true }

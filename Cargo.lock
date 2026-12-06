@@ -369,6 +369,7 @@ dependencies = [
 name = "mangrove-alloc"
 version = "0.1.0"
 dependencies = [
+ "mangrove-core",
  "mimalloc",
  "windows-sys",
 ]
@@ -425,6 +426,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "mangrove-alloc",
+ "mangrove-core",
  "mangrove-formats",
  "mangrove-game",
  "mangrove-gpu",

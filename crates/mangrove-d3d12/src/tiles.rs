@@ -309,6 +309,7 @@ pub(crate) fn placed(
         wrapped: 0,
         base: offset,
         tiles: Some(Box::new(Placed(heap.clone()))),
+        destroyed: std::sync::OnceLock::new(),
     })
 }
 

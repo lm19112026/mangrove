@@ -838,6 +838,8 @@ pub(crate) fn host() -> Option<&'static Host> {
         Ok(host) => {
             // The loading status in the window's caption, from now on.
             crate::caption::start(title_window);
+            // The memory minute's sampler (`MANGROVE_MEMORY_CSV`), from now on.
+            crate::memline::start();
             Some(host)
         }
         Err(e) => {
@@ -1134,7 +1136,7 @@ fn log_gpu_times(frames: f64) {
     }
 }
 
-fn video_memory_bytes() -> Option<[(u64, u64); 2]> {
+pub(crate) fn video_memory_bytes() -> Option<[(u64, u64); 2]> {
     static ADAPTER: OnceLock<Option<IDXGIAdapter3>> = OnceLock::new();
     let adapter = ADAPTER
         .get_or_init(|| {
@@ -8625,14 +8627,18 @@ impl HostMemory for Host {
     /// A buffer in the upload heap, mapped for writing.
     #[track_caller]
     fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        self.mapped_buffer(size, false)
+        let made = self.mapped_buffer(size, false)?;
+        crate::memtel::track(&made.0, crate::memtel::UPLOAD, size.max(1), std::panic::Location::caller());
+        Some(made)
     }
 
     /// A buffer in the readback heap, mapped for reading, in the
     /// copy-destination state.
     #[track_caller]
     fn readback_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        self.mapped_buffer(size, true)
+        let made = self.mapped_buffer(size, true)?;
+        crate::memtel::track(&made.0, crate::memtel::READBACK, size.max(1), std::panic::Location::caller());
+        Some(made)
     }
 
     /// A buffer in system memory that the CPU maps (write-back, so reading
@@ -8687,7 +8693,11 @@ impl HostMemory for Host {
                 })
         };
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let buffer = buffer?;
+                crate::memtel::track(&buffer, crate::memtel::SHARED, size.max(1), std::panic::Location::caller());
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
