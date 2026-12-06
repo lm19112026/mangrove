@@ -3617,6 +3617,12 @@ struct Deferred {
     /// Host copies its landing writes on the CPU at known bytes, held as
     /// written until the list is reset ([`HostList::known_landing_write`]).
     landing_holds: Vec<crate::shadow::LandingHold>,
+    /// Host copies over direct title memory (`crate::direct`; typed views
+    /// read copies of their own) that shaders bound so far write, with the
+    /// range: copied into the spans' buffers on the GPU before the list's
+    /// next command ([`HostList::flush_direct_backs`]), so that direct
+    /// readers after it see what they wrote.
+    direct_backs: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
 }
 
 struct DeferredReset {
@@ -3703,6 +3709,7 @@ impl Deferred {
             memory_stores,
             unknown_other,
             landing_holds,
+            direct_backs,
         } = self;
 
         let backs = std::mem::take(texture_backs);
@@ -3737,6 +3744,7 @@ impl Deferred {
         clear_vec(after, 64);
         clear_vec(missed, 64);
         clear_vec(footprint_backs, 64);
+        clear_vec(direct_backs, 64);
         // Let go: the copies are as their trackers say again.
         clear_vec(landing_holds, 64);
 
@@ -5493,6 +5501,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.flush_direct_backs();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count =
@@ -6447,6 +6456,98 @@ impl HostList {
                 .push(Step::Refresh(shadow.clone(), address, len));
         }
         asked
+    }
+
+    /// Shaders of the command being recorded write `[address, address +
+    /// len)` of `copy`, a host copy over direct title memory: copied back on
+    /// the GPU before the next command ([`HostList::flush_direct_backs`]).
+    pub(crate) fn note_direct_back(
+        &self,
+        copy: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+    ) {
+        self.deferred().direct_backs.push((copy.clone(), address, len));
+    }
+
+    /// Before a command, or the list's end: what shaders of the commands
+    /// before wrote into host copies over direct title memory goes into the
+    /// spans' buffers on the GPU, in the list's order, so that direct readers
+    /// after it (a draw reading the vertices a typed view's compute pass
+    /// wrote, mt283's faces) see it. The copy's own copy-back at the landing
+    /// writes the same bytes again.
+    pub(crate) fn flush_direct_backs(&self) {
+        let backs = {
+            let mut d = self.deferred();
+            if d.direct_backs.is_empty() {
+                return;
+            }
+            std::mem::take(&mut d.direct_backs)
+        };
+        // The copies ordered with the list's dispatches around them: a UAV
+        // barrier alone does not order them on D3DMetal
+        // ([`HostList::copy_barrier`]).
+        self.copy_barrier();
+        for (copy, address, len) in backs {
+            let (at, end) = (address as u64, (address + len) as u64);
+            let Some(span) = crate::shadow::find_aliased_covering(at, end)
+                .filter(|s| s.is_aliased())
+            else {
+                crate::direct::note_copy_back(false, len);
+                continue;
+            };
+            // SAFETY: an open list; live buffers holding both ranges.
+            unsafe {
+                self.list.CopyBufferRegion(
+                    &span.buffer,
+                    span.offset(at),
+                    &copy.buffer,
+                    copy.offset(at),
+                    len as u64,
+                );
+            }
+            self.keep(&span.buffer);
+            self.keep(&copy.buffer);
+            crate::direct::note_copy_back(true, len);
+        }
+        self.copy_barrier();
+    }
+
+    /// `[at, at + len)` of host copy `copy` over direct title memory takes
+    /// the span's bytes on the GPU, here in the list's order: shaders wrote
+    /// them directly after the copy was refreshed on the CPU
+    /// (`Shadow::refresh`, `crate::direct::written_recently`).
+    pub(crate) fn copy_from_span(
+        &self,
+        copy: &std::sync::Arc<crate::shadow::Shadow>,
+        at: usize,
+        len: usize,
+    ) {
+        let (a, end) = (at as u64, (at + len) as u64);
+        let Some(span) = crate::shadow::find_aliased_covering(a, end)
+            .filter(|s| s.is_aliased())
+        else {
+            return;
+        };
+        let len = (len as u64).min(copy.left(a));
+        if len == 0 {
+            return;
+        }
+        self.copy_barrier();
+        // SAFETY: an open list; live buffers holding both ranges.
+        unsafe {
+            self.list.CopyBufferRegion(
+                &copy.buffer,
+                copy.offset(a),
+                &span.buffer,
+                span.offset(a),
+                len,
+            );
+        }
+        self.copy_barrier();
+        self.keep(&copy.buffer);
+        self.keep(&span.buffer);
+        crate::direct::note_copy_from_span(len);
     }
 
     /// Brings the buffer range of the view currently in `index` up to date
@@ -8211,6 +8312,15 @@ impl Batch {
             && crate::direct::shares(address, len)
         {
             crate::direct::note_shared_refresh();
+        }
+        // A copy over direct memory is brought up to date on the GPU too,
+        // at the head of its submission (`crate::direct::note_refresh`).
+        if !shadow.is_aliased()
+            && crate::direct::active()
+            && crate::direct::copy_sync()
+            && crate::direct::covers(address, len)
+        {
+            crate::direct::note_refresh(shadow, address, len);
         }
         // Nothing to copy: a world submission asks for every copy its heaps'
         // views and page tables reach (~9,000), a few of them written.
