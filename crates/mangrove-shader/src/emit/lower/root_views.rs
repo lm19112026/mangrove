@@ -71,6 +71,8 @@ impl Lower<'_> {
     /// With [`super::super::root_bounds`]: whether byte offset `off` from a root
     /// view's address is near it (from 16 MiB before to 64 MiB after).
     pub(super) fn root_near(&mut self, off: V) -> Option<V> {
+        // Title memory through a root view: `MANGROVE_BVH_BOUNDS` bounds it.
+        super::super::features::note(super::super::Features::ROOT_VIEW);
         if !super::super::root_bounds() {
             return None;
         }

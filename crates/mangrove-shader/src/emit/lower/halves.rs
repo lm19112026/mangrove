@@ -107,6 +107,11 @@ impl Lower<'_> {
         } else {
             0
         };
+        if group > wave && self.s.lds_dwords + half_dwords < GROUP_SHARED_DWORDS {
+            // A group larger than one host wave with the room for the
+            // ticket: `MANGROVE_THREAD_TICKET` changes the thread ids.
+            super::super::features::note(super::super::Features::TICKET);
+        }
         let use_ticket = group > wave
             && super::super::thread_ticket()
             && self.s.lds_dwords + half_dwords < GROUP_SHARED_DWORDS;
@@ -383,6 +388,11 @@ impl Lower<'_> {
     /// the host's 32 KiB group-shared budget alongside the program's own LDS,
     /// any rendezvous area, and the optional wave ticket.
     fn half_scratch_fits(&self, group: u32, dwords: u32, arrays: u32) -> bool {
+        if group > HALF {
+            // The ticket's dwords count against the budget: the switch can
+            // make the exchange arrays not fit.
+            super::super::features::note(super::super::Features::TICKET);
+        }
         let ticket = u32::from(group > HALF && super::super::thread_ticket());
         let Some(exchange) = arrays
             .checked_add(self.meet_layout.stride)
