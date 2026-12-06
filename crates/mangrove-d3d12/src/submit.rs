@@ -2814,6 +2814,9 @@ pub(crate) enum S {
     /// encoder lock.
     PresentDrawableUs,
     PresentLockUs,
+    /// Presents not waited for (`MANGROVE_D3D12_PRESENT_NO_WAIT`) still
+    /// running at the next present: no cadence sample from them.
+    PresentsUnread,
     /// Presents paced from GPU completion (`MANGROVE_PRESENT_PACING=gpu`),
     /// and the least times their drawables were asked to wait.
     PacedPresents,
@@ -3093,10 +3096,15 @@ pub(crate) fn report() {
         (g(S::WaitUs) > 0).then(|| format!("synchronous work {:.1} ms", ms(S::WaitUs, 1e3))),
         (g(S::PresentUs) > 0).then(|| {
             format!(
-                "presents {:.1} ms (of them {:.1} asking for a drawable, {:.1} waiting for the encoder lock)",
+                "presents {:.1} ms (of them {:.1} asking for a drawable, {:.1} waiting for the encoder lock){}",
                 ms(S::PresentUs, 1e3),
                 ms(S::PresentDrawableUs, 1e3),
-                ms(S::PresentLockUs, 1e3)
+                ms(S::PresentLockUs, 1e3),
+                if g(S::PresentsUnread) > 0 {
+                    format!(", {} still running at the next present", g(S::PresentsUnread))
+                } else {
+                    String::new()
+                }
             )
         }),
     ]
