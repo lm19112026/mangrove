@@ -49,7 +49,8 @@ These are the open areas, roughly from most to least useful.
    ```
 
    Not all of the code is `cargo fmt`-clean yet and CI does not check formatting, so format the code you change rather than running `cargo fmt` over everything, which would put unrelated changes in your pull request.
-5. Open a pull request that says what changed, why, and how you tested it.
+5. GPU kernel sources face vkd3d-shader under Wine (`D3DCompile`, cs_5_1), which is stricter than `fxc`: no trailing comma in a call's argument list (the whole-pass clamp kernel was refused for exactly that while `fxc` accepted it), and a define-prefix rewrite that rebuilds a source must keep every `#define` the variant had — a dropped define silently compiles the variant to another path (the clamp kernel's `ACTIVE_GROUP_TILES`). Gate new kernel variants with the host compiler (the 4-PSO equivalence test on D3DMetal), not only natively.
+6. Open a pull request that says what changed, why, and how you tested it.
 
 ## Reporting a problem
 
