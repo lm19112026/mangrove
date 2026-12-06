@@ -27,8 +27,8 @@
 //! fence before that.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use super::calls::{LeftOut, Path};
 use super::{Batch, Holding, Host, HostList, Mark};
@@ -76,6 +76,10 @@ struct LaunchJob {
     writes_shared_direct: bool,
     lists: SendLists,
     launch_seq: u64,
+    /// `MANGROVE_EARLY_PUMP=1`: the flights in the air this flight was taken
+    /// for; the queue waits on their fence values at its head, on the GPU,
+    /// before its lists run.
+    waits: Vec<crate::hold::InAir>,
     /// `MANGROVE_LAUNCH_HELD=1`: launched held behind the flights ahead
     /// (`super::held`): the hold begins first, and the lists and their
     /// signal are held behind it until the release.
@@ -106,7 +110,9 @@ fn head_drained_fn() -> Option<HeadDrainedFn> {
         // SAFETY: valid module and NUL-terminated export name.
         let sym = unsafe { GetProcAddress(module, c"MangroveHeadDrained".as_ptr().cast()) }?;
         // SAFETY: exact `MangroveHeadDrained` ABI (`extern "system" fn() -> u64`).
-        Some(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, HeadDrainedFn>(sym) })
+        Some(unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, HeadDrainedFn>(sym)
+        })
     })
 }
 
@@ -172,6 +178,21 @@ fn ensure_launch_worker() {
                     crate::direct::launched(job.fence_value, job.writes_shared_direct);
                     // SAFETY: closed lists, owned fences and events stay alive for process lifetime.
                     unsafe {
+                        // `MANGROVE_EARLY_PUMP=1`: the flights in the air this
+                        // flight was taken for, waited for at its head, on the
+                        // GPU. A wait on the queue's own fence is submission
+                        // order; on the other queue's fence it holds this
+                        // queue until that flight lands.
+                        for wait in &job.waits {
+                            let wait_fence = if wait.is_async {
+                                host.async_fence().unwrap_or(&host.fence)
+                            } else {
+                                &host.fence
+                            };
+                            if let Err(e) = queue.Wait(wait_fence, wait.queue_fence_value) {
+                                tracing::warn!(error = %e, "early-pump fence wait failed");
+                            }
+                        }
                         queue.ExecuteCommandLists(&job.lists.0);
                         if let Err(e) = queue.Signal(fence, job.queue_fence_value).and_then(|()| {
                             fence.SetEventOnCompletion(job.queue_fence_value, host.event)?;
@@ -250,9 +271,8 @@ impl Host {
     /// `Host::submitted` and the flights in the air for the hang watchdog,
     /// read without waiting for a lock.
     pub(crate) fn hang_state(&self) -> String {
-        let submitted = crate::hang::try_state(&self.submitted, "Host::submitted", |s| {
-            format!("{s} begun")
-        });
+        let submitted =
+            crate::hang::try_state(&self.submitted, "Host::submitted", |s| format!("{s} begun"));
         let flight = crate::hang::try_state(&self.flight, "the flight state", |f| {
             format!(
                 "{} in the air (fences {:?}), landing {}",
@@ -422,6 +442,41 @@ fn async_submit_env() -> bool {
     std::env::var_os("MANGROVE_ASYNC_SUBMIT").is_some_and(|v| v == "1")
 }
 
+/// Tests: 0 as the environment says, 1 off, 2 on.
+#[cfg(test)]
+static TEST_EARLY_PUMP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether held work may be taken for a flight in the air whose
+/// bottom-of-pipe write satisfies its wait (`MANGROVE_EARLY_PUMP=1`, D3 step
+/// 0, off by default): the segment goes before that flight lands, its piece
+/// waits on the flight's fence value at its head, on the GPU, and the next
+/// flight is asked while one is still in the air.
+pub(crate) fn early_pump_enabled() -> bool {
+    #[cfg(test)]
+    match TEST_EARLY_PUMP.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::switch::value_is_on(std::env::var_os("MANGROVE_EARLY_PUMP").as_deref())
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_early_pump<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(u8);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_EARLY_PUMP.store(self.0, Ordering::Release);
+        }
+    }
+    let prev = TEST_EARLY_PUMP.swap(if on { 2 } else { 1 }, Ordering::AcqRel);
+    let _restore = Restore(prev);
+    f()
+}
+
 /// Maximum number of submissions allowed in flight simultaneously under
 /// `MANGROVE_PREP_AHEAD` (`MANGROVE_MAX_FLIGHTS`, default `2`, clamped to
 /// `2..=MAX_FLIGHTS_CAP`).
@@ -451,8 +506,7 @@ pub(crate) fn max_flights() -> usize {
 }
 
 #[cfg(test)]
-static TEST_MAX_FLIGHTS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static TEST_MAX_FLIGHTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
 fn with_max_flights<R>(limit: usize, f: impl FnOnce() -> R) -> R {
@@ -1159,7 +1213,11 @@ pub(crate) fn has_ahead_footprint() -> bool {
 /// their landing (`MANGROVE_SPEC_PREP=1`): their programs may read the
 /// tables, and their copy-back reads the layout they ran with.
 pub(crate) fn ahead_reads_tables() -> bool {
-    AHEAD_OF.with(|w| w.borrow().as_ref().is_some_and(|w| w.tables || w.unknown != 0))
+    AHEAD_OF.with(|w| {
+        w.borrow()
+            .as_ref()
+            .is_some_and(|w| w.tables || w.unknown != 0)
+    })
 }
 
 /// Before a preparation rewrites a page table (`crate::memory::prepare`):
@@ -1177,8 +1235,7 @@ pub(crate) fn before_table_rewrite() {
 pub(crate) fn conflicts_refresh(copy: usize, ranges: &[(usize, usize)]) -> bool {
     AHEAD_OF.with(|w| {
         w.borrow().as_ref().is_some_and(|w| {
-            w.whole.contains(&copy)
-                || ranges.iter().any(|&(from, to)| w.overlaps(from, to))
+            w.whole.contains(&copy) || ranges.iter().any(|&(from, to)| w.overlaps(from, to))
         })
     })
 }
@@ -1231,7 +1288,9 @@ pub(crate) fn before_cpu_read(range: Option<(usize, usize)>) {
 /// Whether `[from, to)` shares a byte with sorted, non-overlapping `spans`.
 fn spans_overlap(spans: &[(usize, usize)], from: usize, to: usize) -> bool {
     let i = spans.partition_point(|&(_, end)| end <= from);
-    spans.get(i).is_some_and(|&(start, _)| start < to && from < to)
+    spans
+        .get(i)
+        .is_some_and(|&(start, _)| start < to && from < to)
 }
 
 /// Lands a flight before texture staging reads bytes that its copy-back can
@@ -1312,8 +1371,8 @@ pub(crate) fn land_ahead(why: Early) {
 /// With `MANGROVE_SPEC_PREP=1` behind flights whose writes are known, each
 /// copy asks instead ([`before_title_copy`]).
 pub(crate) fn before_title_copies() {
-    let known =
-        spec_prep_enabled() && AHEAD_OF.with(|w| w.borrow().as_ref().is_some_and(|w| w.unknown == 0));
+    let known = spec_prep_enabled()
+        && AHEAD_OF.with(|w| w.borrow().as_ref().is_some_and(|w| w.unknown == 0));
     if !known {
         land_ahead(Early::TitleCopy);
     }
@@ -1642,7 +1701,9 @@ pub(crate) fn sync_early_enabled() -> bool {
     *ON.get_or_init(|| {
         let on = crate::switch::on("MANGROVE_SYNC_EARLY");
         if on {
-            tracing::info!("heap views synced while the last host submission runs (MANGROVE_SYNC_EARLY=1)");
+            tracing::info!(
+                "heap views synced while the last host submission runs (MANGROVE_SYNC_EARLY=1)"
+            );
         }
         on
     })
@@ -1736,7 +1797,9 @@ fn fly_behind_asked() -> bool {
     *ON.get_or_init(|| {
         let on = crate::switch::on("MANGROVE_FLY_BEHIND");
         if on && !prep_ranges_enabled() {
-            tracing::warn!("MANGROVE_FLY_BEHIND needs MANGROVE_PREP_AHEAD=ranges and Flight-1: off");
+            tracing::warn!(
+                "MANGROVE_FLY_BEHIND needs MANGROVE_PREP_AHEAD=ranges and Flight-1: off"
+            );
         }
         on
     })
@@ -2127,7 +2190,8 @@ enum Blocked {
 /// behind, as [`AHEAD`] counts them but only for flights that did not end
 /// up behind one).
 static BLOCKED: [AtomicU64; Blocked::Unknown as usize + UNKNOWNS + Early::Settle as usize + 1] =
-    [const { AtomicU64::new(0) }; Blocked::Unknown as usize + UNKNOWNS + Early::Settle as usize + 1];
+    [const { AtomicU64::new(0) };
+        Blocked::Unknown as usize + UNKNOWNS + Early::Settle as usize + 1];
 
 fn note_blocked(slot: usize) {
     BLOCKED[slot].fetch_add(1, Ordering::Relaxed);
@@ -2266,7 +2330,9 @@ pub(crate) fn log_frame(frames: f64) {
         ms(rest),
         ms(all_steps.saturating_sub(own_steps)),
     );
-    let [early, early_us] = SYNCED_EARLY.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+    let [early, early_us] = SYNCED_EARLY
+        .each_ref()
+        .map(|a| a.swap(0, Ordering::Relaxed));
     if sync_early_enabled() {
         tracing::info!(
             "heap views synced while the last host submission ran, per frame: {:.1} syncs, {:.1} ms \
@@ -2305,7 +2371,13 @@ pub(crate) fn log_frame(frames: f64) {
              preparations right behind one {:.1}: behind one not quiet only for ranges/marks/BoP {:.1}; refreshing \
              nothing it declared {:.1}, nothing it wrote {:.1}, nothing a view write reaches {:.1}; could go ahead \
              by ranges {:.1} (if marks were known ahead {:.1})",
-            per(r[0]), per(r[1]), per(r[2]), per(r[3]), per(r[4]), per(r[5]), per(r[6]),
+            per(r[0]),
+            per(r[1]),
+            per(r[2]),
+            per(r[3]),
+            per(r[4]),
+            per(r[5]),
+            per(r[6]),
             per(p[Probe::Behind as usize]),
             per(p[Probe::RangesOnly as usize]),
             per(p[Probe::CleanKnown as usize]),
@@ -2360,7 +2432,6 @@ pub(crate) fn log_frame(frames: f64) {
         }
     }
 }
-
 
 /// Why a landed flight was not quiet at landing, as bits of the probe below.
 #[derive(Clone, Copy)]
@@ -2430,7 +2501,8 @@ struct Landed {
 /// [`probe_marked`] (one landing at a time, under `Host::submitted`).
 /// Title ranges as start and length.
 type Spans = Vec<(usize, usize)>;
-static PROBE_SINK: std::sync::Mutex<(Spans, Spans)> = std::sync::Mutex::new((Vec::new(), Vec::new()));
+static PROBE_SINK: std::sync::Mutex<(Spans, Spans)> =
+    std::sync::Mutex::new((Vec::new(), Vec::new()));
 static LAST_LANDED: std::sync::Mutex<Option<Landed>> = std::sync::Mutex::new(None);
 
 thread_local! {
@@ -2462,14 +2534,22 @@ pub(crate) fn probe_landing_starts() {
 /// shaders declared, or a bottom-of-pipe write.
 pub(crate) fn probe_wrote(address: usize, len: usize) {
     if prep_ahead_enabled() {
-        PROBE_SINK.lock().unwrap_or_else(|e| e.into_inner()).0.push((address, len));
+        PROBE_SINK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .push((address, len));
     }
 }
 
 /// The landing writes back a page shaders marked.
 pub(crate) fn probe_marked(address: usize, len: usize) {
     if prep_ahead_enabled() {
-        PROBE_SINK.lock().unwrap_or_else(|e| e.into_inner()).1.push((address, len));
+        PROBE_SINK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .push((address, len));
     }
 }
 
@@ -2504,12 +2584,14 @@ fn probe_compare(landed: &Landed, asked: &[(usize, usize, usize)]) {
         == 0;
     let mut refreshed: Vec<(usize, usize)> = asked.iter().map(|&(_, a, n)| (a, n)).collect();
     let clean_known = !overlaps(&mut refreshed, &mut landed.wrote.clone());
-    let mut actual: Vec<(usize, usize)> = landed.wrote.iter().chain(&landed.marked).copied().collect();
+    let mut actual: Vec<(usize, usize)> =
+        landed.wrote.iter().chain(&landed.marked).copied().collect();
     let clean_actual = !overlaps(&mut refreshed, &mut actual);
-    let clean_bound = clean_known && (!bit(N::Marks) || {
-        let owners = crate::shadow::mark_owners();
-        !asked.iter().any(|(copy, ..)| owners.contains(copy))
-    });
+    let clean_bound = clean_known
+        && (!bit(N::Marks) || {
+            let owners = crate::shadow::mark_owners();
+            !asked.iter().any(|(copy, ..)| owners.contains(copy))
+        });
     let count = |p: Probe, on: bool| {
         if on {
             PROBE[p as usize].fetch_add(1, Ordering::Relaxed);
@@ -2529,11 +2611,25 @@ pub(super) fn probe_counts() -> Vec<u64> {
     PROBE.iter().map(|a| a.load(Ordering::Relaxed)).collect()
 }
 
+/// A bottom-of-pipe value write of a flight in the air
+/// (`MANGROVE_EARLY_PUMP=1`): asked by held segments' waits while the
+/// flight flies ([`Host::in_air_bop_writer`]), dropped with the flight at
+/// its landing.
+#[derive(Clone, Copy, Debug)]
+struct BopWrite {
+    address: usize,
+    bytes: usize,
+    value: u64,
+}
+
 struct InFlight {
     fence_value: u64,
     queue_fence_value: u64,
     is_async: bool,
     segments: Vec<Arc<HostList>>,
+    /// `MANGROVE_EARLY_PUMP=1`: its lists' bottom-of-pipe value writes,
+    /// collected at send time; empty with the switch off.
+    bop_writes: Vec<BopWrite>,
     /// Copies whose pages it armed for its shaders' undeclared writes
     /// ([`arm_undeclared`]), disarmed once it has landed.
     armed: Vec<Arc<crate::shadow::Shadow>>,
@@ -2592,16 +2688,51 @@ impl HostList {
 unsafe impl Send for InFlight {}
 
 impl Host {
+    /// `MANGROVE_EARLY_PUMP=1` (D3 step 0): whether a flight in the air
+    /// (asked newest first) bottom-of-pipe writes a value that satisfies
+    /// `wait`, and which fence its queue signals at when it lands, so a
+    /// held segment may be taken for it: the piece waits on that fence
+    /// value at its head, on the GPU. The same rule as
+    /// [`HostList::will_write`]: the last write at the address, at least
+    /// `wait.bytes` of it, holding for `wait`. `None` with the switch off
+    /// or when no flight in the air writes it.
+    pub(crate) fn in_air_bop_writer(
+        &self,
+        wait: &crate::hold::ValueWait,
+    ) -> Option<crate::hold::InAir> {
+        if !early_pump_enabled() {
+            return None;
+        }
+        let addr = wait.address as usize;
+        let need = usize::from(wait.bytes);
+        let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+        for f in state.flights.iter().rev() {
+            let hit = f.bop_writes.iter().rev().any(|w| {
+                w.address == addr && w.bytes >= need && wait.holds_for(w.value) == Some(true)
+            });
+            if hit {
+                return Some(crate::hold::InAir {
+                    is_async: f.is_async,
+                    queue_fence_value: f.queue_fence_value,
+                });
+            }
+        }
+        None
+    }
+
     /// Runs `segments` with Flight-1 overlap when enabled: prepares and
     /// launches them on the host queue and returns while the GPU executes.
     /// Wait-Before-Prep: the flight in the air lands first, unless
     /// `MANGROVE_PREP_AHEAD=1` lets this one be prepared behind it
     /// ([`prep_ahead_enabled`]), at most two in flight.
+    /// `in_air_waits` (`MANGROVE_EARLY_PUMP=1`): the flights in the air the
+    /// piece was taken for; the queue waits on their fence values at the
+    /// piece's head, on the GPU, before its lists run.
     /// Falls back to synchronous execution when Flight-1 is disabled or when
     /// per-submission diagnostics tracing is active on this frame.
     #[cfg(test)]
     pub(crate) fn execute_flight1(&self, segments: Vec<Arc<HostList>>, barrier_before: Vec<bool>) {
-        self.execute_flight1_on(segments, barrier_before, false);
+        self.execute_flight1_on(segments, barrier_before, false, &[]);
     }
 
     pub(crate) fn execute_flight1_on(
@@ -2609,6 +2740,7 @@ impl Host {
         segments: Vec<Arc<HostList>>,
         barrier_before: Vec<bool>,
         use_async_queue: bool,
+        in_air_waits: &[crate::hold::InAir],
     ) {
         if segments.is_empty() {
             return;
@@ -2692,7 +2824,11 @@ impl Host {
                     None
                 } else {
                     let first = state.flights.iter().find_map(|f| f.unknown);
-                    let other = if shown { Unknown::CopyShown } else { Unknown::After };
+                    let other = if shown {
+                        Unknown::CopyShown
+                    } else {
+                        Unknown::After
+                    };
                     Some(first.unwrap_or(other))
                 }
             };
@@ -2748,7 +2884,9 @@ impl Host {
         // Of the preparing, the wait for that landing: counted as landing.
         let prep_wait = prep.landing_wait;
         if probing {
-            let asked = PROBE_ASKED.with(|p| p.borrow_mut().take()).unwrap_or_default();
+            let asked = PROBE_ASKED
+                .with(|p| p.borrow_mut().take())
+                .unwrap_or_default();
             let landed = LAST_LANDED.lock().unwrap_or_else(|e| e.into_inner()).take();
             // Only right behind the flight that landed last, with nothing
             // submitted between.
@@ -2809,7 +2947,11 @@ impl Host {
         let mark = self.mark_for_slot(slot);
         // Split marks are shared: kept together behind a flight in the air.
         if mark.is_none() || still_behind {
-            let why = if mark.is_none() { LeftOut::NoMark } else { LeftOut::Behind };
+            let why = if mark.is_none() {
+                LeftOut::NoMark
+            } else {
+                LeftOut::Behind
+            };
             super::calls::splits_left_out(why, native_boundaries.len());
             native_boundaries.clear();
         }
@@ -2904,6 +3046,7 @@ impl Host {
                     writes_shared_direct,
                     lists: SendLists(group),
                     launch_seq,
+                    waits: in_air_waits.to_vec(),
                     held: held.clone(),
                 });
             }
@@ -2931,6 +3074,19 @@ impl Host {
                 .flatten();
             // SAFETY: closed lists; fence and events are ours.
             unsafe {
+                // `MANGROVE_EARLY_PUMP=1`: the flights in the air this
+                // flight was taken for, waited for at its head, on the GPU
+                // (as in the launch worker above).
+                for wait in in_air_waits {
+                    let wait_fence = if wait.is_async {
+                        self.async_fence().unwrap_or(&self.fence)
+                    } else {
+                        &self.fence
+                    };
+                    if let Err(e) = queue.Wait(wait_fence, wait.queue_fence_value) {
+                        tracing::warn!(error = %e, "early-pump fence wait failed");
+                    }
+                }
                 if let Some(plan) = &plan {
                     #[cfg(test)]
                     super::tests::native_call(plan.lists);
@@ -2978,7 +3134,15 @@ impl Host {
         );
         add_step(Step::Launching, sent - launched);
         if crate::timeline::enabled() {
-            crate::timeline::flight(fence_value, segments.len(), is_async, asked, landed, launched, sent);
+            crate::timeline::flight(
+                fence_value,
+                segments.len(),
+                is_async,
+                asked,
+                landed,
+                launched,
+                sent,
+            );
         }
         FLIGHTS.fetch_add(1, Ordering::Relaxed);
         crate::watch::causes::flight();
@@ -2990,7 +3154,10 @@ impl Host {
         let (writes, unknown) = if !quiet && prep_ranges_enabled() {
             let mut w = Writes::default();
             let spec = spec_prep_enabled();
-            match segments.iter().try_for_each(|s| s.ahead_writes(&mut w, spec)) {
+            match segments
+                .iter()
+                .try_for_each(|s| s.ahead_writes(&mut w, spec))
+            {
                 Ok(()) => {
                     let first = w.first_unknown();
                     (Some(w), first)
@@ -3002,11 +3169,33 @@ impl Host {
         };
         let split_count = native_boundaries.len();
         let reads_heaps = marks && !prep.heaps.is_empty();
+        // `MANGROVE_EARLY_PUMP=1`: what these lists write bottom-of-pipe at
+        // a known value, so held segments' waits can be taken for this
+        // flight while it is in the air. Timestamps write no value.
+        let bop_writes = if early_pump_enabled() {
+            let mut writes = Vec::new();
+            for s in segments.iter() {
+                let d = s.deferred();
+                for &(at, what, bytes) in d.writes.iter() {
+                    if let crate::queue::Written::Value(v) = what {
+                        writes.push(BopWrite {
+                            address: at,
+                            bytes,
+                            value: v,
+                        });
+                    }
+                }
+            }
+            writes
+        } else {
+            Vec::new()
+        };
         let flight = InFlight {
             fence_value,
             queue_fence_value,
             is_async,
             segments,
+            bop_writes,
             armed,
             uploads: prep.uploads,
             batch: prep.batch,
@@ -3032,7 +3221,9 @@ impl Host {
         }
         {
             let mut state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
-            debug_assert!(state.flights.len() < limit && (state.flights.is_empty() || still_behind));
+            debug_assert!(
+                state.flights.len() < limit && (state.flights.is_empty() || still_behind)
+            );
             if let Some(free) = state.free_since.take() {
                 let (unasked, preparing) = idle_split(free, asked, launched);
                 add_step(Step::IdleUnasked, unasked);
@@ -3159,7 +3350,10 @@ impl Host {
     /// Notes that a synchronous submission left the host GPU free at `at`,
     /// for the next flight's idle time.
     pub(super) fn note_gpu_free(&self, at: std::time::Instant) {
-        self.flight.lock().unwrap_or_else(|e| e.into_inner()).free_since = Some(at);
+        self.flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .free_since = Some(at);
     }
 
     /// `MANGROVE_LAUNCH_HELD=1`: whether a flight prepared behind the flights
@@ -3426,8 +3620,10 @@ impl Host {
                 let done = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 if let Some((reason, started)) = _reason.zip(started) {
-                    AHEAD_WAIT_US[reason as usize]
-                        .fetch_add(done.duration_since(started).as_micros() as u64, Ordering::Relaxed);
+                    AHEAD_WAIT_US[reason as usize].fetch_add(
+                        done.duration_since(started).as_micros() as u64,
+                        Ordering::Relaxed,
+                    );
                 }
                 done
             } else {
@@ -3471,7 +3667,10 @@ impl Host {
             self.release_held(gpu_done, false);
             let newest = {
                 let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
-                state.flights.back().map(|f| (f.is_async, f.queue_fence_value))
+                state
+                    .flights
+                    .back()
+                    .map(|f| (f.is_async, f.queue_fence_value))
             };
             if let Some((is_async, v)) = newest {
                 wait_all_launched();
@@ -3523,7 +3722,10 @@ impl Host {
 
         let (probe, land_why) = (prep_ahead_enabled(), crate::land_why::on());
         if probe || land_why {
-            let mut reasons = flight.segments.iter().fold(0, |b, s| b | s.not_quiet_reasons());
+            let mut reasons = flight
+                .segments
+                .iter()
+                .fold(0, |b, s| b | s.not_quiet_reasons());
             if flight.uploads.is_some() {
                 reasons |= 1 << NotQuiet::Uploads as u8;
             }
@@ -3538,8 +3740,12 @@ impl Host {
                 }
                 let (wrote, marked) =
                     std::mem::take(&mut *PROBE_SINK.lock().unwrap_or_else(|e| e.into_inner()));
-                *LAST_LANDED.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(Landed { fence: done, reasons, wrote, marked });
+                *LAST_LANDED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Landed {
+                    fence: done,
+                    reasons,
+                    wrote,
+                    marked,
+                });
             }
         }
 
@@ -3606,7 +3812,12 @@ fn spawn_flight_worker() {
                 wait_until_launched(fence_value);
                 if waited {
                     let _waits = crate::hang::within(&HANG_FINISHER_GPU);
-                    host.wait_for_queue_on_event(is_async, host.flight_event, queue_fence_value, 250);
+                    host.wait_for_queue_on_event(
+                        is_async,
+                        host.flight_event,
+                        queue_fence_value,
+                        250,
+                    );
                 }
                 let gpu_done = std::time::Instant::now();
                 #[cfg(test)]
@@ -3661,13 +3872,7 @@ mod tests {
         let q = crate::queue::create_direct_for_test();
         let mut f = std::ptr::null();
         assert_eq!(
-            crate::fence::create(
-                std::ptr::null(),
-                0,
-                0,
-                &crate::fence::FENCE_IIDS[0],
-                &mut f
-            ),
+            crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f),
             S_OK
         );
         (q, f)
@@ -3802,8 +4007,11 @@ mod tests {
             saw_bop_not_yet_written.load(Ordering::Acquire),
             "BoP writes must run after defer_after"
         );
-        // SAFETY: flight has landed and fence reached 7.
-        assert_eq!(unsafe { (&raw const bop_word).read_volatile() }, 0x1234_5678);
+        assert_eq!(
+            // SAFETY: flight has landed and fence reached 7.
+            unsafe { (&raw const bop_word).read_volatile() },
+            0x1234_5678
+        );
         assert_eq!(title_buf[0], 0xCAFE_BABE);
         assert!(!host.has_in_flight());
     }
@@ -3881,13 +4089,7 @@ mod tests {
 
             let seg1 = Arc::new(host.new_list().expect("seg1"));
             shadow.refresh(&seg1, title_addr, 64);
-            seg1.copy_buffer(
-                &out1_buf,
-                0,
-                &shadow.buffer,
-                shadow.offset(title_addr),
-                4,
-            );
+            seg1.copy_buffer(&out1_buf, 0, &shadow.buffer, shadow.offset(title_addr), 4);
             seg1.keep(&out1_buf);
             HostCommands::close(&*seg1);
 
@@ -3903,13 +4105,7 @@ mod tests {
 
             let seg2 = Arc::new(host.new_list().expect("seg2"));
             shadow.refresh(&seg2, title_addr, 64);
-            seg2.copy_buffer(
-                &out2_buf,
-                0,
-                &shadow.buffer,
-                shadow.offset(title_addr),
-                4,
-            );
+            seg2.copy_buffer(&out2_buf, 0, &shadow.buffer, shadow.offset(title_addr), 4);
             seg2.keep(&out2_buf);
             HostCommands::close(&*seg2);
 
@@ -4018,9 +4214,13 @@ void main(uint3 id : SV_DispatchThreadID) {
         _worker.step_heap(title_heap);
         assert!(crate::heap_worker::has_ready());
 
-        let (root, pso) =
-            crate::compute::pipeline(SHADER, s!("flight_worker"), 0, &[Param::Table(&[uav(0, 1), srv(0, 1)])])
-                .unwrap();
+        let (root, pso) = crate::compute::pipeline(
+            SHADER,
+            s!("flight_worker"),
+            0,
+            &[Param::Table(&[uav(0, 1), srv(0, 1)])],
+        )
+        .unwrap();
         let seg = Arc::new(host.new_list().unwrap());
         seg.set_descriptor_heaps(&[&heap_host.heap]);
         seg.set_compute_root_signature(&root);
@@ -4067,7 +4267,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         let free = Instant::now();
         let ms = Duration::from_millis;
         assert_eq!(idle_split(free, free + ms(5), free + ms(8)), (ms(5), ms(3)));
-        assert_eq!(idle_split(free + ms(4), free, free + ms(10)), (ms(0), ms(6)));
+        assert_eq!(
+            idle_split(free + ms(4), free, free + ms(10)),
+            (ms(0), ms(6))
+        );
         assert_eq!(idle_split(free, free, free), (ms(0), ms(0)));
     }
 
@@ -4102,7 +4305,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         queue_execute(q, &[list]);
         queue_signal(q, f, 1);
 
-        assert_eq!(crate::fence::value(f), 0, "the fence moved before the work ran");
+        assert_eq!(
+            crate::fence::value(f),
+            0,
+            "the fence moved before the work ran"
+        );
         assert!(ran_on.lock().unwrap().is_none(), "the held work ran");
         // D3D12 lets a submitted list be reset at once.
         reset_title_list(list, alloc);
@@ -4116,7 +4323,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         // SAFETY: the fence reached 1, so the write landed before it.
         assert_eq!(unsafe { (&raw const word).read_volatile() }, 0x5eed);
         let thread = ran_on.lock().unwrap().expect("the work ran");
-        assert_ne!(thread, std::thread::current().id(), "host work ran on the title's thread");
+        assert_ne!(
+            thread,
+            std::thread::current().id(),
+            "host work ran on the title's thread"
+        );
         let (flights, _) = take_flight_times();
         assert!(flights >= 1, "the flight was not counted");
     }
@@ -4233,7 +4444,12 @@ void main(uint3 id : SV_DispatchThreadID) {
 
         assert_eq!((crate::fence::value(fa), crate::fence::value(fb)), (0, 0));
         // SAFETY: plain reads of words the landings write.
-        let words = || unsafe { ((&raw const a_word).read_volatile(), (&raw const b_word).read_volatile()) };
+        let words = || unsafe {
+            (
+                (&raw const a_word).read_volatile(),
+                (&raw const b_word).read_volatile(),
+            )
+        };
         assert_eq!(words(), (0, 0), "held work wrote before its wait held");
         flag.store(1, Ordering::Release);
         let start = Instant::now();
@@ -4246,7 +4462,10 @@ void main(uint3 id : SV_DispatchThreadID) {
                 assert_eq!(words(), (1, 2), "a fence moved before its queue's writes");
                 break;
             }
-            assert!(start.elapsed() < Duration::from_secs(5), "the waiting queue's work did not run");
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the waiting queue's work did not run"
+            );
             std::thread::yield_now();
         }
     }
@@ -4346,10 +4565,16 @@ void main(uint3 id : SV_DispatchThreadID) {
         loop {
             let (b, a) = (crate::fence::value(f2), crate::fence::value(f1));
             if b >= 1 {
-                assert_eq!(a, 1, "the newer flight's fence moved before the older one's");
+                assert_eq!(
+                    a, 1,
+                    "the newer flight's fence moved before the older one's"
+                );
                 break;
             }
-            assert!(start.elapsed() < Duration::from_secs(5), "the flights did not land");
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the flights did not land"
+            );
             std::thread::yield_now();
         }
         // SAFETY: both flights have landed.
@@ -4365,6 +4590,179 @@ void main(uint3 id : SV_DispatchThreadID) {
         // found again at the same address with this attempt's bytes.
         let _ = layout;
         taken
+    }
+
+    /// `MANGROVE_EARLY_PUMP=1` (D3 step 0): a flight in the air answers
+    /// [`Host::in_air_bop_writer`] with the fence its queue signals at when
+    /// its bottom-of-pipe write satisfies a held segment's wait — the newest
+    /// flight first, its last write at the address, the byte count asked.
+    /// The switch off at the ask, nothing answers; a flight sent with the
+    /// switch off collects no writes and answers nothing either; once it
+    /// landed, nothing is in the air to answer.
+    #[test]
+    fn early_pump_in_air_bop_writer_reads_the_flights_in_the_air() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        let (out, _out_ptr) = host.mapped_buffer(64, true).expect("out");
+        let (src, src_ptr) = host.upload_buffer(64).expect("upload");
+        // SAFETY: mapped 64-byte upload buffer.
+        unsafe { src_ptr.cast::<u32>().write_volatile(1) };
+        let mut bop: u64 = 0;
+        let bop_addr = std::ptr::from_ref(&bop) as u64;
+        let ask = |reference: u64| crate::hold::ValueWait {
+            address: bop_addr,
+            bytes: 8,
+            comparison: crate::hold::GREATER_EQUAL,
+            reference,
+            mask: u64::MAX,
+        };
+        let mut send = |host: &Host| {
+            let seg = Arc::new(host.new_list().expect("seg"));
+            seg.copy_buffer(&out, 0, &src, 0, 4);
+            seg.keep(&src);
+            seg.keep(&out);
+            seg.defer_write((&raw mut bop).cast(), Written::Value(7), 8);
+            seg.close();
+            host.execute_flight1_on(vec![seg], vec![], false, &[]);
+        };
+        TEST_PAUSE_LANDING.store(true, Ordering::Release);
+        with_early_pump(true, || send(host));
+        let (is_async, fence_value) = {
+            let state = host.flight.lock().unwrap();
+            let f = state.flights.back().expect("a flight in the air");
+            (f.is_async, f.queue_fence_value)
+        };
+        assert_eq!(
+            with_early_pump(true, || host.in_air_bop_writer(&ask(7))),
+            Some(crate::hold::InAir {
+                is_async,
+                queue_fence_value: fence_value
+            })
+        );
+        assert_eq!(
+            with_early_pump(true, || host.in_air_bop_writer(&ask(8))),
+            None,
+            "7 does not satisfy >= 8"
+        );
+        let other = crate::hold::ValueWait {
+            address: bop_addr + 8,
+            ..ask(7)
+        };
+        assert_eq!(
+            with_early_pump(true, || host.in_air_bop_writer(&other)),
+            None,
+            "no flight writes that address"
+        );
+        // The switch off at the ask: nothing answers.
+        assert_eq!(
+            with_early_pump(false, || host.in_air_bop_writer(&ask(7))),
+            None
+        );
+        // A flight sent with the switch off collects no bottom-of-pipe
+        // writes: it answers nothing even with the switch on at the ask.
+        TEST_PAUSE_LANDING.store(false, Ordering::Release);
+        host.finish_flight_now();
+        with_early_pump(false, || send(host));
+        TEST_PAUSE_LANDING.store(true, Ordering::Release);
+        assert_eq!(
+            with_early_pump(true, || host.in_air_bop_writer(&ask(7))),
+            None,
+            "a flight sent with the switch off collects no writes"
+        );
+        TEST_PAUSE_LANDING.store(false, Ordering::Release);
+        host.finish_flight_now();
+    }
+
+    /// `MANGROVE_EARLY_PUMP=1` (D3 step 0): the next flight is asked while
+    /// one is still in the air. A piece taken for a flight in the air waits
+    /// on that flight's fence at its head, on the GPU, before its lists run:
+    /// with `MANGROVE_PREP_AHEAD=ranges` and the flight's bottom-of-pipe
+    /// write known before it runs (as `MANGROVE_FLY_BEHIND=1` turns it on),
+    /// the second flight is prepared and launched behind the first (two in
+    /// the air), and both bottom-of-pipe writes are in memory after they
+    /// land.
+    #[test]
+    fn early_pump_asks_the_next_flight_while_one_is_in_the_air() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        // `MANGROVE_FLY_BEHIND=1` turns the bottom-of-pipe rule on: the
+        // first flight's write at a known address counts as known, so the
+        // second flight goes behind it instead of after its landing.
+        let _known = KnownGuard::set(&[Known::BottomOfPipe]);
+        let (out, _out_ptr) = host.mapped_buffer(64, true).expect("out");
+        let (src, src_ptr) = host.upload_buffer(64).expect("upload");
+        // SAFETY: mapped 64-byte upload buffer.
+        unsafe { src_ptr.cast::<u32>().write_volatile(1) };
+        let mut first: u64 = 0;
+        let mut second: u64 = 0;
+        let first_addr = std::ptr::from_ref(&first) as u64;
+        TEST_PAUSE_LANDING.store(true, Ordering::Release);
+        with_early_pump(true, || {
+            let seg1 = Arc::new(host.new_list().expect("seg1"));
+            seg1.copy_buffer(&out, 0, &src, 0, 4);
+            seg1.keep(&src);
+            seg1.keep(&out);
+            seg1.defer_write((&raw mut first).cast(), Written::Value(7), 8);
+            seg1.close();
+            host.execute_flight1_on(vec![seg1], vec![], false, &[]);
+            assert_eq!(flights_in_air(host), 1);
+            {
+                let state = host.flight.lock().unwrap();
+                let f = state.flights.back().expect("a flight in the air");
+                eprintln!(
+                    "DEBUG early pump 2: bop_writes={:?} quiet={} writes={}",
+                    f.bop_writes,
+                    f.quiet,
+                    f.writes.is_some()
+                );
+            }
+            let wait = {
+                let state = host.flight.lock().unwrap();
+                let f = state.flights.back().expect("a flight in the air");
+                crate::hold::InAir {
+                    is_async: f.is_async,
+                    queue_fence_value: f.queue_fence_value,
+                }
+            };
+            let seg2 = Arc::new(host.new_list().expect("seg2"));
+            seg2.copy_buffer(&out, 0, &src, 0, 4);
+            seg2.keep(&src);
+            seg2.keep(&out);
+            seg2.defer_wait(crate::hold::ValueWait {
+                address: first_addr,
+                bytes: 8,
+                comparison: crate::hold::GREATER_EQUAL,
+                reference: 7,
+                mask: u64::MAX,
+            });
+            seg2.defer_write((&raw mut second).cast(), Written::Value(9), 8);
+            seg2.close();
+            host.execute_flight1_on(vec![seg2], vec![], false, &[wait]);
+            // The second flight is asked while the first is still in the air.
+            assert_eq!(flights_in_air(host), 2);
+        });
+        TEST_PAUSE_LANDING.store(false, Ordering::Release);
+        let start = Instant::now();
+        loop {
+            if !host.has_in_flight() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the flights did not land"
+            );
+            std::thread::yield_now();
+        }
+        host.finish_flight_now();
+        // SAFETY: both flights have landed.
+        unsafe {
+            assert_eq!((&raw const first).read_volatile(), 7);
+            assert_eq!((&raw const second).read_volatile(), 9);
+        }
     }
 
     /// The hazard prep-ahead must not cross: a flight in the air whose
@@ -4409,15 +4807,26 @@ void main(uint3 id : SV_DispatchThreadID) {
         seg2.close();
         host.execute_flight1(vec![seg2], vec![]);
         let after = ahead_counts();
-        assert_eq!(after[0], before[0], "prepared behind a flight that writes back");
+        assert_eq!(
+            after[0], before[0],
+            "prepared behind a flight that writes back"
+        );
         let taken = after[2 + Early::NotQuiet as usize] - before[2 + Early::NotQuiet as usize] == 1;
 
         TEST_PAUSE_LANDING.store(false, Ordering::Release);
         host.finish_flight_now();
         // SAFETY: both flights have landed.
         unsafe {
-            assert_eq!(title_ptr.cast::<u32>().read_volatile(), 0xCAFE_BABE, "the GPU's write went back");
-            assert_eq!(out2_ptr.cast::<u32>().read_volatile(), 0xCAFE_BABE, "the refresh overwrote it");
+            assert_eq!(
+                title_ptr.cast::<u32>().read_volatile(),
+                0xCAFE_BABE,
+                "the GPU's write went back"
+            );
+            assert_eq!(
+                out2_ptr.cast::<u32>().read_volatile(),
+                0xCAFE_BABE,
+                "the refresh overwrote it"
+            );
         }
         drop(shadow);
         // Not freed: the next attempt gets other memory. Freed here, its host
@@ -4499,7 +4908,12 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     /// A list whose shader-like copy writes `value` into the first word of
     /// `shadow`'s copy of `at`, declared as a GPU write (it goes back).
-    fn writes_back(host: &Host, shadow: &Arc<crate::shadow::Shadow>, at: u64, value: u32) -> Arc<HostList> {
+    fn writes_back(
+        host: &Host,
+        shadow: &Arc<crate::shadow::Shadow>,
+        at: u64,
+        value: u32,
+    ) -> Arc<HostList> {
         let (src, src_ptr) = host.upload_buffer(64).expect("upload buffer");
         // SAFETY: mapped 64-byte upload buffer.
         unsafe { src_ptr.cast::<u32>().write_volatile(value) };
@@ -4589,7 +5003,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         until_taken(|| texture_upload_dependency_once(host, prep_ranges, memory));
     }
 
-    fn texture_upload_dependency_once(host: &Host, prep_ranges: bool, memory: TextureMemory) -> bool {
+    fn texture_upload_dependency_once(
+        host: &Host,
+        prep_ranges: bool,
+        memory: TextureMemory,
+    ) -> bool {
         use crate::compute::{Param, srv};
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
@@ -4687,7 +5105,10 @@ void main() {
         // SAFETY: a live upload allocation, buffer, and shader-visible heap.
         let (out_va, heap_start) = unsafe {
             upload_ptr.cast::<u32>().write(NEW);
-            (out.GetGPUVirtualAddress(), heap.GetGPUDescriptorHandleForHeapStart())
+            (
+                out.GetGPUVirtualAddress(),
+                heap.GetGPUDescriptorHandleForHeapStart(),
+            )
         };
         writer_host.copy_buffer(
             &shadow.buffer,
@@ -4726,7 +5147,11 @@ void main() {
             crate::object::release_ref(object);
         }
         assert_eq!(title_word, NEW, "submission N copied its write back");
-        let expected = if memory == TextureMemory::Disjoint { OLD } else { NEW };
+        let expected = if memory == TextureMemory::Disjoint {
+            OLD
+        } else {
+            NEW
+        };
         assert_eq!(sampled, expected, "submission N+1 sampled the wrong texel");
         !prep_ranges || (behind && (memory != TextureMemory::Disjoint || launched_behind))
     }
@@ -4862,8 +5287,12 @@ void main() {
         close_title_list(warmup);
         queue_execute(q, &[warmup]);
         crate::queue::drain_submit(crate::queue::Why::Present);
-        // SAFETY: warmup completed.
-        assert_eq!(unsafe { mapped.cast::<u32>().read() }, OLD, "warmup sampled OLD");
+        assert_eq!(
+            // SAFETY: warmup completed.
+            unsafe { mapped.cast::<u32>().read() },
+            OLD,
+            "warmup sampled OLD"
+        );
 
         let (alloc_n, writer) = make_title_list();
         let (alloc_next, reader) = make_title_list();
@@ -4979,8 +5408,16 @@ void main() {
         host.finish_flight_now();
         // SAFETY: both flights have landed.
         unsafe {
-            assert_eq!(a_ptr.cast::<u32>().read_volatile(), 0xCAFE_BABE, "the GPU's write went back");
-            assert_eq!(out_ptr.cast::<u32>().read_volatile(), 0x2222_0002, "the refresh read the title's write");
+            assert_eq!(
+                a_ptr.cast::<u32>().read_volatile(),
+                0xCAFE_BABE,
+                "the GPU's write went back"
+            );
+            assert_eq!(
+                out_ptr.cast::<u32>().read_volatile(),
+                0x2222_0002,
+                "the refresh read the title's write"
+            );
         }
         taken
     }
@@ -5015,14 +5452,25 @@ void main() {
         host.execute_flight1(vec![reads(host, &a_copy, a, &out)], vec![]);
         let after = ahead_counts();
         let taken = after[0] - before[0] == 1 && after[overlap] - before[overlap] == 1;
-        assert_eq!(after[1], before[1], "launched behind a flight writing what it refreshed");
+        assert_eq!(
+            after[1], before[1],
+            "launched behind a flight writing what it refreshed"
+        );
 
         TEST_PAUSE_LANDING.store(false, Ordering::Release);
         host.finish_flight_now();
         // SAFETY: both flights have landed.
         unsafe {
-            assert_eq!(a_ptr.cast::<u32>().read_volatile(), 0xCAFE_BABE, "the GPU's write went back");
-            assert_eq!(out_ptr.cast::<u32>().read_volatile(), 0xCAFE_BABE, "the refresh overwrote it");
+            assert_eq!(
+                a_ptr.cast::<u32>().read_volatile(),
+                0xCAFE_BABE,
+                "the GPU's write went back"
+            );
+            assert_eq!(
+                out_ptr.cast::<u32>().read_volatile(),
+                0xCAFE_BABE,
+                "the refresh overwrote it"
+            );
             assert_eq!(a_ptr.add(32).cast::<u32>().read_volatile(), 0x3333_0003);
         }
         taken
@@ -5054,13 +5502,19 @@ void main() {
         host.execute_flight1(vec![seg2], vec![]);
         let after = ahead_counts();
         let early = |e: Early| after[2 + e as usize] - before[2 + e as usize];
-        assert_eq!(after[1], before[1], "launched while the first was in the air");
+        assert_eq!(
+            after[1], before[1],
+            "launched while the first was in the air"
+        );
         let taken = after[0] - before[0] == 1 && early(Early::Marks) == 1;
 
         TEST_PAUSE_LANDING.store(false, Ordering::Release);
         host.finish_flight_now();
-        // SAFETY: the flights have landed.
-        assert_eq!(unsafe { out2_ptr.cast::<u32>().read_volatile() }, 0x3333_0003);
+        assert_eq!(
+            // SAFETY: the flights have landed.
+            unsafe { out2_ptr.cast::<u32>().read_volatile() },
+            0x3333_0003
+        );
         taken
     }
 
@@ -5091,7 +5545,10 @@ void main() {
         host.execute_flight1(vec![seg2], vec![]);
         let after = ahead_counts();
         let early = |e: Early| after[2 + e as usize] - before[2 + e as usize];
-        assert_eq!(after[1], before[1], "launched behind the flight with a title copy");
+        assert_eq!(
+            after[1], before[1],
+            "launched behind the flight with a title copy"
+        );
         let taken = after[0] - before[0] == 1 && early(Early::TitleCopy) == 1;
 
         TEST_PAUSE_LANDING.store(false, Ordering::Release);
@@ -5119,9 +5576,17 @@ void main() {
         let _mode = ModeGuard::with_prep_ahead(true, false, true);
         let layout = std::alloc::Layout::from_size_align(1 << 16, 1 << 16).unwrap();
         // SAFETY: valid layouts; freed at the end.
-        let (a_ptr, b_ptr) = unsafe { (std::alloc::alloc_zeroed(layout), std::alloc::alloc_zeroed(layout)) };
+        let (a_ptr, b_ptr) = unsafe {
+            (
+                std::alloc::alloc_zeroed(layout),
+                std::alloc::alloc_zeroed(layout),
+            )
+        };
         let (a, b) = (a_ptr as u64, b_ptr as u64);
-        let (sa, sb) = (crate::shadow::find(a, 4096).expect("a"), crate::shadow::find(b, 4096).expect("b"));
+        let (sa, sb) = (
+            crate::shadow::find(a, 4096).expect("a"),
+            crate::shadow::find(b, 4096).expect("b"),
+        );
         let (src, _) = host.upload_buffer(64).expect("upload buffer");
         let slot = |s: Probe| s as usize;
         // One round: a flight writing `a`, then one refreshing `refreshed`
@@ -5142,8 +5607,13 @@ void main() {
             host.execute_flight1(vec![seg2], vec![]);
             host.finish_flight_now();
             let after = probe_counts();
-            [Probe::Behind, Probe::RangesOnly, Probe::CleanKnown, Probe::Ceiling]
-                .map(|p| after[slot(p)] - before[slot(p)])
+            [
+                Probe::Behind,
+                Probe::RangesOnly,
+                Probe::CleanKnown,
+                Probe::Ceiling,
+            ]
+            .map(|p| after[slot(p)] - before[slot(p)])
         };
         // Another test's flight landing between the two (the last landed is
         // the process's) leaves a round uncompared: it runs again.
@@ -5154,7 +5624,10 @@ void main() {
                 .expect("another test's flight landed between the two every time")
         };
         let [_, ranges, clean, ceiling] = compared(b, &sb);
-        assert_eq!(ranges, 1, "compared behind a flight with declared writes only");
+        assert_eq!(
+            ranges, 1,
+            "compared behind a flight with declared writes only"
+        );
         assert_eq!((clean, ceiling), (1, 1), "another copy: could go ahead");
         let [_, _, clean, ceiling] = compared(a, &sa);
         assert_eq!((clean, ceiling), (0, 0), "the range it wrote: could not");
@@ -5184,7 +5657,10 @@ void main() {
         if let Some(mapped) = mapping_tests::remap(to, from, len, fence) {
             return mapped;
         }
-        MAPPED.lock().unwrap().push((to, crate::fence::value(fence)));
+        MAPPED
+            .lock()
+            .unwrap()
+            .push((to, crate::fence::value(fence)));
         true
     }
 
@@ -5216,14 +5692,23 @@ void main() {
         queue_execute(q, &[la]);
         queue_signal(q, f, 1);
         let destination = 0x7_1234_0000;
-        assert_eq!(crate::queue::map_pages_for_test(q, destination, UNMAPPED, 0, 1, 0), S_OK);
-        assert!(MAPPED.lock().unwrap().is_empty(), "mapped ahead of the work its queue holds");
+        assert_eq!(
+            crate::queue::map_pages_for_test(q, destination, UNMAPPED, 0, 1, 0),
+            S_OK
+        );
+        assert!(
+            MAPPED.lock().unwrap().is_empty(),
+            "mapped ahead of the work its queue holds"
+        );
         close_title_list(lb);
         queue_execute(q, &[lb]);
         queue_signal(q, f, 2);
 
         flag.store(1, Ordering::Release);
-        assert!(wait_fence(f, 2, Duration::from_secs(5)), "the queue's work did not run");
+        assert!(
+            wait_fence(f, 2, Duration::from_secs(5)),
+            "the queue's work did not run"
+        );
         assert_eq!(*MAPPED.lock().unwrap(), [(destination, 1)]);
     }
 
@@ -5285,10 +5770,20 @@ void main() {
             } else {
                 Gate::hold(host)
             };
-            host.execute_flight1_on(vec![quiet_copy(host, 0x1111_0001, &out_a)], vec![], false);
+            host.execute_flight1_on(
+                vec![quiet_copy(host, 0x1111_0001, &out_a)],
+                vec![],
+                false,
+                &[],
+            );
 
             let async_before = host.async_submitted.load(Ordering::Acquire);
-            host.execute_flight1_on(vec![quiet_copy(host, 0x7777_0007, &out_b)], vec![], true);
+            host.execute_flight1_on(
+                vec![quiet_copy(host, 0x7777_0007, &out_b)],
+                vec![],
+                true,
+                &[],
+            );
             let async_target = async_before + 1;
             let async_fence = host.async_fence().expect("async fence");
 
@@ -5306,8 +5801,11 @@ void main() {
                 async_done_while_direct_gated,
                 "async compute queue must finish independently while direct queue is gated"
             );
-            // SAFETY: async_target fence completed, so out_b is written.
-            assert_eq!(unsafe { out_b_ptr.cast::<u32>().read_volatile() }, 0x7777_0007);
+            assert_eq!(
+                // SAFETY: async_target fence completed, so out_b is written.
+                unsafe { out_b_ptr.cast::<u32>().read_volatile() },
+                0x7777_0007
+            );
             if held {
                 // SAFETY: a plain read of our mapped buffer.
                 let direct = unsafe { out_a_ptr.cast::<u32>().read_volatile() };
@@ -5322,8 +5820,11 @@ void main() {
 
             gate.open();
             host.finish_flight_now();
-            // SAFETY: both flights landed.
-            assert_eq!(unsafe { out_a_ptr.cast::<u32>().read_volatile() }, 0x1111_0001);
+            assert_eq!(
+                // SAFETY: both flights landed.
+                unsafe { out_a_ptr.cast::<u32>().read_volatile() },
+                0x1111_0001
+            );
         });
     }
 
@@ -5342,7 +5843,10 @@ void main() {
             let barriers_idx = 2 + Early::Barriers as usize;
 
             TEST_PAUSE_LANDING.store(true, Ordering::Release);
-            host.execute_flight1(vec![writes_back(host, &a_copy, a, 0xCAFE_BABE)], vec![false]);
+            host.execute_flight1(
+                vec![writes_back(host, &a_copy, a, 0xCAFE_BABE)],
+                vec![false],
+            );
             // SAFETY: valid title memory.
             unsafe { b_ptr.cast::<u32>().write_volatile(0x4444_0004) };
             let seg2a = Arc::new(host.new_list().expect("list 2a"));
@@ -5474,9 +5978,8 @@ void main() {
             host.execute_flight1(vec![seg2], vec![]);
 
             let after = ahead_counts();
-            let taken = after[0] - before[0] == 1
-                && after[1] - before[1] == 1
-                && flights_in_air(host) == 2;
+            let taken =
+                after[0] - before[0] == 1 && after[1] - before[1] == 1 && flights_in_air(host) == 2;
 
             TEST_PAUSE_LANDING.store(false, Ordering::Release);
             host.finish_flight_now();
@@ -5845,7 +6348,11 @@ void main() {
             let (b_ptr, b, b_copy) = title_page();
             let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
             let from = [0x5EED_0001u32 + u32::from(into_what_it_writes); 4];
-            let (dst_ptr, dst, dst_copy) = if into_what_it_writes { (a_ptr, a, &a_copy) } else { (b_ptr, b, &b_copy) };
+            let (dst_ptr, dst, dst_copy) = if into_what_it_writes {
+                (a_ptr, a, &a_copy)
+            } else {
+                (b_ptr, b, &b_copy)
+            };
             let before = (ahead_counts(), crate::spec_prep::peek());
 
             TEST_PAUSE_LANDING.store(true, Ordering::Release);
@@ -5854,7 +6361,10 @@ void main() {
             let copies = Arc::new(host.new_list().expect("copies"));
             copies.defer_copy(dst_ptr, from.as_ptr().cast(), 16);
             copies.close();
-            host.execute_flight1(vec![copies, reads(host, dst_copy, dst, &out)], vec![false, false]);
+            host.execute_flight1(
+                vec![copies, reads(host, dst_copy, dst, &out)],
+                vec![false, false],
+            );
             let after = (ahead_counts(), crate::spec_prep::peek());
             let spec = |c: crate::spec_prep::Count| after.1[c as usize] - before.1[c as usize];
             let early = |e: Early| after.0[2 + e as usize] - before.0[2 + e as usize];
@@ -5870,10 +6380,22 @@ void main() {
             host.finish_flight_now();
             // SAFETY: both flights have landed; valid title memory.
             unsafe {
-                assert_eq!(dst_ptr.cast::<u32>().read_volatile(), from[0], "the title copy's bytes");
-                assert_eq!(out_ptr.cast::<u32>().read_volatile(), from[0], "the next list read them");
+                assert_eq!(
+                    dst_ptr.cast::<u32>().read_volatile(),
+                    from[0],
+                    "the title copy's bytes"
+                );
+                assert_eq!(
+                    out_ptr.cast::<u32>().read_volatile(),
+                    from[0],
+                    "the next list read them"
+                );
                 if !into_what_it_writes {
-                    assert_eq!(a_ptr.cast::<u32>().read_volatile(), 0xCAFE_BABE, "the GPU's write went back");
+                    assert_eq!(
+                        a_ptr.cast::<u32>().read_volatile(),
+                        0xCAFE_BABE,
+                        "the GPU's write went back"
+                    );
                 }
             }
             taken
