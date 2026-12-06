@@ -502,6 +502,49 @@ fn dispatches_either_side_of_a_uav_barrier_are_ordered() {
     }
 }
 
+/// Two dispatches either side of a transition of what the first wrote, out
+/// of unordered access, in one compute encoder: ordered as across a UAV
+/// barrier (`MANGROVE_D3D12_BARRIER_SCOPE=1` keeps this barrier between
+/// them), also with transitions of a buffer neither touches beside it,
+/// out of states no shader writes through (those alone order nothing).
+#[test]
+fn dispatches_either_side_of_a_transition_out_of_unordered_access_are_ordered() {
+    let Some(k) = kit() else { return };
+    for round in 0..3 {
+        let (x, y, other) = (k.buffer(N, 0), k.buffer(N, 0), k.buffer(N, 0));
+        let list = k.list(|l| {
+            produce(&k, l, &x);
+            barrier(
+                l,
+                &[transition(
+                    &other,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )],
+            );
+            barrier(
+                l,
+                &[transition(
+                    &x,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )],
+            );
+            barrier(
+                l,
+                &[transition(
+                    &other,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )],
+            );
+            read(&k, l, &y, &x);
+        });
+        k.run(&[list]);
+        produced(&k, &y, &format!("round {round}"));
+    }
+}
+
 /// A copy after a barrier reads what a dispatch wrote; a dispatch after
 /// the next barrier reads what the copy wrote.
 #[test]

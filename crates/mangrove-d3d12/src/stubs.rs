@@ -159,7 +159,7 @@ impl ID3D12Device_Impl for Device_Impl {
                 .new_buffer(
                     self.gpu.device,
                     (count.max(1) * ENTRY) as u64,
-                    mangrove_metal::STORAGE_SHARED,
+                    mangrove_metal::STORAGE_SHARED | crate::untracked(),
                 )
                 .ok_or(windows_core::Error::from(E_OUTOFMEMORY))?
         } else {
@@ -1370,6 +1370,18 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
             .any(|b| b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING);
         let mut buffers = Vec::new();
         let mut every = false;
+        // Behind unordered writes (`Cmd::Barrier::after_writes`): anything
+        // but a whole transition out of a state no shader writes through.
+        let after_writes = barriers.iter().any(|b| {
+            b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+                || b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE
+                || {
+                    // SAFETY: the union's member its type names.
+                    let before = unsafe { b.Anonymous.Transition.StateBefore };
+                    before == D3D12_RESOURCE_STATE_COMMON
+                        || before.0 & D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 != 0
+                }
+        });
         // `Cmd::Barrier::named`: every barrier beside unordered writes
         // names a buffer whole.
         let mut ranges: Vec<(u64, u64, Handle)> = Vec::new();
@@ -1454,6 +1466,7 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
             every,
             named: ranges,
             transitions,
+            after_writes,
         });
     }
     fn ExecuteBundle(&self, pcommandlist: windows_core::Ref<ID3D12GraphicsCommandList>) {

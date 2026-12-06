@@ -352,7 +352,11 @@ pub(crate) mod stand_in {
         fn create(&self, gpu: &Gpu, size: u64) -> Result<Memory, String> {
             let (buffer, va, cpu) = gpu
                 .wm
-                .new_buffer(gpu.device, size, mangrove_metal::STORAGE_SHARED)
+                .new_buffer(
+                    gpu.device,
+                    size,
+                    mangrove_metal::STORAGE_SHARED | crate::untracked(),
+                )
                 .ok_or("no Metal buffer")?;
             Ok(Memory {
                 heap: buffer,

@@ -339,8 +339,12 @@ fn wrap(gpu: &Gpu, heap: usize, cpu: usize, len: usize) -> Option<(usize, Handle
     // SAFETY: committed memory of this process (or our alias of it), which
     // the caller keeps mapped while the heap and what is placed in it live.
     let Some((buffer, va)) = (unsafe {
-        gpu.wm
-            .buffer_over(gpu.device, over as *mut c_void, len as u64)
+        gpu.wm.buffer_over_with(
+            gpu.device,
+            over as *mut c_void,
+            len as u64,
+            mangrove_metal::STORAGE_SHARED | crate::untracked(),
+        )
     }) else {
         if alias != 0 {
             alias::free(alias, len);

@@ -209,9 +209,11 @@ impl Arena {
                 Some(c) => c,
                 None => {
                     let size = len.max(CHUNK);
-                    let (b, _, cpu) =
-                        gpu.wm
-                            .new_buffer(gpu.device, size, mangrove_metal::STORAGE_SHARED)?;
+                    let (b, _, cpu) = gpu.wm.new_buffer(
+                        gpu.device,
+                        size,
+                        mangrove_metal::STORAGE_SHARED | crate::untracked(),
+                    )?;
                     Chunk(b, cpu, size)
                 }
             };
@@ -930,7 +932,7 @@ fn scratch_depth(
                     u32::from(samples),
                     mangrove_metal::texture_usage::RENDER_TARGET,
                 ),
-                options: mangrove_metal::STORAGE_PRIVATE,
+                options: mangrove_metal::STORAGE_PRIVATE | crate::untracked(),
                 ..Default::default()
             };
             // SAFETY: a winemetal call; `info` outlives it.

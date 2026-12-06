@@ -622,9 +622,25 @@ impl Winemetal {
         ptr: *mut c_void,
         len: u64,
     ) -> Option<(Handle, u64)> {
+        // SAFETY: by the caller.
+        unsafe { self.buffer_over_with(device, ptr, len, STORAGE_SHARED) }
+    }
+
+    /// [`Winemetal::buffer_over`] with Metal resource `options` (its hazard
+    /// tracking mode, [`HAZARD_UNTRACKED`]).
+    ///
+    /// # Safety
+    /// As [`Winemetal::buffer_over`].
+    pub unsafe fn buffer_over_with(
+        &self,
+        device: Handle,
+        ptr: *mut c_void,
+        len: u64,
+        options: u64,
+    ) -> Option<(Handle, u64)> {
         let mut info = BufferInfo {
             length: len,
-            options: STORAGE_SHARED,
+            options,
             memory: MemoryPointer { ptr },
             gpu_address: 0,
         };
