@@ -37,6 +37,8 @@
 //! Only offsets and short byte patterns of the build are stored here
 //! (docs/asset-policy.md).
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 /// `inc eax; jmp <loop head>`, the end of the probe loop.
 const SITE: u32 = 0x050e_b9d1;
 const SITE_BYTES: [u8; 7] = [0xff, 0xc0, 0xe9, 0x37, 0xfe, 0xff, 0xff];

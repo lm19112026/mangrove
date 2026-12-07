@@ -69,6 +69,7 @@ pub const MAX_REPORTS: u32 = 2;
 pub const GROUP: usize = 144;
 
 /// The arrays read at most (bytes).
+#[cfg_attr(not(windows), allow(dead_code))]
 const MAX_ARRAY: usize = 32 << 20;
 
 /// Whether `code` (read at `layout.call_site` and `layout.capacity_load`)

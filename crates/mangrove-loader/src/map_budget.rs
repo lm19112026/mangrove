@@ -28,6 +28,8 @@
 //! Only offsets and short byte patterns of the build are stored here
 //! (docs/asset-policy.md).
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 /// The switch.
 pub const SWITCH: &str = "MANGROVE_MAPDATA_BUDGET";
 

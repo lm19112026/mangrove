@@ -9,6 +9,7 @@
 //! reads bytes, not decoded instructions, so a match inside another
 //! instruction's bytes is possible, though rare.
 
+#![cfg_attr(not(windows), allow(dead_code))]
 use mangrove_pe::ImageInfo;
 use mangrove_pe::layout::section_flags;
 

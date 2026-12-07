@@ -12,6 +12,7 @@
 //! looks at the destination again, and has nothing left to do when its
 //! bytes are already there.
 
+#![cfg_attr(not(windows), allow(dead_code))]
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
