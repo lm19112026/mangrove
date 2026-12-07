@@ -607,6 +607,29 @@ fn ready_now(g: &Guards, page: usize) -> bool {
             .is_none_or(|links| links.iter().all(|&a| quiet(a)))
 }
 
+/// Tests: forgets the guard bookkeeping of pages `[first, last)` that an
+/// earlier test left when it freed the memory without the guards knowing
+/// (Windows gives a freed range to the next allocation at once): a stale
+/// `protected` page is skipped by `protect`, so the new allocation would
+/// stay writable and its writes go unseen (#31).
+#[cfg(test)]
+pub(crate) fn forget_stale_pages_for_test(first: usize, last: usize) {
+    let mut g = guards();
+    for page in first..last {
+        g.protected.remove(&page);
+        g.hot.remove(&page);
+        g.opened_in.remove(&page);
+        g.stored_in.remove(&page);
+        if let Some(others) = g.alias_of.remove(&page) {
+            for other in others {
+                if let Some(back) = g.alias_of.get_mut(&other) {
+                    back.retain(|&x| x != page);
+                }
+            }
+        }
+    }
+}
+
 #[track_caller]
 fn guards() -> Held {
     let guard = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3261,6 +3284,7 @@ pub(crate) mod tests {
         assert!(p != 0 && p.is_multiple_of(PAGE));
         // An earlier test's copies over this reused address are not ours.
         crate::shadow::drop_copies_over_for_test(p, p + pages * PAGE);
+        super::forget_stale_pages_for_test(p / PAGE, (p + pages * PAGE).div_ceil(PAGE));
         p
     }
 

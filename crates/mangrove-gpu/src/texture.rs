@@ -2931,6 +2931,9 @@ pub(crate) mod tests {
                 )
             };
             assert!(!section.is_null());
+            // An earlier test's copies and guards over this reused address are not ours.
+            crate::shadow::drop_copies_over_for_test(base, base + total);
+            crate::watch::forget_stale_pages_for_test(base / page, (base + total).div_ceil(page));
             Self {
                 base,
                 pages,
