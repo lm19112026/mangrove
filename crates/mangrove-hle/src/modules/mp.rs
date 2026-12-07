@@ -184,7 +184,24 @@ fn load_and_init(parsed: &MpArgs) {
     // `args.len()` bytes (a dangling pointer with length 0 is fine).
     let code = unsafe { init_fn(&api, parsed.args.as_ptr(), parsed.args.len()) };
     if code != 0 {
-        tracing::warn!(target: "mm", "mm_init returned {code}; the game runs without MM");
+        // Ask the DLL why (optional export; absent in older builds, which
+        // are usually the cause: a stale mm_client.dll with another API
+        // version).
+        // SAFETY: `module` is loaded; the name is NUL-terminated.
+        let reason = unsafe { GetProcAddress(module, c"mm_last_error".as_ptr() as *const u8) }
+            .map(|addr| {
+                // SAFETY: the export has exactly the `MmLastErrorFn` signature.
+                let f: mangrove_mp_api::MmLastErrorFn = unsafe { std::mem::transmute(addr) };
+                let mut buf = [0u8; 512];
+                // SAFETY: `buf` is valid for its length.
+                let n = unsafe { f(buf.as_mut_ptr(), buf.len()) };
+                String::from_utf8_lossy(&buf[..n.min(buf.len())]).into_owned()
+            })
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| {
+                format!("(no mm_last_error export: stale mm_client.dll? host API v{API_VERSION})")
+            });
+        tracing::warn!(target: "mm", "mm_init returned {code}: {reason}; the game runs without MM");
     } else {
         tracing::info!(target: "mm", "init ok api v{API_VERSION}");
     }
@@ -683,6 +700,18 @@ mod tests {
         let parsed = parse_mp_env(r"Z:\games\mm_client.dll;server=127.0.0.1:30120;name=leon");
         assert_eq!(parsed.dll, r"Z:\games\mm_client.dll");
         assert_eq!(parsed.args, "server=127.0.0.1:30120;name=leon");
+    }
+
+    /// The exact value game run R1 passed (Windows path, two args).
+    #[test]
+    fn r1_value_splits() {
+        let v = r"Z:\Users\lmarzoll\Developer\mangrove-multiplayer\target\x86_64-pc-windows-gnullvm\release\mm_client.dll;server=127.0.0.1:30120;name=test";
+        let parsed = parse_mp_env(v);
+        assert_eq!(
+            parsed.dll,
+            r"Z:\Users\lmarzoll\Developer\mangrove-multiplayer\target\x86_64-pc-windows-gnullvm\release\mm_client.dll"
+        );
+        assert_eq!(parsed.args, "server=127.0.0.1:30120;name=test");
     }
 
     #[test]
