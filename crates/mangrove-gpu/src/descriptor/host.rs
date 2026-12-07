@@ -1308,6 +1308,19 @@ impl HostHeap {
         self.count
     }
 
+    /// The host heap's interface pointer, borrowed
+    /// (`MANGROVE_GPU_VIEWS_HEAD=check` reads entries through it).
+    pub(crate) fn raw_heap(&self) -> *mut std::ffi::c_void {
+        windows::core::Interface::as_raw(&self.heap)
+    }
+
+    /// Makes title slot `index` from the record at `handle`, as the page
+    /// sync does, and lets the view go (`MANGROVE_GPU_VIEWS_HEAD=check`
+    /// makes it in a scratch heap to compare the entry).
+    pub(crate) fn check_make(&self, index: u32, handle: u64) {
+        let _ = self.mirror(index, handle, false);
+    }
+
     /// This heap's unique identity ([`NEXT_ID`]): dynamic slots are returned
     /// only when the caller's identity matches this heap.
     pub(crate) fn id(&self) -> u64 {
