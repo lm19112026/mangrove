@@ -5,8 +5,6 @@ use std::collections::HashMap;
 
 use super::*;
 use cmds::Out;
-use order::Span;
-use submit::{Batch, Open};
 use mangrove_metal::render::Chain;
 use mangrove_metal::{
     CmdBase, CmdCopyBuffer, CmdCopyBufferToTexture, CmdCopyTextureToBuffer,
@@ -14,6 +12,8 @@ use mangrove_metal::{
     CmdSetBuffer, CmdSetPso, CmdUseResource, Origin, Size, USAGE_READ, USAGE_SAMPLE, USAGE_WRITE,
     bind, blit, compute, scope,
 };
+use order::Span;
+use submit::{Batch, Open};
 
 /// Borrowed view of a bound root argument.
 #[derive(Clone, Copy)]
@@ -156,6 +156,11 @@ pub(crate) struct State {
     /// A geometry pipeline's indirect draws' groups, by command, worked out
     /// on the GPU before the pass they are in ([`geometry_groups`]).
     groups: HashMap<usize, (Handle, u64)>,
+    /// `MANGROVE_EXACT_BARRIERS=1`: the exact dependency barriers between
+    /// dispatches ([`exact::Exact`]) — what the dispatches since the last
+    /// memory barrier wrote, and a list barrier awaiting the next
+    /// dispatch's set.
+    exact: exact::Exact,
 }
 
 impl State {
@@ -175,6 +180,10 @@ impl State {
         // `later_lists_and_submissions_read_what_earlier_ones_wrote`).
         self.barrier = order::mode() == order::Mode::D3d12 || submit::concurrent_dispatches();
         self.barrier_why = if self.barrier { why::LIST } else { 0 };
+        // A new list starts behind everything before it: nothing the exact
+        // barriers keep from earlier lists matters, and no earlier list's
+        // barrier stands beside this one's dispatches.
+        self.exact.clear();
         if !self.groups.is_empty() {
             self.groups.clear();
         }
@@ -194,6 +203,10 @@ mod why {
     /// A barrier naming a buffer this dispatch and one before it bind
     /// (`MANGROVE_D3D12_NAMED_BARRIERS`).
     pub(super) const NAMED: u8 = 16;
+    /// A list's barrier that stands because the dispatch reads or writes
+    /// what a dispatch since the last memory barrier wrote
+    /// (`MANGROVE_EXACT_BARRIERS`, [`crate::exact`]).
+    pub(super) const EXACT: u8 = 32;
 }
 
 /// The first 16 bytes at `offset` in the Metal buffer `buffer`, where the
@@ -882,6 +895,14 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                     if !batch.named.barrier(named) {
                         submit::add_kept(submit::S::NamedBarriersApart, 1);
                     }
+                } else if crate::exact::barriers() {
+                    // `MANGROVE_EXACT_BARRIERS=1`: the decision goes to the
+                    // next dispatch (D2 step 2): a memory barrier stands
+                    // before it if and only if it reads or writes what a
+                    // dispatch since the last memory barrier wrote
+                    // ([`crate::exact`]). The title's barrier positions
+                    // remain the upper bound.
+                    s.exact.pending = true;
                 } else if *after_writes || !crate::barrier_scope() {
                     // `MANGROVE_D3D12_BARRIER_SCOPE=1`: between dispatches
                     // only where it is behind unordered writes (a transition
@@ -905,6 +926,36 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
             Cmd::Metal(work) => external::run(batch, work),
             Cmd::Queue(kind) => batch.title_queue(*kind),
             Cmd::Discard { texture } => batch.discard(*texture),
+        }
+        // `MANGROVE_EXACT_BARRIERS=1`: every other command of the list
+        // writes memory — a draw, a clear, a copy, indirect work, a heap
+        // rewrite, external work — and what it writes is unknown here: it
+        // overlaps everything, as an unknown dispatch's set does. The
+        // state's commands (bindings, roots, constants, the pipeline, the
+        // topologies and view states) write none, and the dispatch's own
+        // set joined the union in [`dispatch`].
+        if crate::exact::barriers()
+            && !matches!(
+                cmd,
+                Cmd::Heaps(_)
+                    | Cmd::Pipeline(_)
+                    | Cmd::Constants { .. }
+                    | Cmd::Table { .. }
+                    | Cmd::RootView { .. }
+                    | Cmd::Dispatch(_)
+                    | Cmd::Targets { .. }
+                    | Cmd::Topology(_)
+                    | Cmd::Viewports(_)
+                    | Cmd::Scissors(_)
+                    | Cmd::VertexBuffers { .. }
+                    | Cmd::IndexBuffer(_)
+                    | Cmd::BlendFactor(_)
+                    | Cmd::StencilRef(_)
+                    | Cmd::Barrier { .. }
+                    | Cmd::Queue(_)
+            )
+        {
+            s.exact.note_other_work();
         }
         if timed && batch.tag == queues::COMPUTE {
             queues::counted(cmd);
@@ -1238,7 +1289,7 @@ pub(crate) fn transitions_beside(
 fn hoist_dispatches(
     gpu: &Gpu,
     batch: &mut Batch,
-    s: &State,
+    s: &mut State,
     cmds: &[Cmd],
     from: usize,
     hoisted: &mut Vec<usize>,
@@ -1292,6 +1343,10 @@ fn hoist_dispatches(
         roots_generation: s.roots_generation,
         barrier: s.barrier,
         barrier_why: s.barrier_why,
+        // The exact barriers' state travels with the simulation: the
+        // hoisted dispatches' decisions and accesses are the list's own,
+        // and they are handed back below.
+        exact: s.exact.clone(),
         ..Default::default()
     };
     let mut next = found.iter().peekable();
@@ -1336,6 +1391,9 @@ fn hoist_dispatches(
         }
     }
     batch.kernel_of_ours = false;
+    // The hoisted dispatches' exact decisions and accesses stand for the
+    // list's: what the simulation kept is the list's from here on.
+    s.exact = sim.exact;
 }
 
 /// `MANGROVE_D3D12_GROUPS_AHEAD=1` (off by default): [`geometry_groups`]
@@ -1754,6 +1812,49 @@ fn dispatch(
             s.barrier_why |= why::NAMED;
         }
     }
+    // `MANGROVE_EXACT_BARRIERS=1`: a list barrier that came stands before
+    // this dispatch if and only if it reads or writes what a dispatch since
+    // the last memory barrier wrote (`crate::exact`, D2 step 2). A new
+    // encoder starts behind everything before it: nothing kept matters, as
+    // for the named barriers.
+    let exact_on = crate::exact::barriers();
+    if exact_on {
+        if before == 0 {
+            s.exact.clear();
+        }
+        // The dispatch's accesses: the buffers its root views name and the
+        // resources its tables' slots name. A root view no buffer of ours
+        // holds makes the set unknown — it may reach anything.
+        let mut set = exact::AccessSet::default();
+        s.roots.for_each(|_, r| {
+            if let RootRef::Va(va) = r {
+                match buffer_span(va) {
+                    Some((handle, _)) => set.add(order::Span::whole(handle)),
+                    None => set.set_unknown(),
+                }
+            }
+        });
+        for &(_, _, slots) in &s.heaps {
+            for r in slots.resources.all() {
+                if r != 0 {
+                    set.add(order::Span::whole(r));
+                }
+            }
+        }
+        // Where any barrier stands before this dispatch — the exact one, a
+        // named one, the list's start, an indirect dispatch's, or one
+        // before every dispatch — everything before is behind it, and the
+        // dispatch's own accesses join the union after that: they stand
+        // for the dispatches after it, past this one's barrier or not.
+        let need = s.exact.dispatch(
+            &set,
+            s.barrier || batch.helper_wrote || submit::barrier_every_dispatch(),
+        );
+        if need {
+            s.barrier = true;
+            s.barrier_why |= why::EXACT;
+        }
+    }
     let barrier = std::mem::take(&mut s.barrier);
     let barrier_why = std::mem::take(&mut s.barrier_why);
     let resident = residency::active();
@@ -1802,7 +1903,7 @@ fn dispatch(
         // By cause, the first that holds.
         submit::dispatch_barrier(if helper {
             submit::Cause::Ours
-        } else if barrier_why & why::BARRIER != 0 {
+        } else if barrier_why & (why::BARRIER | why::EXACT) != 0 {
             submit::Cause::Barrier
         } else if barrier_why & why::CLEAR != 0 {
             submit::Cause::Clear
