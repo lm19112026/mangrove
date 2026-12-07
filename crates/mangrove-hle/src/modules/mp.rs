@@ -9,8 +9,8 @@
 //! `mm_shutdown` resolve with `GetProcAddress`, one static
 //! [`MangroveMpApi`] is built, and `mm_init` runs. [`wrap`] then puts the
 //! per-frame tick and the pad injection on the title's input poll (T10);
-//! the overlay text falls back to the log until the present path grows a
-//! text hook (T11, see `docs/questions.md`).
+//! the overlay text goes to the HUD one line per source (`hud_line`; a log
+//! line until the HUD is merged, then `mangrove_core::overlay::set_line`).
 //!
 //! The title runs on Windows (under Wine on the Mac), so the loader and the
 //! `VirtualQuery`-based `read`/`write` are `cfg(windows)`; the wrapper's
@@ -419,8 +419,38 @@ unsafe extern "C" fn detour(
     }
 }
 
-/// The client's `overlay_text` entry. T11: the present path has no text
-/// hook yet, so a change goes to the log instead (see `docs/questions.md`).
+/// How many HUD lines the overlay path can show: the HUD
+/// (`mangrove_core::overlay::set_line`) keeps at most eight sources.
+pub const OVERLAY_SOURCES: usize = 8;
+
+/// Splits the client's overlay text (lines separated by `\n`, at most
+/// [`OVERLAY_SOURCES`] used) into one `(source, line)` pair per HUD
+/// source `mp0..mp7`. Unused sources come back with an empty line, which
+/// removes them from the HUD (so a shrinking overlay leaves nothing
+/// behind). Longer texts are cut at eight lines.
+pub fn overlay_sources(text: &str) -> Vec<(String, String)> {
+    let mut lines = text.lines();
+    (0..OVERLAY_SOURCES)
+        .map(|i| {
+            let line = lines.next().unwrap_or("").trim().to_string();
+            (format!("mp{i}"), line)
+        })
+        .collect()
+}
+
+/// Puts one overlay line on the screen (T11). THE WIRING POINT: the body
+/// is the fallback (a log line per changed, non-empty line); with the HUD
+/// merged it becomes `mangrove_core::overlay::set_line(source, line)`,
+/// nothing else changes. An empty `line` removes the source.
+fn hud_line(source: &str, line: &str) {
+    if !line.is_empty() {
+        tracing::info!(target: "mm", "overlay {source}: {line}");
+    }
+}
+
+/// The client's `overlay_text` entry (T11): the text goes to the HUD one
+/// line per source ([`overlay_sources`] -> [`hud_line`]); an unchanged
+/// text does nothing.
 #[cfg(windows)]
 extern "C" fn overlay_text(text: *const u8, len: usize) {
     let text = str_of(text, len);
@@ -430,7 +460,9 @@ extern "C" fn overlay_text(text: *const u8, len: usize) {
     };
     if *current != text {
         *current = text.clone();
-        tracing::info!(target: "mm", "overlay: {text}");
+        for (source, line) in overlay_sources(&text) {
+            hud_line(&source, &line);
+        }
     }
 }
 
@@ -656,6 +688,24 @@ mod tests {
         let parsed = parse_mp_env("mm_client.dll");
         assert_eq!(parsed.dll, "mm_client.dll");
         assert_eq!(parsed.args, "");
+    }
+
+    /// The overlay text becomes one pair per HUD source; unused sources
+    /// are empty (they clear), extra lines are cut, blanks are trimmed.
+    #[test]
+    fn overlay_text_splits_into_hud_sources() {
+        let pairs = overlay_sources("MM connected\n  net: rtt 40 ms \nclock");
+        assert_eq!(pairs.len(), OVERLAY_SOURCES);
+        assert_eq!(pairs[0], ("mp0".to_string(), "MM connected".to_string()));
+        assert_eq!(pairs[1].1, "net: rtt 40 ms");
+        assert_eq!(pairs[2].1, "clock");
+        assert!(pairs[3..].iter().all(|(_, l)| l.is_empty()));
+        assert_eq!(pairs[7].0, "mp7");
+        let long: String = (0..12).map(|i| format!("l{i}\n")).collect();
+        let pairs = overlay_sources(&long);
+        assert_eq!(pairs.len(), OVERLAY_SOURCES);
+        assert_eq!(pairs[7].1, "l7");
+        assert!(overlay_sources("").iter().all(|(_, l)| l.is_empty()));
     }
 
     #[test]
