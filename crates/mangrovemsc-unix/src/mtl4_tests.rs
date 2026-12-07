@@ -196,8 +196,8 @@ impl Gpu {
         {
             std::thread::sleep(Duration::from_millis(2));
         }
-        // SAFETY: as above; the assertion reads it once more.
         assert!(
+            // SAFETY: as above; the assertion reads it once more.
             unsafe { send!(event as Id, c"signaledValue"; -> u64) } >= value,
             "the event reached {value}"
         );
@@ -311,7 +311,7 @@ fn a_run_fills_copies_and_dispatches_on_one_encoder() {
         base: CmdBase::new(compute::MEMORY_BARRIER),
         scope: 1 | 2,
     };
-    let mut update = CmdFence {
+    let update = CmdFence {
         base: CmdBase::new(compute::UPDATE_FENCE),
         fence: fence as u64,
     };
@@ -323,16 +323,19 @@ fn a_run_fills_copies_and_dispatches_on_one_encoder() {
         dst_offset: 0,
         length: 256,
     };
-    let mut fill = CmdFillBuffer {
+    let fill = CmdFillBuffer {
         base: CmdBase::new(blit::FILL_BUFFER),
         buffer: out as u64,
         offset: 256,
         length: 64,
         value: 0xAB,
     };
-    // SAFETY: the commands live until the encode calls return; each points
-    // at the next of its chain.
-    unsafe {
+    // The commands live until the encode calls return; each points at the
+    // next of its chain. The encoder walks the links through the pointers
+    // the encode calls take; this function never reads them back, so the
+    // assignments' reads are not this function's to see.
+    #[allow(unused_assignments)]
+    {
         set_pso.base.next = std::ptr::from_ref(&set_buffer).cast::<CmdBase>();
         set_buffer.base.next = std::ptr::from_ref(&dispatch).cast::<CmdBase>();
         dispatch.base.next = std::ptr::from_ref(&barrier).cast::<CmdBase>();
@@ -462,7 +465,7 @@ fn the_argument_table_binds_a_repeated_dispatch_once() {
         offset: 0,
         index: 0,
     };
-    let mut again = CmdDispatch {
+    let again = CmdDispatch {
         base: CmdBase::new(compute::DISPATCH),
         size: Size {
             width: 4,
@@ -470,8 +473,12 @@ fn the_argument_table_binds_a_repeated_dispatch_once() {
             depth: 1,
         },
     };
-    // SAFETY: the commands live until the encode call returns.
-    unsafe {
+    // The commands live until the encode call returns; each points at the
+    // next of its chain. The encoder walks the links through the pointer
+    // the encode call takes; this function never reads them back, so the
+    // assignments' reads are not this function's to see.
+    #[allow(unused_assignments)]
+    {
         set_pso.base.next = std::ptr::from_ref(&set_buffer).cast::<CmdBase>();
         set_buffer.base.next = std::ptr::from_ref(&dispatch).cast::<CmdBase>();
         dispatch.base.next = std::ptr::from_ref(&repeat).cast::<CmdBase>();

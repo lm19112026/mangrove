@@ -395,7 +395,7 @@ unsafe fn begin(p: &mut Mtl4Params) -> Result<(), String> {
         (cmdbuf as u64, encoder as u64)
     };
     ENCODERS.lock().unwrap_or_else(|e| e.into_inner()).insert(
-        encoder as u64,
+        encoder,
         Encoder {
             device: p.device,
             pso: 0,
@@ -595,11 +595,9 @@ unsafe fn end(p: &mut Mtl4Params) -> Result<(), String> {
         unsafe { send!(p.cmdbuf as Id, c"endCommandBuffer"; -> ()) };
     }
     let mut encoders = ENCODERS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(enc) = encoders.remove(&p.encoder) {
-        if enc.table != 0 {
-            // SAFETY: the table is live.
-            unsafe { send!(enc.table as Id, c"release"; -> ()) };
-        }
+    if let Some(enc) = encoders.remove(&p.encoder) && enc.table != 0 {
+        // SAFETY: the table is live.
+        unsafe { send!(enc.table as Id, c"release"; -> ()) };
     }
     Ok(())
 }
