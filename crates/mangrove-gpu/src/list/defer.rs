@@ -62,9 +62,28 @@ pub(crate) fn on() -> bool {
     }
 }
 
+/// Off, on, not read yet.
+static REPLAY: AtomicU8 = AtomicU8::new(0);
+
+/// Whether closed lists translate once and replay after
+/// (`MANGROVE_LIST_REPLAY=1`, D9 step 2): a recording whose translation
+/// is kept re-translates only where it differs — the constants and the
+/// addresses are patched into the kept host list instead.
+pub(crate) fn replay_on() -> bool {
+    match REPLAY.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = crate::switch::on("MANGROVE_LIST_REPLAY");
+            REPLAY.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
+}
+
 /// A title call written down: its arguments, those passed by pointer as
 /// pointers into the list's [`Arena`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum Cmd {
     Draw(u32, u32, u32, u32),
     DrawIndexed(u32, u32, u32, i32, u32),
@@ -205,6 +224,543 @@ impl Cmd {
     }
 }
 
+/// The key a recording's translation is kept under (D9 step 2): the
+/// pipelines the list sets, in order, and the tables it binds — compute
+/// or graphics, at which slot, in order. The same rendering pass records
+/// the same key every frame; a table's handle is data (patched, see
+/// [`same_recording`]), not key.
+#[derive(PartialEq, Eq, Debug)]
+pub(super) struct Key {
+    pipelines: Vec<This>,
+    tables: Vec<(bool, u32)>,
+}
+
+/// The key of `cmds` (D9 step 2).
+fn key(cmds: &[Cmd]) -> Key {
+    let mut pipelines = Vec::new();
+    let mut tables = Vec::new();
+    for cmd in cmds {
+        match cmd {
+            Cmd::Pipeline(pipeline) => pipelines.push(*pipeline),
+            Cmd::Table(compute, slot, _) => tables.push((*compute, *slot)),
+            _ => {}
+        }
+    }
+    Key { pipelines, tables }
+}
+
+/// One side of a hit comparison's arena: the blocks' addresses — what
+/// the commands' pointers name — and their bytes. A kept snapshot's
+/// blocks are the copies taken at close (the next recording reuses the
+/// arena's blocks in place, [`Arena::reset`]); a live recording's are
+/// the arena's own.
+struct ArenaSide<'a> {
+    bases: Vec<usize>,
+    blocks: &'a [Box<[u64]>],
+}
+
+impl<'a> ArenaSide<'a> {
+    /// The live arena's own blocks, at their addresses.
+    fn live(blocks: &'a [Box<[u64]>]) -> Self {
+        ArenaSide {
+            bases: blocks.iter().map(|block| block.as_ptr() as usize).collect(),
+            blocks,
+        }
+    }
+}
+
+/// Whether `new` and `kept` are the same recording for the translation
+/// (D9 step 2's hit): the same commands in the same order, every
+/// command's bytes the translation reads compared field by field — the
+/// structural fields exactly, the patchable ones free to differ, as they
+/// are patched into the kept host list instead of translating again: a
+/// table's handle, a root constant's value, a view's address. The
+/// recordings' arenas hold the commands' payload bytes; a pointer
+/// compares where it points in its own arena, never at its address.
+fn same_recording(new: &[Cmd], na: &ArenaSide, kept: &[Cmd], nb: &ArenaSide) -> bool {
+    new.len() == kept.len()
+        && new
+            .iter()
+            .zip(kept)
+            .all(|(new, kept)| same_cmd(new, kept, na, nb))
+}
+
+/// The bytes at `at` in `side`, and how many follow it, if `at` names
+/// one of its blocks.
+fn bytes_at(side: &ArenaSide, at: *const u8) -> Option<(*const u8, usize)> {
+    let at = at as usize;
+    side.bases.iter().enumerate().find_map(|(k, &base)| {
+        let len = side.blocks[k].len() * size_of::<u64>();
+        (at >= base && at < base + len).then(|| {
+            let offset = at - base;
+            (
+                // SAFETY: `offset` is inside the block (checked just above).
+                unsafe { (side.blocks[k].as_ptr() as *const u8).add(offset) },
+                len - offset,
+            )
+        })
+    })
+}
+
+/// Whether the payload bytes two commands' pointers name are equal:
+/// both null, or both in their arenas with equal bytes. The lengths
+/// compare too — one command's payload is another's only at equal size.
+fn same_bytes(
+    a: *const u8,
+    la: usize,
+    b: *const u8,
+    lb: usize,
+    na: &ArenaSide,
+    nb: &ArenaSide,
+) -> bool {
+    if a.is_null() || b.is_null() {
+        return a.is_null() && b.is_null();
+    }
+    let Some((pa, ca)) = bytes_at(na, a) else {
+        return false;
+    };
+    let Some((pb, cb)) = bytes_at(nb, b) else {
+        return false;
+    };
+    if la != lb || ca < la || cb < lb {
+        return false;
+    }
+    // SAFETY: `la` bytes lie at `pa` and `pb` in their blocks (`ca >= la`,
+    // `cb >= lb`, from `bytes_at`).
+    unsafe { std::slice::from_raw_parts(pa, la) == std::slice::from_raw_parts(pb, lb) }
+}
+
+/// The enhanced barrier groups of two recordings: every group's kind
+/// and count compare, and the barriers each group points to compare at
+/// their arena copies (the group's pointer word is the arena's, not a
+/// value the translation reads).
+fn same_groups(
+    na: u32,
+    pa: *const u8,
+    nb: u32,
+    pb: *const u8,
+    aa: &ArenaSide,
+    ab: &ArenaSide,
+) -> bool {
+    if na != nb {
+        return false;
+    }
+    if pa.is_null() || pb.is_null() {
+        return pa.is_null() && pb.is_null();
+    }
+    // SAFETY: the groups are `count` words of four, copied into the
+    // arena (their barriers at their copies, [`barrier_groups`]).
+    let ga = unsafe { std::slice::from_raw_parts(pa.cast::<[u32; 4]>(), na as usize) };
+    // SAFETY: as above, for the other recording's groups.
+    let gb = unsafe { std::slice::from_raw_parts(pb.cast::<[u32; 4]>(), nb as usize) };
+    ga.iter()
+        .zip(gb)
+        .all(|([ka, numa, loa, hia], [kb, numb, lob, hib])| {
+            ka == kb
+                && numa == numb
+                && same_group_barriers(
+                    (u64::from(*loa) | u64::from(*hia) << 32) as *const u8,
+                    *numa,
+                    (u64::from(*lob) | u64::from(*hib) << 32) as *const u8,
+                    *numb,
+                    *kb,
+                    aa,
+                    ab,
+                )
+        })
+}
+
+/// The barriers one enhanced-barrier group points to, compared with
+/// another's: the strides are the group's kind's (as in
+/// [`barrier_groups`]), the counts and the kinds already equal.
+fn same_group_barriers(
+    pa: *const u8,
+    numa: u32,
+    pb: *const u8,
+    numb: u32,
+    kind: u32,
+    aa: &ArenaSide,
+    ab: &ArenaSide,
+) -> bool {
+    if numa == 0 && numb == 0 {
+        return true;
+    }
+    let stride = match kind {
+        0 => 16,
+        1 => 64,
+        _ => 40,
+    };
+    same_bytes(
+        pa,
+        stride * numa as usize,
+        pb,
+        stride * numb as usize,
+        aa,
+        ab,
+    )
+}
+
+/// Whether two commands are the same recording for the translation:
+/// the same kind, every field the translation reads compared — with the
+/// patchable root parameters free to differ (a table's handle, a root
+/// constant's value, a view's address) and the arena payload bytes
+/// compared where the commands' pointers name them.
+fn same_cmd(a: &Cmd, b: &Cmd, side_a: &ArenaSide, side_b: &ArenaSide) -> bool {
+    match (a, b) {
+        (Cmd::Table(ca, sa, _), Cmd::Table(cb, sb, _)) => ca == cb && sa == sb,
+        (Cmd::Constant(ca, sa, _, oa), Cmd::Constant(cb, sb, _, ob)) => {
+            ca == cb && sa == sb && oa == ob
+        }
+        (Cmd::Constants(ca, sa, _, na, oa), Cmd::Constants(cb, sb, _, nb, ob)) => {
+            ca == cb && sa == sb && na == nb && oa == ob
+        }
+        (Cmd::View(ca, sa, _), Cmd::View(cb, sb, _)) => ca == cb && sa == sb,
+        (Cmd::Heaps(na, pa), Cmd::Heaps(nb, pb)) => {
+            na == nb
+                && same_bytes(
+                    pa.cast(),
+                    (*na as usize) * size_of::<This>(),
+                    pb.cast(),
+                    (*nb as usize) * size_of::<This>(),
+                    side_a,
+                    side_b,
+                )
+        }
+        (Cmd::IndexBuffer(va), Cmd::IndexBuffer(vb)) => same_bytes(
+            va.cast(),
+            size_of::<IndexView>(),
+            vb.cast(),
+            size_of::<IndexView>(),
+            side_a,
+            side_b,
+        ),
+        (Cmd::VertexBuffers(sa, na, va), Cmd::VertexBuffers(sb, nb, vb)) => {
+            sa == sb
+                && na == nb
+                && same_bytes(
+                    va.cast(),
+                    (*na as usize) * size_of::<VertexView>(),
+                    vb.cast(),
+                    (*nb as usize) * size_of::<VertexView>(),
+                    side_a,
+                    side_b,
+                )
+        }
+        (Cmd::Viewports(na, pa), Cmd::Viewports(nb, pb)) => {
+            na == nb
+                && same_bytes(
+                    pa.cast(),
+                    (*na as usize) * size_of::<D3D12_VIEWPORT>(),
+                    pb.cast(),
+                    (*nb as usize) * size_of::<D3D12_VIEWPORT>(),
+                    side_a,
+                    side_b,
+                )
+        }
+        (Cmd::Scissors(na, pa), Cmd::Scissors(nb, pb)) => {
+            na == nb
+                && same_bytes(
+                    pa.cast(),
+                    (*na as usize) * size_of::<RECT>(),
+                    pb.cast(),
+                    (*nb as usize) * size_of::<RECT>(),
+                    side_a,
+                    side_b,
+                )
+        }
+        (Cmd::BlendFactor(pa), Cmd::BlendFactor(pb)) => same_bytes(
+            pa.cast(),
+            size_of::<[f32; 4]>(),
+            pb.cast(),
+            size_of::<[f32; 4]>(),
+            side_a,
+            side_b,
+        ),
+        (Cmd::Targets(na, ca, da), Cmd::Targets(nb, cb, db)) => {
+            na == nb
+                && same_bytes(
+                    ca.cast(),
+                    (*na as usize) * size_of::<u64>(),
+                    cb.cast(),
+                    (*nb as usize) * size_of::<u64>(),
+                    side_a,
+                    side_b,
+                )
+                && da == db
+        }
+        (Cmd::Barrier(na, pa), Cmd::Barrier(nb, pb)) => {
+            na == nb
+                && same_bytes(
+                    pa.cast(),
+                    (*na as usize) * size_of::<Barrier>(),
+                    pb.cast(),
+                    (*nb as usize) * size_of::<Barrier>(),
+                    side_a,
+                    side_b,
+                )
+        }
+        (Cmd::BarrierGroups(na, pa), Cmd::BarrierGroups(nb, pb)) => {
+            same_groups(*na, *pa, *nb, *pb, side_a, side_b)
+        }
+        (Cmd::CopyTexture(l1, t1, l2, b1), Cmd::CopyTexture(m1, t2, m2, b2)) => {
+            t1 == t2
+                && b1 == b2
+                && same_bytes(
+                    l1.cast(),
+                    size_of::<CopyLocation>(),
+                    m1.cast(),
+                    size_of::<CopyLocation>(),
+                    side_a,
+                    side_b,
+                )
+                && same_bytes(
+                    l2.cast(),
+                    size_of::<CopyLocation>(),
+                    m2.cast(),
+                    size_of::<CopyLocation>(),
+                    side_a,
+                    side_b,
+                )
+                && same_bytes(
+                    b1.cast(),
+                    size_of::<[u32; 6]>(),
+                    b2.cast(),
+                    size_of::<[u32; 6]>(),
+                    side_a,
+                    side_b,
+                )
+        }
+        (Cmd::ClearRtv(ra, ca, na, pa), Cmd::ClearRtv(rb, cb, nb, pb)) => {
+            ra == rb
+                && same_bytes(
+                    ca.cast(),
+                    size_of::<[f32; 4]>(),
+                    cb.cast(),
+                    size_of::<[f32; 4]>(),
+                    side_a,
+                    side_b,
+                )
+                && na == nb
+                && same_bytes(
+                    pa.cast(),
+                    (*na as usize) * size_of::<Rect>(),
+                    pb.cast(),
+                    (*nb as usize) * size_of::<Rect>(),
+                    side_a,
+                    side_b,
+                )
+        }
+        (Cmd::ClearDsv(ra, fa, da, sa, na, pa), Cmd::ClearDsv(rb, fb, db, sb, nb, pb)) => {
+            ra == rb
+                && fa == fb
+                && da == db
+                && sa == sb
+                && na == nb
+                && same_bytes(
+                    pa.cast(),
+                    (*na as usize) * size_of::<Rect>(),
+                    pb.cast(),
+                    (*nb as usize) * size_of::<Rect>(),
+                    side_a,
+                    side_b,
+                )
+        }
+        (
+            Cmd::ClearUav(fla, ga, ra, xa, va, na, pa),
+            Cmd::ClearUav(flb, gb, rb, xb, vb, nb, pb),
+        ) => {
+            fla == flb
+                && ga == gb
+                && xa == xb
+                && ra == rb
+                && same_bytes(
+                    va.cast(),
+                    size_of::<[u32; 4]>(),
+                    vb.cast(),
+                    size_of::<[u32; 4]>(),
+                    side_a,
+                    side_b,
+                )
+                && na == nb
+                && same_bytes(
+                    pa.cast(),
+                    (*na as usize) * size_of::<RECT>(),
+                    pb.cast(),
+                    (*nb as usize) * size_of::<RECT>(),
+                    side_a,
+                    side_b,
+                )
+        }
+        // Everything else is scalars and object pointers: every byte
+        // compares, the commands' own words included.
+        _ => a == b,
+    }
+}
+
+/// A translated recording kept for the next time the title records the
+/// same one (`MANGROVE_LIST_REPLAY=1`): the commands, the arena bytes
+/// they name, and the key.
+struct Kept {
+    key: Key,
+    cmds: Vec<Cmd>,
+    bases: Vec<usize>,
+    blocks: Vec<Box<[u64]>>,
+}
+
+// SAFETY: the commands' pointers in a kept recording are only compared
+// as words or read through the snapshot's own blocks, never dereferenced
+// where they point.
+unsafe impl Send for Kept {}
+// SAFETY: as above.
+unsafe impl Sync for Kept {}
+
+/// How many recordings are kept (the oldest key's goes first).
+const KEPT_MAX: usize = 4096;
+
+/// The kept recordings by the key's hash.
+static KEPT: Mutex<Option<std::collections::HashMap<u64, Arc<Kept>>>> = Mutex::new(None);
+
+fn key_hash(key: &Key) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.pipelines.hash(&mut h);
+    key.tables.hash(&mut h);
+    h.finish()
+}
+
+/// What the kept recordings say about a closed one.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// Nothing kept under its key.
+    Cold,
+    /// A recording is kept under the key, but some command differs in a
+    /// field the translation reads (not patchable).
+    Shape,
+    /// The same recording; `patched` commands differ only in a table's
+    /// handle, a root constant's value or a view's address.
+    Hit { patched: u32 },
+}
+
+/// Whether the commands that `same_recording` lets differ really do:
+/// the number of commands of `new` that need a patch in the kept host
+/// list (a table's handle, a view's address, a root constant's bytes).
+fn patched(new: &[Cmd], na: &ArenaSide, kept: &[Cmd], nb: &ArenaSide) -> u32 {
+    new.iter()
+        .zip(kept)
+        .filter(|(new, kept)| match (new, kept) {
+            (Cmd::Table(_, _, a), Cmd::Table(_, _, b)) => a != b,
+            (Cmd::View(_, _, a), Cmd::View(_, _, b)) => a != b,
+            (Cmd::Constant(_, _, a, _), Cmd::Constant(_, _, b, _)) => a != b,
+            (Cmd::Constants(_, _, a, n, _), Cmd::Constants(_, _, b, _, _)) => {
+                !same_bytes(a.cast(), *n as usize * 4, b.cast(), *n as usize * 4, na, nb)
+            }
+            _ => false,
+        })
+        .count() as u32
+}
+
+/// The verdict on `cmds` (recorded with `arena`) against what is kept.
+fn judge(cmds: &[Cmd], arena: &Arena, kept: Option<&Kept>) -> Verdict {
+    let Some(kept) = kept else {
+        return Verdict::Cold;
+    };
+    let new = ArenaSide::live(&arena.blocks);
+    let old = ArenaSide {
+        bases: kept.bases.clone(),
+        blocks: &kept.blocks,
+    };
+    if key(cmds) == kept.key && same_recording(cmds, &new, &kept.cmds, &old) {
+        Verdict::Hit {
+            patched: patched(cmds, &new, &kept.cmds, &old),
+        }
+    } else {
+        Verdict::Shape
+    }
+}
+
+// The replay counters: recordings judged, cold, shape misses, hits,
+// commands in hits, commands patched in hits, commands in all recordings.
+const R_LISTS: usize = 0;
+const R_COLD: usize = 1;
+const R_SHAPE: usize = 2;
+const R_HITS: usize = 3;
+const R_HIT_CMDS: usize = 4;
+const R_PATCHED: usize = 5;
+const R_NS: usize = 6;
+static REPLAY_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// `MANGROVE_LIST_REPLAY=1`, on a closed recording about to be translated
+/// (`this`'s arena holds what its commands name): judges it against the
+/// recording kept under its key, counts the verdict, and keeps it for the
+/// next one. The translation itself is the same either way; the verdict
+/// is what a replay would act on (see [`replay_line`]).
+fn judge_and_keep(this: This, cmds: &[Cmd]) -> Verdict {
+    let started = Instant::now();
+    // SAFETY: the list is closed; the title's thread does not record into
+    // it until its `Reset`, which waits for this translation.
+    let arena = unsafe { &(*deferred(this).recorder.get()).arena };
+    let k = key(cmds);
+    let hash = key_hash(&k);
+    let found = KEPT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&hash).cloned());
+    let verdict = judge(cmds, arena, found.as_deref());
+    let (bases, blocks) = arena.snapshot();
+    let fresh = Arc::new(Kept {
+        key: k,
+        cmds: cmds.to_vec(),
+        bases,
+        blocks,
+    });
+    let mut map = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(Default::default);
+    if map.len() >= KEPT_MAX
+        && !map.contains_key(&hash)
+        && let Some(&first) = map.keys().next()
+    {
+        map.remove(&first);
+    }
+    map.insert(hash, fresh);
+    REPLAY_STATS[R_LISTS].fetch_add(1, Relaxed);
+    REPLAY_STATS[R_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    match verdict {
+        Verdict::Cold => REPLAY_STATS[R_COLD].fetch_add(1, Relaxed),
+        Verdict::Shape => REPLAY_STATS[R_SHAPE].fetch_add(1, Relaxed),
+        Verdict::Hit { patched } => {
+            REPLAY_STATS[R_HITS].fetch_add(1, Relaxed);
+            REPLAY_STATS[R_HIT_CMDS].fetch_add(cmds.len() as u64, Relaxed);
+            REPLAY_STATS[R_PATCHED].fetch_add(u64::from(patched), Relaxed)
+        }
+    };
+    verdict
+}
+
+/// The replay line for the frame report (`MANGROVE_LIST_REPLAY=1`): how
+/// many recordings a replay would have taken from the kept ones.
+pub(crate) fn replay_line(frames: f64) -> Option<String> {
+    if !replay_on() {
+        return None;
+    }
+    let [lists, cold, shape, hits, hit_cmds, patched, ns] =
+        std::array::from_fn(|i| REPLAY_STATS[i].swap(0, Relaxed));
+    if lists == 0 {
+        return None;
+    }
+    Some(format!(
+        "list replay verdicts (MANGROVE_LIST_REPLAY=1), per frame: {:.1} lists: {:.1} hits ({:.0}%, {:.0} calls, {:.0} of them patched), {:.1} differ in a field the translation reads, {:.1} cold; {:.2} ms judging and keeping",
+        lists as f64 / frames,
+        hits as f64 / frames,
+        100.0 * hits as f64 / lists as f64,
+        hit_cmds as f64 / frames,
+        patched as f64 / frames,
+        shape as f64 / frames,
+        cold as f64 / frames,
+        ns as f64 / 1e6 / frames,
+    ))
+}
+
 /// Memory of a list's own for what its calls pass by pointer: blocks that
 /// never move while the list records (a draw state keeps the addresses of
 /// the render target copies for the list's next segment), all reused once
@@ -268,6 +824,24 @@ impl Arena {
 
     fn reset(&mut self) {
         (self.block, self.used) = (0, 0);
+    }
+
+    /// The arena's used words, copied: the blocks' addresses (what the
+    /// commands' pointers name) and their bytes, which stay as they were
+    /// when the next recording reuses the blocks.
+    fn snapshot(&self) -> (Vec<usize>, Vec<Box<[u64]>>) {
+        let last = self.block.min(self.blocks.len().saturating_sub(1));
+        let used = &self.blocks[..self.blocks.len().min(last + 1)];
+        let bases = used.iter().map(|b| b.as_ptr() as usize).collect();
+        let copies = used
+            .iter()
+            .enumerate()
+            .map(|(k, b)| {
+                let words = if k == self.block { self.used } else { b.len() };
+                b[..words.min(b.len())].to_vec().into_boxed_slice()
+            })
+            .collect();
+        (bases, copies)
     }
 }
 
@@ -720,6 +1294,9 @@ impl Job {
         let started = Instant::now();
         STATS[WAITED_QUEUED].fetch_add((started - self.closed).as_nanos() as u64, Relaxed);
         let n = work.cmds.len();
+        if replay_on() {
+            judge_and_keep(this, &work.cmds);
+        }
         translate(this, &work.cmds, &mut work.pins, true);
         work.cmds.clear();
         let ns = started.elapsed().as_nanos() as u64;
@@ -1349,5 +1926,401 @@ mod tests {
         crate::indirect::with_span_gate(false, || {
             assert!(span_ahead(&[indirect(0)]).is_none());
         });
+    }
+
+    /// The key (D9 step 2): the pipelines in order, the tables' compute
+    /// flag and slot in order; a table's handle is data, not key.
+    #[test]
+    fn the_key_names_the_pipelines_and_the_tables() {
+        let p1 = 0x11 as This;
+        let p2 = 0x22 as This;
+        let cmds = [
+            Cmd::Pipeline(p1),
+            Cmd::Table(true, 3, 0xAA),
+            Cmd::Draw(1, 1, 1, 1),
+            Cmd::Pipeline(p2),
+            Cmd::Table(false, 0, 0xBB),
+            Cmd::Table(true, 3, 0xCC),
+        ];
+        assert_eq!(
+            key(&cmds),
+            Key {
+                pipelines: vec![p1, p2],
+                tables: vec![(true, 3), (false, 0), (true, 3)],
+            }
+        );
+        // Other handles: the same key (the hit compares the handles).
+        let other = [
+            Cmd::Pipeline(p1),
+            Cmd::Table(true, 3, 0xDD),
+            Cmd::Draw(1, 1, 1, 1),
+            Cmd::Pipeline(p2),
+            Cmd::Table(false, 0, 0xEE),
+            Cmd::Table(true, 3, 0xFF),
+        ];
+        assert_eq!(key(&other), key(&cmds));
+        assert_eq!(key(&[]), key(&[]));
+    }
+
+    /// The hit (D9 step 2): every command's bytes the translation reads
+    /// compare field by field. The patchable ones (a table's handle, a
+    /// root constant's value, a view's address) may differ; the payload
+    /// bytes the commands name compare in their arenas, at equal sizes.
+    #[test]
+    fn a_hit_compares_every_command_byte() {
+        let mut arena = Arena::default();
+        let vp = arena.copy(&[1u32; size_of::<D3D12_VIEWPORT>() / 4]).cast();
+        let other_vp = arena.copy(&[9u32; size_of::<D3D12_VIEWPORT>() / 4]).cast();
+        let constants = arena.copy(&[1u32, 2, 3, 4]);
+        let other_constants = arena.copy(&[9u32, 0, 0, 0]);
+        let bases = ArenaSide::live(&arena.blocks).bases;
+        let blocks = arena.blocks.clone();
+        let cmds = [
+            Cmd::Viewports(1, vp),
+            Cmd::Constants(false, 2, constants, 1, 0),
+            Cmd::Table(true, 0, 0x1234),
+            Cmd::View(true, 1, 0x5678),
+            Cmd::Dispatch(1, 1, 1),
+        ];
+        assert!(same_recording(
+            &cmds,
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            },
+            &cmds,
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            }
+        ));
+        // The patchable fields differ: still the same recording.
+        let patched = [
+            Cmd::Viewports(1, vp),
+            Cmd::Constants(false, 2, constants, 1, 0),
+            Cmd::Table(true, 0, 0x9999),
+            Cmd::View(true, 1, 0xAAAA),
+            Cmd::Dispatch(1, 1, 1),
+        ];
+        assert!(same_recording(
+            &cmds,
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            },
+            &patched,
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            }
+        ));
+        // A constant's value differs: patchable, still the same recording.
+        let revalued = [
+            Cmd::Viewports(1, vp),
+            Cmd::Constants(false, 2, other_constants, 1, 0),
+            Cmd::Table(true, 0, 0x1234),
+            Cmd::View(true, 1, 0x5678),
+            Cmd::Dispatch(1, 1, 1),
+        ];
+        assert!(same_recording(
+            &cmds,
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            },
+            &revalued,
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            }
+        ));
+        // A viewport's bytes differ: the payload bytes differ.
+        let other_viewport = [Cmd::Viewports(1, other_vp)];
+        assert!(!same_recording(
+            &[Cmd::Viewports(1, vp)],
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            },
+            &other_viewport,
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            }
+        ));
+        assert!(same_recording(
+            &other_viewport,
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            },
+            &other_viewport,
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            }
+        ));
+        // A structural field differs: not the same recording.
+        let other_slot = [Cmd::Constants(false, 3, constants, 1, 0)];
+        assert!(!same_recording(
+            &[Cmd::Constants(false, 2, constants, 1, 0)],
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            },
+            &other_slot,
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            }
+        ));
+        let shorter = [
+            Cmd::Constants(false, 2, constants, 1, 0),
+            Cmd::Dispatch(1, 1, 1),
+        ];
+        assert!(!same_recording(
+            &cmds,
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            },
+            &shorter,
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            }
+        ));
+        // Two arenas, the same bytes at different addresses: equal —
+        // a pointer compares where it points, never at its address.
+        let mut other_arena = Arena::default();
+        let filler = other_arena.copy(&[0u64; 8]);
+        assert!(!filler.is_null());
+        let vp2 = other_arena
+            .copy(&[1u32; size_of::<D3D12_VIEWPORT>() / 4])
+            .cast();
+        let vp2s = other_arena
+            .copy(&[9u32; size_of::<D3D12_VIEWPORT>() / 4])
+            .cast();
+        let bases2 = ArenaSide::live(&other_arena.blocks).bases;
+        let blocks2 = other_arena.blocks.clone();
+        let same = [Cmd::Viewports(1, vp), Cmd::Viewports(1, vp2)];
+        assert!(same_recording(
+            &same[..1],
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            },
+            &same[1..],
+            &ArenaSide {
+                bases: bases2.clone(),
+                blocks: &blocks2
+            }
+        ));
+        let different = [Cmd::Viewports(1, vp), Cmd::Viewports(1, vp2s)];
+        assert!(!same_recording(
+            &different[..1],
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            },
+            &different[1..],
+            &ArenaSide {
+                bases: bases2.clone(),
+                blocks: &blocks2
+            }
+        ));
+        // Nulls on both sides are equal; one null is not.
+        assert!(same_recording(
+            &[Cmd::Viewports(0, std::ptr::null())],
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            },
+            &[Cmd::Viewports(0, std::ptr::null())],
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            }
+        ));
+        assert!(!same_recording(
+            &[Cmd::Viewports(0, std::ptr::null())],
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            },
+            &[Cmd::Viewports(1, vp)],
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            }
+        ));
+    }
+
+    /// The enhanced barrier groups compare their kinds, counts and the
+    /// barriers each points to at their arena copies — the same bytes
+    /// in another arena at another address are the same groups; a
+    /// group's pointer word itself is not compared.
+    #[test]
+    fn the_groups_compare_their_barriers_not_their_pointer_words() {
+        let mut arena = Arena::default();
+        let barriers = arena.copy(&[0x55u32; 4]);
+        let at = barriers as *const u8 as u64;
+        let group = |at: u64| [0u32, 1, at as u32, (at >> 32) as u32];
+        let groups = arena.copy(&[group(at)]);
+        let bases = ArenaSide::live(&arena.blocks).bases;
+        let blocks = arena.blocks.clone();
+        let cmds = [Cmd::BarrierGroups(1, groups.cast())];
+        assert!(same_recording(
+            &cmds,
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            },
+            &cmds,
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            }
+        ));
+        // The same barrier bytes in another arena: the same groups.
+        let mut other_arena = Arena::default();
+        let filler = other_arena.copy(&[0u64; 8]);
+        assert!(!filler.is_null());
+        let barriers2 = other_arena.copy(&[0x55u32; 4]);
+        let groups2 = other_arena.copy(&[group(barriers2 as *const u8 as u64)]);
+        let other_barriers = other_arena.copy(&[0x56u32; 4]);
+        let groups3 = other_arena.copy(&[group(other_barriers as *const u8 as u64)]);
+        let bases2 = ArenaSide::live(&other_arena.blocks).bases;
+        let blocks2 = other_arena.blocks.clone();
+        let across = [
+            Cmd::BarrierGroups(1, groups.cast()),
+            Cmd::BarrierGroups(1, groups2.cast()),
+        ];
+        assert!(same_recording(
+            &across[..1],
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            },
+            &across[1..],
+            &ArenaSide {
+                bases: bases2.clone(),
+                blocks: &blocks2
+            }
+        ));
+        // Different barrier bytes: not the same groups.
+        let different = [
+            Cmd::BarrierGroups(1, groups.cast()),
+            Cmd::BarrierGroups(1, groups3.cast()),
+        ];
+        assert!(!same_recording(
+            &different[..1],
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            },
+            &different[1..],
+            &ArenaSide {
+                bases: bases2.clone(),
+                blocks: &blocks2
+            }
+        ));
+        // A group's count differs: not the same groups.
+        let counted = [Cmd::BarrierGroups(2, groups.cast())];
+        assert!(!same_recording(
+            &cmds,
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            },
+            &counted,
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            }
+        ));
+        // Nulls on both sides are equal; one null is not.
+        assert!(same_recording(
+            &[Cmd::BarrierGroups(0, std::ptr::null())],
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            },
+            &[Cmd::BarrierGroups(0, std::ptr::null())],
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            }
+        ));
+        assert!(!same_recording(
+            &[Cmd::BarrierGroups(1, std::ptr::null())],
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            },
+            &cmds,
+            &ArenaSide {
+                bases: bases.clone(),
+                blocks: &blocks
+            }
+        ));
+    }
+
+    /// The verdict a closed recording gets against the kept one: cold with
+    /// nothing kept, a hit with its patches counted when only a table, a
+    /// view or a root constant differs, a shape miss when a field the
+    /// translation reads differs. The kept side is the snapshot, which
+    /// survives the arena's reuse.
+    #[test]
+    fn the_verdict_counts_the_patches_and_names_the_misses() {
+        let record = |value: u32, table: u64, slot: u32, groups: u32| {
+            let mut arena = Arena::default();
+            let constants = arena.copy(&[value, 2, 3, 4]);
+            let cmds = vec![
+                Cmd::Pipeline(0x11 as This),
+                Cmd::Table(true, slot, table),
+                Cmd::Constants(true, 1, constants, 4, 0),
+                Cmd::Dispatch(groups, 1, 1),
+            ];
+            (cmds, arena)
+        };
+        let keep = |cmds: &[Cmd], arena: &Arena| {
+            let (bases, blocks) = arena.snapshot();
+            Kept {
+                key: key(cmds),
+                cmds: cmds.to_vec(),
+                bases,
+                blocks,
+            }
+        };
+        let (first, arena) = record(1, 0xA0, 0, 8);
+        assert_eq!(judge(&first, &arena, None), Verdict::Cold);
+        let kept = keep(&first, &arena);
+        // The same recording, in another arena at other addresses.
+        let (same, same_arena) = record(1, 0xA0, 0, 8);
+        assert_eq!(
+            judge(&same, &same_arena, Some(&kept)),
+            Verdict::Hit { patched: 0 }
+        );
+        // Another table and another constant: two patches.
+        let (moved, other) = record(7, 0xB0, 0, 8);
+        assert_eq!(
+            judge(&moved, &other, Some(&kept)),
+            Verdict::Hit { patched: 2 }
+        );
+        // Another slot changes the key's layout: a miss.
+        let (slot, other) = record(1, 0xA0, 5, 8);
+        assert_eq!(judge(&slot, &other, Some(&kept)), Verdict::Shape);
+        // Another dispatch size is a field the translation reads: a miss.
+        let (size, other) = record(1, 0xA0, 0, 9);
+        assert_eq!(judge(&size, &other, Some(&kept)), Verdict::Shape);
+        // The kept side survives its arena being reset and reused.
+        let mut arena = arena;
+        arena.reset();
+        arena.copy(&[99u32; 4]);
+        assert_eq!(
+            judge(&same, &same_arena, Some(&kept)),
+            Verdict::Hit { patched: 0 }
+        );
     }
 }

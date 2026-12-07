@@ -9842,6 +9842,9 @@ impl Meter {
             if let Some(line) = crate::list::defer_line(report_frames) {
                 tracing::info!("{line}");
             }
+            if let Some(line) = crate::list::defer_replay_line(report_frames) {
+                tracing::info!("{line}");
+            }
             // How long the threads that ran held work were held by it: a
             // title thread waits there instead of going on with its frame.
             let ms = |us: u64| us as f64 / 1e3 / report_frames;
