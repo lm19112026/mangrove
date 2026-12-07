@@ -136,6 +136,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     // The submitting thread is a title thread like any other
     // (`MANGROVE_TITLE_PRIORITY`); `execute_x` runs through here too.
     crate::title_priority::seen();
+    #[cfg(not(windows))]
+    let _ = this;
     if lists.is_null() {
         return;
     }

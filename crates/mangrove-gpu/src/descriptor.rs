@@ -2040,6 +2040,8 @@ fn record(handle: u64, view: View) {
 /// a fourth word, its hint (`records::describe`), and is written in one
 /// store where it can be: programs read it in place.
 fn put_record(handle: u64, i: u32, generation: u32, view: &View) {
+    #[cfg(not(windows))]
+    let _ = view;
     #[cfg(windows)]
     if crate::records::on() && !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
         let hint = crate::records::describe(view, i, generation);

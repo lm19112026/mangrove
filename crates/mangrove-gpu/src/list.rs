@@ -883,6 +883,8 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
+    #[cfg(not(windows))]
+    let _ = this;
     // A deferring list is translated and closed on the pool (`defer`).
     #[cfg(windows)]
     if !defer::close(this) {
@@ -1068,6 +1070,8 @@ fn barrier_skip_enabled() -> bool {
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
     deferred!(this, |a| Cmd::Barrier(count, a.values(barriers, count)));
+    #[cfg(not(windows))]
+    let _ = (this, count, barriers);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -2689,6 +2693,8 @@ extern "system" fn execute_indirect(
         count,
         count_offset
     });
+    #[cfg(not(windows))]
+    let _ = (this, count_offset);
     count_draw();
     if max == 0 {
         return;
@@ -2700,8 +2706,10 @@ extern "system" fn execute_indirect(
         crate::resource::buffer_bytes(arguments)
             .and_then(|(p, width)| indirect_buffer_address(p as u64, width, offset, bytes))
     });
+    #[cfg(windows)]
     let counter = crate::resource::buffer_bytes(count)
         .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4));
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut ran = false;
     #[cfg(windows)]
     if let ([[kind, ..]], Some(address)) = (args, address)

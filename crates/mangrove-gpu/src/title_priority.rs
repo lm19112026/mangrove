@@ -113,6 +113,8 @@ fn raise(floor: i32) {
     if crate::title_split::ours(std::thread::current().name()) {
         return;
     }
+    #[cfg(not(windows))]
+    let _ = floor;
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{
