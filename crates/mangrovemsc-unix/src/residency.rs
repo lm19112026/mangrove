@@ -62,6 +62,14 @@ pub unsafe fn apply(p: &mut ResidencyParams) -> Result<(), String> {
             }
             let set = p.set as Id;
             if p.adds > 0 {
+                if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
+                    // SAFETY: `adds` allocations are live.
+                    let (first, last) = (*p.add, *p.add.add(p.adds as usize - 1));
+                    eprintln!(
+                        "mtl4: residency +{} set={} first={:#x} last={:#x}",
+                        p.adds, p.set, first, last
+                    );
+                }
                 send!(set, c"addAllocations:count:", p.add => *const u64, p.adds => u64; -> ());
             }
             if p.removes > 0 {

@@ -23,13 +23,17 @@
 //!   visibilityOptions:`, every stage of the encoder before every stage of
 //!   what comes, which is what D6 starts with); the fences stay
 //!   `MTLFence`s (`updateFence:`, `waitForFence:`).
-//! - The run commits with `commit:count:` and signals the queue's event; the
-//!   command buffer is released with [`RELEASE`] once its work is done.
+//! - The run commits with `commit:count:` and signals the queue's event;
+//!   [`WAIT`] blocks until the event reaches the value the commit signals
+//!   (the completion thread's wait), and the command buffer and its
+//!   allocator are released with [`RELEASE`] once its work is done.
 //!
-//! What the encoder does not take yet (D6's rest): the texture copies
-//! (`wmtcmd_blit_copy_*_texture*`) and the render passes (`MTL4` render
-//! encoders, suspend and resume). A chain with one of those fails here, and
-//! the D3D12 side keeps the run on Metal 3.
+//! The blit encoder's copies go through the MTL4 encoder's own copy methods
+//! (`copyFromBuffer:...:toTexture:...`, `copyFromTexture:...:toBuffer:...`,
+//! `copyFromTexture:...:toTexture:...`). What the encoder does not take yet
+//! (D6's rest): the render passes (`MTL4` render encoders, suspend and
+//! resume). A chain with one of those fails here, and the D3D12 side keeps
+//! the run on Metal 3.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -57,6 +61,12 @@ pub struct Mtl4Params {
     pub allocator: u64,
     /// In ([`BEGIN`]): the queue's `id<MTLResidencySet>` (0: none).
     pub residency: u64,
+    /// In ([`BEGIN`]): a second `id<MTLResidencySet>` of the queue (0:
+    /// none) — the tiles' set, whose placement heaps and sparse buffers
+    /// the run's kernels write into. A command buffer reaches only the
+    /// resources of the sets it declares, so a run writing title memory
+    /// takes both.
+    pub residency_b: u64,
     /// Out ([`BEGIN`]): the new `id<MTL4CommandBuffer>`; in: the one to end
     /// and commit, for [`END`] and [`COMMIT`].
     pub cmdbuf: u64,
@@ -80,11 +90,13 @@ pub struct Mtl4Params {
     pub value: u64,
     /// In ([`RELEASE`]): the object to release.
     pub release: u64,
+    /// In ([`WAIT`]): how long to wait for the event, in milliseconds.
+    pub timeout_ms: u64,
     /// Out: why it failed, NUL-terminated.
     pub error: [u8; 256],
 }
 
-const _: () = assert!(size_of::<Mtl4Params>() == 376);
+const _: () = assert!(size_of::<Mtl4Params>() == 392);
 
 /// [`QUEUE`]: the queue's `MTL4CommandQueue` and event, made on first use.
 pub const QUEUE: u32 = 0;
@@ -104,6 +116,8 @@ pub const COMMIT: u32 = 6;
 pub const SIGNAL: u32 = 7;
 /// [`RELEASE`]: one object let go.
 pub const RELEASE: u32 = 8;
+/// [`WAIT`]: waits (up to `timeout_ms`) for the event to reach `value`.
+pub const WAIT: u32 = 9;
 
 /// `WMTCommandType` of the compute commands (`mangrove_metal::compute`).
 pub mod compute {
@@ -120,6 +134,9 @@ pub mod compute {
 /// `WMTCommandType` of the blit commands (`mangrove_metal::blit`).
 pub mod blit {
     pub const COPY_BUFFER_TO_BUFFER: u16 = 1;
+    pub const COPY_BUFFER_TO_TEXTURE: u16 = 2;
+    pub const COPY_TEXTURE_TO_BUFFER: u16 = 3;
+    pub const COPY_TEXTURE_TO_TEXTURE: u16 = 4;
     pub const WAIT_FOR_FENCE: u16 = 6;
     pub const UPDATE_FENCE: u16 = 7;
     pub const FILL_BUFFER: u16 = 8;
@@ -138,6 +155,15 @@ pub struct Size {
     pub width: u64,
     pub height: u64,
     pub depth: u64,
+}
+
+/// `WMTOrigin` (`mangrove_metal::Origin`), as `MTLOrigin`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Origin {
+    pub x: u64,
+    pub y: u64,
+    pub z: u64,
 }
 
 /// `NSRange`, as `fillBuffer:range:value:` takes it.
@@ -240,6 +266,54 @@ pub struct CmdFillBuffer {
     pub value: u8,
 }
 
+/// `wmtcmd_blit_copy_from_buffer_to_texture`
+/// (`mangrove_metal::CmdCopyBufferToTexture`, 104 bytes).
+#[repr(C)]
+pub struct CmdCopyBufferToTexture {
+    pub base: CmdBase,
+    pub src: u64,
+    pub src_offset: u64,
+    pub bytes_per_row: u32,
+    pub bytes_per_image: u32,
+    pub size: Size,
+    pub dst: u64,
+    pub slice: u32,
+    pub level: u32,
+    pub origin: Origin,
+}
+
+/// `wmtcmd_blit_copy_from_texture_to_buffer`
+/// (`mangrove_metal::CmdCopyTextureToBuffer`, 104 bytes).
+#[repr(C)]
+pub struct CmdCopyTextureToBuffer {
+    pub base: CmdBase,
+    pub src: u64,
+    pub slice: u32,
+    pub level: u32,
+    pub origin: Origin,
+    pub size: Size,
+    pub dst: u64,
+    pub offset: u64,
+    pub bytes_per_row: u32,
+    pub bytes_per_image: u32,
+}
+
+/// `wmtcmd_blit_copy_from_texture_to_texture`
+/// (`mangrove_metal::CmdCopyTextureToTexture`, 120 bytes).
+#[repr(C)]
+pub struct CmdCopyTextureToTexture {
+    pub base: CmdBase,
+    pub src: u64,
+    pub src_slice: u32,
+    pub src_level: u32,
+    pub src_origin: Origin,
+    pub src_size: Size,
+    pub dst: u64,
+    pub dst_slice: u32,
+    pub dst_level: u32,
+    pub dst_origin: Origin,
+}
+
 const _: () = {
     assert!(size_of::<CmdBase>() == 16);
     assert!(size_of::<CmdSetPso>() == 48);
@@ -250,6 +324,9 @@ const _: () = {
     assert!(size_of::<CmdMemoryBarrier>() == 24);
     assert!(size_of::<CmdCopyBuffer>() == 56);
     assert!(size_of::<CmdFillBuffer>() == 48);
+    assert!(size_of::<CmdCopyBufferToTexture>() == 104);
+    assert!(size_of::<CmdCopyTextureToBuffer>() == 104);
+    assert!(size_of::<CmdCopyTextureToTexture>() == 120);
 };
 
 /// `MTLStages` of the encoder's own work (`MTLCommandEncoder.h`): every
@@ -261,9 +338,11 @@ const ENCODER_STAGES: u64 = (1 << 27) | (1 << 28) | (1 << 29); // Dispatch, Blit
 /// memory coherence point.
 const VISIBILITY_DEVICE: u64 = 1;
 
-/// The converter's buffer bindings (`mangrove_metal::bind`): the resource
-/// heap, the sampler heap and the argument buffer.
-const MAX_BUFFER_BINDINGS: u64 = 3;
+/// The buffer bindings the argument table holds: the converter's three
+/// (`mangrove_metal::bind`: the resource heap, the sampler heap and the
+/// argument buffer) and the shader's own buffer registers beyond them, which
+/// the D3D12 side sets by their register (up to fifteen).
+const MAX_BUFFER_BINDINGS: u64 = 16;
 
 /// What one open encoder has here: its pipeline state and threadgroup size
 /// (from its `wmtcmd_compute_setpso`), its argument table (made at the
@@ -274,7 +353,7 @@ struct Encoder {
     pso: u64,
     threadgroup_size: Size,
     table: u64,
-    slots: [u64; 3],
+    slots: [u64; MAX_BUFFER_BINDINGS as usize],
 }
 
 /// The queues' `MTL4CommandQueue`s and events, by our command queue
@@ -303,6 +382,7 @@ pub unsafe fn run(p: &mut Mtl4Params) -> Result<(), String> {
             COMMIT => commit(p),
             SIGNAL => signal(p),
             RELEASE => release(p),
+            WAIT => wait(p),
             op => Err(format!("an unknown Metal 4 op {op}")),
         };
         objc_autoreleasePoolPop(pool);
@@ -363,6 +443,12 @@ unsafe fn begin(p: &mut Mtl4Params) -> Result<(), String> {
     if p.allocator == 0 || p.mtl4 == 0 {
         return Err("no allocator or no Metal 4 queue".into());
     }
+    if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
+        eprintln!(
+            "mtl4: begin sets residency={} tiles={}",
+            p.residency, p.residency_b
+        );
+    }
     // SAFETY: MTLDevice's and the objects' methods with their signatures.
     let (cmdbuf, encoder) = unsafe {
         let cmdbuf = send!(p.device as Id, c"newCommandBuffer"; -> Id);
@@ -383,6 +469,14 @@ unsafe fn begin(p: &mut Mtl4Params) -> Result<(), String> {
                 -> ()
             );
         }
+        if p.residency_b != 0 {
+            send!(
+                cmdbuf,
+                c"useResidencySet:",
+                p.residency_b as Id => Id;
+                -> ()
+            );
+        }
         let encoder = send!(cmdbuf, c"computeCommandEncoder"; -> Id);
         if encoder.is_null() {
             send!(cmdbuf, c"endCommandBuffer"; -> ());
@@ -395,13 +489,13 @@ unsafe fn begin(p: &mut Mtl4Params) -> Result<(), String> {
         (cmdbuf as u64, encoder as u64)
     };
     ENCODERS.lock().unwrap_or_else(|e| e.into_inner()).insert(
-        encoder as u64,
+        encoder,
         Encoder {
             device: p.device,
             pso: 0,
             threadgroup_size: Size::default(),
             table: 0,
-            slots: [0; 3],
+            slots: [0; MAX_BUFFER_BINDINGS as usize],
         },
     );
     p.cmdbuf = cmdbuf;
@@ -452,6 +546,20 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
                     }
                     // SAFETY: the buffer is live; `gpuAddress` returns it.
                     let address = send!(c.buffer as Id, c"gpuAddress"; -> u64) + c.offset;
+                    if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
+                        // SAFETY: the buffer is live; `contents` maps it.
+                        let contents = send!(c.buffer as Id, c"contents"; -> *mut c_void);
+                        let head = if contents.is_null() {
+                            (u64::MAX, u64::MAX)
+                        } else {
+                            let p = contents.cast::<u8>().add(c.offset as usize) as *const u64;
+                            (p.read_unaligned(), p.add(1).read_unaligned())
+                        };
+                        eprintln!(
+                            "mtl4: set buffer {index} -> {address:#x} (first words {:#x} {:#x})",
+                            head.0, head.1
+                        );
+                    }
                     if enc.slots[index] != address {
                         enc.slots[index] = address;
                         let table = argument_table(&mut *enc, device);
@@ -553,6 +661,60 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
                     );
                     encoded += 1;
                 }
+                (true, blit::COPY_BUFFER_TO_TEXTURE) => {
+                    let c = &*cmds.cast::<CmdCopyBufferToTexture>();
+                    send!(
+                        encoder,
+                        c"copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+                        c.src as Id => Id,
+                        c.src_offset => u64,
+                        c.bytes_per_row as u64 => u64,
+                        c.bytes_per_image as u64 => u64,
+                        c.size => Size,
+                        c.dst as Id => Id,
+                        c.slice as u64 => u64,
+                        c.level as u64 => u64,
+                        c.origin => Origin;
+                        -> ()
+                    );
+                    encoded += 1;
+                }
+                (true, blit::COPY_TEXTURE_TO_BUFFER) => {
+                    let c = &*cmds.cast::<CmdCopyTextureToBuffer>();
+                    send!(
+                        encoder,
+                        c"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:",
+                        c.src as Id => Id,
+                        c.slice as u64 => u64,
+                        c.level as u64 => u64,
+                        c.origin => Origin,
+                        c.size => Size,
+                        c.dst as Id => Id,
+                        c.offset => u64,
+                        c.bytes_per_row as u64 => u64,
+                        c.bytes_per_image as u64 => u64;
+                        -> ()
+                    );
+                    encoded += 1;
+                }
+                (true, blit::COPY_TEXTURE_TO_TEXTURE) => {
+                    let c = &*cmds.cast::<CmdCopyTextureToTexture>();
+                    send!(
+                        encoder,
+                        c"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+                        c.src as Id => Id,
+                        c.src_slice as u64 => u64,
+                        c.src_level as u64 => u64,
+                        c.src_origin => Origin,
+                        c.src_size => Size,
+                        c.dst as Id => Id,
+                        c.dst_slice as u64 => u64,
+                        c.dst_level as u64 => u64,
+                        c.dst_origin => Origin;
+                        -> ()
+                    );
+                    encoded += 1;
+                }
                 (true, blit::FILL_BUFFER) => {
                     let c = &*cmds.cast::<CmdFillBuffer>();
                     send!(
@@ -595,11 +757,11 @@ unsafe fn end(p: &mut Mtl4Params) -> Result<(), String> {
         unsafe { send!(p.cmdbuf as Id, c"endCommandBuffer"; -> ()) };
     }
     let mut encoders = ENCODERS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(enc) = encoders.remove(&p.encoder) {
-        if enc.table != 0 {
-            // SAFETY: the table is live.
-            unsafe { send!(enc.table as Id, c"release"; -> ()) };
-        }
+    if let Some(enc) = encoders.remove(&p.encoder)
+        && enc.table != 0
+    {
+        // SAFETY: the table is live.
+        unsafe { send!(enc.table as Id, c"release"; -> ()) };
     }
     Ok(())
 }
@@ -660,9 +822,31 @@ unsafe fn release(p: &mut Mtl4Params) -> Result<(), String> {
     Ok(())
 }
 
-/// The encoder's argument table, made at its first binding: slots for the
-/// converter's three buffer bindings, initialized to none (D6's bindings by
-/// GPU address).
+unsafe fn wait(p: &mut Mtl4Params) -> Result<(), String> {
+    if p.event == 0 {
+        return Err("no event".into());
+    }
+    // SAFETY: MTLSharedEvent's method with its signature (`BOOL` comes back
+    // in the low byte on both architectures), as [`super::tiles`]'s wait.
+    let reached = unsafe {
+        send!(
+            p.event as Id,
+            c"waitUntilSignaledValue:timeoutMS:",
+            p.value => u64,
+            p.timeout_ms => u64;
+            -> u8
+        ) != 0
+    };
+    if reached {
+        Ok(())
+    } else {
+        Err(format!("the run's event stayed below {}", p.value))
+    }
+}
+
+/// The encoder's argument table, made at its first binding: slots for every
+/// buffer binding (up to [`MAX_BUFFER_BINDINGS`]), initialized to none (D6's
+/// bindings by GPU address).
 ///
 /// # Safety
 /// `device` is a live `id<MTLDevice>`.
