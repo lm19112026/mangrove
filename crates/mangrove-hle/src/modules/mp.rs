@@ -178,6 +178,7 @@ fn load_and_init(parsed: &MpArgs) {
         set_pad,
         overlay_text,
         log,
+        detour,
     };
     // SAFETY: `api` outlives the call; `parsed.args` is UTF-8 of
     // `args.len()` bytes (a dangling pointer with length 0 is fine).
@@ -210,6 +211,212 @@ extern "C" fn world_frame() -> u64 {
 extern "C" fn log(text: *const u8, len: usize) {
     let text = str_of(text, len);
     tracing::info!(target: "mm", "{}", text);
+}
+
+/// The trampoline pool (T19 step 2): one 64 KiB page below the image,
+/// within rel32 reach, bump-allocated by every detour (the same shape as
+/// `mangrove_loader::amd::patch`'s pool).
+#[cfg(windows)]
+const POOL_SIZE: usize = 1 << 16;
+
+/// The detour thunk's bytes (T19 step 2); the hook slot follows it.
+///
+/// Builds a [`mangrove_mp_api::NativeCall`] on its own stack frame
+/// (site + the four fastcall registers), calls the hook through a pointer
+/// slot (the hook lives in mm_client.dll, possibly beyond rel32 reach),
+/// then jumps to the trampoline (the copied original bytes + jump back).
+/// Frame: 72 bytes = 40-byte call block at `[rsp+32, rsp+72)` + 32 bytes
+/// of shadow space below it; the stack stays 16-byte aligned for the call.
+#[cfg(windows)]
+const THUNK_LEN: usize = 72;
+
+/// The hook address slot (8 bytes) right after the thunk.
+#[cfg(windows)]
+const SLOT_AT: usize = THUNK_LEN;
+
+#[cfg(windows)]
+struct Pool {
+    /// 0 when the allocation failed.
+    base: u64,
+    used: usize,
+}
+
+#[cfg(windows)]
+static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
+
+/// Reserves `need` bytes of the trampoline pool; `None` when the pool is
+/// gone or full.
+#[cfg(windows)]
+fn pool_take(need: usize) -> Option<u64> {
+    let mut pool = POOL
+        .get_or_init(|| {
+            let base = alloc_pool();
+            Mutex::new(Pool { base, used: 0 })
+        })
+        .lock()
+        .ok()?;
+    if pool.base == 0 || pool.used + need > POOL_SIZE {
+        return None;
+    }
+    let at = pool.base + pool.used as u64;
+    pool.used += need;
+    Some(at)
+}
+
+/// Allocates the trampoline pool below the image (like `amd::patch`).
+#[cfg(windows)]
+fn alloc_pool() -> u64 {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
+    };
+    let Some(base) = IMAGE_BASE.get() else {
+        return 0;
+    };
+    for step in 1..32000u64 {
+        let Some(want) = base.checked_sub(step << 16) else {
+            break;
+        };
+        // SAFETY: a reservation at a hint; failure returns null.
+        let p = unsafe {
+            VirtualAlloc(
+                want as *const std::ffi::c_void,
+                POOL_SIZE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_EXECUTE_READWRITE,
+            )
+        };
+        if !p.is_null() {
+            return p as u64;
+        }
+    }
+    tracing::warn!(target: "mm", "detour: no memory near the image for the trampoline pool");
+    0
+}
+
+/// The client's `detour` entry (T19 step 2, API v2): see
+/// [`mangrove_mp_api::MmDetourFn`].
+#[cfg(windows)]
+unsafe extern "C" fn detour(
+    rva: u32,
+    expected: *const u8,
+    expected_len: usize,
+    hook: mangrove_mp_api::MmHookFn,
+) -> u64 {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let Some(base) = IMAGE_BASE.get() else {
+        return 0;
+    };
+    let site = base + u64::from(rva);
+    // 1. Byte check: the site must hold the expected bytes (the wrong
+    // build fails here instead of patching blindly). `expected_len == 0`
+    // (or a null pointer) skips the check.
+    if expected_len > 0 && !expected.is_null() {
+        let mut buf = vec![0u8; expected_len];
+        if !read(site, buf.as_mut_ptr(), expected_len) {
+            tracing::warn!(target: "mm", "detour rva {rva:#x}: the site is not readable");
+            return 0;
+        }
+        // SAFETY: the caller passes `expected_len` readable bytes.
+        let want = unsafe { std::slice::from_raw_parts(expected, expected_len) };
+        if buf != want {
+            tracing::warn!(
+                target: "mm",
+                "detour rva {rva:#x}: the site's bytes differ; not this build"
+            );
+            return 0;
+        }
+    }
+    if expected_len < 5 {
+        // The site patch is a 5-byte rel32 jump; the copy must cover it.
+        tracing::warn!(target: "mm", "detour rva {rva:#x}: len {expected_len} < 5");
+        return 0;
+    }
+    // 2. The thunk + hook slot + trampoline (the copy + the jump back).
+    let need = THUNK_LEN + 8 + expected_len + 5;
+    let Some(at) = pool_take(need) else {
+        return 0;
+    };
+    let thunk = at;
+    let slot = at + SLOT_AT as u64;
+    let trampoline = at + (SLOT_AT + 8) as u64;
+    // 3. The thunk (see [`THUNK_LEN`]): the call block at [rsp+0x20]
+    // holds the site and the four fastcall registers; the hook is called
+    // through the slot (its DLL may be beyond rel32 reach).
+    let mut code: Vec<u8> = Vec::with_capacity(THUNK_LEN);
+    code.extend_from_slice(&[0x48, 0x81, 0xEC, 0x48, 0x00, 0x00, 0x00]); // sub rsp, 0x48
+    code.extend_from_slice(&[0x48, 0xB8]);
+    code.extend_from_slice(&site.to_ne_bytes()); // mov rax, site
+    code.extend_from_slice(&[0x48, 0x89, 0x84, 0x24, 0x20, 0x00, 0x00, 0x00]); // [rsp+0x20] <- rax
+    code.extend_from_slice(&[0x48, 0x89, 0x8C, 0x24, 0x28, 0x00, 0x00, 0x00]); // [rsp+0x28] <- rcx
+    code.extend_from_slice(&[0x48, 0x89, 0x94, 0x24, 0x30, 0x00, 0x00, 0x00]); // [rsp+0x30] <- rdx
+    code.extend_from_slice(&[0x4C, 0x89, 0x84, 0x24, 0x38, 0x00, 0x00, 0x00]); // [rsp+0x38] <- r8
+    code.extend_from_slice(&[0x4C, 0x89, 0x8C, 0x24, 0x40, 0x00, 0x00, 0x00]); // [rsp+0x40] <- r9
+    code.extend_from_slice(&[0x48, 0x8D, 0x8C, 0x24, 0x20, 0x00, 0x00, 0x00]); // lea rcx, [rsp+0x20]
+    code.push(0xFF);
+    code.push(0x15);
+    let rel_at = thunk + code.len() as u64;
+    let rel = (slot as i64 - (rel_at + 4) as i64) as i32;
+    code.extend_from_slice(&rel.to_ne_bytes()); // call [rip+slot]
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x48]); // add rsp, 0x48
+    code.push(0xE9);
+    let rel_at = thunk + code.len() as u64;
+    let rel = (trampoline as i64 - (rel_at + 4) as i64) as i32;
+    code.extend_from_slice(&rel.to_ne_bytes()); // jmp trampoline
+    debug_assert_eq!(code.len(), THUNK_LEN);
+    // 4. The trampoline: the copied original bytes + the jump back.
+    let mut tramp: Vec<u8> = Vec::with_capacity(expected_len + 5);
+    // SAFETY: the site holds `expected_len` readable code bytes (checked
+    // above, or no check was asked for).
+    tramp.extend_from_slice(unsafe { std::slice::from_raw_parts(site as *const u8, expected_len) });
+    tramp.push(0xE9);
+    let rel_at = trampoline + tramp.len() as u64;
+    let back = site + expected_len as u64;
+    let rel = (back as i64 - (rel_at + 4) as i64) as i32;
+    tramp.extend_from_slice(&rel.to_ne_bytes());
+    // 5. Copy both into the pool (it is RWX already).
+    let hook_addr = hook as usize;
+    // SAFETY: the pool page is committed RWX from `at` for `need` bytes;
+    // `code` and `tramp` hold at most their capacities.
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), thunk as *mut u8, code.len());
+        std::ptr::copy_nonoverlapping(hook_addr.to_ne_bytes().as_ptr(), slot as *mut u8, 8);
+        std::ptr::copy_nonoverlapping(tramp.as_ptr(), trampoline as *mut u8, tramp.len());
+    }
+    // 6. Patch the site: jmp rel32 to the thunk.
+    let mut patch = [0xE9u8, 0, 0, 0, 0];
+    let rel = (thunk as i64 - (site as i64 + 5)) as i32;
+    patch[1..].copy_from_slice(&rel.to_ne_bytes());
+    let mut old = 0u32;
+    // SAFETY: the title's code, RWX for the moment of the write, before
+    // any title thread runs (the plan: detour from mm_init).
+    let ok = unsafe {
+        VirtualProtect(
+            site as *const std::ffi::c_void,
+            5,
+            PAGE_EXECUTE_READWRITE,
+            &mut old,
+        ) != 0
+    };
+    if ok {
+        // SAFETY: the site is writable for this moment; `patch` is 5 bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(patch.as_ptr(), site as *mut u8, 5);
+            VirtualProtect(site as *const std::ffi::c_void, 5, old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), site as *const std::ffi::c_void, 5);
+            FlushInstructionCache(GetCurrentProcess(), at as *const std::ffi::c_void, need);
+        }
+        tracing::info!(
+            target: "mm",
+            "detour rva {rva:#x}: site {site:#x} -> thunk {thunk:#x}, trampoline {trampoline:#x}"
+        );
+        trampoline
+    } else {
+        tracing::warn!(target: "mm", "detour rva {rva:#x}: VirtualProtect failed");
+        0
+    }
 }
 
 /// The client's `overlay_text` entry. T11: the present path has no text
