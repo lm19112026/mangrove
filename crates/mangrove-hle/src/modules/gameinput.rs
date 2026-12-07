@@ -459,7 +459,10 @@ impl Hub {
 
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(super::gameinput_script::wrap(source));
+        // The MP wrapper ticks the multiplayer client once per world frame
+        // and serves slot 0's pad from it (T10); without MANGROVE_MP it
+        // passes the source through unchanged.
+        let hub = Hub::new(super::mp::wrap(super::gameinput_script::wrap(source)));
         hub.state().filter = filter::InputFilter::from_env();
         hub.poll();
         std::thread::spawn(move || {

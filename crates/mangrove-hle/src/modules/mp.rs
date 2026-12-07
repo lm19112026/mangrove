@@ -7,23 +7,26 @@
 //!
 //! When set, the DLL loads with `LoadLibraryExW`, `mm_init`/`mm_tick`/
 //! `mm_shutdown` resolve with `GetProcAddress`, one static
-//! [`MangroveMpApi`] is built, and `mm_init` runs; the next task (T10)
-//! puts the per-frame tick and the pad injection on the title's input
-//! poll. The overlay text falls back to the log until the present path
-//! grows a text hook (T11, see `docs/questions.md`).
+//! [`MangroveMpApi`] is built, and `mm_init` runs. [`wrap`] then puts the
+//! per-frame tick and the pad injection on the title's input poll (T10);
+//! the overlay text falls back to the log until the present path grows a
+//! text hook (T11, see `docs/questions.md`).
 //!
 //! The title runs on Windows (under Wine on the Mac), so the loader and the
-//! `VirtualQuery`-based `read`/`write` are `cfg(windows)`; the module keeps
-//! compiling everywhere, and on a non-Windows host nothing loads.
+//! `VirtualQuery`-based `read`/`write` are `cfg(windows)`; the wrapper's
+//! call site in `gameinput` stays platform-free, and on a non-Windows host
+//! nothing loads and [`wrap`] passes the source through.
 
 use std::sync::OnceLock;
+
+use super::gameinput::{KeyState, PadState, Source};
 
 #[cfg(windows)]
 use mangrove_mp_api::{API_VERSION, MangroveMpApi, MpPad};
 #[cfg(windows)]
 use std::sync::Mutex;
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The parsed `MANGROVE_MP` value: the DLL path and the args text.
 #[derive(Clone, Debug, PartialEq)]
@@ -70,30 +73,33 @@ struct Mp {
     /// it yet.
     #[allow(dead_code)]
     api: MangroveMpApi,
-    /// T10's `tick_once` reads these; nothing does yet.
-    #[allow(dead_code)]
     tick: mangrove_mp_api::MmTickFn,
     /// `mm_init` returned 0; only then does anything tick.
-    #[allow(dead_code)]
     inited: bool,
     /// `mm_shutdown`; nothing calls it yet (the process exit ends the
     /// client anyway), T19 will wire it.
     #[allow(dead_code)]
     shutdown: mangrove_mp_api::MmShutdownFn,
-    /// The pad MM set for slot 0; `None` gives the real pad back. T10's
-    /// input wrapper reads it.
-    #[allow(dead_code)]
+    /// The pad MM set for slot 0; `None` gives the real pad back.
     pad: Mutex<Option<MpPad>>,
     overlay: Mutex<String>,
-    /// T10's once-per-frame tick state.
-    #[allow(dead_code)]
     last_ticked: AtomicU64,
-    #[allow(dead_code)]
     first_ticked: AtomicBool,
 }
 
 #[cfg(windows)]
 static MP: OnceLock<Mp> = OnceLock::new();
+
+/// Whether the client loaded (Windows) or cannot (every other host).
+#[cfg(windows)]
+fn mp_loaded() -> bool {
+    MP.get().is_some()
+}
+
+#[cfg(not(windows))]
+fn mp_loaded() -> bool {
+    false
+}
 
 /// Reads `MANGROVE_MP`, loads the DLL and calls `mm_init`. Any failure is
 /// one `tracing::warn!` line and the game continues without MM.
@@ -328,6 +334,105 @@ fn str_of(text: *const u8, len: usize) -> String {
     String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(text, len) }).into_owned()
 }
 
+/// The thread the first tick runs on (T10 logs it; T19 cares).
+#[cfg(windows)]
+fn current_thread() -> String {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    // SAFETY: a plain query of the calling thread.
+    format!("GetCurrentThreadId={}", unsafe { GetCurrentThreadId() })
+}
+
+/// Ticks the client once per world frame. Several polls of one frame tick
+/// once; the first tick logs the frame and the thread.
+#[cfg(windows)]
+fn tick_once() {
+    let Some(mp) = MP.get() else { return };
+    if !mp.inited {
+        return;
+    }
+    let w = mangrove_gpu::bench::world_frame();
+    // Only the thread that swaps a new frame in calls mm_tick.
+    if mp.last_ticked.swap(w, Ordering::AcqRel) == w {
+        return;
+    }
+    // SAFETY: `mp.tick` is the DLL's mm_tick; it runs on the poll thread,
+    // which is the title's input poll (T10).
+    unsafe { (mp.tick)(w) };
+    if !mp.first_ticked.swap(true, Ordering::AcqRel) {
+        tracing::info!(
+            target: "mm",
+            "first tick world_frame={w} thread={}",
+            current_thread()
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn tick_once() {}
+
+/// Puts the tick and the pad injection on the title's input poll (T10).
+/// When MM is not loaded, the source passes through unchanged.
+pub(crate) fn wrap(source: Box<dyn Source>) -> Box<dyn Source> {
+    if mp_loaded() {
+        Box::new(MmWrap { inner: source })
+    } else {
+        source
+    }
+}
+
+/// The pad MM set for slot 0, if any (a locked-out `Mp` reads as none).
+#[cfg(windows)]
+fn mm_pad() -> Option<mangrove_mp_api::MpPad> {
+    MP.get()
+        .and_then(|mp| mp.pad.lock().ok().and_then(|pad| *pad))
+}
+
+#[cfg(not(windows))]
+fn mm_pad() -> Option<mangrove_mp_api::MpPad> {
+    None
+}
+
+fn pad_to_state(pad: &mangrove_mp_api::MpPad) -> PadState {
+    PadState {
+        buttons: pad.buttons,
+        left_trigger: pad.left_trigger,
+        right_trigger: pad.right_trigger,
+        left_x: pad.left_x,
+        left_y: pad.left_y,
+        right_x: pad.right_x,
+        right_y: pad.right_y,
+    }
+}
+
+struct MmWrap {
+    inner: Box<dyn Source>,
+}
+
+impl Source for MmWrap {
+    fn pad(&mut self, slot: usize) -> Option<PadState> {
+        tick_once();
+        if slot == 0
+            && let Some(pad) = mm_pad()
+        {
+            return Some(pad_to_state(&pad));
+        }
+        self.inner.pad(slot)
+    }
+
+    fn keys(&mut self) -> Vec<KeyState> {
+        self.inner.keys()
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn scripted_keys(&mut self) -> Vec<KeyState> {
+        self.inner.scripted_keys()
+    }
+
+    fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+        self.inner.rumble(slot, low, high)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,5 +461,41 @@ mod tests {
                 args: String::new()
             }
         );
+    }
+
+    struct FakeSource;
+
+    impl Source for FakeSource {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            (slot == 0).then(|| PadState {
+                buttons: 7,
+                ..Default::default()
+            })
+        }
+        fn keys(&mut self) -> Vec<KeyState> {
+            Vec::new()
+        }
+        fn rumble(&mut self, _slot: usize, _low: u16, _high: u16) {}
+    }
+
+    #[test]
+    fn wrap_passes_through_without_mm() {
+        // The client is not loaded in this process: wrap must not change
+        // behaviour.
+        assert!(!mp_loaded());
+        let mut wrapped = wrap(Box::new(FakeSource));
+        assert_eq!(wrapped.pad(0).map(|p| p.buttons), Some(7));
+        assert_eq!(wrapped.pad(1), None);
+    }
+
+    #[test]
+    fn mm_wrap_forwards_when_mm_is_unset() {
+        // MmWrap with no MP entry: every method must reach the inner source.
+        let mut wrapped = MmWrap {
+            inner: Box::new(FakeSource),
+        };
+        assert_eq!(wrapped.pad(0).map(|p| p.buttons), Some(7));
+        assert!(wrapped.keys().is_empty());
+        wrapped.rumble(0, 1, 2);
     }
 }
