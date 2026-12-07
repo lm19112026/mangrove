@@ -35,24 +35,35 @@
 //! and for the title's own view calls, which make slots while the worker
 //! prepares.
 //!
-//! **Not with `MANGROVE_GPU_VIEWS` or `MANGROVE_GPU_HEAPS`** ([`allowed`]):
-//! there a sync writes view rows ahead (`MangroveWriteAhead`) and queues the
-//! translations that read them, and our D3D12 takes the rows, then the
-//! translations, at the head of each submission. A sync on this thread can
-//! run while the launch thread takes a head, so its rows could land a head
-//! after the translations that read them. On the worker that cannot happen:
-//! it syncs before it launches, and waits for the head of the launch before
-//! (`host::wait_until_head_drained`). With either switch the overlap stays
-//! off, and the log says so.
+//! **Not with `MANGROVE_GPU_HEAPS`, nor with `MANGROVE_GPU_VIEWS` unless
+//! the head is on** ([`allowed`]): there a sync writes view rows ahead
+//! (`MangroveWriteAhead`) and queues the translations that read them, and
+//! our D3D12 takes the rows, then the translations, at the head of each
+//! submission. A sync on this thread can run while the launch thread takes
+//! a head, so its rows could land a head after the translations that read
+//! them. With `MANGROVE_GPU_VIEWS_HEAD=1` every row goes through
+//! `MangroveWriteAhead` — applied at the head before its translations, in
+//! queue order — the syncs wait for one in progress at the gate, and the
+//! worker's launch follows its sync, so the ordering holds and the overlap
+//! runs. On the worker that cannot happen: it syncs before it launches, and
+//! waits for the head of the launch before (`host::wait_until_head_drained`).
+//! With `MANGROVE_GPU_HEAPS` (without the head) the overlap stays off, and
+//! the log says so.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Whether the overlap may run with these switches: not with views or
-/// constants translated on the GPU at a submission's head.
-fn allowed(asked: bool, gpu_views: bool, gpu_heaps: bool) -> bool {
-    asked && !gpu_views && !gpu_heaps
+/// Whether the overlap may run with these switches: not with constants
+/// translated on the GPU at a submission's head, and not with views unless
+/// the head is on — with it, every row goes through `MangroveWriteAhead`
+/// (applied at the head of the next submission, before its translations),
+/// the syncs wait for the gate one at a time, and the worker's launch
+/// follows its sync, so a row published beside the worker's preparation
+/// reaches the same head as the translations that read it (or the next
+/// one's, as a miss the ring makes one submission late).
+fn allowed(asked: bool, gpu_views: bool, gpu_heaps: bool, head: bool) -> bool {
+    asked && (!gpu_views || head) && !gpu_heaps
 }
 
 /// `MANGROVE_PREP_OVERLAP=1` (and [`allowed`]).
@@ -68,7 +79,8 @@ pub(crate) fn on() -> bool {
             crate::switch::on("MANGROVE_GPU_VIEWS"),
             crate::switch::on("MANGROVE_GPU_HEAPS"),
         );
-        let on = allowed(asked, views, heaps);
+        let head = views && crate::descriptor::gpu_views::head_enabled();
+        let on = allowed(asked, views, heaps, head);
         if on {
             tracing::info!(
                 again_ms = again_every().map_or(0, |d| d.as_millis() as u64),
@@ -77,9 +89,9 @@ pub(crate) fn on() -> bool {
             );
         } else if asked {
             tracing::warn!(
-                "MANGROVE_PREP_OVERLAP is left off: with MANGROVE_GPU_VIEWS or MANGROVE_GPU_HEAPS a heap sync's \
-                 rows and translations must reach the same submission's head, which a sync beside a launch \
-                 cannot promise"
+                "MANGROVE_PREP_OVERLAP is left off: with MANGROVE_GPU_VIEWS without the head, or \
+                 MANGROVE_GPU_HEAPS, a heap sync's rows and translations must reach the same \
+                 submission's head, which a sync beside a launch cannot promise"
             );
         }
         on
@@ -89,6 +101,15 @@ pub(crate) fn on() -> bool {
 /// Tests: the overlap on, whatever the switch says.
 #[cfg(test)]
 pub(crate) static TEST_OVERLAP: AtomicBool = AtomicBool::new(false);
+
+/// Whether new views' rows are made on `mangrove-prep-next`:
+/// `MANGROVE_GPU_VIEWS_HEAD=1` queues every new view's key at its call
+/// ([`crate::descriptor::gpu_views::queue_pending_row`]) and this thread
+/// publishes the rows in the background of the submissions, beside the
+/// worker's preparation — the sync itself never makes rows.
+fn rows_on() -> bool {
+    crate::descriptor::gpu_views::head_enabled()
+}
 
 /// `MANGROVE_PREP_OVERLAP_MS`: the least time between two syncs
 /// `mangrove-prep-next` makes for one preparation (1 ms by default; `0`: one
@@ -309,16 +330,19 @@ const HELP_FOR: Duration = Duration::from_millis(5);
 static WORK: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
 /// A preparation's heap sync is done: the next preparation's begins now,
-/// on `mangrove-prep-next` (started at the first call).
+/// on `mangrove-prep-next` (started at the first call). With the head
+/// ([`rows_on`]) the thread wakes to publish the new views' rows beside it.
 pub(crate) fn kick() {
-    if !on() {
+    if !on() && !rows_on() {
         return;
     }
     start();
-    STATS[Stat::Kicks as usize].fetch_add(1, Ordering::Relaxed);
-    ARRIVED.store(false, Ordering::Release);
+    if on() {
+        STATS[Stat::Kicks as usize].fetch_add(1, Ordering::Relaxed);
+        ARRIVED.store(false, Ordering::Release);
+    }
     let mut work = WORK.0.lock().unwrap_or_else(|e| e.into_inner());
-    if *work {
+    if *work && on() {
         // One asked for and not begun: it takes what this one would.
         STATS[Stat::Merged as usize].fetch_add(1, Ordering::Relaxed);
     }
@@ -340,7 +364,7 @@ fn run() {
         // `MANGROVE_SYNC_PARTS`: the worker's own sync has begun (it ended
         // the syncs made for it below), and until its kick this thread has
         // nothing to do: it makes chunks of that sync's batches.
-        if crate::sync_parallel::queued() && ARRIVED.load(Ordering::Acquire) {
+        if on() && crate::sync_parallel::queued() && ARRIVED.load(Ordering::Acquire) {
             let _ = crate::sync_parallel::help_until(HELP_FOR, || {
                 (*WORK.0.lock().unwrap_or_else(|e| e.into_inner())).then_some(())
             });
@@ -353,44 +377,54 @@ fn run() {
             }
             *work = false;
         }
-        let kicked = Instant::now();
         let _ahead = crate::hang::within(&HANG_AHEAD);
-        loop {
-            let started = Instant::now();
-            let made = made_again();
-            if !sync_once() {
-                break;
-            }
-            // Counted here, so that the line (and the tests) count only
-            // this thread's syncs.
-            STATS[Stat::Syncs as usize].fetch_add(1, Ordering::Relaxed);
-            STATS[Stat::SyncNs as usize]
-                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            STATS[Stat::Made as usize]
-                .fetch_add(made_again().saturating_sub(made), Ordering::Relaxed);
-            // Again while the worker is still busy with the rest of its
-            // preparation; done once its next sync has begun.
-            let Some(every) = again_every() else {
-                break;
-            };
-            if ARRIVED.load(Ordering::Acquire) || kicked.elapsed() > AGAIN_FOR {
-                break;
-            }
-            if let Some(left) = every.checked_sub(started.elapsed()) {
-                if crate::sync_parallel::queued() {
-                    // As the sleep, ended by the worker's sync beginning.
-                    let nap = NAP.0.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = NAP
-                        .1
-                        .wait_timeout_while(nap, left, |_| !ARRIVED.load(Ordering::Acquire))
-                        .unwrap_or_else(|e| e.into_inner());
-                } else {
-                    std::thread::sleep(left);
+        if on() {
+            let kicked = Instant::now();
+            loop {
+                let started = Instant::now();
+                let made = made_again();
+                if !sync_once() {
+                    break;
+                }
+                // Counted here, so that the line (and the tests) count only
+                // this thread's syncs.
+                STATS[Stat::Syncs as usize].fetch_add(1, Ordering::Relaxed);
+                STATS[Stat::SyncNs as usize]
+                    .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                STATS[Stat::Made as usize]
+                    .fetch_add(made_again().saturating_sub(made), Ordering::Relaxed);
+                // Again while the worker is still busy with the rest of its
+                // preparation; done once its next sync has begun.
+                let Some(every) = again_every() else {
+                    break;
+                };
+                if ARRIVED.load(Ordering::Acquire) || kicked.elapsed() > AGAIN_FOR {
+                    break;
+                }
+                if let Some(left) = every.checked_sub(started.elapsed()) {
+                    if crate::sync_parallel::queued() {
+                        // As the sleep, ended by the worker's sync beginning.
+                        let nap = NAP.0.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = NAP
+                            .1
+                            .wait_timeout_while(nap, left, |_| !ARRIVED.load(Ordering::Acquire))
+                            .unwrap_or_else(|e| e.into_inner());
+                    } else {
+                        std::thread::sleep(left);
+                    }
+                }
+                if ARRIVED.load(Ordering::Acquire) {
+                    break;
                 }
             }
-            if ARRIVED.load(Ordering::Acquire) {
-                break;
+            if rows_on() {
+                // A test with both hooks on: the rows after the syncs.
+                crate::descriptor::gpu_views::drain_pending_rows();
             }
+        } else if rows_on() {
+            // `MANGROVE_GPU_VIEWS_HEAD=1`: the new views' rows, published
+            // while the worker goes on with the rest of its preparation.
+            crate::descriptor::gpu_views::drain_pending_rows();
         }
     }
 }
@@ -404,7 +438,9 @@ pub(crate) fn hang_state() -> String {
     format!(
         "MANGROVE_PREP_OVERLAP: {}; {}; a sync not made ahead arrived since the last kick {}",
         crate::hang::try_state(&GATE, "the gate", |_| String::new()),
-        crate::hang::try_state(&WORK.0, "mangrove-prep-next's kick", |w| format!("asked {w}")),
+        crate::hang::try_state(&WORK.0, "mangrove-prep-next's kick", |w| format!(
+            "asked {w}"
+        )),
         ARRIVED.load(Ordering::Acquire)
     )
 }
@@ -477,14 +513,34 @@ pub(crate) fn test_serial() -> MutexGuard<'static, ()> {
 mod tests {
     use super::*;
 
-    /// Views or constants translated on the GPU at a submission's head turn
-    /// the overlap off.
+    /// Views without the head, or constants translated on the GPU at a
+    /// submission's head, turn the overlap off.
     #[test]
     fn the_overlap_stays_off_with_gpu_views_or_heaps() {
-        assert!(allowed(true, false, false));
-        assert!(!allowed(false, false, false));
-        assert!(!allowed(true, true, false), "MANGROVE_GPU_VIEWS");
-        assert!(!allowed(true, false, true), "MANGROVE_GPU_HEAPS");
-        assert!(!allowed(true, true, true));
+        assert!(allowed(true, false, false, false));
+        assert!(!allowed(false, false, false, false));
+        assert!(!allowed(true, true, false, false), "MANGROVE_GPU_VIEWS");
+        assert!(!allowed(true, false, true, false), "MANGROVE_GPU_HEAPS");
+        assert!(!allowed(true, true, true, false));
+        assert!(
+            !allowed(true, false, true, true),
+            "constants, even with the head"
+        );
+    }
+
+    /// The exclusion lifts with `MANGROVE_GPU_VIEWS_HEAD=1`: every row goes
+    /// through `MangroveWriteAhead`, ordered at the head before the
+    /// translations that read them, so a sync beside the worker's
+    /// preparation cannot strand a row one head late.
+    #[test]
+    fn the_overlap_runs_with_gpu_views_when_the_head_orders_the_rows() {
+        assert!(
+            allowed(true, true, false, true),
+            "views with the head: the overlap runs"
+        );
+        assert!(
+            !allowed(true, true, true, true),
+            "constants still exclude, head or not"
+        );
     }
 }

@@ -2863,6 +2863,7 @@ impl Host {
             // mirrored while Flight N-1 still runs, not after it landed.
             if sync_early_enabled() && self.has_in_flight() {
                 let started = std::time::Instant::now();
+                crate::host::PREP_FENCE.store(*submitted + 1, Ordering::Relaxed);
                 crate::descriptor::sync_heaps();
                 SYNCED_EARLY[0].fetch_add(1, Ordering::Relaxed);
                 SYNCED_EARLY[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -3720,6 +3721,7 @@ impl Host {
         // be in the air (`MANGROVE_PREP_AHEAD=1`).
         let done = flight.fence_value;
         super::SUBMISSIONS_DONE.store(done, Ordering::Release);
+        super::note_landed(done);
         // The GPU fence has completed: return worker-owned staging chunks now
         // at the same point as the synchronous path.
         if let Some(u) = &flight.uploads {

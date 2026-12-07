@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
-use super::gpu::HeapRun;
+use super::gpu::{HeapRange, HeapRun};
 use super::host::{Held, Kept};
 use crate::backend::HostDescriptors;
 use crate::descriptor::{KIND_SHIFT, PLACED};
@@ -94,6 +94,10 @@ pub(crate) const TOTAL_ROWS: u32 = KIND0_CAPACITY + PLACED_CAPACITY;
 /// Power-of-two slots for open-addressed `PlacedKey` hash table (max 64 probes).
 pub(crate) const PLACED_HASH_SLOTS: u32 = 262_144;
 pub(crate) const PLACED_HASH_MASK: u32 = PLACED_HASH_SLOTS - 1;
+/// Capacity of the `HeapRange` table (every live copy of title memory):
+/// 4096 ranges, 128 KiB. A title with more copies than this keeps the first
+/// 4096 (sorted by address); the rest of its constants miss to the CPU.
+pub(crate) const RANGE_SLOTS: u64 = 4096;
 const MAX_PLACED_PROBES: u32 = 64;
 
 type TranslateViewsAheadFn = unsafe extern "system" fn(
@@ -200,12 +204,7 @@ pub(super) struct CachedRow {
 }
 
 impl CachedRow {
-    fn from_materialized(
-        row_idx: u32,
-        generation: u32,
-        version: u32,
-        m: MaterializedView,
-    ) -> Self {
+    fn from_materialized(row_idx: u32, generation: u32, version: u32, m: MaterializedView) -> Self {
         let held_raw = m
             .kept
             .as_ref()
@@ -226,7 +225,12 @@ impl CachedRow {
         }
     }
 
-    pub(crate) fn view_row(&self, stride: u32, mark: Option<(u32, u32)>, address: [u32; 4]) -> ViewRow {
+    pub(crate) fn view_row(
+        &self,
+        stride: u32,
+        mark: Option<(u32, u32)>,
+        address: [u32; 4],
+    ) -> ViewRow {
         let mark = mark.unwrap_or((mangrove_shader::emit::VIEW_MARK_NONE, 0));
         ViewRow {
             entry: self.entry,
@@ -399,6 +403,12 @@ struct GpuViewTable {
     rows_gpu: u64,
     _placed_buf: ID3D12Resource,
     placed_gpu: u64,
+    _ranges_buf: ID3D12Resource,
+    ranges_gpu: u64,
+    /// How many of the table's ranges the kernel may read, and the
+    /// `shadow::lookup_epoch` they were built at (rebuilt when it moves).
+    ranges_count: u32,
+    ranges_epoch: u64,
     _staging_heap: ID3D12DescriptorHeap,
     staging_cpu: usize,
     mirror: CpuMirror,
@@ -441,7 +451,9 @@ impl GpuViewTable {
                     &mut resource,
                 )
             }
-            .inspect_err(|error| tracing::warn!(%error, label, "failed to create GPU view table buffer"))
+            .inspect_err(
+                |error| tracing::warn!(%error, label, "failed to create GPU view table buffer"),
+            )
             .ok()?;
             let resource = resource?;
             crate::host::name(&resource, || label.into());
@@ -452,6 +464,10 @@ impl GpuViewTable {
 
         let (rows_buf, rows_gpu) = make_default_buf(rows_bytes, "gpu view rows")?;
         let (placed_buf, placed_gpu) = make_default_buf(placed_bytes, "gpu placed view hash")?;
+        let (ranges_buf, ranges_gpu) = make_default_buf(
+            RANGE_SLOTS * size_of::<HeapRange>() as u64,
+            "gpu constant ranges",
+        )?;
         let staging_heap = host
             .create_descriptor_heap(crate::backend::DescriptorHeapKind::Resource, 1, false)
             .inspect_err(|error| tracing::warn!(%error, "failed to create GPU view staging heap"))
@@ -470,6 +486,10 @@ impl GpuViewTable {
             rows_gpu,
             _placed_buf: placed_buf,
             placed_gpu,
+            _ranges_buf: ranges_buf,
+            ranges_gpu,
+            ranges_count: 0,
+            ranges_epoch: 0,
             _staging_heap: staging_heap,
             staging_cpu,
             mirror: CpuMirror::new(),
@@ -498,7 +518,11 @@ fn write_ahead_bytes<T>(api: &Api, gpu_va: u64, value: &T) -> bool {
     let hr = unsafe { (api.write_ahead)(gpu_va, ptr, len) };
     if hr < 0 {
         DISABLED_ON_ERROR.store(true, Ordering::Relaxed);
-        tracing::warn!(hr = format_args!("{hr:#x}"), gpu_va = format_args!("{gpu_va:#x}"), "MangroveWriteAhead failed; disabling MANGROVE_GPU_VIEWS");
+        tracing::warn!(
+            hr = format_args!("{hr:#x}"),
+            gpu_va = format_args!("{gpu_va:#x}"),
+            "MangroveWriteAhead failed; disabling MANGROVE_GPU_VIEWS"
+        );
         false
     } else {
         true
@@ -511,7 +535,10 @@ fn read_descriptor_entry(api: &Api, staging_cpu: usize) -> Option<[u64; 3]> {
     let hr = unsafe { (api.descriptor_entry)(staging_cpu, &mut out) };
     if hr < 0 {
         DISABLED_ON_ERROR.store(true, Ordering::Relaxed);
-        tracing::warn!(hr = format_args!("{hr:#x}"), "MangroveDescriptorEntry failed; disabling MANGROVE_GPU_VIEWS");
+        tracing::warn!(
+            hr = format_args!("{hr:#x}"),
+            "MangroveDescriptorEntry failed; disabling MANGROVE_GPU_VIEWS"
+        );
         None
     } else {
         Some(out)
@@ -558,9 +585,7 @@ pub(super) fn resolve_or_publish_batch(
                     && existing.flags == ROW_LIVE
                     && existing.generation == generation
                 {
-                    let epoch_ok = existing
-                        .lookup_epoch
-                        .is_none_or(|e| e == current_epoch);
+                    let epoch_ok = existing.lookup_epoch.is_none_or(|e| e == current_epoch);
                     if epoch_ok {
                         out.push(Some(existing.resolved()));
                         continue;
@@ -663,9 +688,7 @@ pub(super) fn resolve_or_publish_batch(
                 if let Some((existing, _slot)) = table.mirror.placed.get_mut(&payload)
                     && existing.flags == ROW_LIVE
                 {
-                    let epoch_ok = existing
-                        .lookup_epoch
-                        .is_none_or(|e| e == current_epoch);
+                    let epoch_ok = existing.lookup_epoch.is_none_or(|e| e == current_epoch);
                     if epoch_ok {
                         out.push(Some(existing.resolved()));
                         continue;
@@ -882,11 +905,7 @@ pub(crate) fn translate_views_ahead(
             } else {
                 0
             },
-            address_slots: if addresses_gpu != 0 {
-                address_slots
-            } else {
-                0
-            },
+            address_slots: if addresses_gpu != 0 { address_slots } else { 0 },
             misses: 0,
             miss_capacity: 0,
             foreign: 0,
@@ -914,6 +933,308 @@ pub(crate) fn translate_views_ahead(
                     records_gpu = format_args!("{records_gpu:#x}"),
                     runs = runs.len(),
                     "MangroveTranslateViewsAhead returned error; falling back to CPU"
+                );
+            });
+            None
+        } else {
+            Some(dying.len())
+        }
+    })
+    .flatten()
+}
+
+/// Mirrors `mangrove_d3d12::gpu_views::HeapRunAll` (16 bytes): one run of
+/// one heap of a multi-heap translation.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct HeapRunAll {
+    pub first: u32,
+    pub count: u32,
+    pub heap: u32,
+    pub unused: u32,
+}
+
+const _: () = assert!(size_of::<HeapRunAll>() == 16);
+
+/// Mirrors `mangrove_d3d12::gpu_views::HeapTransArg`: one heap's arguments
+/// of a multi-heap translation (the heap itself, its records, its side
+/// tables and its miss list by GPU address).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HeapTransArg {
+    pub heap: *mut c_void,
+    pub records: u64,
+    pub strides: u64,
+    pub marks: u64,
+    pub addresses: u64,
+    pub miss: u64,
+    pub count: u32,
+    pub stride: u32,
+    pub tag: u32,
+    pub side_slots: u32,
+    pub address_slots: u32,
+    pub miss_capacity: u32,
+    pub flags: u32,
+}
+
+const _: () = assert!(size_of::<HeapTransArg>() == 80);
+
+/// `HeapTransArg::flags`: the heap has a strides table.
+pub(crate) const HEAP_SIDE_STRIDES: u32 = 1;
+/// `HeapTransArg::flags`: the heap has a marks table.
+pub(crate) const HEAP_SIDE_MARKS: u32 = 2;
+/// `HeapTransArg::flags`: the heap has an addresses table.
+pub(crate) const HEAP_SIDE_ADDRESSES: u32 = 4;
+
+type TranslateHeapsAheadFn = unsafe extern "system" fn(
+    heaps: *const HeapTransArg,
+    heap_count: u32,
+    runs: *const HeapRunAll,
+    run_count: u32,
+    rows: u64,
+    row_count: u32,
+    row_total: u32,
+    placed: u64,
+    placed_mask: u32,
+    dying: *const [u64; 3],
+    dying_count: u32,
+    foreign: u32,
+    ranges: u64,
+    range_count: u32,
+) -> i32;
+
+fn probe_heaps_api() -> Option<&'static TranslateHeapsAheadFn> {
+    static API: OnceLock<Option<TranslateHeapsAheadFn>> = OnceLock::new();
+    API.get_or_init(|| {
+        if !crate::switch::on("MANGROVE_GPU_VIEWS_HEAD") {
+            return None;
+        }
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: `d3d12.dll` is loaded before any host descriptor heap sync.
+        let module = unsafe { GetModuleHandleA(c"d3d12.dll".as_ptr().cast()) };
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: valid loaded module and NUL-terminated export name.
+        let sym =
+            unsafe { GetProcAddress(module, c"MangroveTranslateHeapsAhead".as_ptr().cast()) }?;
+        // SAFETY: exact `MangroveTranslateHeapsAhead` ABI exported by `mangrove-d3d12`.
+        Some(unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, TranslateHeapsAheadFn>(sym)
+        })
+    })
+    .as_ref()
+}
+
+static HEAD_DISABLED_ON_ERROR: AtomicBool = AtomicBool::new(false);
+
+/// Whether `MANGROVE_GPU_VIEWS_HEAD=1` is on and the multi-heap translation
+/// export is present (D1 step 2: the heaps a sync writes translate in one
+/// dispatch at the next submission's head; with it off, the sync works as
+/// `MANGROVE_GPU_VIEWS` alone).
+pub(crate) fn head_enabled() -> bool {
+    #[cfg(test)]
+    if TEST_HEAD.load(Ordering::Acquire) {
+        return true;
+    }
+    !HEAD_DISABLED_ON_ERROR.load(Ordering::Relaxed) && enabled() && probe_heaps_api().is_some()
+}
+
+/// Tests: [`head_enabled`] on without the d3d12 API (Wine's DXMT dll exports
+/// none of the Mangrove names, so no test reaches the head otherwise).
+#[cfg(test)]
+pub(crate) static TEST_HEAD: AtomicBool = AtomicBool::new(false);
+
+/// `[heaps, runs, slots, misses, dying, calls, cpu_us, rows, rows_published]`
+/// of the head path: the heaps, runs, slots, misses and dying the head's
+/// dispatches took, its calls and CPU time, and the view rows queued for
+/// [`drain_pending_rows`] and published by it.
+static HEAD_STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+pub(crate) fn record_head_stats(heaps: u64, runs: u64, slots: u64, dying: u64, cpu_us: u64) {
+    HEAD_STATS[0].fetch_add(heaps, Ordering::Relaxed);
+    HEAD_STATS[1].fetch_add(runs, Ordering::Relaxed);
+    HEAD_STATS[2].fetch_add(slots, Ordering::Relaxed);
+    HEAD_STATS[4].fetch_add(dying, Ordering::Relaxed);
+    HEAD_STATS[5].fetch_add(1, Ordering::Relaxed);
+    HEAD_STATS[6].fetch_add(cpu_us, Ordering::Relaxed);
+}
+
+/// The miss slots read back per frame's heads, for the head line.
+pub(crate) fn record_head_misses(misses: u64) {
+    HEAD_STATS[3].fetch_add(misses, Ordering::Relaxed);
+}
+
+/// The view rows queued by the title's view calls and published by
+/// [`drain_pending_rows`], for the head line.
+pub(crate) fn record_head_rows(queued: u64, published: u64) {
+    HEAD_STATS[7].fetch_add(queued, Ordering::Relaxed);
+    HEAD_STATS[8].fetch_add(published, Ordering::Relaxed);
+}
+
+pub(crate) fn log_head_stats(frames: f64) {
+    let s = HEAD_STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if s[5] == 0 && s[7] == 0 && s[8] == 0 {
+        return;
+    }
+    tracing::info!(
+        "GPU views translated at heads (MANGROVE_GPU_VIEWS_HEAD=1): {:.0} heaps in {:.1} calls, {:.1} runs, {:.0} slots, {:.0} misses, {:.0} dying, {:.0} rows queued, {:.0} rows published, {:.2} ms CPU",
+        s[0] as f64 / frames,
+        s[5] as f64 / frames,
+        s[1] as f64 / frames,
+        s[2] as f64 / frames,
+        s[3] as f64 / frames,
+        s[4] as f64 / frames,
+        s[7] as f64 / frames,
+        s[8] as f64 / frames,
+        s[6] as f64 / 1e3 / frames,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The rows made when a view is created (D1 design item 2): the title's view
+// call only queues the key, `mangrove-prep-next` publishes the row.
+
+/// The new view keys (`generation << 32 | index`) whose `ViewRow` is not
+/// published yet, queued by the title's view calls ([`queue_pending_row`])
+/// and made in the background of the submissions ([`drain_pending_rows`]).
+static PENDING_ROWS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Queues a new view key for [`drain_pending_rows`]; nothing without the head.
+pub(crate) fn queue_pending_row(key: u64) {
+    if !head_enabled() {
+        return;
+    }
+    HEAD_STATS[7].fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    QUEUED_FOR_TEST.fetch_add(1, Ordering::Relaxed);
+    let mut queue = PENDING_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+    queue.push(key);
+}
+
+/// Tests: the rows queued since the start, whatever the drains took — the
+/// frame line's counter swapped per frame, this one only grows.
+#[cfg(test)]
+static QUEUED_FOR_TEST: AtomicU64 = AtomicU64::new(0);
+
+/// Tests: the rows queued since the start ([`QUEUED_FOR_TEST`]).
+#[cfg(test)]
+pub(crate) fn rows_queued_count_for_test() -> u64 {
+    QUEUED_FOR_TEST.load(Ordering::Relaxed)
+}
+
+/// Tests: the queued keys, most recent last, without taking them.
+#[cfg(test)]
+pub(crate) fn pending_rows_for_test() -> Vec<u64> {
+    PENDING_ROWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Publishes the `ViewRow` of every queued new view on the calling thread
+/// (`mangrove-prep-next`, in the background of the submissions): the rows go
+/// through the one batch lookup and publish, exactly as the sync's would have
+/// them. Returns how many it published.
+pub(crate) fn drain_pending_rows() -> u64 {
+    let mut keys: Vec<u64> = {
+        let mut queue = PENDING_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *queue)
+    };
+    keys.sort_unstable();
+    keys.dedup();
+    if keys.is_empty() {
+        return 0;
+    }
+    let pins = super::views_at_batch(&keys);
+    let at_once = super::host::placed_at_once();
+    let eligible: Vec<Option<&super::View>> = pins
+        .iter()
+        .map(|pin| {
+            let view = pin.as_deref()?;
+            (!super::host::defer_placed(view, at_once)).then_some(view)
+        })
+        .collect();
+    let key_to_idx: HashMap<u64, usize> = keys
+        .iter()
+        .enumerate()
+        .map(|(idx, &key)| (key, idx))
+        .collect();
+    let (resolved, published) = resolve_or_publish_batch(&keys, |key, staging_cpu| {
+        let view = eligible[key_to_idx[&key]]?;
+        super::host::materialize_view(view, staging_cpu)
+    });
+    let _ = resolved;
+    record_head_rows(0, published);
+    published
+}
+
+/// Queues one `MangroveTranslateHeapsAhead` dispatch for every heap at the
+/// next submission's head (`MANGROVE_GPU_VIEWS_HEAD=1`): every heap's runs
+/// in the one dispatch, through the one shared view table, with the table's
+/// dying entries drained. `None` on an API error (the dying entries go back
+/// and the heads' heaps fall back to the page sync).
+pub(crate) fn translate_heaps_ahead(
+    heaps: &[HeapTransArg],
+    runs: &[HeapRunAll],
+    foreign: u32,
+) -> Option<usize> {
+    let api = probe_heaps_api()?;
+    with_table(|table| {
+        // The ranges table follows the shadow registry: rebuilt when
+        // `lookup_epoch` moves (a buffer registered, forgotten or remapped),
+        // written in queue order before this head's translation.
+        let epoch = crate::shadow::lookup_epoch();
+        if table.ranges_epoch != epoch {
+            let ranges = super::gpu::copy_ranges();
+            let count = ranges.len().min(RANGE_SLOTS as usize);
+            if let Some(api) = probe_api() {
+                let mut written = true;
+                for (j, range) in ranges[..count].iter().enumerate() {
+                    let va = table.ranges_gpu + j as u64 * size_of::<HeapRange>() as u64;
+                    if !write_ahead_bytes(api, va, range) {
+                        written = false;
+                        break;
+                    }
+                }
+                if written {
+                    table.ranges_count = count as u32;
+                    table.ranges_epoch = epoch;
+                }
+            }
+        }
+        let dying = std::mem::take(&mut table.mirror.dying);
+        // SAFETY: `heaps`, `runs` and `dying` are valid for this synchronous
+        // enqueue call; the addresses they name are of live buffers.
+        let hr = unsafe {
+            (api)(
+                heaps.as_ptr(),
+                heaps.len() as u32,
+                runs.as_ptr(),
+                runs.len() as u32,
+                table.rows_gpu,
+                KIND0_CAPACITY,
+                TOTAL_ROWS,
+                table.placed_gpu,
+                PLACED_HASH_MASK,
+                dying.as_ptr(),
+                dying.len() as u32,
+                foreign,
+                table.ranges_gpu,
+                table.ranges_count,
+            )
+        };
+        if hr < 0 {
+            // Put `dying` entries back so the page sync keeps visibility.
+            table.mirror.dying = dying;
+            HEAD_DISABLED_ON_ERROR.store(true, Ordering::Relaxed);
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    hr = format_args!("{hr:#x}"),
+                    heaps = heaps.len(),
+                    runs = runs.len(),
+                    "MangroveTranslateHeapsAhead returned error; MANGROVE_GPU_VIEWS_HEAD falls back to the page sync"
                 );
             });
             None
@@ -1005,7 +1326,10 @@ mod tests {
         for &p in &payloads {
             let (slot, inserted) = mirror.find_or_insert_placed_slot(p).expect("slot");
             assert!(inserted);
-            assert_eq!(placed_hash(p, PLACED_HASH_MASK) & PLACED_HASH_MASK, placed_hash(p, PLACED_HASH_MASK));
+            assert_eq!(
+                placed_hash(p, PLACED_HASH_MASK) & PLACED_HASH_MASK,
+                placed_hash(p, PLACED_HASH_MASK)
+            );
             slots.push(slot);
         }
         // Re-probing returns identical slots without re-inserting.

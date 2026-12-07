@@ -656,6 +656,7 @@ mod draw;
 pub mod dxgi;
 mod entry;
 mod exec;
+mod exact;
 mod external;
 mod features;
 mod formats;

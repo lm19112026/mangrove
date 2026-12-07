@@ -15,12 +15,15 @@
 #![cfg(windows)]
 
 use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 
 use mangrove_d3d12::gpu_views::{
-    PlacedKey, ROW_DEAD, ROW_LIVE, MangroveReadHeapEntries, MangroveTranslateViewsAhead,
-    MangroveWriteAhead, ViewRow, ViewTranslate, placed_hash,
+    HEAP_SIDE_ADDRESSES, HEAP_SIDE_MARKS, HEAP_SIDE_STRIDES, HeapRunAll, HeapTransArg,
+    MangroveReadHeapEntries, MangroveTranslateHeapsAhead, MangroveTranslateViewsAhead,
+    MangroveWriteAhead, PlacedKey, QUEUED_ALL, ROW_DEAD, ROW_LIVE, TRANSLATED_ALL, ViewRow,
+    ViewTranslate, placed_hash,
 };
-use mangrove_d3d12::heaps::HeapRun;
+use mangrove_d3d12::heaps::{HeapRange, HeapRun};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -941,7 +944,7 @@ fn records_without_a_live_row_are_left_and_dead_ones_read_null() {
         [0; 8],                                        // 8: zeros: left (foreign)
         [other[0], other[1], other[2], 0, 0, 0, 0, 0], // 9: other bytes: left
         table_record(1, 1),                            // 10: left, showing a dying entry: null
-        constant_record(0x2000, 256),                  // 11: a constant showing a dying entry: left
+        constant_record(0x2000, 256), // 11: a constant showing a dying entry: null, a miss
     ];
     put(&records, 0, &slots);
     put(&tables.misses, 0, &[0u32; 64]);
@@ -973,7 +976,8 @@ fn records_without_a_live_row_are_left_and_dead_ones_read_null() {
     queue.run(&device, |_| {});
     let got = entries(&heap, 0, 12);
     let want = [
-        live, marker, [0; 3], marker, marker, marker, [0; 3], marker, marker, marker, [0; 3], dying,
+        live, marker, [0; 3], marker, marker, marker, [0; 3], marker, marker, marker, [0; 3],
+        [0; 3],
     ];
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
         assert_eq!(*g, w, "slot {i}");
@@ -982,7 +986,7 @@ fn records_without_a_live_row_are_left_and_dead_ones_read_null() {
     let count = misses.remove(0) as usize;
     let mut named: Vec<u32> = misses[..count.min(7)].to_vec();
     named.sort_unstable();
-    assert_eq!(named, [1, 3, 4, 5, 10], "the misses");
+    assert_eq!(named, [1, 3, 4, 5, 7, 10, 11], "the misses");
     assert_eq!(
         get::<u32>(&tables.strides, 2, 1),
         [0],
@@ -1371,5 +1375,677 @@ fn in_one_head_the_cpus_entries_go_first_and_the_translation_after() {
         entries(&heap, 0, 2),
         [live, mine],
         "the row's entry, then the CPU's"
+    );
+}
+
+/// Queues one multi-heap translation (`MangroveTranslateHeapsAhead`).
+#[allow(clippy::too_many_arguments)]
+fn translate_all(
+    heaps: &[HeapTransArg],
+    runs: &[HeapRunAll],
+    rows: u64,
+    row_count: u32,
+    row_total: u32,
+    placed: u64,
+    placed_mask: u32,
+    dying: &[[u64; 3]],
+    foreign: u32,
+    ranges: u64,
+    range_count: u32,
+) {
+    // SAFETY: our heaps, borrowed; the arrays are read in the call.
+    let hr = unsafe {
+        MangroveTranslateHeapsAhead(
+            heaps.as_ptr(),
+            heaps.len() as u32,
+            runs.as_ptr(),
+            runs.len() as u32,
+            rows,
+            row_count,
+            row_total,
+            placed,
+            placed_mask,
+            dying.as_ptr(),
+            dying.len() as u32,
+            foreign,
+            ranges,
+            range_count,
+        )
+    };
+    assert!(hr.is_ok(), "queued: {hr:?}");
+}
+
+/// Every heap of one multi-heap translation gets the entries, the per-slot
+/// tables and the miss lists the single-heap translations gave each of them:
+/// one dispatch at the head, every heap's runs in it, the one shared view
+/// table for all. The heaps keep their own records, side tables and miss
+/// lists, as Mangrove's does.
+#[test]
+fn every_heap_in_one_dispatch_translates_as_the_single_heap_one() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(device) = device() else {
+        eprintln!("no Metal device (winemetal not installed): skipped");
+        return;
+    };
+    let step = step(&device);
+    const NA: u32 = 7;
+    const NB: u32 = 4;
+    // Rows 0..8 for kind-0 records, rows 8.. for kind-2 ones.
+    const PLACED_AT: u32 = 8;
+    const ROWS: u32 = 16;
+    // Each heap's tables: its own side tables and miss list; the rows and
+    // the hash are filled the same in both (the one view table).
+    let ta = Tables::new(&device, u64::from(ROWS), 16, u64::from(NA));
+    let tb = Tables::new(&device, u64::from(ROWS), 16, u64::from(NB));
+    let records_a = buffer(&device, 32 * u64::from(NA));
+    let records_b = buffer(&device, 32 * u64::from(NB));
+    let mut rows = vec![ViewRow::default(); ROWS as usize];
+    for k in 0..8u32 {
+        rows[k as usize] = row([10 + u64::from(k), 20 + u64::from(k), 30], 1, k);
+    }
+    rows[2] = ViewRow {
+        flags: ROW_DEAD,
+        ..rows[2]
+    };
+    let payload_a = 1u64 << 40 | 0x0040_0000;
+    let payload_b = 2u64 << 40 | 0x0080_0000;
+    rows[PLACED_AT as usize] = row([41, 42, 43], 0, 100);
+    rows[(PLACED_AT + 1) as usize] = row([51, 52, 53], 0, 101);
+    let keys = [(payload_a, PLACED_AT), (payload_b, PLACED_AT + 1)];
+    for t in [&ta, &tb] {
+        write_ahead(va(&t.rows), &rows);
+        write_ahead(va(&t.placed), &placed_table(&keys, 16));
+        put(&t.misses, 0, &[0u32; 64]);
+    }
+    // Heap A: a table entry, a placed view, a dead row, a foreign record
+    // (the CPU's, dying), a live entry, a stale record (row 3 is at
+    // generation 1), a record naming a row past the table's start.
+    put(&records_a, 0, &[table_record(0, 1)]);
+    put(&records_a, 1, &[placed_record(payload_a)]);
+    put(&records_a, 2, &[table_record(2, 1)]);
+    put(&records_a, 3, &[[!TAG, 0, 0, 0, 0, 0, 0, 0]]);
+    put(&records_a, 4, &[table_record(4, 1)]);
+    put(&records_a, 5, &[table_record(3, 2)]);
+    put(&records_a, 6, &[table_record(9, 1)]);
+    // Heap B: a table entry, a placed view, a table entry, a zero record.
+    put(&records_b, 0, &[table_record(5, 1)]);
+    put(&records_b, 1, &[placed_record(payload_b)]);
+    put(&records_b, 2, &[table_record(6, 1)]);
+    put(&records_b, 3, &[[0u32; 8]]);
+    let (heap_a, cpu_a, _) = view_heap(&device, NA, true);
+    let (heap_b, _, _) = view_heap(&device, NB, true);
+    // Heap A slot 3 shows the CPU's entry; it dies, so the translation
+    // reads null into it (both paths: the CPU's entry goes first).
+    let tex = texture(
+        &device,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        (4, 4, 1),
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+    );
+    make(
+        &device,
+        &Make::Srv(Some(tex.clone()), None),
+        cpu_a + 3 * step,
+    );
+    let dying = [entry(cpu_a + 3 * step)];
+    const SIDE: u32 = HEAP_SIDE_STRIDES | HEAP_SIDE_MARKS | HEAP_SIDE_ADDRESSES;
+    // The single-heap translations, one per heap, as `MANGROVE_GPU_VIEWS=1`
+    // alone queues them.
+    translate(
+        &heap_a,
+        &ta.desc(&records_a, NA, (8, ROWS), 16),
+        &[],
+        &dying,
+    );
+    translate(
+        &heap_b,
+        &tb.desc(&records_b, NB, (8, ROWS), 16),
+        &[],
+        &dying,
+    );
+    let queue = Queue::new(&device);
+    queue.run(&device, |_| {});
+    let (entries_a, entries_b) = (entries(&heap_a, 0, NA), entries(&heap_b, 0, NB));
+    let sides_a = (
+        get::<u32>(&ta.strides, 0, NA as usize),
+        get::<u32>(&ta.marks, 0, 2 * NA as usize),
+        get::<u32>(&ta.addresses, 0, 4 * NA as usize),
+    );
+    let sides_b = (
+        get::<u32>(&tb.strides, 0, NB as usize),
+        get::<u32>(&tb.marks, 0, 2 * NB as usize),
+        get::<u32>(&tb.addresses, 0, 4 * NB as usize),
+    );
+    let misses = |t: &Tables| {
+        let mut list: Vec<u32> = get::<u32>(&t.misses, 1, 63)
+            .into_iter()
+            .filter(|&s| s != 0)
+            .collect();
+        list.sort_unstable();
+        list
+    };
+    let (misses_a, misses_b) = (misses(&ta), misses(&tb));
+    assert_eq!(
+        entries_a[0],
+        [10, 20, 30],
+        "a table entry's row, through the single-heap path"
+    );
+    assert_eq!(
+        entries_a[1],
+        [41, 42, 43],
+        "a placed view, through the single-heap path"
+    );
+    assert_eq!(entries_a[2], [0, 0, 0], "a dead row reads null");
+    assert_eq!(entries_a[3], [0, 0, 0], "a dying entry reads null");
+    assert_eq!(
+        entries_a[4],
+        [14, 24, 30],
+        "a table entry's row, through the single-heap path (two)"
+    );
+    assert_eq!(entries_a[5], [0, 0, 0], "a stale record leaves the slot");
+    // The same heaps, one multi-heap translation: the entries, the side
+    // tables and the miss lists come out the same.
+    put(&ta.misses, 0, &[0u32; 64]);
+    put(&tb.misses, 0, &[0u32; 64]);
+    let args = [
+        HeapTransArg {
+            heap: heap_a.as_raw(),
+            records: va(&records_a),
+            strides: va(&ta.strides),
+            marks: va(&ta.marks),
+            addresses: va(&ta.addresses),
+            miss: va(&ta.misses),
+            count: NA,
+            stride: 32,
+            tag: TAG,
+            side_slots: NA,
+            address_slots: NA,
+            miss_capacity: 63,
+            flags: SIDE,
+        },
+        HeapTransArg {
+            heap: heap_b.as_raw(),
+            records: va(&records_b),
+            strides: va(&tb.strides),
+            marks: va(&tb.marks),
+            addresses: va(&tb.addresses),
+            miss: va(&tb.misses),
+            count: NB,
+            stride: 32,
+            tag: TAG,
+            side_slots: NB,
+            address_slots: NB,
+            miss_capacity: 63,
+            flags: SIDE,
+        },
+    ];
+    let runs = [
+        HeapRunAll {
+            first: 0,
+            count: NA,
+            heap: 0,
+            unused: 0,
+        },
+        HeapRunAll {
+            first: 0,
+            count: NB,
+            heap: 1,
+            unused: 0,
+        },
+    ];
+    translate_all(
+        &args,
+        &runs,
+        va(&ta.rows),
+        8,
+        ROWS,
+        va(&ta.placed),
+        15,
+        &dying,
+        1,
+        0,
+        0,
+    );
+    queue.run(&device, |_| {});
+    assert_eq!(entries(&heap_a, 0, NA), entries_a, "heap A, one dispatch");
+    assert_eq!(entries(&heap_b, 0, NB), entries_b, "heap B, one dispatch");
+    assert_eq!(
+        (
+            get::<u32>(&ta.strides, 0, NA as usize),
+            get::<u32>(&ta.marks, 0, 2 * NA as usize),
+            get::<u32>(&ta.addresses, 0, 4 * NA as usize)
+        ),
+        sides_a,
+        "heap A's side tables, one dispatch"
+    );
+    assert_eq!(
+        (
+            get::<u32>(&tb.strides, 0, NB as usize),
+            get::<u32>(&tb.marks, 0, 2 * NB as usize),
+            get::<u32>(&tb.addresses, 0, 4 * NB as usize)
+        ),
+        sides_b,
+        "heap B's side tables, one dispatch"
+    );
+    assert_eq!(misses(&ta), misses_a, "heap A's misses, one dispatch");
+    assert_eq!(misses(&tb), misses_b, "heap B's misses, one dispatch");
+    assert!(
+        !misses_a.is_empty(),
+        "the stale and past-the-table records miss"
+    );
+}
+
+/// A constant named whole inside a live copy of title memory becomes,
+/// through the multi-heap translation, the entry the CPU's constants path
+/// makes: the copy's GPU address at the constant's offset, with stride 4,
+/// no mark and no address in the side tables (the words
+/// `translate_gpu_constants` writes beside `MangroveTranslateHeap`). A
+/// constant in no range, or straddling one's end, is left as it is and
+/// named in the miss list.
+#[test]
+fn constants_in_a_range_become_the_copy_they_name() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(device) = device() else {
+        eprintln!("no Metal device (winemetal not installed): skipped");
+        return;
+    };
+    // Title memory `[0x2000, 0x3000)` read through the buffer at `src`'s
+    // GPU address: the one range of the table.
+    let src = buffer(&device, 4096);
+    const TITLE: u64 = 0x2000;
+    let range_table = buffer(&device, 32);
+    write_ahead(
+        va(&range_table),
+        &[HeapRange {
+            start: TITLE,
+            end: TITLE + 4096,
+            gpu: va(&src),
+            unused: 0,
+        }],
+    );
+    // Slot 0: a constant inside the range; slot 1: in no range; slot 2:
+    // straddling the range's end.
+    let records = buffer(&device, 32 * 3);
+    put(&records, 0, &[constant_record(TITLE + 64, 256)]);
+    put(&records, 1, &[constant_record(0x9000, 256)]);
+    put(&records, 2, &[constant_record(TITLE + 4096 - 128, 256)]);
+    let tables = Tables::new(&device, 1, 16, 3);
+    // The side tables' untouched slots read as written zeros: zero them.
+    put(&tables.strides, 0, &[0u32; 3]);
+    put(&tables.marks, 0, &[0u32; 6]);
+    put(&tables.addresses, 0, &[0u32; 12]);
+    put(&tables.misses, 0, &[0u32; 64]);
+    let (heap, _, _) = view_heap(&device, 3, true);
+    const SIDE: u32 = HEAP_SIDE_STRIDES | HEAP_SIDE_MARKS | HEAP_SIDE_ADDRESSES;
+    let args = [HeapTransArg {
+        heap: heap.as_raw(),
+        records: va(&records),
+        strides: va(&tables.strides),
+        marks: va(&tables.marks),
+        addresses: va(&tables.addresses),
+        miss: va(&tables.misses),
+        count: 3,
+        stride: 32,
+        tag: TAG,
+        side_slots: 3,
+        address_slots: 3,
+        miss_capacity: 63,
+        flags: SIDE,
+    }];
+    let runs = [HeapRunAll {
+        first: 0,
+        count: 3,
+        heap: 0,
+        unused: 0,
+    }];
+    translate_all(
+        &args,
+        &runs,
+        va(&tables.rows),
+        1,
+        1,
+        va(&tables.placed),
+        15,
+        &[],
+        1,
+        va(&range_table),
+        1,
+    );
+    Queue::new(&device).run(&device, |_| {});
+    assert_eq!(
+        entries(&heap, 0, 3),
+        [[va(&src) + 64, 0, 256], [0, 0, 0], [0, 0, 0],],
+        "the copy's GPU address at the constant's offset"
+    );
+    assert_eq!(
+        get::<u32>(&tables.strides, 0, 3),
+        [4, 0, 0],
+        "CBV raw buffers require stride 4"
+    );
+    assert_eq!(
+        get::<u32>(&tables.marks, 0, 6),
+        [u32::MAX, 0, 0, 0, 0, 0],
+        "no mark on a constant"
+    );
+    assert_eq!(
+        get::<u32>(&tables.addresses, 0, 12),
+        [0u32; 12],
+        "no address on a constant"
+    );
+    let mut misses: Vec<u32> = get::<u32>(&tables.misses, 1, 63)
+        .into_iter()
+        .filter(|&s| s != 0)
+        .collect();
+    misses.sort_unstable();
+    assert_eq!(
+        misses,
+        [1, 2],
+        "a constant in no range and one straddling the end miss"
+    );
+}
+
+/// With nothing queued, the head encodes no translation at all: the
+/// counters stand and the entries the last translation wrote stay.
+#[test]
+fn nothing_queued_translates_nothing() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(device) = device() else {
+        eprintln!("no Metal device (winemetal not installed): skipped");
+        return;
+    };
+    let tables = Tables::new(&device, 8, 16, 8);
+    let records = buffer(&device, 32 * 8);
+    write_ahead(
+        va(&tables.rows),
+        &[row([7, 8, 9], 1, 0), ViewRow::default()],
+    );
+    write_ahead(va(&tables.placed), &placed_table(&[], 16));
+    put(&records, 0, &[table_record(0, 1)]);
+    let (heap, _, _) = view_heap(&device, 8, true);
+    translate(&heap, &tables.desc(&records, 8, (4, 8), 16), &[], &[]);
+    let queue = Queue::new(&device);
+    queue.run(&device, |_| {});
+    assert_eq!(
+        entries(&heap, 0, 1),
+        [[7, 8, 9]],
+        "the queued translation ran"
+    );
+    let (translated, queued) = (
+        TRANSLATED_ALL.load(Ordering::Relaxed),
+        QUEUED_ALL[0].load(Ordering::Relaxed),
+    );
+    // A head with nothing queued: no translation, no dispatch.
+    queue.run(&device, |_| {});
+    assert_eq!(
+        TRANSLATED_ALL.load(Ordering::Relaxed),
+        translated,
+        "nothing translated"
+    );
+    assert_eq!(
+        QUEUED_ALL[0].load(Ordering::Relaxed),
+        queued,
+        "nothing queued"
+    );
+    assert_eq!(
+        entries(&heap, 0, 8)[0],
+        [7, 8, 9],
+        "the entries stay what the last translation wrote"
+    );
+    // Arguments that do not hold are refused.
+    let arg = HeapTransArg {
+        heap: heap.as_raw(),
+        records: va(&records),
+        strides: 0,
+        marks: 0,
+        addresses: 0,
+        miss: 0,
+        count: 8,
+        stride: 32,
+        tag: TAG,
+        side_slots: 0,
+        address_slots: 0,
+        miss_capacity: 0,
+        flags: 0,
+    };
+    let runs = [HeapRunAll {
+        first: 0,
+        count: 8,
+        heap: 0,
+        unused: 0,
+    }];
+    let refused = |heaps: &[HeapTransArg], runs: &[HeapRunAll]| {
+        // SAFETY: our heap, borrowed; the arrays are read in the call.
+        unsafe {
+            MangroveTranslateHeapsAhead(
+                heaps.as_ptr(),
+                heaps.len() as u32,
+                runs.as_ptr(),
+                runs.len() as u32,
+                va(&tables.rows),
+                4,
+                8,
+                0,
+                0,
+                std::ptr::null(),
+                0,
+                1,
+                0,
+                0,
+            )
+        }
+        .is_err()
+    };
+    assert!(refused(&[], &runs), "no heap at all");
+    assert!(
+        refused(
+            &[arg],
+            &[HeapRunAll {
+                first: 6,
+                count: 4,
+                heap: 0,
+                unused: 0,
+            }]
+        ),
+        "a run past the slots"
+    );
+    assert!(
+        refused(
+            &[arg],
+            &[HeapRunAll {
+                first: 0,
+                count: 1,
+                heap: 1,
+                unused: 0,
+            }]
+        ),
+        "a run of a heap that is not there"
+    );
+    assert!(!refused(&[arg], &runs), "a translation that holds");
+    queue.run(&device, |_| {});
+}
+
+/// The title's dispatch of the same submission reads the slots the one
+/// multi-heap translation wrote: the head's encoder orders them (the scoped
+/// barrier behind what the encoder holds, the order's fences), and a record
+/// the title rewrites reaches the next head's translation.
+#[test]
+fn a_reader_behind_the_one_dispatch_sees_what_it_wrote() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(device) = device() else {
+        eprintln!("no Metal device (winemetal not installed): skipped");
+        return;
+    };
+    const READ: &str = r#"
+ByteAddressBuffer b : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[numthreads(1, 1, 1)]
+void main() {
+    dst.Store4(0, b.Load4(0));
+}
+"#;
+    let step = step(&device);
+    let (one, two, dst) = (
+        buffer(&device, 256),
+        buffer(&device, 256),
+        buffer(&device, 256),
+    );
+    put(&one, 0, &[11u32, 12, 13, 14]);
+    put(&two, 0, &[21u32, 22, 23, 24]);
+    let (_staging, staging, _) = view_heap(&device, 4, false);
+    make(
+        &device,
+        &Make::Srv(
+            Some(one.clone()),
+            Some(buffer_srv(0, 4, 0, DXGI_FORMAT_R32_TYPELESS, true)),
+        ),
+        staging,
+    );
+    make(
+        &device,
+        &Make::Srv(
+            Some(two.clone()),
+            Some(buffer_srv(0, 4, 0, DXGI_FORMAT_R32_TYPELESS, true)),
+        ),
+        staging + step,
+    );
+    let tables = Tables::new(&device, 8, 16, 8);
+    write_ahead(
+        va(&tables.rows),
+        &[row(entry(staging), 1, 0), row(entry(staging + step), 1, 1)],
+    );
+    let records = buffer(&device, 32 * 4);
+    put(&records, 0, &[table_record(0, 1)]);
+    let (heap, cpu, gpu) = view_heap(&device, 4, true);
+    // Slot 1 (behind the SRV range) the UAV, the CPU's.
+    make(
+        &device,
+        &Make::Uav(
+            dst.clone(),
+            Some(buffer_uav(0, 64, 0, DXGI_FORMAT_R32_TYPELESS, true)),
+        ),
+        cpu + step,
+    );
+    let ranges = [
+        (D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1),
+        (D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1),
+    ]
+    .map(|(kind, n)| D3D12_DESCRIPTOR_RANGE1 {
+        RangeType: kind,
+        NumDescriptors: n,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
+        OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+    });
+    let params = [D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                NumDescriptorRanges: 2,
+                pDescriptorRanges: ranges.as_ptr(),
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }];
+    let root_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: 1,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: 0,
+                pStaticSamplers: std::ptr::null(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            },
+        },
+    };
+    let code = compile(READ);
+    // SAFETY: plain D3D12 calls; the descriptions and blobs outlive them.
+    let (root, pso) = unsafe {
+        let mut blob: Option<ID3DBlob> = None;
+        mangrove_d3d12::D3D12SerializeVersionedRootSignature(
+            &root_desc,
+            &mut blob,
+            std::ptr::null_mut(),
+        )
+        .ok()
+        .expect("a root signature");
+        let blob = blob.expect("a root signature");
+        let root: ID3D12RootSignature = device
+            .CreateRootSignature(
+                0,
+                std::slice::from_raw_parts(
+                    blob.GetBufferPointer().cast::<u8>(),
+                    blob.GetBufferSize(),
+                ),
+            )
+            .expect("a root signature");
+        let pso: ID3D12PipelineState = device
+            .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.GetBufferPointer(),
+                    BytecodeLength: code.GetBufferSize(),
+                },
+                ..Default::default()
+            })
+            .expect("a compute pipeline");
+        (root, pso)
+    };
+    let queue = Queue::new(&device);
+    let dispatch = |list: &ID3D12GraphicsCommandList| {
+        // SAFETY: an open list; the heap holds the view.
+        unsafe {
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootDescriptorTable(0, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu });
+            list.Dispatch(1, 1, 1);
+        }
+    };
+    let translate_one = |runs: &[HeapRunAll]| {
+        let args = [HeapTransArg {
+            heap: heap.as_raw(),
+            records: va(&records),
+            strides: 0,
+            marks: 0,
+            addresses: 0,
+            miss: 0,
+            count: 4,
+            stride: 32,
+            tag: TAG,
+            side_slots: 0,
+            address_slots: 0,
+            miss_capacity: 0,
+            flags: 0,
+        }];
+        translate_all(&args, runs, va(&tables.rows), 2, 8, 0, 0, &[], 1, 0, 0);
+    };
+    translate_one(&[HeapRunAll {
+        first: 0,
+        count: 1,
+        heap: 0,
+        unused: 0,
+    }]);
+    queue.run(&device, dispatch);
+    assert_eq!(
+        get::<u32>(&dst, 0, 4),
+        [11, 12, 13, 14],
+        "the dispatch behind the one translation reads the slot it wrote"
+    );
+    // The title rewrites the record; the next head's translation reads it.
+    put(&records, 0, &[table_record(1, 1)]);
+    translate_one(&[HeapRunAll {
+        first: 0,
+        count: 1,
+        heap: 0,
+        unused: 0,
+    }]);
+    queue.run(&device, dispatch);
+    assert_eq!(
+        get::<u32>(&dst, 0, 4),
+        [21, 22, 23, 24],
+        "the record the title rewrote, at the next head"
     );
 }
