@@ -637,7 +637,9 @@ impl Shader {
         // In range, the clamp is the identity and goes out
         // (`super::heap_indices_in_range`).
         let index = if !super::heap_indices_in_range() {
-            let last = self.m.i32(if sampler { HEAP_SAMPLERS } else { HEAP_VIEWS } - 1);
+            let last = self
+                .m
+                .i32(if sampler { HEAP_SAMPLERS } else { HEAP_VIEWS } - 1);
             let over = self.m.cmp(block, pred::IUGT, index, last);
             self.m.select(block, over, last, index)
         } else {

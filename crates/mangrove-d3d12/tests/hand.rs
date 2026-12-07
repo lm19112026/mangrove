@@ -430,7 +430,10 @@ fn hand_matches_converter() {
         set_hand(true);
         let hand = pso(&device, &root, &input);
         set_hand(false);
-        eprintln!("hand: {digest}: hand pipeline made, hand::made = {}", mangrove_d3d12::hand::made(digest));
+        eprintln!(
+            "hand: {digest}: hand pipeline made, hand::made = {}",
+            mangrove_d3d12::hand::made(digest)
+        );
         if !mangrove_d3d12::hand::made(digest) {
             println!("{digest}: the hand kernel fell back to the converter");
             continue;

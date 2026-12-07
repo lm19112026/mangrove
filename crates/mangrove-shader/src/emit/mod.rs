@@ -760,7 +760,9 @@ pub fn heap_indices_in_range() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
             heap_indices_in_range_from(
-                std::env::var("MANGROVE_HEAP_INDICES_IN_RANGE").ok().as_deref(),
+                std::env::var("MANGROVE_HEAP_INDICES_IN_RANGE")
+                    .ok()
+                    .as_deref(),
             )
         })
     }

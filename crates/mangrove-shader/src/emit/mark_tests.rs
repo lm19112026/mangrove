@@ -353,11 +353,22 @@ fn heap_only_write_marks_keep_read_marks() {
 fn none_write_marks_leave_every_write_unmarked() {
     for through in [Through::Table, Through::Heap, Through::Root] {
         let none = store_through(through, false, WriteMarks::None);
-        assert!(!none.view_marks, "{through:?}: no bitmap for a store's marks");
-        assert!(none.shape.atomics.is_empty(), "{through:?}: {:?}", none.shape);
+        assert!(
+            !none.view_marks,
+            "{through:?}: no bitmap for a store's marks"
+        );
+        assert!(
+            none.shape.atomics.is_empty(),
+            "{through:?}: {:?}",
+            none.shape
+        );
     }
     let read = store_through(Through::Table, true, WriteMarks::None);
     assert!(read.view_marks, "{:?}: the read's mark", read.shape);
     assert_eq!(read.shape.atomics.len(), 1, "{:?}", read.shape);
-    assert!(read.shape.atomics.iter().all(|&b| b != 0), "{:?}", read.shape);
+    assert!(
+        read.shape.atomics.iter().all(|&b| b != 0),
+        "{:?}",
+        read.shape
+    );
 }

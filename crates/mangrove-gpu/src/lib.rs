@@ -85,9 +85,9 @@ pub mod frame;
 mod framegen;
 // Diagnostics: the frame's host steps on the d3d12 line's clock (`MANGROVE_FLIGHT_TIMELINE`).
 #[cfg(windows)]
-mod timeline;
-#[cfg(windows)]
 mod mvfg;
+#[cfg(windows)]
+mod timeline;
 // A fork-join pool for the heap sync's parts (`MANGROVE_POOL_WAITS`,
 // `MANGROVE_SYNC_PARTS`); plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]

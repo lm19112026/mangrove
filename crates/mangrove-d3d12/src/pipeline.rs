@@ -65,7 +65,10 @@ pub(crate) fn compute(
             break;
         }
     }
-    eprintln!("mangrove-d3d12: compute: pipeline state made = {}", made.is_ok());
+    eprintln!(
+        "mangrove-d3d12: compute: pipeline state made = {}",
+        made.is_ok()
+    );
     let pso = made
         .inspect(|_| submit::add_since(submit::S::PsoUs, started))
         .map_err(|why| {
