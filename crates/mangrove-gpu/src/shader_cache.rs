@@ -248,6 +248,9 @@ fn relevant_build(
     if mangrove_shader::emit::cap_barriers_refused() {
         h.update(b"cap barriers");
     }
+    if mangrove_shader::emit::heap_indices_in_range() {
+        h.update(b"heap indices in range");
+    }
     // One program's features: the option's value only where its feature is.
     let mut option = |bit: Features, on: bool, tag: &[u8]| {
         if features.contains(bit) {
@@ -541,8 +544,8 @@ pub(crate) fn under_wine() -> bool {
 
 /// [`build`] for translations with host workarounds (atomic locks, their
 /// rounds and umax reduction, bias as gradients, narrow waves, level-0
-/// size queries on writable images, and literal halves): their own cache
-/// entries, one per combination.
+/// size queries on writable images, literal halves, and unclamped heap
+/// indices): their own cache entries, one per combination.
 pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'static [u8; 32] {
     let locks = options.atomic_locks;
     let bias = options.bias_as_gradients;
@@ -556,6 +559,7 @@ pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'st
     let apart = options.host_wave32 && !options.halves_rendezvous;
     let cap_barriers = mangrove_shader::emit::cap_barriers_refused();
     let root_bounds = mangrove_shader::emit::root_bounds();
+    let heap_in_range = mangrove_shader::emit::heap_indices_in_range();
     let limits = options.thread_limits;
     let first_meet = options.host_wave32 && options.halves_rendezvous && options.halves_first_meet;
     let reduce_meet =
@@ -568,6 +572,7 @@ pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'st
         && !uav_level0
         && !apart
         && !cap_barriers
+        && !heap_in_range
         && !root_bounds
         && !limits
         && !first_meet
@@ -576,7 +581,7 @@ pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'st
     {
         return build();
     }
-    static BUILDS: [OnceLock<[u8; 32]>; 32768] = [const { OnceLock::new() }; 32768];
+    static BUILDS: [OnceLock<[u8; 32]>; 65536] = [const { OnceLock::new() }; 65536];
     let n = usize::from(locks)
         | usize::from(bias) << 1
         | usize::from(narrow) << 2
@@ -591,7 +596,8 @@ pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'st
         | usize::from(first_meet) << 11
         | usize::from(root_bounds) << 12
         | usize::from(reduce_meet) << 13
-        | usize::from(wide_meet) << 14;
+        | usize::from(wide_meet) << 14
+        | usize::from(heap_in_range) << 15;
     BUILDS[n].get_or_init(|| {
         let mut h = blake3::Hasher::new();
         h.update(build());
@@ -633,6 +639,9 @@ pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'st
         }
         if cap_barriers {
             h.update(b"cap barriers refused");
+        }
+        if heap_in_range {
+            h.update(b"heap indices in range");
         }
         if limits {
             h.update(b"thread limits");

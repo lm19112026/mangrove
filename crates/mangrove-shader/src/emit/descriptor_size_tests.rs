@@ -163,6 +163,19 @@ fn a_null_views_size_reads_as_one_texel() {
     assert_eq!(sizes([0, 0, 0, 0]), [1, 1]);
 }
 
+/// The heap index clamps go out (D2 step 3 (b) of the plan): the texture's
+/// sizes, read through the host view of the heap's descriptor, are the
+/// same with and without them.
+#[test]
+fn the_heap_index_clamp_out_leaves_the_sizes_alone() {
+    use super::with_heap_indices_in_range;
+    let dims = [1920, 1080, 1, 11];
+    let clamped = with_heap_indices_in_range(false, || sizes(dims));
+    let unclamped = with_heap_indices_in_range(true, || sizes(dims));
+    assert_eq!(clamped, unclamped);
+    assert_eq!(unclamped, [1920, 1080]);
+}
+
 /// The size a program reads out of a writable 2D texture's descriptor, on
 /// every hardware adapter, with the size query asking for an undefined level
 /// (DXC's form) and for level 0 (`Options::uav_size_level0`).

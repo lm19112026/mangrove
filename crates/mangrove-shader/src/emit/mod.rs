@@ -96,7 +96,13 @@
 //!   (samplers [`HEAP_SAMPLERS`] − 1): the host's heaps have at least that
 //!   many slots, those past its own null, so an index past the heap (data
 //!   still wrong; the console would read whatever memory follows its heap)
-//!   reads nothing instead of faulting the device.
+//!   reads nothing instead of faulting the device. Under
+//!   `MANGROVE_HEAP_INDICES_IN_RANGE=1` (D2 step 3 (b) of the plan, added
+//!   2026-12-07; [`heap_indices_in_range`]) the clamp goes out of every
+//!   descriptor handle and of the stride guard: the host's heaps hold the
+//!   index, so the clamp's compare and select are the identity. An index
+//!   past the heap then faults the device instead of reading the last null
+//!   slot, where before it read nothing and the data was wrong either way.
 //! * **Buffer views at computed heap indices** (added 2026-11-24): a
 //!   buffer read through a descriptor the shader takes from the resource
 //!   heap itself first looks up the view-stride table (root SRV
@@ -651,6 +657,7 @@ pub fn cap_barriers_refused() -> bool {
 thread_local! {
     static CAP_BARRIERS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static ROOT_BOUNDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HEAP_INDICES_IN_RANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether accesses through the root views of a program that uses title
@@ -716,9 +723,52 @@ pub(crate) fn with_cap_barriers<R>(on: bool, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Runs `f` with [`heap_indices_in_range`] answering `on` on this thread.
+#[cfg(test)]
+pub(crate) fn with_heap_indices_in_range<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = HEAP_INDICES_IN_RANGE.replace(on);
+    let r = f();
+    HEAP_INDICES_IN_RANGE.set(was);
+    r
+}
+
 /// `MANGROVE_CAP_BARRIERS`'s value as a switch: only `1` turns the refusal on.
 #[cfg_attr(test, allow(dead_code))]
 fn cap_barriers_from(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Whether heap indices go to their heaps unclamped (D2 step 3 (b) of the
+/// plan): the host's heaps have at least [`HEAP_VIEWS`] slots (sampler
+/// heaps, [`HEAP_SAMPLERS`]), and the descriptor handles the title's tables
+/// hold stay below them, so the clamp's compare and select are the identity
+/// and the module is smaller without them. Off by default: past the heap
+/// the clamp reads the host's last null slot instead of faulting the device,
+/// and an index past it means data already wrong (module notes, "Heap
+/// indices"); on, such an index faults instead. Every descriptor handle's
+/// clamp (`Shader::heap_handle`) goes, a table view's too, and so does the
+/// stride guard's (`Lower::buffer_guard`). The shader cache keys on it.
+/// Tests run with it off unless they turn it on
+/// ([`with_heap_indices_in_range`]).
+pub fn heap_indices_in_range() -> bool {
+    #[cfg(test)]
+    {
+        HEAP_INDICES_IN_RANGE.get()
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            heap_indices_in_range_from(
+                std::env::var("MANGROVE_HEAP_INDICES_IN_RANGE").ok().as_deref(),
+            )
+        })
+    }
+}
+
+/// `MANGROVE_HEAP_INDICES_IN_RANGE`'s value as a switch: only `1` turns it on.
+#[cfg_attr(test, allow(dead_code))]
+fn heap_indices_in_range_from(value: Option<&str>) -> bool {
     value == Some("1")
 }
 

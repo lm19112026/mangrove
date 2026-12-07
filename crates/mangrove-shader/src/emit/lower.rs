@@ -6043,9 +6043,15 @@ impl<'a> Lower<'a> {
             return index;
         }
         let c = self.cur;
-        let last = self.s.m.i32(super::HEAP_VIEWS - 1);
-        let over = self.s.m.cmp(c, pred::IUGT, index, last);
-        let index = self.s.m.select(c, over, last, index);
+        // In range, the clamp is the identity and goes out
+        // (`super::heap_indices_in_range`).
+        let index = if !super::heap_indices_in_range() {
+            let last = self.s.m.i32(super::HEAP_VIEWS - 1);
+            let over = self.s.m.cmp(c, pred::IUGT, index, last);
+            self.s.m.select(c, over, last, index)
+        } else {
+            index
+        };
         let four = self.s.m.i32(4);
         let at = self.s.m.bin(c, Bin::Mul, index, four);
         let table = self.s.root_srv_handle(VIEW_STRIDES);
