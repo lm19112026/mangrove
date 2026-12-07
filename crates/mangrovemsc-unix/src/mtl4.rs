@@ -503,6 +503,31 @@ unsafe fn begin(p: &mut Mtl4Params) -> Result<(), String> {
     Ok(())
 }
 
+/// Orders the work after it behind everything encoded before it and makes
+/// their writes visible to it: the encoder's fences order execution, the
+/// barrier flushes the caches (a block copy's staging read back as none of
+/// its copies, a fill's value read back as what a dispatch wrote before
+/// it, a dispatch's reads of another encoder's writes likewise). The same
+/// barrier shape as [`encode`]'s memory barrier: every stage before, every
+/// stage after, at the device's coherence point.
+///
+/// # Safety
+/// `encoder` is a live `id<MTL4ComputeCommandEncoder>`.
+#[inline]
+unsafe fn visibility_barrier(encoder: Id) {
+    // SAFETY: the encoder's method with its signature.
+    unsafe {
+        send!(
+            encoder,
+            c"barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:",
+            ENCODER_STAGES => u64,
+            ENCODER_STAGES => u64,
+            VISIBILITY_DEVICE => u64;
+            -> ()
+        );
+    }
+}
+
 unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
     if p.encoder == 0 {
         return Err("no encoder".into());
@@ -582,6 +607,10 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
                     skipped += 1;
                 }
                 (false, compute::DISPATCH) | (false, compute::DISPATCH_INDIRECT) => {
+                    // What a dispatch reads waits for and sees everything
+                    // encoded before it (a fill or copy's writes, else its
+                    // reads come back as what stood there before).
+                    visibility_barrier(encoder);
                     let table = enc.table;
                     if table != 0 {
                         send!(encoder, c"setArgumentTable:", table as Id => Id; -> ());
@@ -651,6 +680,7 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
                     encoded += 1;
                 }
                 (true, blit::COPY_BUFFER_TO_BUFFER) => {
+                    visibility_barrier(encoder);
                     let c = &*cmds.cast::<CmdCopyBuffer>();
                     send!(
                         encoder,
@@ -665,6 +695,7 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
                     encoded += 1;
                 }
                 (true, blit::COPY_BUFFER_TO_TEXTURE) => {
+                    visibility_barrier(encoder);
                     let c = &*cmds.cast::<CmdCopyBufferToTexture>();
                     send!(
                         encoder,
@@ -683,6 +714,7 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
                     encoded += 1;
                 }
                 (true, blit::COPY_TEXTURE_TO_BUFFER) => {
+                    visibility_barrier(encoder);
                     let c = &*cmds.cast::<CmdCopyTextureToBuffer>();
                     send!(
                         encoder,
@@ -701,6 +733,7 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
                     encoded += 1;
                 }
                 (true, blit::COPY_TEXTURE_TO_TEXTURE) => {
+                    visibility_barrier(encoder);
                     let c = &*cmds.cast::<CmdCopyTextureToTexture>();
                     send!(
                         encoder,
@@ -719,6 +752,7 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
                     encoded += 1;
                 }
                 (true, blit::FILL_BUFFER) => {
+                    visibility_barrier(encoder);
                     let c = &*cmds.cast::<CmdFillBuffer>();
                     send!(
                         encoder,
