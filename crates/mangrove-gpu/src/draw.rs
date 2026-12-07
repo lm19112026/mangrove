@@ -460,6 +460,103 @@ fn flush_memo_local() {
     });
 }
 
+/// `MANGROVE_TABLE_SHARE_COUNT=1` (counting only, needs `MANGROVE_TABLE_MEMO`
+/// 1 or 2; D9, cross-list shared tables): of the table entries a list meets
+/// for the first time (its own memo misses), how many another list of the
+/// same frame already prepared: with the same descriptor bytes (a shared
+/// cache could have served them), with other bytes, or none did.
+fn share_count_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MANGROVE_TABLE_SHARE_COUNT"))
+}
+
+const SHARES: usize = 5;
+static SHARE: [AtomicU64; SHARES] = [const { AtomicU64::new(0) }; SHARES];
+const SHARE_SHARDS: usize = 64;
+type ShareShard = std::collections::HashMap<EntryKey, (u64, usize, [u64; 4])>;
+static SHARE_SEEN: [std::sync::Mutex<Option<ShareShard>>; SHARE_SHARDS] =
+    [const { std::sync::Mutex::new(None) }; SHARE_SHARDS];
+
+/// What the first sight of `key` in the list `list` says (see
+/// [`share_count_on`]): counts 0 first sights, 1 new in the frame, 2 an
+/// earlier list of the frame had it with equal bytes, 3 with other bytes,
+/// 4 the same list again (it was dropped from its memo).
+fn share_count_note(frame: u64, list: usize, key: EntryKey, bytes: [u64; 4]) -> usize {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::hash::BuildHasherDefault::<MemoHasher>::default().build_hasher();
+    h.write_u64(key.0);
+    let shard = (h.finish() >> 7) as usize % SHARE_SHARDS;
+    let mut seen = SHARE_SEEN[shard].lock().unwrap_or_else(|e| e.into_inner());
+    let map = seen.get_or_insert_with(Default::default);
+    let kind = match map.insert(key, (frame, list, bytes)) {
+        Some((f, l, b)) if f == frame => {
+            if l == list {
+                4
+            } else if b == bytes {
+                2
+            } else {
+                3
+            }
+        }
+        _ => 1,
+    };
+    if map.len() > 1 << 20 {
+        map.retain(|_, v| v.0 == frame);
+    }
+    kind
+}
+
+fn share_count(list: usize, key: EntryKey, bytes: [u64; 4]) {
+    if !share_count_on() {
+        return;
+    }
+    let kind = share_count_note(crate::frame::current(), list, key, bytes);
+    SHARE[0].fetch_add(1, Ordering::Relaxed);
+    SHARE[kind].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The share line for the frame report (`MANGROVE_TABLE_SHARE_COUNT=1`).
+pub(crate) fn table_share_line(frames: f64) {
+    if !share_count_on() {
+        return;
+    }
+    let v: [u64; SHARES] = std::array::from_fn(|i| SHARE[i].swap(0, Ordering::Relaxed));
+    if v[0] == 0 {
+        return;
+    }
+    let f = frames.max(1.0);
+    tracing::info!(
+        "table share (MANGROVE_TABLE_SHARE_COUNT=1) per frame: {:.0} entries first met in a list; \
+         {:.0} ({:.1}%) already prepared by another list of the frame with the same bytes (a shared cache could serve them), \
+         {:.0} with other bytes, {:.0} met again by the same list, {:.0} new in the frame",
+        v[0] as f64 / f,
+        v[2] as f64 / f,
+        100.0 * v[2] as f64 / v[0] as f64,
+        v[3] as f64 / f,
+        v[4] as f64 / f,
+        v[1] as f64 / f,
+    );
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+
+    /// The sight of a key: new, then by another list with equal bytes,
+    /// with other bytes, by the same list; another frame starts again.
+    #[test]
+    fn a_first_sight_says_who_prepared_the_entry_before() {
+        let key: EntryKey = (0xFEED_0001, ResourceType::Srv, 0);
+        let a = [1, 2, 3, 4];
+        let frame = 9_000_001;
+        assert_eq!(share_count_note(frame, 1, key, a), 1);
+        assert_eq!(share_count_note(frame, 2, key, a), 2);
+        assert_eq!(share_count_note(frame, 3, key, [9, 2, 3, 4]), 3);
+        assert_eq!(share_count_note(frame, 3, key, [9, 2, 3, 4]), 4);
+        assert_eq!(share_count_note(frame + 1, 1, key, a), 1);
+    }
+}
+
 /// Logs compact per-frame descriptor memo stats when `MANGROVE_TABLE_MEMO != 0`.
 pub(crate) fn table_memo_line(frames: f64) {
     let mode = table_memo();
@@ -2335,6 +2432,7 @@ impl State {
         let (hit, depth_hit) = match self.entry_memo.get(&key) {
             None => {
                 memo_count(5);
+                share_count(list as *const HostList as usize, key, bytes);
                 (false, false)
             }
             Some(&(saved_bytes, _, _, _)) if saved_bytes != bytes => {

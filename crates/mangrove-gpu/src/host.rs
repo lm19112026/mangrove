@@ -4675,6 +4675,41 @@ impl HostList {
         self.deferred_epoch.load(Ordering::Relaxed)
     }
 
+    /// What translating a recording left in this list, as nine counts
+    /// (`MANGROVE_LIST_REPLAY=check`): the epochs, the submission-time
+    /// steps, the uploads, kept objects, bound pipelines, scratch copies
+    /// and constant snapshots, and the twins and widened writes. Two
+    /// translations of the same recording into fresh lists leave the same
+    /// counts, from the same starting counts.
+    pub(crate) fn replay_fingerprint(&self) -> [u64; 9] {
+        let d = self.deferred();
+        let counts = [
+            d.copies.len(),
+            d.uploads.len(),
+            d.kept.len(),
+            d.bound_pipelines.len(),
+            d.filled_scratch.len() + d.snapshots.len(),
+        ];
+        drop(d);
+        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let widened = self
+            .widened_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        [
+            self.epoch(),
+            self.deferred_epoch(),
+            counts[0] as u64,
+            counts[1] as u64,
+            counts[2] as u64,
+            counts[3] as u64,
+            counts[4] as u64,
+            twins as u64,
+            widened as u64,
+        ]
+    }
+
     /// Number of deferred submission-time steps currently queued on this list.
     pub(crate) fn deferred_steps(&self) -> usize {
         self.deferred().copies.len()
@@ -9839,6 +9874,7 @@ impl Meter {
             crate::twin::log(report_frames);
             crate::census::log(report_frames);
             crate::draw::table_memo_line(report_frames);
+            crate::draw::table_share_line(report_frames);
             if let Some(line) = crate::list::defer_line(report_frames) {
                 tracing::info!("{line}");
             }
