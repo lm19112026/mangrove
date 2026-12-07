@@ -201,6 +201,10 @@ mod title_split;
 // step 3); its hooks are in title_split and the queue's execute.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod title_priority;
+// Per-thread CPU a frame and names for the title's threads
+// (MANGROVE_THREAD_CENSUS=1, MANGROVE_THREAD_NAMES=1; D5 step 1).
+#[cfg_attr(not(windows), allow(dead_code))]
+mod thread_census;
 // Which kinds of core our busy threads run on, from the Mac's kernel, and
 // the submit worker raised onto the fastest (`MANGROVE_CORES`).
 pub mod cores;
