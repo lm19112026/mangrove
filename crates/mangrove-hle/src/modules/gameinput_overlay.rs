@@ -7,7 +7,7 @@
 //! * Controller: both bumpers and both stick clicks together open and close
 //!   the menu. In the menu: D-pad to move and change, A to change, B to close.
 //! * Keyboard: F10 opens and closes it, F9 cycles the HUD (off, compact,
-//!   full); arrows, Enter and Backspace or Esc work in the menu like the pad.
+//!   full), F8 shows and hides the log console, PgUp and PgDn scroll it; arrows, Enter and Backspace or Esc work in the menu like the pad.
 
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, PadState, RIGHT, RIGHT_SHOULDER,
@@ -22,6 +22,9 @@ const VK_LEFT: u8 = 0x25;
 const VK_UP: u8 = 0x26;
 const VK_RIGHT: u8 = 0x27;
 const VK_DOWN: u8 = 0x28;
+const VK_PRIOR: u8 = 0x21;
+const VK_NEXT: u8 = 0x22;
+const VK_F8: u8 = 0x77;
 const VK_F9: u8 = 0x78;
 const VK_F10: u8 = 0x79;
 
@@ -63,6 +66,9 @@ pub(super) fn held(buttons: u32, touched: bool, keys: &[KeyState]) -> Held {
         chord: buttons & CHORD == CHORD,
         menu_key: key(VK_F10),
         hud_key: key(VK_F9),
+        console_key: key(VK_F8),
+        page_up: key(VK_PRIOR),
+        page_down: key(VK_NEXT),
         any: buttons != 0 || touched || !keys.is_empty(),
     }
 }
@@ -145,6 +151,9 @@ mod tests {
         let h = held(0, false, &[key(VK_ESCAPE), key(VK_DOWN), key(VK_F10)]);
         assert!(h.b && h.down && h.menu_key && !h.hud_key && h.any);
         assert!(held(0, false, &[key(VK_F9)]).hud_key);
+        let h = held(0, false, &[key(VK_F8), key(VK_PRIOR)]);
+        assert!(h.console_key && h.page_up && !h.page_down);
+        assert!(held(0, false, &[key(VK_NEXT)]).page_down);
         assert!(held(0, false, &[key(VK_RETURN)]).a);
         assert!(held(0, false, &[key(VK_BACK)]).b);
         // The chord needs all four, and none alone is it.

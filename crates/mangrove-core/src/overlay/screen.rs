@@ -313,6 +313,23 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 impl Screen {
+    /// This screen with `other` below it, as one panel: as wide as the wider,
+    /// the graph (if any) staying where it is.
+    pub fn stack_below(&self, other: &Screen) -> Screen {
+        let cols = self.cols.max(other.cols);
+        let mut out = Screen::new(cols, self.rows + other.rows);
+        for (screen, top) in [(self, 0), (other, self.rows)] {
+            for r in 0..screen.rows {
+                let from = usize::from(r) * usize::from(screen.cols);
+                let to = usize::from(top + r) * usize::from(cols);
+                out.cells[to..to + usize::from(screen.cols)]
+                    .copy_from_slice(&screen.cells[from..from + usize::from(screen.cols)]);
+            }
+        }
+        out.graph = self.graph.clone();
+        out
+    }
+
     /// The characters of `row`, empty cells as spaces (for tests and logs).
     pub fn row_text(&self, row: u16) -> String {
         let at = usize::from(row) * usize::from(self.cols);
@@ -381,6 +398,27 @@ mod tests {
         assert_eq!(scale_for(4320, 0), 4);
         assert_eq!(scale_for(2160, 2), 2);
         assert_eq!(scale_for(100, 0), 1);
+    }
+
+    #[test]
+    fn stacking_puts_one_screen_under_the_other_at_the_wider_width() {
+        let mut a = Screen::new(3, 1);
+        a.put(0, 0, "abc", color::WHITE, 0);
+        a.graph = Some(Graph {
+            col: 0,
+            row: 0,
+            cols: 3,
+            rows: 1,
+            values: vec![1],
+            top: 10,
+        });
+        let mut b = Screen::new(5, 2);
+        b.put(0, 0, "12345", color::GRAY, 0);
+        b.put(0, 1, "xy", color::GRAY, 0);
+        let s = a.stack_below(&b);
+        assert_eq!((s.cols, s.rows), (5, 3));
+        assert_eq!(s.text(), ["abc", "12345", "xy"]);
+        assert_eq!(s.graph, a.graph);
     }
 
     #[test]

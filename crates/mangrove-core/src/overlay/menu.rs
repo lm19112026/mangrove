@@ -22,10 +22,17 @@ pub enum Effect {
     Nothing,
     Changed(Id, Applied),
     Closed,
+    /// Scroll the log console by this many rows (positive: older).
+    Scroll(i32),
+    /// Write the console's lines to a file.
+    SaveConsole,
 }
 
-/// The entries: one per setting, then the closing one.
-pub const ENTRIES: usize = DEFS.len() + 1;
+/// The entries: one per setting, then console focus, console save and close.
+pub const ENTRIES: usize = DEFS.len() + 3;
+const FOCUS: usize = DEFS.len();
+const SAVE: usize = DEFS.len() + 1;
+const CLOSE: usize = DEFS.len() + 2;
 
 const IDS: [Id; DEFS.len()] = [
     Id::Hud,
@@ -35,12 +42,19 @@ const IDS: [Id; DEFS.len()] = [
     Id::Framegen,
     Id::TitleFgFps,
     Id::PresentComposite,
+    Id::ConsoleCapture,
+    Id::ConsoleShow,
+    Id::ConsoleLevel,
+    Id::ConsoleTarget,
+    Id::ConsolePause,
 ];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Menu {
     pub open: bool,
     pub cursor: usize,
+    /// The log console has the D-pad: up and down scroll it.
+    pub focus: bool,
 }
 
 impl Menu {
@@ -52,6 +66,18 @@ impl Menu {
     pub fn press(&mut self, registry: &Registry, key: Key) -> Effect {
         if !self.open {
             return Effect::Nothing;
+        }
+        if self.focus {
+            return match key {
+                Key::Up => Effect::Scroll(1),
+                Key::Down => Effect::Scroll(-1),
+                Key::Left => Effect::Scroll(10),
+                Key::Right => Effect::Scroll(-10),
+                Key::Accept | Key::Back => {
+                    self.focus = false;
+                    Effect::Nothing
+                }
+            };
         }
         let setting = IDS.get(self.cursor).copied();
         match key {
@@ -68,10 +94,17 @@ impl Menu {
                     let step = if key == Key::Left { -1 } else { 1 };
                     Effect::Changed(id, registry.step(id, step))
                 }
-                None if key == Key::Accept => {
-                    self.open = false;
-                    Effect::Closed
-                }
+                None if key == Key::Accept => match self.cursor {
+                    FOCUS => {
+                        self.focus = true;
+                        Effect::Nothing
+                    }
+                    SAVE => Effect::SaveConsole,
+                    _ => {
+                        self.open = false;
+                        Effect::Closed
+                    }
+                },
                 None => Effect::Nothing,
             },
             Key::Back => {
@@ -84,7 +117,7 @@ impl Menu {
     /// The menu as a screen.
     pub fn screen(&self, registry: &Registry) -> Screen {
         const COLS: u16 = 60;
-        let mut s = Screen::new(COLS, ENTRIES as u16 + 8);
+        let mut s = Screen::new(COLS, ENTRIES as u16 + 9);
         s.put(0, 0, "MANGROVE MENU", color::WHITE, 0);
         s.put(
             0,
@@ -120,17 +153,36 @@ impl Menu {
             let at = COLS.saturating_sub(value.chars().count() as u16);
             s.put(at, row, &value, tint, bg);
         }
-        let close_row = 3 + DEFS.len() as u16;
-        let bg = if self.cursor == DEFS.len() {
-            color::SELECT
-        } else {
-            color::PANEL
-        };
-        if self.cursor == DEFS.len() {
-            s.fill_row(close_row, bg);
+        let action_row = 3 + DEFS.len() as u16;
+        for (i, label) in [
+            (FOCUS, "Console: D-pad scrolls it (B returns)"),
+            (SAVE, "Console: save to ~/Library/Logs"),
+            (CLOSE, "Close menu"),
+        ] {
+            let row = action_row + (i - FOCUS) as u16;
+            let bg = if self.cursor == i {
+                color::SELECT
+            } else {
+                color::PANEL
+            };
+            if self.cursor == i {
+                s.fill_row(row, bg);
+            }
+            s.put(2, row, label, color::WHITE, bg);
         }
-        s.put(2, close_row, "Close menu", color::WHITE, bg);
-        let note = close_row + 2;
+        let note = action_row + 4;
+        if self.focus {
+            s.put(
+                0,
+                note - 1,
+                "CONSOLE FOCUS: up/down scroll, left/right page, A/B return",
+                color::CYAN,
+                0,
+            );
+        } else if let Some(saved) = super::console::last_save() {
+            let saved: String = saved.chars().take(usize::from(COLS)).collect();
+            s.put(0, note - 1, &saved, color::CYAN, 0);
+        }
         s.put(
             0,
             note,
@@ -172,6 +224,11 @@ pub struct Held {
     pub menu_key: bool,
     /// The keyboard key that cycles the HUD (F9).
     pub hud_key: bool,
+    /// The keyboard key that shows and hides the log console (F8).
+    pub console_key: bool,
+    /// Page up and page down on the keyboard: scroll the console.
+    pub page_up: bool,
+    pub page_down: bool,
     /// Whether anything at all on a pad or the keyboard is pressed or
     /// deflected: the game is shielded from input until all is released.
     pub any: bool,
@@ -182,6 +239,9 @@ pub struct Held {
 pub enum Event {
     ToggleMenu,
     CycleHud,
+    ToggleConsole,
+    /// Scroll the console (positive: older), whether or not the menu is open.
+    Scroll(i32),
     Press(Key),
 }
 
@@ -212,6 +272,15 @@ impl Nav {
         }
         if rose(held.hud_key, self.before.hud_key) {
             events.push(Event::CycleHud);
+        }
+        if rose(held.console_key, self.before.console_key) {
+            events.push(Event::ToggleConsole);
+        }
+        if rose(held.page_up, self.before.page_up) {
+            events.push(Event::Scroll(10));
+        }
+        if rose(held.page_down, self.before.page_down) {
+            events.push(Event::Scroll(-10));
         }
         if open {
             let dirs = [
@@ -446,5 +515,53 @@ mod tests {
             !n.update(24, &Held::default(), false).1,
             "released: the game sees input again"
         );
+    }
+
+    #[test]
+    fn the_console_entries_focus_scroll_save_and_return() {
+        let r = registry(&[]);
+        let mut m = Menu::default();
+        m.open();
+        for _ in 0..DEFS.len() {
+            m.press(&r, Key::Down);
+        }
+        assert_eq!(m.cursor, DEFS.len());
+        // Accept on the focus entry: the D-pad now scrolls and stays open.
+        assert_eq!(m.press(&r, Key::Accept), Effect::Nothing);
+        assert!(m.focus);
+        assert_eq!(m.press(&r, Key::Up), Effect::Scroll(1));
+        assert_eq!(m.press(&r, Key::Down), Effect::Scroll(-1));
+        assert_eq!(m.press(&r, Key::Left), Effect::Scroll(10));
+        assert_eq!(m.press(&r, Key::Right), Effect::Scroll(-10));
+        assert_eq!(m.cursor, DEFS.len(), "scrolling does not move the cursor");
+        assert!(
+            m.screen(&r)
+                .text()
+                .iter()
+                .any(|l| l.contains("CONSOLE FOCUS"))
+        );
+        assert_eq!(m.press(&r, Key::Back), Effect::Nothing);
+        assert!(
+            !m.focus && m.open,
+            "B returns from the focus, the menu stays"
+        );
+        // The next entry saves.
+        m.press(&r, Key::Down);
+        assert_eq!(m.press(&r, Key::Accept), Effect::SaveConsole);
+        assert!(m.open);
+    }
+
+    #[test]
+    fn the_console_settings_change_live_and_page_keys_scroll_without_the_menu() {
+        let r = registry(&[("MANGROVE_CONSOLE_LEVEL", "info")]);
+        assert_eq!(r.get(Id::ConsoleLevel), 2);
+        assert_eq!(r.set(Id::ConsoleTarget, 2), Applied::Live);
+        assert_eq!(r.get(Id::ConsoleTarget), 2);
+        assert!(!r.get_bool(Id::ConsoleCapture));
+        let mut n = Nav::default();
+        let (events, _) = n.update(0, &held(|h| h.page_up = true), false);
+        assert_eq!(events, [Event::Scroll(10)]);
+        let (events, _) = n.update(8, &held(|h| h.console_key = true), false);
+        assert_eq!(events, [Event::ToggleConsole]);
     }
 }
