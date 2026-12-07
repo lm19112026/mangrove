@@ -72,12 +72,15 @@ pub(crate) fn counting() -> bool {
 }
 
 /// Whether a render target nothing reads after the pass that writes it is
-/// made memoryless (`MANGROVE_D3D12_MEMORYLESS=1`, off by default; D4 step
-/// 2 of `plan-four-developments-2026-12-06.md`). A memoryless texture has no
-/// device memory of its own ([`mangrove_metal::STORAGE_MEMORYLESS`]): it is
-/// an attachment of a render pass and nothing else, its contents living and
-/// dying with the pass. This decides which textures qualify (the decision
-/// half); making one a memoryless attachment is the follow-up.
+/// left unstored (`MANGROVE_D3D12_MEMORYLESS=1`, off by default; D4 step 2 of
+/// `plan-four-developments-2026-12-06.md`). Such a texture lives and dies in
+/// the pass's tiles, as a `MTLStorageModeMemoryless` one would
+/// ([`mangrove_metal::STORAGE_MEMORYLESS`]); a texture's storage mode cannot
+/// change and the title makes its textures before anything is known of their
+/// reads, so the texture keeps its device memory and the pass leaves its
+/// tiles unstored (`MTLStoreActionDontCare`), which is the same tile traffic.
+/// [`is_memoryless`] is the proof; the lists must be kept for it, and the
+/// pass's encoder is put off to its end, as for `MANGROVE_D3D12_DISCARD_STORES`.
 pub(crate) fn memoryless() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -92,54 +95,98 @@ pub(crate) fn memoryless() -> bool {
     })
 }
 
-/// Textures whose reads were looked for, by their base handle: whether any
-/// copy of the submission's lists names them. The first frame's proof, cached
-/// by identity (the plan's "per-texture decision at the first frame, cached
-/// by texture identity"). A descriptor naming one later only takes it out
-/// again ([`is_memoryless`] asks [`crate::maybe_viewed`] live; the bit is
-/// never cleared).
-static UNREAD: Mutex<Option<std::collections::HashMap<Handle, bool>>> = Mutex::new(None);
-
-/// Whether a command of the lists names `base` in a copy (its source, or the
-/// texture a copy writes into): a copy needs the texture's device memory, so
-/// a texture any copy names is no memoryless candidate.
-fn named_in_a_copy(c: &Cursor, base: Handle) -> bool {
-    let hits = |h: Handle| h != 0 && textures::base_of(h) == base;
-    c.lists
-        .iter()
-        .flat_map(|recorded| recorded.cmds.iter())
-        .any(|cmd| match cmd {
-            Cmd::TextureToBuffer { src, .. } => hits(*src),
-            Cmd::TextureToTexture { src, dst, .. } => hits(*src) || hits(*dst),
-            Cmd::BufferToTexture { dst, .. } => hits(*dst),
-            _ => false,
-        })
+/// What the memoryless proof keeps per texture, by its base handle.
+#[derive(Default)]
+struct Proof {
+    /// Textures any copy of any submission seen so far names (as its source
+    /// or the texture it fills): a copy needs the texture's contents.
+    copied: std::collections::HashSet<Handle>,
+    /// Textures a render pass of ours has ended on.
+    ended: std::collections::HashSet<Handle>,
+    /// Textures a later pass opened loading what an earlier one wrote: the
+    /// contents between passes matter, so they are never left unstored.
+    reloaded: std::collections::HashSet<Handle>,
 }
 
-/// The proof behind [`is_memoryless`]: no descriptor ever names `base` (an
-/// SRV or UAV samples or writes it; [`crate::maybe_viewed`], asked live — the
-/// bit is never cleared) and no copy of the submission's lists takes or fills
-/// it ([`named_in_a_copy`], looked for once and cached, [`UNREAD`]). The
-/// read/write sets of D2 step 2 refine this with what a dispatch reaches; a
-/// texture a descriptor names is already out.
-fn unread(c: &Cursor, base: Handle) -> bool {
-    if crate::maybe_viewed(base) {
-        return false;
+static PROOF: Mutex<Option<Proof>> = Mutex::new(None);
+
+fn with_proof<R>(f: impl FnOnce(&mut Proof) -> R) -> R {
+    let mut p = PROOF.lock().unwrap_or_else(|e| e.into_inner());
+    f(p.get_or_insert_with(Proof::default))
+}
+
+/// The textures a copy of `lists` names, as base handles: a copy needs the
+/// texture's device memory, so a texture any copy names is no memoryless
+/// candidate.
+fn copied_by(lists: &[Arc<Recorded>]) -> Vec<Handle> {
+    let mut out = Vec::new();
+    for cmd in lists.iter().flat_map(|r| r.cmds.iter()) {
+        let mut put = |h: Handle| {
+            if h != 0 {
+                out.push(textures::base_of(h));
+            }
+        };
+        match cmd {
+            Cmd::TextureToBuffer { src, .. } => put(*src),
+            Cmd::TextureToTexture { src, dst, .. } => {
+                put(*src);
+                put(*dst);
+            }
+            Cmd::BufferToTexture { dst, .. } => put(*dst),
+            _ => {}
+        }
     }
-    let mut decided = UNREAD.lock().unwrap_or_else(|e| e.into_inner());
-    let decided = decided.get_or_insert_with(std::collections::HashMap::new);
-    if let Some(&copy_free) = decided.get(&base) {
-        return copy_free;
+    out
+}
+
+/// Takes a submission's copies into the proof (every submission, where
+/// [`memoryless`]: a copy in a later one still takes its texture out, from
+/// then on).
+fn note_copies(lists: &[Arc<Recorded>]) {
+    let named = copied_by(lists);
+    if !named.is_empty() {
+        with_proof(|p| p.copied.extend(named));
     }
-    let copy_free = !named_in_a_copy(c, base);
-    decided.insert(base, copy_free);
-    copy_free
+}
+
+/// Whether a later command of the lists, after `from`, sets `base` as a
+/// target (a pass that may load what the pass at `from` wrote); also where
+/// the look gives up ([`SCAN_MAX`]), since it is then not known.
+fn targeted_later(c: &Cursor, from: (usize, usize), base: Handle) -> bool {
+    let named = |t: &views::Target| textures::base_of(t.texture) == base;
+    let mut left = SCAN_MAX;
+    let (list, at) = from;
+    for (k, recorded) in c.lists.iter().enumerate().skip(list) {
+        let start = if k == list { at + 1 } else { 0 };
+        for cmd in recorded.cmds.iter().skip(start) {
+            left -= 1;
+            if left == 0 {
+                return true;
+            }
+            if let Cmd::Targets { colors, depth } = cmd
+                && (colors.iter().any(named) || depth.as_ref().is_some_and(named))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether `base` is a memoryless candidate: nothing reads it after the pass
-/// that writes it ([`unread`]), where [`memoryless`] is on.
-pub(crate) fn is_memoryless(c: &Cursor, base: Handle) -> bool {
-    memoryless() && base != 0 && unread(c, base)
+/// that writes it, where [`memoryless`] is on. No descriptor ever names it
+/// (an SRV or UAV samples or writes it; [`crate::maybe_viewed`], asked live,
+/// the bit never cleared), no copy of any submission so far takes or fills it
+/// ([`note_copies`]) and no pass has opened loading it
+/// ([`reloaded`](Proof::reloaded)). The read/write sets of D2 step 2 would
+/// refine this with what a dispatch reaches. A reader that appears later
+/// takes the texture out from then on; what an earlier pass left unstored is
+/// not recovered, so the first frame(s) can show it.
+pub(crate) fn is_memoryless(base: Handle) -> bool {
+    memoryless()
+        && base != 0
+        && !crate::maybe_viewed(base)
+        && with_proof(|p| !p.copied.contains(&base) && !p.reloaded.contains(&base))
 }
 
 /// Commands [`next_overwrite`] looks at, at most, after a pass.
@@ -282,6 +329,9 @@ impl Cursor {
     pub(crate) fn lists(&mut self, lists: &[Arc<Recorded>]) {
         if counting() {
             self.lists = lists.to_vec();
+            if memoryless() {
+                note_copies(lists);
+            }
         }
     }
 }
@@ -398,12 +448,19 @@ pub(crate) fn opened(
     if colors.iter().chain(depth).any(|t| t.samples > 1) {
         add(C::MULTISAMPLED, 1);
     }
-    for (slot, _, k, size) in attachments(colors, depth, info) {
+    for (slot, a, k, size) in attachments(colors, depth, info) {
         add(C::ATTACHMENTS[k], 1);
         match load_of(info, slot) {
             rm::LOAD => {
                 add(C::LOADS[k], 1);
                 add(C::LOAD_BYTES, size);
+                // A pass loading what an earlier one of ours ended on: its
+                // contents between passes matter ([`Proof::reloaded`]).
+                if memoryless()
+                    && with_proof(|p| p.ended.contains(&a.texture) && p.reloaded.insert(a.texture))
+                {
+                    add(C::MEMORYLESS_RELOADED, 1);
+                }
             }
             rm::LOAD_DONT_CARE => add(C::NOT_LOADED[k], 1),
             _ => {}
@@ -455,9 +512,14 @@ pub(crate) fn ended(c: &Cursor, pass: &draw::Pass, info: &mut RenderPassInfo, en
     for (slot, a, k, size) in attachments(&pass.colors, pass.depth.as_ref(), info) {
         // D4 step 2: a texture nothing reads after its pass is a memoryless
         // candidate (decided once, cached by identity); counted per plane.
-        if memoryless() && is_memoryless(c, a.texture) {
+        let candidate = memoryless() && is_memoryless(a.texture);
+        if candidate {
             add(C::MEMORYLESS, 1);
             add(C::MEMORYLESS_BYTES, size);
+            MEMORYLESS_SEEN.fetch_add(1, Relaxed);
+            with_proof(|p| p.ended.insert(a.texture));
+        } else if memoryless() && a.texture != 0 {
+            with_proof(|p| p.ended.insert(a.texture));
         }
         // Clear-only passes store (a kept clear's pass is made later than
         // its command); our scratch depth is in no list.
@@ -466,6 +528,28 @@ pub(crate) fn ended(c: &Cursor, pass: &draw::Pass, info: &mut RenderPassInfo, en
         } else {
             next_overwrite(c, pass.last, &a)
         };
+        // D4 step 2: where nothing replaces it, a candidate that no pass
+        // after this one in the lists targets again is left unstored: no
+        // pass loads it, no descriptor or copy reads it. Not of a
+        // multisampled pass (its resolves are not ours to judge).
+        if why.is_none()
+            && candidate
+            && end == End::Now
+            && !pass.clear_only
+            && !c.lists.is_empty()
+            && !pass
+                .colors
+                .iter()
+                .chain(pass.depth.as_ref())
+                .any(|t| t.samples > 1)
+            && !targeted_later(c, pass.last, a.texture)
+        {
+            *store_of(info, slot) = STORE_DONT_CARE;
+            add(C::MEMORYLESS_NOT_STORED, 1);
+            MEMORYLESS_LEFT.fetch_add(1, Relaxed);
+            add(C::MEMORYLESS_NOT_STORED_BYTES, size);
+            continue;
+        }
         if let Some(why) = why {
             add(
                 if why == Why::Discarded {
@@ -493,6 +577,14 @@ pub(crate) fn ended(c: &Cursor, pass: &draw::Pass, info: &mut RenderPassInfo, en
 /// out, never reset (`test_stores_unneeded`).
 static UNNEEDED: AtomicU64 = AtomicU64::new(0);
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// Memoryless candidates and those left unstored so far, never reset.
+pub(crate) fn memoryless_totals() -> (u64, u64) {
+    (MEMORYLESS_SEEN.load(Relaxed), MEMORYLESS_LEFT.load(Relaxed))
+}
+
+static MEMORYLESS_SEEN: AtomicU64 = AtomicU64::new(0);
+static MEMORYLESS_LEFT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn totals() -> (u64, u64) {
     (UNNEEDED.load(Relaxed), LEFT_OUT.load(Relaxed))
@@ -527,7 +619,10 @@ mod c {
     pub const NOT_STORED: [usize; 3] = [28, 29, 30];
     pub const MEMORYLESS: usize = 31;
     pub const MEMORYLESS_BYTES: usize = 32;
-    pub const N: usize = 33;
+    pub const MEMORYLESS_RELOADED: usize = 33;
+    pub const MEMORYLESS_NOT_STORED: usize = 34;
+    pub const MEMORYLESS_NOT_STORED_BYTES: usize = 35;
+    pub const N: usize = 36;
 }
 use c as C;
 
@@ -557,7 +652,8 @@ fn line(per: f64, unit: &str) -> String {
          ({:.1} clear-only, {:.1} multisampled, {:.1} on a scratch depth); attachments {}; loaded {} \
          ({:.1} MB if whole), not loaded {}; stored {} ({:.1} MB if whole); stores nothing reads before \
          a discard {} or a clear {} ({:.1} MB if whole), left out {}; memoryless candidates {} \
-         ({:.1} MB if whole); stencil planes in passes that \
+         ({:.1} MB if whole), of them left unstored {} ({:.1} MB if whole), taken out again by a \
+         later load {}; stencil planes in passes that \
          neither test nor write nor clear stencil {:.1}; passes whose encoder a draw needed before their \
          end {:.1}; resolves {:.1} (not implemented)",
         if on() { "on" } else { "off" },
@@ -578,6 +674,9 @@ fn line(per: f64, unit: &str) -> String {
         three(C::NOT_STORED),
         n(C::MEMORYLESS),
         mb(C::MEMORYLESS_BYTES),
+        n(C::MEMORYLESS_NOT_STORED),
+        mb(C::MEMORYLESS_NOT_STORED_BYTES),
+        n(C::MEMORYLESS_RELOADED),
         n(C::STENCIL_IDLE),
         n(C::EARLY),
         n(C::RESOLVES),
@@ -672,36 +771,75 @@ mod tests {
     }
 
     /// A copy names the texture it reads or fills, so that texture is no
-    /// memoryless candidate; one no copy names is ([`named_in_a_copy`]).
+    /// memoryless candidate; one no copy names is ([`copied_by`]).
     #[test]
     fn a_copy_takes_a_texture_out_of_the_memoryless_set() {
         let (tex, other) = (0x1234_0000u64, 0x5678_0000u64);
         // A texture-to-texture copy names both its source and its destination.
         let c = cursor(vec![ttt(tex, other)]);
-        assert!(named_in_a_copy(&c, tex));
-        assert!(named_in_a_copy(&c, other));
+        assert!(copied_by(&c.lists).contains(&tex));
+        assert!(copied_by(&c.lists).contains(&other));
         // A buffer-to-texture copy names its destination.
         let c = cursor(vec![btt(tex)]);
-        assert!(named_in_a_copy(&c, tex));
+        assert!(copied_by(&c.lists).contains(&tex));
         // A texture a copy never names is a candidate, and one in no list.
         let c = cursor(vec![ttt(other, 0x9abc_0000)]);
-        assert!(!named_in_a_copy(&c, tex));
-        assert!(!named_in_a_copy(&cursor(vec![]), tex));
+        assert!(!copied_by(&c.lists).contains(&tex));
+        assert!(!copied_by(&cursor(vec![]).lists).contains(&tex));
     }
 
-    /// The proof ([`unread`]): a texture no descriptor and no copy names is
-    /// a memoryless candidate; a descriptor naming it or a copy naming it is
-    /// not; and the copy decision is cached by identity.
+    /// The proof ([`is_memoryless`]): a texture no descriptor and no copy
+    /// names and no pass reloads is a memoryless candidate; a descriptor
+    /// naming it, a copy of any submission naming it or a pass loading it
+    /// after another ended on it is not.
     #[test]
     fn a_texture_nothing_reads_is_a_memoryless_candidate() {
-        let (free, copied, viewed) = (0x1111_0000u64, 0x2222_0000u64, 0x3333_0000u64);
+        let (free, copied, viewed, reloaded) = (
+            0x1111_0000u64,
+            0x2222_0000u64,
+            0x3333_0000u64,
+            0x5555_0000u64,
+        );
         note_viewed(viewed);
-        let c = cursor(vec![ttt(copied, 0x4444_0000)]);
-        assert!(unread(&c, free), "nothing reads it");
-        assert!(!unread(&c, copied), "a copy names it");
-        assert!(!unread(&c, viewed), "a descriptor names it");
-        // The decision is cached by identity: the same handle stays decided.
-        assert!(unread(&c, free));
-        assert!(!unread(&c, viewed));
+        note_copies(&cursor(vec![ttt(copied, 0x4444_0000)]).lists);
+        with_proof(|p| {
+            p.ended.insert(reloaded);
+            p.reloaded.insert(reloaded);
+        });
+        // The switch is read once from the environment; the proof itself is
+        // what is asked here.
+        let proof = |t: Handle| {
+            !crate::maybe_viewed(t)
+                && with_proof(|p| !p.copied.contains(&t) && !p.reloaded.contains(&t))
+        };
+        assert!(proof(free), "nothing reads it");
+        assert!(!proof(copied), "a copy names it");
+        assert!(!proof(viewed), "a descriptor names it");
+        assert!(!proof(reloaded), "a pass loaded it");
+        // A copy in a later submission takes a texture out from then on.
+        note_copies(&cursor(vec![btt(free)]).lists);
+        assert!(!proof(free));
+    }
+
+    fn targets(t: Handle) -> Cmd {
+        Cmd::Targets {
+            colors: vec![views::Target {
+                texture: t,
+                ..Default::default()
+            }],
+            depth: None,
+        }
+    }
+
+    /// A pass is left unstored only where no later command of the lists sets
+    /// its texture as a target (that pass could load it).
+    #[test]
+    fn a_later_pass_over_the_texture_keeps_its_store() {
+        let (a, b) = (0x6666_0000u64, 0x7777_0000u64);
+        let c = cursor(vec![ttt(1, 2), targets(b), targets(a)]);
+        assert!(targeted_later(&c, (0, 0), a), "set again later");
+        assert!(!targeted_later(&c, (0, 2), a), "nothing after it");
+        assert!(!targeted_later(&c, (0, 0), 0x8888_0000), "never set");
+        assert!(targeted_later(&c, (0, 0), b));
     }
 }

@@ -977,6 +977,13 @@ pub fn test_stores_unneeded() -> (u64, u64) {
     actions::totals()
 }
 
+/// Tests: attachments so far that were memoryless candidates and, of them,
+/// those left unstored (`MANGROVE_D3D12_MEMORYLESS=1`; counted where it is on).
+#[doc(hidden)]
+pub fn test_memoryless() -> (u64, u64) {
+    actions::memoryless_totals()
+}
+
 /// Tests: nanoseconds the GPU ran our command buffers so far (those whose
 /// completion was seen).
 #[doc(hidden)]
