@@ -524,10 +524,13 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
             let cmd = &*cmds;
             let kind = cmd.kind;
             let next = cmd.next;
-            if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
-                eprintln!("mtl4: command kind {kind}");
-            }
             let blit = p.space != 0;
+            if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
+                eprintln!(
+                    "mtl4: {} command kind {kind}",
+                    if blit { "blit" } else { "compute" }
+                );
+            }
             match (blit, kind) {
                 (false, compute::SET_PSO) => {
                     let c = &*cmds.cast::<CmdSetPso>();
@@ -745,6 +748,9 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
 }
 
 unsafe fn end(p: &mut Mtl4Params) -> Result<(), String> {
+    if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
+        eprintln!("mtl4: end (encoder {}, cmdbuf {})", p.encoder, p.cmdbuf);
+    }
     if p.encoder != 0 {
         // SAFETY: the encoder's methods with their signatures.
         unsafe {
@@ -769,6 +775,12 @@ unsafe fn end(p: &mut Mtl4Params) -> Result<(), String> {
 unsafe fn commit(p: &mut Mtl4Params) -> Result<(), String> {
     if p.mtl4 == 0 || p.cmdbuf == 0 {
         return Err("no Metal 4 queue or no command buffer".into());
+    }
+    if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
+        eprintln!(
+            "mtl4: commit (cmdbuf {}, wait-for event {} value {})",
+            p.cmdbuf, p.event, p.value
+        );
     }
     // SAFETY: the queue's and the command buffer's methods with their
     // signatures; the array holds the one command buffer for the call.
@@ -799,6 +811,9 @@ unsafe fn signal(p: &mut Mtl4Params) -> Result<(), String> {
     if p.mtl4 == 0 || p.event == 0 {
         return Err("no Metal 4 queue or no event".into());
     }
+    if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
+        eprintln!("mtl4: signal (event {}, value {})", p.event, p.value);
+    }
     // SAFETY: the queue's method with its signature.
     unsafe {
         send!(
@@ -826,6 +841,7 @@ unsafe fn wait(p: &mut Mtl4Params) -> Result<(), String> {
     if p.event == 0 {
         return Err("no event".into());
     }
+    let trace = std::env::var_os("MANGROVE_MTL4_TRACE").is_some();
     // SAFETY: MTLSharedEvent's method with its signature (`BOOL` comes back
     // in the low byte on both architectures), as [`super::tiles`]'s wait.
     let reached = unsafe {
@@ -837,6 +853,12 @@ unsafe fn wait(p: &mut Mtl4Params) -> Result<(), String> {
             -> u8
         ) != 0
     };
+    if trace {
+        eprintln!(
+            "mtl4: wait (event {}, value {}, timeout {} ms, reached {})",
+            p.event, p.value, p.timeout_ms, reached
+        );
+    }
     if reached {
         Ok(())
     } else {

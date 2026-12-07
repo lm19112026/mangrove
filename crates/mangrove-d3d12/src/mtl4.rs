@@ -212,6 +212,13 @@ impl Run {
         let Some(msc) = gpu.msc else {
             return;
         };
+        if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
+            eprintln!(
+                "mtl4: encode (space {}, pending {})",
+                space,
+                residency::pending_len()
+            );
+        }
         // As in [`Run::begin`]: a chain's argument-buffer chunk made after
         // the run began waits in the pending set. Flush it now — the command
         // buffer takes this same set and commits only later, so the chunk is
@@ -280,6 +287,12 @@ impl Committed {
             return None;
         }
         if !run.dirty {
+            if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
+                eprintln!(
+                    "mtl4: take, nothing encoded: cmdbuf {} given back",
+                    run.cmdbuf
+                );
+            }
             let cmdbuf = run.cmdbuf;
             run.end(gpu);
             if let Some(msc) = gpu.msc {
@@ -295,6 +308,12 @@ impl Committed {
         let cmdbuf = run.cmdbuf;
         run.end(gpu);
         let value = NEXT.fetch_add(1, Ordering::Relaxed) + 1;
+        if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
+            eprintln!(
+                "mtl4: take (cmdbuf {}, value {}, waited {})",
+                cmdbuf, value, run.value
+            );
+        }
         let committed = Committed {
             mtl4: run.mtl4,
             event: run.event,
