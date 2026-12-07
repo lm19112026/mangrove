@@ -42,6 +42,7 @@
 //! takes its arguments another way (a hand-written assembly entry) is not
 //! to be listed.
 
+#[cfg(any(windows, test))]
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// One call in this many is timed.
@@ -248,6 +249,7 @@ pub unsafe fn native_wlen(s: *const u16) -> usize {
 // --- Counters ---------------------------------------------------------------
 
 /// What one routine did since the last report.
+#[cfg(any(windows, test))]
 #[derive(Default)]
 struct Counts {
     calls: AtomicU64,
@@ -260,6 +262,7 @@ struct Counts {
 
 /// The report line for `names` and their counts over `frames` frames:
 /// calls, megabytes and CPU milliseconds a frame (the timed calls scaled up).
+#[cfg(any(windows, test))]
 fn describe(names: &[(&str, &Counts)], frames: f64, unit: &str) -> String {
     let frames = frames.max(f64::MIN_POSITIVE);
     let mut parts = Vec::new();

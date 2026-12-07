@@ -341,6 +341,7 @@ pub fn run(
     // by the byte signatures a file holds, counted, checked and, above a
     // size, done natively (mangrove_loader::crt_routines); off unless asked.
     if std::env::var_os(mangrove_loader::crt_routines::SWITCH).is_some() {
+        let size = image.info().size_of_image as usize;
         // SAFETY: the mapped title, before any of its threads runs.
         let told = unsafe { mangrove_loader::crt_routines::install(image.base() as u64, size) };
         for line in &told {
