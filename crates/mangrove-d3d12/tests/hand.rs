@@ -549,6 +549,9 @@ fn hand_matches_converter() {
         let set_hand = |on: bool| unsafe {
             if on {
                 std::env::set_var("MANGROVE_HANDMETAL", "1");
+                // Unproven kernels run only when named: the test is what
+                // proves them.
+                std::env::set_var("MANGROVE_HANDMETAL_HASHES", digest);
             } else {
                 std::env::remove_var("MANGROVE_HANDMETAL");
             }

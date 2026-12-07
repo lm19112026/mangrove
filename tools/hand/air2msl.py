@@ -144,7 +144,11 @@ def parse_type(s, i):
         m = re.match(r'\s*(addrspace\((\d+)\))?\*', s[j:])
         if not m:
             break
-        t = T('ptr', space=int(m.group(2) or 0), elem=t)
+        if t.kind == 'named' and '_texture' in t.name:
+            # a texture handle: 8 bytes, reinterpreted at its use
+            t = T('int', 64)
+        else:
+            t = T('ptr', space=int(m.group(2) or 0), elem=t)
         j += m.end()
     return t, j
 
@@ -188,7 +192,7 @@ class Fn:
 
     def val(self, tok, ty):
         """The MSL expression of operand `tok` of type `ty`."""
-        tok = tok.strip()
+        tok = re.sub(r'^((nonnull|noundef|readonly|nocapture)\s+)+', '', tok.strip())
         if tok.startswith('%'):
             return self.names[tok]
         if tok.startswith('@'):
@@ -292,8 +296,15 @@ def call_expr(fn, name, rty, args):
         return f'clamp({a[0]}, {a[1]}, {a[2]})'
     if name == 'air.convert.f.f32.f.f16':
         return f'float({a[0]})'
-    if name == 'air.dot.v3f32':
+    if re.match(r'air\.dot\.v[234]f32$', name):
         return f'dot({a[0]}, {a[1]})'
+    m = re.match(r'llvm\.([us])(min|max)\.i(\d+)$', name)
+    if m and m.group(3) in ('8', '16', '64'):
+        w = int(m.group(3))
+        f = m.group(2)
+        if m.group(1) == 's':
+            return f'({INT[w]}){f}(({SINT[w]}){a[0]}, ({SINT[w]}){a[1]})'
+        return f'{f}({a[0]}, {a[1]})'
     if name == 'llvm.umin.i32' or name == 'air.min.u.i32':
         return f'min({a[0]}, {a[1]})'
     if name == 'llvm.umax.i32':
@@ -320,9 +331,12 @@ def call_expr(fn, name, rty, args):
         return f'simd_sum({a[0]})'
     if name == 'air.simd_prefix_exclusive_sum.u.i32':
         return f'simd_prefix_exclusive_sum({a[0]})'
-    m = re.match(r'air\.atomic\.global\.(or|and)\.s\.i32$', name)
+    if name == 'air.atomic.global.cmpxchg.weak.i32':
+        return (f'(uint)atomic_compare_exchange_weak_explicit((device atomic_uint *){a[0]}, '
+                f'(thread uint *){a[1]}, {a[2]}, memory_order_relaxed, memory_order_relaxed)')
+    m = re.match(r'air\.atomic\.global\.(or|and|add)\.s\.i32$', name)
     if m:
-        op = {'or': 'or', 'and': 'and'}[m.group(1)]
+        op = {'or': 'or', 'and': 'and', 'add': 'add'}[m.group(1)]
         return (f'atomic_fetch_{op}_explicit((device atomic_uint *){a[0]}, '
                 f'{a[1]}, memory_order_relaxed)')
     raise Unsupported(f'call {name}')
@@ -691,8 +705,10 @@ def instr(fn, dst, rhs, label, edge, lab):
         vt, j = parse_type(m.group(1), 0)
         rest = split_args(m.group(1)[j:])
         a = fn.val(rest[0], vt)
-        _, mask = typed(rest[2])
+        mt, mask = typed(rest[2])
         ids = [int(x) for x in re.findall(r'i32 (\d+)', mask)]
+        if mask.strip() == 'zeroinitializer':
+            ids = [0] * mt.n
         rt = T('vec', n=len(ids), elem=vt.elem)
         return put(rt, f'{rt.msl()}({", ".join(f"{a}[{i}]" for i in ids)})')
     m = re.match(r'getelementptr (?:inbounds )?(.*)$', rhs)
@@ -766,7 +782,7 @@ def instr(fn, dst, rhs, label, edge, lab):
         if name == 'air.simdgroup.barrier':
             return ['simdgroup_barrier(mem_flags::mem_none);']
         if 'texture' in name:
-            raise Unsupported(name)
+            return texture_call(fn, dst, name, rt, args, put)
         ev = [(t, fn.val(v, t)) for t, v in args]
         e = call_expr(fn, name, rt, ev)
         if rt.kind == 'void':
@@ -776,6 +792,16 @@ def instr(fn, dst, rhs, label, edge, lab):
             # the converter's fast intrinsics, in a block of their own
             return ['{', '#pragma METAL fp math_mode(fast)'] + out + ['}']
         return out
+    m = re.match(r'extractvalue (.*), (\d+)$', rhs)
+    if m:
+        st, j = parse_type(m.group(1), 0)
+        src = m.group(1)[j:].strip()
+        k = int(m.group(2))
+        if src in fn.names and src in getattr(fn, 'struct_vec', set()):
+            if k == 0:
+                return put(fn.types[src], fn.names[src])
+            return put(T('int', 8), '(uchar)1')
+        raise Unsupported('extractvalue')
     m = re.match(r'atomicrmw add (.*)$', rhs)
     if m:
         args = split_args(m.group(1).replace(' seq_cst', ''))
@@ -790,6 +816,38 @@ def instr(fn, dst, rhs, label, edge, lab):
         fn.extra.append(f'thread uchar {name}[{elem_size(ty)}] __attribute__((aligned({m.group(2)})));')
         return put(T('ptr', space=0), f'(thread uchar *){name}')
     raise Unsupported(rhs[:80])
+
+
+TEXELS = {'v4f32': ('float', 'float4'), 'u.v4i32': ('uint', 'uint4'),
+          's.v4i32': ('int', 'int4'), 'v4f16': ('half', 'half4')}
+
+
+def texture_call(fn, dst, name, rt, args, put):
+    ev = [(t, fn.val(v, t)) for t, v in args]
+    coherent = 'device_coherent' in name
+    base = name.replace('.device_coherent', '')
+    m = re.match(r'air\.(read|write)_texture_2d\.(.*)$', base)
+    if m:
+        elem, vec = TEXELS[m.group(2)]
+        rw = ev[-1][1].strip('()').split(')')[-1].rstrip('u')
+        access = 'read_write' if (m.group(1) == 'write' or '3' in ev[-1][1]) else 'read'
+        # the last argument is the access kind: 0 read, 3 read_write
+        tex = f'texture2d<{elem}, access::{access}>'  # no coherent(device): see the log
+        h = ev[0][1]
+        pre = f'{tex} *tp = ({"constant" if False else "thread"} {tex} *)&{"hh"};'
+        hv = f'{{ ulong hh = {h}; '
+        if m.group(1) == 'read':
+            o = fn.new(dst, T('vec', n=4, elem={'float': FLOAT, 'uint': I32, 'int': I32, 'half': HALF}[elem]))
+            fn.types[dst] = fn.types[dst]
+            fn.struct_vec = getattr(fn, 'struct_vec', set())
+            fn.struct_vec.add(dst)
+            return [f'{hv}{tex} t = *(thread {tex} *)&hh; {o} = ({fn.types[dst].msl()})t.read(uint2({ev[1][1]}), (uint){ev[2][1]}); }}']
+        return [f'{hv}{tex} t = *(thread {tex} *)&hh; t.write({vec}({ev[2][1]}), uint2({ev[1][1]}), (uint){ev[3][1]}); }}']
+    if base == 'air.fence_texture_2d':
+        return [f'{{ ulong hh = {ev[0][1]}; texture2d<uint, access::read_write> t = *(thread texture2d<uint, access::read_write> *)&hh; t.fence(); }}']
+    if base == 'air.is_null_texture_2d':
+        return put(I1, f'({ev[0][1]} == 0ul)')
+    raise Unsupported(name)
 
 
 def elem_size(t):

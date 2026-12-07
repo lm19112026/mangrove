@@ -27,6 +27,10 @@ struct Hand {
     digest: &'static str,
     entry: &'static str,
     threads: [u64; 3],
+    /// Bit-identical to the converter's program in `tests/hand.rs`: only
+    /// proven kernels run under a plain `MANGROVE_HANDMETAL=1`; an unproven
+    /// one runs only when `MANGROVE_HANDMETAL_HASHES` names it.
+    proven: bool,
 }
 
 /// Where the hand kernels' sources are: `MANGROVE_HANDMETAL_DIR`, else
@@ -50,31 +54,49 @@ const HANDS: &[Hand] = &[
         digest: "0c8b5a8c0c8c585e",
         entry: "tile_0c8b",
         threads: [16, 16, 1],
+        proven: false,
     },
     Hand {
         digest: "bbbdac8631066c48",
         entry: "tile_bbbd",
         threads: [8, 8, 1],
+        proven: false,
     },
     Hand {
         digest: "9b701b272a2544dc",
         entry: "tile_9b70",
         threads: [8, 8, 1],
+        proven: false,
     },
     Hand {
         digest: "ef070121145965cd",
         entry: "k_ef07",
         threads: [4, 64, 1],
+        proven: false,
     },
     Hand {
         digest: "8779e238a75f9ce3",
         entry: "k_8779",
         threads: [64, 1, 1],
+        proven: false,
+    },
+    Hand {
+        digest: "634a9e3acf164079",
+        entry: "k_634a",
+        threads: [8, 8, 1],
+        proven: false,
+    },
+    Hand {
+        digest: "f591b86ec7073a41",
+        entry: "k_f591",
+        threads: [64, 1, 1],
+        proven: false,
     },
     Hand {
         digest: "6ac953aa2863ac89",
         entry: "light_6ac9",
         threads: [32, 1, 1],
+        proven: false,
     },
 ];
 
@@ -82,6 +104,7 @@ const HANDS: &[Hand] = &[
 /// with `MANGROVE_HANDMETAL_HASHES` set, only for the digest prefixes it
 /// lists. Read per call, so one process can make both pipelines.
 fn wants(digest: &str) -> bool {
+    let proven = HANDS.iter().any(|h| h.digest == digest && h.proven);
     if !std::env::var("MANGROVE_HANDMETAL").is_ok_and(|v| v == "1") {
         return false;
     }
@@ -89,7 +112,7 @@ fn wants(digest: &str) -> bool {
         Ok(hashes) => hashes
             .split(',')
             .any(|p| !p.trim().is_empty() && digest.starts_with(p.trim())),
-        Err(_) => true,
+        Err(_) => proven,
     }
 }
 
