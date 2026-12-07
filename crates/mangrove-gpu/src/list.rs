@@ -27,7 +27,7 @@ use defer::Cmd;
 #[cfg(all(windows, test))]
 pub(crate) use defer::take_stats as defer_stats;
 #[cfg(windows)]
-pub(crate) use defer::{line as defer_line, settle};
+pub(crate) use defer::{line as defer_line, replay_line as defer_replay_line, settle};
 
 /// With `MANGROVE_DEFER_RECORD=1` (`defer`): the call is written down for
 /// the list's translation, made from `f(arena)`, and the method returns.
