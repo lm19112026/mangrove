@@ -12,6 +12,7 @@ mangrove-gpu.workspace = true
 mangrove-loader.workspace = true
 mangrove-pe.workspace = true
 mangrove-formats.workspace = true
+mangrove-mp-api.workspace = true
 miniz_oxide.workspace = true
 same-file.workspace = true
 tracing.workspace = true
