@@ -14,10 +14,8 @@ pub(crate) fn compute(
     // converter's translation is the fallback, and what runs when the
     // switch is off or the digest has none.
     if let Some(hand) = hand::pipeline(gpu, dxil, root, device.clone()) {
-        eprintln!("mangrove-d3d12: compute: hand path");
         return Ok(hand);
     }
-    eprintln!("mangrove-d3d12: compute: converter path");
     let msc = gpu.msc.ok_or_else(|| {
         stub("CreateComputePipelineState (no mangrovemsc)");
         windows_core::Error::from(E_FAIL)
@@ -31,10 +29,7 @@ pub(crate) fn compute(
             // SAFETY: the description and the storage it points into
             // outlive the call.
             match unsafe { msc.convert(dxil, &name, (&raw const desc).cast()) } {
-                Ok(c) => {
-                    eprintln!("mangrove-d3d12: compute: converted with {name:?}");
-                    return Ok(c);
-                }
+                Ok(c) => return Ok(c),
                 Err(why) => {
                     first.get_or_insert(format!("{why} (entry point {name:?})"));
                 }
@@ -65,7 +60,6 @@ pub(crate) fn compute(
             break;
         }
     }
-    eprintln!("mangrove-d3d12: compute: pipeline state made = {}", made.is_ok());
     let pso = made
         .inspect(|_| submit::add_since(submit::S::PsoUs, started))
         .map_err(|why| {
