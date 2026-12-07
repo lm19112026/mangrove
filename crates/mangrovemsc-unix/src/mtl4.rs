@@ -1036,7 +1036,7 @@ unsafe fn dispatch_threadgroups(encoder: Id, grid: &Size, threadgroup: &Size) {
     }
 }
 
-/// `[encoder dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:
+/// `[encoder dispatchThreadgroupsWithIndirectBuffer:
 /// threadsPerThreadgroup:]`: as [`dispatch_threadgroups`], with the grid read
 /// from the buffer.
 ///
@@ -1044,12 +1044,13 @@ unsafe fn dispatch_threadgroups(encoder: Id, grid: &Size, threadgroup: &Size) {
 /// As [`dispatch_threadgroups`]; `buffer` is a live `id<MTLBuffer>`.
 unsafe fn dispatch_threadgroups_indirect(encoder: Id, buffer: Id, offset: u64, threadgroup: &Size) {
     // SAFETY: by the caller; the buffer and the size are live for the call.
+    // Metal 4 takes the arguments' GPU address, offset included.
     unsafe {
+        let address = send!(buffer, c"gpuAddress"; -> u64) + offset;
         send!(
             encoder,
-            c"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
-            buffer => Id,
-            offset => u64,
+            c"dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:",
+            address => u64,
             *threadgroup => Size;
             -> ()
         );
