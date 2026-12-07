@@ -350,6 +350,13 @@ fn mirror(handle: u64) {
     if heap.told.is_some() {
         crate::port_descriptors::mark(handle);
     }
+    // `MANGROVE_GPU_VIEWS_HEAD=1`: in a heap the syncs watch, the next
+    // submission's head translates the record and the miss drain makes the
+    // slot, so the title's thread takes no slot lock (the port of
+    // `MANGROVE_LAZY_VIEWS`).
+    if heap.written.is_some() && gpu_views::head_enabled() {
+        return;
+    }
     let Some(index) = heap.index(handle) else {
         return;
     };
@@ -776,14 +783,16 @@ pub(crate) fn sync_heaps_held() {
         sync_stat(SyncStat::CheckUs, checking.elapsed().as_micros() as u64);
     };
     // Makes what a heap's pages gathered (batched syncs), timed as checking
-    // slots, as when each page made its own.
-    let make = |heap: &Heap,
-                host: &host::HostHeap,
+    // slots, as when each page made its own. `records`: the heap's records
+    // buffer for the GPU path; the head's miss drain passes `None` — the sync
+    // never makes rows, the prep's queue publishes them.
+    let make = |host: &host::HostHeap,
                 gathered: &mut Vec<(u32, [u32; 3])>,
                 start: u64,
-                step: u64| {
+                step: u64,
+                records: Option<u64>| {
         let making = std::time::Instant::now();
-        host.make_gathered_with_gpu(gathered, start, step, heap.gpu_records_va());
+        host.make_gathered_with_gpu(gathered, start, step, records);
         sync_stat(SyncStat::CheckUs, making.elapsed().as_micros() as u64);
     };
 
@@ -861,7 +870,8 @@ pub(crate) fn sync_heaps_held() {
                         );
                     }
                 }
-                make(heap, host, &mut gathered, start, step);
+                // The drain makes no rows: the prep's queue publishes them.
+                make(host, &mut gathered, start, step, None);
             };
         let mut misses = 0u64;
         for (start, at, step, slots) in owed {
@@ -1068,7 +1078,7 @@ pub(crate) fn sync_heaps_held() {
                     )
                 {
                     if gathered.len() >= batch_slots {
-                        make(heap, host, &mut gathered, start, step);
+                        make(host, &mut gathered, start, step, heap.gpu_records_va());
                     }
                     continue;
                 }
@@ -1133,7 +1143,7 @@ pub(crate) fn sync_heaps_held() {
                 }
                 // A batch's worth made while the heap is held alive here.
                 if gathered.len() >= batch_slots {
-                    make(heap, host, &mut gathered, start, step);
+                    make(host, &mut gathered, start, step, heap.gpu_records_va());
                 }
             }
         }
@@ -1148,7 +1158,13 @@ pub(crate) fn sync_heaps_held() {
             if let Some(heap) = listed
                 && let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind))
             {
-                make(heap, host, &mut gathered, start, u64::from(step));
+                make(
+                    host,
+                    &mut gathered,
+                    start,
+                    u64::from(step),
+                    heap.gpu_records_va(),
+                );
             }
             gathered.clear();
         }
@@ -2009,6 +2025,9 @@ fn record(handle: u64, view: View) {
     // Before the record names it, as the heap syncs check it without the lock.
     set_view_gen(i, generation);
     put_record(handle, i, generation, &views.list[i as usize].0);
+    // `MANGROVE_GPU_VIEWS_HEAD=1`: the row is made when the view is created,
+    // by `mangrove-prep-next`, not when a slot meets it.
+    gpu_views::queue_pending_row(u64::from(generation) << 32 | u64::from(i));
     drop(views);
     #[cfg(windows)]
     mirror(handle);
@@ -2846,6 +2865,136 @@ pub(crate) mod tests {
             "the release made the queue"
         );
         crate::descriptor::TEST_MIRROR_DEFER.store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    /// `MANGROVE_GPU_VIEWS_HEAD=1`: a view call into a heap the syncs watch
+    /// queues the row for `mangrove-prep-next` and takes no slot lock; the
+    /// drain takes the queue again (publishing needs the d3d12 API, which
+    /// Wine's DXMT dll does not export). Without the switch the title's
+    /// thread makes the slot and nothing is queued: the port of
+    /// `MANGROVE_LAZY_VIEWS`.
+    #[cfg(windows)]
+    #[test]
+    fn a_new_view_into_a_watched_heap_queues_its_row_and_takes_no_slot_lock() {
+        let _serialized = MIRROR_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // Reserve 64 KiB with write-watch: a heap there is the title's, and
+        // its writes are the ones the syncs see.
+        // SAFETY: fresh reservation, committed and freed here.
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                64 << 10,
+                MEM_RESERVE | crate::watch::tests::MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(base, 0);
+        assert!(
+            // SAFETY: committing the whole reservation.
+            !unsafe { VirtualAlloc(base as *const _, 64 << 10, MEM_COMMIT, PAGE_READWRITE) }
+                .is_null()
+        );
+        let step = increment(VIEWS_KIND).unwrap() as usize;
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: 64,
+            flags: SHADER_VISIBLE,
+            nodes: 0,
+        };
+        let mut h = std::ptr::null();
+        assert_eq!(
+            create(
+                desc,
+                Placement {
+                    address: base as u64,
+                    size: (64 * step) as u64,
+                },
+                &mut h
+            ),
+            S_OK
+        );
+        let host = heap(h).host().expect("a host heap");
+        assert!(heap(h).written.is_some(), "a watched heap");
+        // A real 2D texture as the view's resource: making the slot reads its
+        // memory. A 64 KiB aligned reservation of its own, leaked like title
+        // memory.
+        // SAFETY: the texture's title memory, kept for the process.
+        let tex_mem = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                64 << 10,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!tex_mem.is_null());
+        let tex_words = [3u32, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0x100, 0, 0];
+        let iid = crate::object::guid(
+            0x696442be,
+            0xa72e,
+            0x4059,
+            [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+        );
+        let mut tex = std::ptr::null();
+        assert_eq!(
+            crate::resource::create_at_address(
+                std::ptr::null(),
+                tex_mem as u64,
+                tex_words.as_ptr().cast(),
+                0,
+                std::ptr::null(),
+                &iid,
+                &mut tex,
+            ),
+            S_OK
+        );
+        // A shader view no other test registers: a table entry, not a record
+        // naming it whole.
+        let mut srv = [0u32; 10];
+        srv[..6].copy_from_slice(&[28, 4, 0x1688, 0, 0, 1]);
+        let view = View::Shader(tex as usize, Some(srv));
+        // The head on: the row is queued and the title's thread takes no slot.
+        gpu_views::TEST_HEAD.store(true, std::sync::atomic::Ordering::Release);
+        let before = gpu_views::pending_rows_for_test().len();
+        record((base + step) as u64, view.clone());
+        assert_eq!(
+            gpu_views::pending_rows_for_test().len(),
+            before + 1,
+            "the new view's row is queued for mangrove-prep-next"
+        );
+        assert_eq!(
+            host.made_key(1),
+            Some(0),
+            "no slot made on the title thread"
+        );
+        assert_eq!(gpu_views::drain_pending_rows(), 0, "the API is absent here");
+        assert!(
+            gpu_views::pending_rows_for_test().is_empty(),
+            "the drain took the queue"
+        );
+        // Without the switch the title's thread makes the slot, as before:
+        // the view is known by then, the common case of a view call.
+        gpu_views::TEST_HEAD.store(false, std::sync::atomic::Ordering::Release);
+        record((base + 2 * step) as u64, view);
+        assert_ne!(
+            host.made_key(2),
+            host.made_key(1),
+            "the title's thread makes the slot"
+        );
+        assert!(
+            gpu_views::pending_rows_for_test().is_empty(),
+            "no row queued without the head"
+        );
+        // The heap's release.
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        assert_ne!(
+            // SAFETY: freeing the whole reservation.
+            unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) },
+            0
+        );
     }
 
     #[test]

@@ -1013,11 +1013,23 @@ static HEAD_DISABLED_ON_ERROR: AtomicBool = AtomicBool::new(false);
 /// dispatch at the next submission's head; with it off, the sync works as
 /// `MANGROVE_GPU_VIEWS` alone).
 pub(crate) fn head_enabled() -> bool {
+    #[cfg(test)]
+    if TEST_HEAD.load(Ordering::Acquire) {
+        return true;
+    }
     !HEAD_DISABLED_ON_ERROR.load(Ordering::Relaxed) && enabled() && probe_heaps_api().is_some()
 }
 
-/// `[heaps, runs, slots, misses, dying, calls, cpu_us]` of the head path.
-static HEAD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// Tests: [`head_enabled`] on without the d3d12 API (Wine's DXMT dll exports
+/// none of the Mangrove names, so no test reaches the head otherwise).
+#[cfg(test)]
+pub(crate) static TEST_HEAD: AtomicBool = AtomicBool::new(false);
+
+/// `[heaps, runs, slots, misses, dying, calls, cpu_us, rows, rows_published]`
+/// of the head path: the heaps, runs, slots, misses and dying the head's
+/// dispatches took, its calls and CPU time, and the view rows queued for
+/// [`drain_pending_rows`] and published by it.
+static HEAD_STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 pub(crate) fn record_head_stats(heaps: u64, runs: u64, slots: u64, dying: u64, cpu_us: u64) {
     HEAD_STATS[0].fetch_add(heaps, Ordering::Relaxed);
@@ -1033,21 +1045,95 @@ pub(crate) fn record_head_misses(misses: u64) {
     HEAD_STATS[3].fetch_add(misses, Ordering::Relaxed);
 }
 
+/// The view rows queued by the title's view calls and published by
+/// [`drain_pending_rows`], for the head line.
+pub(crate) fn record_head_rows(queued: u64, published: u64) {
+    HEAD_STATS[7].fetch_add(queued, Ordering::Relaxed);
+    HEAD_STATS[8].fetch_add(published, Ordering::Relaxed);
+}
+
 pub(crate) fn log_head_stats(frames: f64) {
     let s = HEAD_STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    if s[5] == 0 {
+    if s[5] == 0 && s[7] == 0 && s[8] == 0 {
         return;
     }
     tracing::info!(
-        "GPU views translated at heads (MANGROVE_GPU_VIEWS_HEAD=1): {:.0} heaps in {:.1} calls, {:.1} runs, {:.0} slots, {:.0} misses, {:.0} dying, {:.2} ms CPU",
+        "GPU views translated at heads (MANGROVE_GPU_VIEWS_HEAD=1): {:.0} heaps in {:.1} calls, {:.1} runs, {:.0} slots, {:.0} misses, {:.0} dying, {:.0} rows queued, {:.0} rows published, {:.2} ms CPU",
         s[0] as f64 / frames,
         s[5] as f64 / frames,
         s[1] as f64 / frames,
         s[2] as f64 / frames,
         s[3] as f64 / frames,
         s[4] as f64 / frames,
+        s[7] as f64 / frames,
+        s[8] as f64 / frames,
         s[6] as f64 / 1e3 / frames,
     );
+}
+
+// ---------------------------------------------------------------------------
+// The rows made when a view is created (D1 design item 2): the title's view
+// call only queues the key, `mangrove-prep-next` publishes the row.
+
+/// The new view keys (`generation << 32 | index`) whose `ViewRow` is not
+/// published yet, queued by the title's view calls ([`queue_pending_row`])
+/// and made in the background of the submissions ([`drain_pending_rows`]).
+static PENDING_ROWS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Queues a new view key for [`drain_pending_rows`]; nothing without the head.
+pub(crate) fn queue_pending_row(key: u64) {
+    if !head_enabled() {
+        return;
+    }
+    HEAD_STATS[7].fetch_add(1, Ordering::Relaxed);
+    let mut queue = PENDING_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+    queue.push(key);
+}
+
+/// Tests: the queued keys, most recent last, without taking them.
+#[cfg(test)]
+pub(crate) fn pending_rows_for_test() -> Vec<u64> {
+    PENDING_ROWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Publishes the `ViewRow` of every queued new view on the calling thread
+/// (`mangrove-prep-next`, in the background of the submissions): the rows go
+/// through the one batch lookup and publish, exactly as the sync's would have
+/// them. Returns how many it published.
+pub(crate) fn drain_pending_rows() -> u64 {
+    let mut keys: Vec<u64> = {
+        let mut queue = PENDING_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *queue)
+    };
+    keys.sort_unstable();
+    keys.dedup();
+    if keys.is_empty() {
+        return 0;
+    }
+    let pins = super::views_at_batch(&keys);
+    let at_once = super::host::placed_at_once();
+    let eligible: Vec<Option<&super::View>> = pins
+        .iter()
+        .map(|pin| {
+            let view = pin.as_deref()?;
+            (!super::host::defer_placed(view, at_once)).then_some(view)
+        })
+        .collect();
+    let key_to_idx: HashMap<u64, usize> = keys
+        .iter()
+        .enumerate()
+        .map(|(idx, &key)| (key, idx))
+        .collect();
+    let (resolved, published) = resolve_or_publish_batch(&keys, |key, staging_cpu| {
+        let view = eligible[key_to_idx[&key]]?;
+        super::host::materialize_view(view, staging_cpu)
+    });
+    let _ = resolved;
+    record_head_rows(0, published);
+    published
 }
 
 /// Queues one `MangroveTranslateHeapsAhead` dispatch for every heap at the

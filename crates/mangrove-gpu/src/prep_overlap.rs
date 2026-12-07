@@ -90,6 +90,15 @@ pub(crate) fn on() -> bool {
 #[cfg(test)]
 pub(crate) static TEST_OVERLAP: AtomicBool = AtomicBool::new(false);
 
+/// Whether new views' rows are made on `mangrove-prep-next`:
+/// `MANGROVE_GPU_VIEWS_HEAD=1` queues every new view's key at its call
+/// ([`crate::descriptor::gpu_views::queue_pending_row`]) and this thread
+/// publishes the rows in the background of the submissions, beside the
+/// worker's preparation — the sync itself never makes rows.
+fn rows_on() -> bool {
+    crate::descriptor::gpu_views::head_enabled()
+}
+
 /// `MANGROVE_PREP_OVERLAP_MS`: the least time between two syncs
 /// `mangrove-prep-next` makes for one preparation (1 ms by default; `0`: one
 /// sync, no more).
@@ -309,16 +318,19 @@ const HELP_FOR: Duration = Duration::from_millis(5);
 static WORK: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
 /// A preparation's heap sync is done: the next preparation's begins now,
-/// on `mangrove-prep-next` (started at the first call).
+/// on `mangrove-prep-next` (started at the first call). With the head
+/// ([`rows_on`]) the thread wakes to publish the new views' rows beside it.
 pub(crate) fn kick() {
-    if !on() {
+    if !on() && !rows_on() {
         return;
     }
     start();
-    STATS[Stat::Kicks as usize].fetch_add(1, Ordering::Relaxed);
-    ARRIVED.store(false, Ordering::Release);
+    if on() {
+        STATS[Stat::Kicks as usize].fetch_add(1, Ordering::Relaxed);
+        ARRIVED.store(false, Ordering::Release);
+    }
     let mut work = WORK.0.lock().unwrap_or_else(|e| e.into_inner());
-    if *work {
+    if *work && on() {
         // One asked for and not begun: it takes what this one would.
         STATS[Stat::Merged as usize].fetch_add(1, Ordering::Relaxed);
     }
@@ -340,7 +352,7 @@ fn run() {
         // `MANGROVE_SYNC_PARTS`: the worker's own sync has begun (it ended
         // the syncs made for it below), and until its kick this thread has
         // nothing to do: it makes chunks of that sync's batches.
-        if crate::sync_parallel::queued() && ARRIVED.load(Ordering::Acquire) {
+        if on() && crate::sync_parallel::queued() && ARRIVED.load(Ordering::Acquire) {
             let _ = crate::sync_parallel::help_until(HELP_FOR, || {
                 (*WORK.0.lock().unwrap_or_else(|e| e.into_inner())).then_some(())
             });
@@ -353,44 +365,54 @@ fn run() {
             }
             *work = false;
         }
-        let kicked = Instant::now();
         let _ahead = crate::hang::within(&HANG_AHEAD);
-        loop {
-            let started = Instant::now();
-            let made = made_again();
-            if !sync_once() {
-                break;
-            }
-            // Counted here, so that the line (and the tests) count only
-            // this thread's syncs.
-            STATS[Stat::Syncs as usize].fetch_add(1, Ordering::Relaxed);
-            STATS[Stat::SyncNs as usize]
-                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            STATS[Stat::Made as usize]
-                .fetch_add(made_again().saturating_sub(made), Ordering::Relaxed);
-            // Again while the worker is still busy with the rest of its
-            // preparation; done once its next sync has begun.
-            let Some(every) = again_every() else {
-                break;
-            };
-            if ARRIVED.load(Ordering::Acquire) || kicked.elapsed() > AGAIN_FOR {
-                break;
-            }
-            if let Some(left) = every.checked_sub(started.elapsed()) {
-                if crate::sync_parallel::queued() {
-                    // As the sleep, ended by the worker's sync beginning.
-                    let nap = NAP.0.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = NAP
-                        .1
-                        .wait_timeout_while(nap, left, |_| !ARRIVED.load(Ordering::Acquire))
-                        .unwrap_or_else(|e| e.into_inner());
-                } else {
-                    std::thread::sleep(left);
+        if on() {
+            let kicked = Instant::now();
+            loop {
+                let started = Instant::now();
+                let made = made_again();
+                if !sync_once() {
+                    break;
+                }
+                // Counted here, so that the line (and the tests) count only
+                // this thread's syncs.
+                STATS[Stat::Syncs as usize].fetch_add(1, Ordering::Relaxed);
+                STATS[Stat::SyncNs as usize]
+                    .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                STATS[Stat::Made as usize]
+                    .fetch_add(made_again().saturating_sub(made), Ordering::Relaxed);
+                // Again while the worker is still busy with the rest of its
+                // preparation; done once its next sync has begun.
+                let Some(every) = again_every() else {
+                    break;
+                };
+                if ARRIVED.load(Ordering::Acquire) || kicked.elapsed() > AGAIN_FOR {
+                    break;
+                }
+                if let Some(left) = every.checked_sub(started.elapsed()) {
+                    if crate::sync_parallel::queued() {
+                        // As the sleep, ended by the worker's sync beginning.
+                        let nap = NAP.0.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = NAP
+                            .1
+                            .wait_timeout_while(nap, left, |_| !ARRIVED.load(Ordering::Acquire))
+                            .unwrap_or_else(|e| e.into_inner());
+                    } else {
+                        std::thread::sleep(left);
+                    }
+                }
+                if ARRIVED.load(Ordering::Acquire) {
+                    break;
                 }
             }
-            if ARRIVED.load(Ordering::Acquire) {
-                break;
+            if rows_on() {
+                // A test with both hooks on: the rows after the syncs.
+                crate::descriptor::gpu_views::drain_pending_rows();
             }
+        } else if rows_on() {
+            // `MANGROVE_GPU_VIEWS_HEAD=1`: the new views' rows, published
+            // while the worker goes on with the rest of its preparation.
+            crate::descriptor::gpu_views::drain_pending_rows();
         }
     }
 }
@@ -404,7 +426,9 @@ pub(crate) fn hang_state() -> String {
     format!(
         "MANGROVE_PREP_OVERLAP: {}; {}; a sync not made ahead arrived since the last kick {}",
         crate::hang::try_state(&GATE, "the gate", |_| String::new()),
-        crate::hang::try_state(&WORK.0, "mangrove-prep-next's kick", |w| format!("asked {w}")),
+        crate::hang::try_state(&WORK.0, "mangrove-prep-next's kick", |w| format!(
+            "asked {w}"
+        )),
         ARRIVED.load(Ordering::Acquire)
     )
 }

@@ -400,7 +400,7 @@ thread_local! {
     static TEST_PLACED_AT_ONCE: std::cell::Cell<Option<PlacedAtOnce>> = const { std::cell::Cell::new(None) };
 }
 
-fn placed_at_once() -> PlacedAtOnce {
+pub(super) fn placed_at_once() -> PlacedAtOnce {
     #[cfg(test)]
     if let Some(mode) = TEST_PLACED_AT_ONCE.get() {
         return mode;
@@ -434,8 +434,40 @@ fn made_at_once(view: &View, mode: PlacedAtOnce) -> bool {
     crate::resource::placed_made(u64::from(desc[10]) | u64::from(desc[11]) << 32, resource)
 }
 
-fn defer_placed(view: &View, mode: PlacedAtOnce) -> bool {
+pub(super) fn defer_placed(view: &View, mode: PlacedAtOnce) -> bool {
     is_placed_texture(view) && mode != PlacedAtOnce::All && !made_at_once(view, mode)
+}
+
+/// The [`MaterializedView`] of `view` into the staging slot's entry: the row's
+/// entry, stride, mark, address, resources and bindless state — what
+/// [`crate::descriptor::gpu_views::resolve_or_publish_batch`] publishes, and
+/// what both the sync's gather and [`crate::descriptor::gpu_views::
+/// drain_pending_rows`] make a row from.
+pub(super) fn materialize_view(
+    view: &View,
+    staging_cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<crate::descriptor::gpu_views::MaterializedView> {
+    use crate::descriptor::gpu_views::{self, MaterializedView};
+    let (kept, mark) = make_marked(view, staging_cpu);
+    let kept = kept?;
+    let entry = gpu_views::descriptor_entry(staging_cpu.ptr)?;
+    let stride = view_stride(view) | view_kind(view);
+    let address = view_address_words(view);
+    let resources = view.resources();
+    let (seen, seen_epoch) = crate::bindless::resolve_view_entry(view, true);
+    let lookup_epoch = buffer_range(view).is_some().then_some(seen_epoch);
+    Some(MaterializedView {
+        entry,
+        stride,
+        mark,
+        address,
+        is_tex: is_texture(view),
+        kept,
+        resources,
+        lookup_epoch,
+        seen,
+        seen_epoch,
+    })
 }
 
 /// CPU-only (`D3D12_DESCRIPTOR_HEAP_FLAG_NONE`) staging heap holding null
@@ -2212,7 +2244,7 @@ impl HostHeap {
         step: u64,
     ) {
         use crate::descriptor::gpu::{self, HeapRun};
-        use crate::descriptor::gpu_views::{self, MaterializedView};
+        use crate::descriptor::gpu_views;
         use crate::descriptor::{KIND_SHIFT, PLACED};
 
         let started = std::time::Instant::now();
@@ -2309,27 +2341,7 @@ impl HostHeap {
                 let batch_keys = &s.batch_keys;
                 gpu_views::resolve_or_publish_batch(batch_keys, |key, staging_cpu| {
                     let kidx = key_to_idx[&key];
-                    let view = eligible[kidx]?;
-                    let (kept, mark) = make_marked(view, staging_cpu);
-                    let kept = kept?;
-                    let entry = gpu_views::descriptor_entry(staging_cpu.ptr)?;
-                    let stride = view_stride(view) | view_kind(view);
-                    let address = view_address_words(view);
-                    let resources = view.resources();
-                    let (seen, seen_epoch) = crate::bindless::resolve_view_entry(view, true);
-                    let lookup_epoch = buffer_range(view).is_some().then_some(seen_epoch);
-                    Some(MaterializedView {
-                        entry,
-                        stride,
-                        mark,
-                        address,
-                        is_tex: is_texture(view),
-                        kept,
-                        resources,
-                        lookup_epoch,
-                        seen,
-                        seen_epoch,
-                    })
+                    eligible[kidx].and_then(|view| materialize_view(view, staging_cpu))
                 })
             };
 
