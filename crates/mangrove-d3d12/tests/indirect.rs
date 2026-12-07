@@ -314,6 +314,23 @@ fn every_record_runs_without_a_count() {
     }
 }
 
+/// `MANGROVE_D3D12_ICB=1`: the records run as one indirect command buffer
+/// (counted where the switch is on), and the counter the title's pipeline
+/// adds to holds the same sum as with a dispatch per record.
+#[test]
+fn records_run_as_an_indirect_command_buffer_where_the_switch_is_on() {
+    let before = mangrove_d3d12::test_icb_runs();
+    let Some(ran) = counted(None) else { return };
+    assert_eq!(ran, 8);
+    let after = mangrove_d3d12::test_icb_runs();
+    if std::env::var("MANGROVE_D3D12_ICB").is_ok_and(|v| v == "1") {
+        assert_eq!(after.0 - before.0, 1, "one run");
+        assert_eq!(after.1 - before.1, 4, "of four records");
+    } else {
+        assert_eq!(after, before, "no run without the switch");
+    }
+}
+
 #[test]
 fn a_count_stops_the_records() {
     let Some(ran) = counted(Some(3)) else { return };

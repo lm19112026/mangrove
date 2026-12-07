@@ -1388,6 +1388,8 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
         // names a buffer whole.
         let mut ranges: Vec<(u64, u64, Handle)> = Vec::new();
         let mut nameable = !aliasing;
+        // Whether every barrier of the call names a buffer.
+        let mut buffers_only = !aliasing;
         for b in barriers {
             // SAFETY: the union's member its type names; a borrowed pointer.
             let named = unsafe {
@@ -1422,6 +1424,7 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
                 Some(Some(r)) => {
                     let buffer = resource::of(Some(r))
                         .filter(|r| r.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+                    buffers_only &= buffer.is_some();
                     if let Some(r) = buffer {
                         buffers.push(std::ptr::from_ref(r) as usize);
                     }
@@ -1447,8 +1450,12 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
                 Some(None) => {
                     every = true;
                     nameable = false;
+                    buffers_only = false;
                 }
-                None => nameable = false,
+                None => {
+                    nameable = false;
+                    buffers_only = false;
+                }
             }
         }
         if !nameable || ranges.iter().any(|n| n.2 == 0) {
@@ -1469,6 +1476,7 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
             named: ranges,
             transitions,
             after_writes,
+            buffers_only,
         });
     }
     fn ExecuteBundle(&self, pcommandlist: windows_core::Ref<ID3D12GraphicsCommandList>) {

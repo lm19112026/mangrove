@@ -1138,6 +1138,9 @@ pub struct Msc {
     /// Metal 4 command encoding for the title's compute and copy work:
     /// `None` from an older mangrovemsc.
     mtl4: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+    /// Indirect command buffers for `ExecuteIndirect`'s dispatches: `None`
+    /// from an older mangrovemsc.
+    icb: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
 }
 
 /// A request about the pipeline archive (`crates/mangrovemsc-unix`'s
@@ -1514,6 +1517,89 @@ impl Mtl4Params {
     }
 }
 
+/// A request to mangrovemsc's indirect command buffer call
+/// (`crates/mangrovemsc-unix`'s `icb::IcbParams`, field for field): see
+/// [`Msc::icb`] and [`icb_op`].
+#[repr(C)]
+pub struct IcbParams {
+    pub op: u32,
+    /// `ENCODE`, `EXECUTE`: the records.
+    pub count: u32,
+    pub device: u64,
+    /// `ENCODE`, `EXECUTE`: the open compute encoder.
+    pub encoder: u64,
+    /// Out of `NEW_KERNEL`, in to `ENCODE`: the encode kernel's pipeline.
+    pub kernel: u64,
+    /// Out of `NEW_BUFFER`, in to `ENCODE` and `EXECUTE`: the ICB.
+    pub icb: u64,
+    /// `ENCODE`: the records' buffer and byte offset.
+    pub records: u64,
+    pub records_offset: u64,
+    /// `ENCODE`: the buffer holding the encode kernel's parameters, at the
+    /// byte offset.
+    pub params: u64,
+    pub params_offset: u64,
+    /// `ENCODE`: the buffer the kernel finds the ICB in, at the byte offset
+    /// (`NEW_BUFFER` writes the ICB's resource ID at its start when it is
+    /// not 0).
+    pub container: u64,
+    pub container_offset: u64,
+    /// `ICB_PIPELINE`: the function in, the pipeline out.
+    pub function: u64,
+    /// `NEW_BUFFER`: the most commands.
+    pub max_commands: u64,
+    /// Out of `NEW_BUFFER`: the ICB's resource ID.
+    pub resource_id: u64,
+    pub error: [u8; 256],
+}
+
+const _: () = assert!(size_of::<IcbParams>() == 8 + 13 * 8 + 256);
+
+impl IcbParams {
+    /// A request for `op` with nothing else filled in.
+    pub fn new(op: u32) -> IcbParams {
+        IcbParams {
+            op,
+            count: 0,
+            device: 0,
+            encoder: 0,
+            kernel: 0,
+            icb: 0,
+            records: 0,
+            records_offset: 0,
+            params: 0,
+            params_offset: 0,
+            container: 0,
+            container_offset: 0,
+            function: 0,
+            max_commands: 0,
+            resource_id: 0,
+            error: [0; 256],
+        }
+    }
+}
+
+/// The indirect command buffer call's operations ([`IcbParams::op`]).
+pub mod icb_op {
+    /// The encode kernel's pipeline.
+    pub const NEW_KERNEL: u32 = 0;
+    /// An ICB of dispatch commands.
+    pub const NEW_BUFFER: u32 = 1;
+    /// A pipeline of a function that an ICB's commands may run.
+    pub const ICB_PIPELINE: u32 = 2;
+    /// The encode kernel's dispatch on the encoder.
+    pub const ENCODE: u32 = 3;
+    /// The ICB's first commands on the encoder.
+    pub const EXECUTE: u32 = 4;
+}
+
+/// The bytes of the encode kernel's parameters
+/// (`crates/mangrovemsc-unix`'s `icb::EncodeParams`).
+pub const ICB_PARAMS_SIZE: usize = 32;
+
+/// The bytes of the buffer the encode kernel finds the ICB in.
+pub const ICB_CONTAINER_SIZE: usize = 8;
+
 /// The Metal 4 encoding call's operations ([`Mtl4Params::op`]).
 pub mod mtl4_op {
     /// A queue's `MTL4CommandQueue` and event, made on first use.
@@ -1693,6 +1779,7 @@ impl Msc {
                         library_from_source: optional(c"mangrove_msc_library_from_source"),
                         tiles: optional(c"mangrove_msc_tiles"),
                         mtl4: optional(c"mangrove_msc_mtl4"),
+                        icb: optional(c"mangrove_msc_icb"),
                     })
                 }
             })
@@ -2131,6 +2218,32 @@ impl Msc {
     /// ([`Msc::mtl4`], D6).
     pub fn has_mtl4(&self) -> bool {
         self.mtl4.is_some()
+    }
+
+    /// Whether this mangrovemsc has the indirect command buffer call
+    /// ([`Msc::icb`], D8).
+    pub fn has_icb(&self) -> bool {
+        self.icb.is_some()
+    }
+
+    /// Runs the indirect command buffer request `p`.
+    ///
+    /// # Safety
+    /// `p`'s Metal objects are live and of the kinds its op takes.
+    pub unsafe fn icb(&self, p: &mut IcbParams) -> Result<(), String> {
+        let Some(f) = self.icb else {
+            return Err("this mangrovemsc has no indirect command buffer call".into());
+        };
+        // SAFETY: by the caller; the block outlives the call.
+        if unsafe { f((&raw mut *p).cast()) } != 0 {
+            let end = p
+                .error
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(p.error.len());
+            return Err(String::from_utf8_lossy(&p.error[..end]).into_owned());
+        }
+        Ok(())
     }
 
     /// Runs the Metal 4 encoding request `p`.
