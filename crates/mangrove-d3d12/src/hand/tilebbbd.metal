@@ -1,0 +1,33 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// The recorded bbbd… tile kernel (night/hand), stub body: the same
+// skeleton as `tile0c8b.metal` at a [8, 8] threadgroup, until the
+// converter's AIR is transcribed (M4). See that file for the ABI.
+
+struct Tlab {
+    uint words[8]; // the root signature's 32-byte constant block
+    device uint *srv0; // TLAB@32: the format words (SRV, space 1)
+    device uint *srv1; // TLAB@40: SRV, space 2
+    device uint *uav0; // TLAB@48: UAV, space 2
+};
+
+struct ResDesc {
+    device uint *ptr; // the descriptor's buffer
+    uint meta0;
+    uint meta1;
+    ulong size; // bytes; the kernel gates its loads on size > 19
+};
+
+kernel void tile_bbbd(device const ResDesc *res [[buffer(0)]],
+                      device const uint *smp [[buffer(1)]],
+                      constant Tlab &tlab [[buffer(2)]],
+                      uint3 tpg [[thread_position_in_grid]],
+                      uint3 tptg [[thread_position_in_threadgroup]]) {
+    // The grid is whole threadgroups, so this is the threadgroup's index.
+    uint3 tgid = tpg - tptg;
+    uint w = tlab.words[4];
+    uint i = tptg.y * 8u + tptg.x;
+    uint fmt = tlab.srv0[w >> 5];
+    tlab.uav0[i] = w ^ (fmt + tgid.x * 777u + tgid.y * 31u);
+}

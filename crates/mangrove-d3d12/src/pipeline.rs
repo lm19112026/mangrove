@@ -10,6 +10,12 @@ pub(crate) fn compute(
     root: &root::Parsed,
     device: ID3D12Device2,
 ) -> windows_core::Result<Pipeline> {
+    // A hand kernel of the program's digest first (`hand.rs`): the
+    // converter's translation is the fallback, and what runs when the
+    // switch is off or the digest has none.
+    if let Some(hand) = hand::pipeline(gpu, dxil, root, device.clone()) {
+        return Ok(hand);
+    }
     let msc = gpu.msc.ok_or_else(|| {
         stub("CreateComputePipelineState (no mangrovemsc)");
         windows_core::Error::from(E_FAIL)
