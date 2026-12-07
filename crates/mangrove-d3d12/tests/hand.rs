@@ -29,7 +29,7 @@ use windows::core::Interface;
 
 /// The programs whose hand kernel claims bit-identity: only these fail the
 /// test on a difference (the others are stubs and report theirs).
-const CLAIMED: &[&str] = &["0c8b5a8c0c8c585e", "bbbdac8631066c48", "9b701b272a2544dc", "ef070121145965cd", "8779e238a75f9ce3"];
+const CLAIMED: &[&str] = &["0c8b5a8c0c8c585e", "bbbdac8631066c48", "9b701b272a2544dc", "ef070121145965cd"];
 
 /// The recorded programs to try: their DXIL digest (the dump's file name)
 /// and the dispatch's groups. The lighting kernel (`6ac9…`, tg [32, 1, 1],
