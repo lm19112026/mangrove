@@ -78,7 +78,7 @@ use cube_array::cube_arrays;
 type Why = &'static str;
 
 /// [`halves::FIRST_ACROSS`], for tests outside `lower`.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(super) fn halves_first_across() -> &'static str {
     halves::FIRST_ACROSS
 }
@@ -169,7 +169,7 @@ pub(crate) struct Lowered {
     #[cfg(test)]
     pub wave_ops: bool,
     /// Whether it declares rasterizer-ordered views.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub rovs: bool,
     /// Written typed-buffer calls, for structural tests of the dynamic path.
     #[cfg(test)]
@@ -1856,7 +1856,7 @@ impl<'a> Lower<'a> {
             heap_handles: self.s.m.written_calls("dx.op.createHandleFromHeap") as u32,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
-            #[cfg(test)]
+            #[cfg(all(test, windows))]
             rovs: self.s.flags & flags::ROVS != 0,
             #[cfg(test)]
             typed_buffer_calls: TypedBufferCalls {

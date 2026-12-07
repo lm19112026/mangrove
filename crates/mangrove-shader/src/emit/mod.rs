@@ -389,7 +389,7 @@ std::thread_local! {
 }
 
 /// Runs `f` with [`fast_rcp`] as `enabled` on this thread.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn with_fast_rcp<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<bool>);
     impl Drop for Restore {
@@ -699,7 +699,7 @@ pub fn vmem_align4() -> bool {
 }
 
 /// Runs `f` with [`root_bounds`] answering `on` on this thread.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn with_root_bounds<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let was = ROOT_BOUNDS.replace(on);
     let r = f();
@@ -708,7 +708,7 @@ pub(crate) fn with_root_bounds<R>(on: bool, f: impl FnOnce() -> R) -> R {
 }
 
 /// Runs `f` with [`cap_barriers_refused`] answering `on` on this thread.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn with_cap_barriers<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let was = CAP_BARRIERS.replace(on);
     let r = f();
@@ -1570,6 +1570,7 @@ mod tests {
         assert!(super::cap_barriers_from(Some("1")));
     }
 
+    #[cfg(windows)]
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
@@ -1585,6 +1586,7 @@ mod tests {
         }
     }
     use super::container::SigElement;
+    #[cfg(windows)]
     use super::shader::Shader;
     use super::*;
 
@@ -2274,6 +2276,7 @@ mod tests {
     /// [`triangle_mesh`] exporting one 16-bit `TEXCOORD` of four channels,
     /// one per dword's low half: the corner's x and y bits (0 or 1, 0 or 2)
     /// converted to f16 there, then f16 0.5 and 4.0.
+    #[cfg(windows)]
     fn half_output_mesh() -> Result<HostShader, ShaderError> {
         let words = [
             0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
@@ -2477,6 +2480,8 @@ mod tests {
             TRIANGLE | EDGE_FLAGS | CULL,
         ] {
             let ms = triangle_mesh(prim).unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
+            #[cfg(not(windows))]
+            let _ = ms;
             #[cfg(windows)]
             if let Some(v) = validator.as_mut() {
                 v.validate(&mut ms.dxil.clone())
@@ -4212,6 +4217,8 @@ mod tests {
         let (linked_ms, linked_ps) =
             link_prepared(&ms_in, Some(&ps_in), Options::default()).unwrap();
         let linked_ps = linked_ps.unwrap();
+        #[cfg(not(windows))]
+        let _ = linked_ps;
         let mo = mesh_outputs(&linked_ms.dxil).unwrap();
         assert_eq!(mo.vertex_components, 4 + 10 * 4 + 5);
         assert_eq!(mo.primitive_components, 4 + 1);

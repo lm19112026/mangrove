@@ -2567,6 +2567,7 @@ fn ds_bpermute_wave64_preserves_32_lane_half() {
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native).unwrap();
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut lowered = lower(&Parts {
             halves_rendezvous: false,
             halves_first_meet: false,
