@@ -47,8 +47,12 @@ pub mod color {
 /// The panel's opacity, out of 255.
 pub const PANEL_ALPHA: u32 = 170;
 
-/// The words before the cells: see [`Screen::words`].
+/// Words before the colors: see [`Screen::words`].
 pub const HEADER_WORDS: usize = 16;
+/// Where the font's words start.
+pub const FONT_AT: usize = HEADER_WORDS + 16;
+/// Where the cells start.
+pub const CELLS_AT: usize = FONT_AT + font::COUNT * 2;
 
 /// A block of cells drawn as a frame-time bar graph.
 #[derive(Debug, Clone, PartialEq)]
@@ -126,12 +130,14 @@ impl Screen {
     }
 
     /// The shader's input: [`HEADER_WORDS`] header words, the 16 colors, the
-    /// cells, then the graph's values two to a word.
+    /// font ([`font::shader_words`]), the cells, then the graph's values two to
+    /// a word.
     ///
     /// Header: 0 and 1 the panel's top left in pixels, 2 the scale, 3 and 4
     /// columns and rows, 5 to 8 the graph's column, row, columns and rows (0
     /// columns: no graph), 9 its value count, 10 its top, 11 the target line's
-    /// height in the same unit, 12 the panel's opacity.
+    /// height in the same unit, 12 the panel's opacity, 13 where the cells
+    /// start in the words and 14 where the graph's values do.
     pub fn words(&self, origin: (u32, u32), scale: u32) -> Vec<u32> {
         let mut w = vec![0u32; HEADER_WORDS];
         w[0] = origin.0;
@@ -149,11 +155,14 @@ impl Screen {
             w[11] = (TARGET_MS * 10.0).round() as u32;
         }
         w[12] = PANEL_ALPHA;
+        w[13] = CELLS_AT as u32;
+        w[14] = (CELLS_AT + self.cells.len()) as u32;
         w.extend(
             PALETTE
                 .iter()
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], 0])),
         );
+        w.extend(font::shader_words());
         w.extend_from_slice(&self.cells);
         if let Some(g) = &self.graph {
             w.extend(
@@ -457,11 +466,13 @@ mod tests {
         assert_eq!(&w[5..10], [0, 1, 3, 1, 3]);
         assert_eq!(w[10], 500);
         assert_eq!(w[11], 333);
-        let cells = HEADER_WORDS + 16;
+        let cells = CELLS_AT;
+        assert_eq!((w[13] as usize, w[14] as usize), (cells, cells + 6));
         assert_eq!(w[cells], cell('h', color::GREEN, 0));
         assert_eq!(w.len(), cells + 6 + 2);
         assert_eq!(w[cells + 6], 100 | 200 << 16);
         assert_eq!(w[cells + 7], 300);
+        assert_eq!(&w[FONT_AT..CELLS_AT], font::shader_words());
         assert_eq!(w[HEADER_WORDS + 3], u32::from_le_bytes([96, 214, 120, 0]));
     }
 
