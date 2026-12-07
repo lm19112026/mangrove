@@ -19,6 +19,7 @@
 //! and whose wait and give back (`Committed::wait`, `Committed::release`)
 //! the finish does once its work is done.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use mangrove_metal::{CmdBase, Mtl4Params, mtl4_op};
@@ -46,6 +47,57 @@ pub(crate) mod space {
 /// ([`Committed::value`]).
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+/// Each queue's last run taken: its Metal queue, its event and the value it
+/// signals ([`Committed::take`]). A tile mapping waits for these on the
+/// mappings' MTL4 queue ([`mapping_after_runs`]): the runs and the mappings
+/// sit on two MTL4 queues, which have no order between them.
+static LAST_RUNS: Mutex<Vec<(Handle, Handle, u64)>> = Mutex::new(Vec::new());
+
+/// A Metal 3 command buffer of Metal queue `queue`, just begun, waits for
+/// every run taken on that queue so far to be done (D6): the run signals its
+/// event behind its work, and a Metal 3 encoder (a render pass reading what
+/// a dispatch wrote) is not ordered behind a Metal 4 command buffer by the
+/// encoders' fences alone.
+pub(crate) fn wait_for_runs(gpu: &Gpu, queue: Handle, cmdbuf: Handle) {
+    if !enabled() {
+        return;
+    }
+    let Some(events) = gpu.wm.events.as_ref() else {
+        return;
+    };
+    let runs = LAST_RUNS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for (q, event, value) in runs {
+        if q == queue {
+            // SAFETY: a winemetal call on our open command buffer, no
+            // encoder open; the run queue's live event.
+            unsafe { (events.MTLCommandBuffer_encodeWaitForEvent)(cmdbuf, event, value) };
+        }
+    }
+}
+
+/// Before a tile mapping is asked for: the mappings' MTL4 queue waits for
+/// every run taken so far to be done, so that the pages change only behind
+/// the work before them (D6). Nothing with the switch off.
+pub(crate) fn mapping_after_runs(gpu: &Gpu) {
+    if !enabled() {
+        return;
+    }
+    let Some(msc) = gpu.msc else {
+        return;
+    };
+    let runs = LAST_RUNS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for (_, event, value) in runs {
+        let mut p = Mtl4Params::new(mtl4_op::TILES_WAIT);
+        p.queue = gpu.queue;
+        p.event = event;
+        p.value = value;
+        // SAFETY: our live queue and the run queue's live event.
+        if let Err(why) = unsafe { msc.mtl4(&mut p) } {
+            failed(&format!("mapping after runs: {}", why));
+        }
+    }
+}
+
 /// Whether the Metal 4 run was told about once (its failure keeps the
 /// batch's work on Metal 3, told once like a `stub`).
 static TOLD: AtomicBool = AtomicBool::new(false);
@@ -63,6 +115,8 @@ fn failed(why: &str) {
 /// encoder are the run's own.
 pub(crate) struct Run {
     device: Handle,
+    /// The Metal queue the run's MTL4 queue and event belong to.
+    queue: Handle,
     /// The queue's lane (`lanes`), whose residency set the command buffer
     /// takes.
     lane: usize,
@@ -128,6 +182,7 @@ impl Run {
         match unsafe { msc.mtl4(&mut p) } {
             Ok(()) => Some(Run {
                 device: gpu.device,
+                queue,
                 lane,
                 mtl4,
                 event,
@@ -146,6 +201,11 @@ impl Run {
                 None
             }
         }
+    }
+
+    /// Whether the run's open command buffer took commands.
+    pub(crate) fn has_work(&self) -> bool {
+        self.cmdbuf != 0 && self.dirty
     }
 
     /// The run's open encoder (0 where none is open).
@@ -212,6 +272,13 @@ impl Run {
         let Some(msc) = gpu.msc else {
             return;
         };
+        if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
+            eprintln!(
+                "mtl4: encode (space {}, pending {})",
+                space,
+                residency::pending_len()
+            );
+        }
         // As in [`Run::begin`]: a chain's argument-buffer chunk made after
         // the run began waits in the pending set. Flush it now — the command
         // buffer takes this same set and commits only later, so the chunk is
@@ -268,6 +335,12 @@ pub(crate) struct Committed {
     /// The value the queue waits for before the commit's work (the run's
     /// own previous signal, 0 where there was none).
     waited: u64,
+    /// The tiles event value the commit's work waits for, as the last
+    /// mapping recorded before it set it ([`tiles::reserved::last_signal`],
+    /// 0 where there was none).
+    tiles: u64,
+    /// The Metal queue whose tile mappings the run is ordered against.
+    tiles_queue: Handle,
 }
 
 impl Committed {
@@ -280,6 +353,12 @@ impl Committed {
             return None;
         }
         if !run.dirty {
+            if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
+                eprintln!(
+                    "mtl4: take, nothing encoded: cmdbuf {} given back",
+                    run.cmdbuf
+                );
+            }
             let cmdbuf = run.cmdbuf;
             run.end(gpu);
             if let Some(msc) = gpu.msc {
@@ -295,6 +374,12 @@ impl Committed {
         let cmdbuf = run.cmdbuf;
         run.end(gpu);
         let value = NEXT.fetch_add(1, Ordering::Relaxed) + 1;
+        if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
+            eprintln!(
+                "mtl4: take (cmdbuf {}, value {}, waited {})",
+                cmdbuf, value, run.value
+            );
+        }
         let committed = Committed {
             mtl4: run.mtl4,
             event: run.event,
@@ -302,7 +387,16 @@ impl Committed {
             allocator: std::mem::take(&mut run.allocator),
             value,
             waited: run.value,
+            tiles: crate::tiles::reserved::last_signal(),
+            tiles_queue: gpu.queue,
         };
+        {
+            let mut last = LAST_RUNS.lock().unwrap_or_else(|e| e.into_inner());
+            match last.iter_mut().find(|(_, event, _)| *event == run.event) {
+                Some(e) => e.2 = value,
+                None => last.push((run.queue, run.event, value)),
+            }
+        }
         run.value = value;
         run.dirty = false;
         Some(committed)
@@ -315,6 +409,17 @@ impl Committed {
         let Some(msc) = gpu.msc else {
             return;
         };
+        if self.tiles != 0 {
+            // Behind the tile mapping that set the pages this work reads.
+            let mut p = Mtl4Params::new(mtl4_op::WAIT_TILES);
+            p.mtl4 = self.mtl4;
+            p.queue = self.tiles_queue;
+            p.value = self.tiles;
+            // SAFETY: the run's queue and our live queue.
+            if let Err(why) = unsafe { msc.mtl4(&mut p) } {
+                failed(&format!("wait for tiles: {}", why));
+            }
+        }
         let mut p = Mtl4Params::new(mtl4_op::COMMIT);
         p.mtl4 = self.mtl4;
         p.event = self.event;

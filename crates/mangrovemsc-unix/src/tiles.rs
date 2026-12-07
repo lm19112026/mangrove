@@ -452,6 +452,19 @@ unsafe fn state(queues: &mut HashMap<u64, Queue>, queue: u64) -> Result<&mut Que
     Ok(queues.get_mut(&queue).expect("made above"))
 }
 
+/// The `MTL4CommandQueue` and the event of Metal queue `queue`'s tile
+/// mappings (made if it has none yet): what the Metal 4 run ([`super::mtl4`])
+/// is ordered against, in both directions, by events (two MTL4 queues have
+/// no order between them).
+///
+/// # Safety
+/// `queue` is a live `id<MTLCommandQueue>`.
+pub(crate) unsafe fn mapping_queue(queue: u64) -> Result<(u64, u64), String> {
+    let mut queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: by the caller.
+    unsafe { state(&mut queues, queue) }.map(|q| (q.mtl4, q.event))
+}
+
 /// The zero heap for `buffer`'s device and page size, made on first use.
 ///
 /// # Safety

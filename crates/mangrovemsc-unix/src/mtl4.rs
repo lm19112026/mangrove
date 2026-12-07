@@ -118,6 +118,15 @@ pub const SIGNAL: u32 = 7;
 pub const RELEASE: u32 = 8;
 /// [`WAIT`]: waits (up to `timeout_ms`) for the event to reach `value`.
 pub const WAIT: u32 = 9;
+/// The run's MTL4 queue (`mtl4`) waits for the tile mappings' event of
+/// Metal queue `queue` to reach `value`, before the next [`COMMIT`]: the
+/// run's work starts behind the mapping that set it (D6: the run and the
+/// mappings sit on two MTL4 queues with no order between them).
+pub const WAIT_TILES: u32 = 10;
+/// The tile mappings' MTL4 queue of Metal queue `queue` waits for `event`
+/// to reach `value`, before the mapping asked for next: a mapping applies
+/// behind the run before it, which signals `event` at its end.
+pub const TILES_WAIT: u32 = 11;
 
 /// `WMTCommandType` of the compute commands (`mangrove_metal::compute`).
 pub mod compute {
@@ -383,6 +392,8 @@ pub unsafe fn run(p: &mut Mtl4Params) -> Result<(), String> {
             SIGNAL => signal(p),
             RELEASE => release(p),
             WAIT => wait(p),
+            WAIT_TILES => wait_tiles(p),
+            TILES_WAIT => tiles_wait(p),
             op => Err(format!("an unknown Metal 4 op {op}")),
         };
         objc_autoreleasePoolPop(pool);
@@ -417,6 +428,56 @@ unsafe fn queue(p: &mut Mtl4Params) -> Result<(), String> {
     queues.insert(p.queue, (mtl4, event));
     p.mtl4 = mtl4;
     p.event = event;
+    Ok(())
+}
+
+/// [`WAIT_TILES`].
+///
+/// # Safety
+/// `p.mtl4` is the run's live queue and `p.queue` a live Metal queue.
+unsafe fn wait_tiles(p: &mut Mtl4Params) -> Result<(), String> {
+    if p.mtl4 == 0 || p.queue == 0 {
+        return Err("no Metal 4 queue or no queue".into());
+    }
+    // SAFETY: by the caller; the queue's method with its signature.
+    unsafe {
+        let (_, event) = super::tiles::mapping_queue(p.queue)?;
+        if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
+            eprintln!("mtl4: run queue waits for tiles event {event} value {}", p.value);
+        }
+        send!(
+            p.mtl4 as Id,
+            c"waitForEvent:value:",
+            event as Id => Id,
+            p.value => u64;
+            -> ()
+        );
+    }
+    Ok(())
+}
+
+/// [`TILES_WAIT`].
+///
+/// # Safety
+/// `p.queue` is a live Metal queue and `p.event` a live shared event.
+unsafe fn tiles_wait(p: &mut Mtl4Params) -> Result<(), String> {
+    if p.queue == 0 || p.event == 0 {
+        return Err("no queue or no event".into());
+    }
+    // SAFETY: by the caller; the queue's method with its signature.
+    unsafe {
+        let (mtl4, _) = super::tiles::mapping_queue(p.queue)?;
+        if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
+            eprintln!("mtl4: mapping queue waits for run event {} value {}", p.event, p.value);
+        }
+        send!(
+            mtl4 as Id,
+            c"waitForEvent:value:",
+            p.event as Id => Id,
+            p.value => u64;
+            -> ()
+        );
+    }
     Ok(())
 }
 
@@ -503,6 +564,31 @@ unsafe fn begin(p: &mut Mtl4Params) -> Result<(), String> {
     Ok(())
 }
 
+/// Orders the work after it behind everything encoded before it and makes
+/// their writes visible to it: the encoder's fences order execution, the
+/// barrier flushes the caches (a block copy's staging read back as none of
+/// its copies, a fill's value read back as what a dispatch wrote before
+/// it, a dispatch's reads of another encoder's writes likewise). The same
+/// barrier shape as [`encode`]'s memory barrier: every stage before, every
+/// stage after, at the device's coherence point.
+///
+/// # Safety
+/// `encoder` is a live `id<MTL4ComputeCommandEncoder>`.
+#[inline]
+unsafe fn visibility_barrier(encoder: Id) {
+    // SAFETY: the encoder's method with its signature.
+    unsafe {
+        send!(
+            encoder,
+            c"barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:",
+            ENCODER_STAGES => u64,
+            ENCODER_STAGES => u64,
+            VISIBILITY_DEVICE => u64;
+            -> ()
+        );
+    }
+}
+
 unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
     if p.encoder == 0 {
         return Err("no encoder".into());
@@ -524,10 +610,13 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
             let cmd = &*cmds;
             let kind = cmd.kind;
             let next = cmd.next;
-            if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
-                eprintln!("mtl4: command kind {kind}");
-            }
             let blit = p.space != 0;
+            if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
+                eprintln!(
+                    "mtl4: {} command kind {kind}",
+                    if blit { "blit" } else { "compute" }
+                );
+            }
             match (blit, kind) {
                 (false, compute::SET_PSO) => {
                     let c = &*cmds.cast::<CmdSetPso>();
@@ -579,6 +668,10 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
                     skipped += 1;
                 }
                 (false, compute::DISPATCH) | (false, compute::DISPATCH_INDIRECT) => {
+                    // What a dispatch reads waits for and sees everything
+                    // encoded before it (a fill or copy's writes, else its
+                    // reads come back as what stood there before).
+                    visibility_barrier(encoder);
                     let table = enc.table;
                     if table != 0 {
                         send!(encoder, c"setArgumentTable:", table as Id => Id; -> ());
@@ -637,6 +730,10 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
                     encoded += 1;
                 }
                 (false, compute::UPDATE_FENCE) | (true, blit::UPDATE_FENCE) => {
+                    // The work behind this fence may be a Metal 3 encoder (a
+                    // render pass, the next batch): what the encoder wrote is
+                    // flushed to the device before the fence is updated.
+                    visibility_barrier(encoder);
                     let c = &*cmds.cast::<CmdFence>();
                     send!(
                         encoder,
@@ -648,6 +745,7 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
                     encoded += 1;
                 }
                 (true, blit::COPY_BUFFER_TO_BUFFER) => {
+                    visibility_barrier(encoder);
                     let c = &*cmds.cast::<CmdCopyBuffer>();
                     send!(
                         encoder,
@@ -662,6 +760,7 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
                     encoded += 1;
                 }
                 (true, blit::COPY_BUFFER_TO_TEXTURE) => {
+                    visibility_barrier(encoder);
                     let c = &*cmds.cast::<CmdCopyBufferToTexture>();
                     send!(
                         encoder,
@@ -680,6 +779,7 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
                     encoded += 1;
                 }
                 (true, blit::COPY_TEXTURE_TO_BUFFER) => {
+                    visibility_barrier(encoder);
                     let c = &*cmds.cast::<CmdCopyTextureToBuffer>();
                     send!(
                         encoder,
@@ -698,6 +798,7 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
                     encoded += 1;
                 }
                 (true, blit::COPY_TEXTURE_TO_TEXTURE) => {
+                    visibility_barrier(encoder);
                     let c = &*cmds.cast::<CmdCopyTextureToTexture>();
                     send!(
                         encoder,
@@ -716,6 +817,7 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
                     encoded += 1;
                 }
                 (true, blit::FILL_BUFFER) => {
+                    visibility_barrier(encoder);
                     let c = &*cmds.cast::<CmdFillBuffer>();
                     send!(
                         encoder,
@@ -745,6 +847,9 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
 }
 
 unsafe fn end(p: &mut Mtl4Params) -> Result<(), String> {
+    if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
+        eprintln!("mtl4: end (encoder {}, cmdbuf {})", p.encoder, p.cmdbuf);
+    }
     if p.encoder != 0 {
         // SAFETY: the encoder's methods with their signatures.
         unsafe {
@@ -769,6 +874,12 @@ unsafe fn end(p: &mut Mtl4Params) -> Result<(), String> {
 unsafe fn commit(p: &mut Mtl4Params) -> Result<(), String> {
     if p.mtl4 == 0 || p.cmdbuf == 0 {
         return Err("no Metal 4 queue or no command buffer".into());
+    }
+    if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
+        eprintln!(
+            "mtl4: commit (cmdbuf {}, wait-for event {} value {})",
+            p.cmdbuf, p.event, p.value
+        );
     }
     // SAFETY: the queue's and the command buffer's methods with their
     // signatures; the array holds the one command buffer for the call.
@@ -799,6 +910,9 @@ unsafe fn signal(p: &mut Mtl4Params) -> Result<(), String> {
     if p.mtl4 == 0 || p.event == 0 {
         return Err("no Metal 4 queue or no event".into());
     }
+    if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
+        eprintln!("mtl4: signal (event {}, value {})", p.event, p.value);
+    }
     // SAFETY: the queue's method with its signature.
     unsafe {
         send!(
@@ -826,6 +940,7 @@ unsafe fn wait(p: &mut Mtl4Params) -> Result<(), String> {
     if p.event == 0 {
         return Err("no event".into());
     }
+    let trace = std::env::var_os("MANGROVE_MTL4_TRACE").is_some();
     // SAFETY: MTLSharedEvent's method with its signature (`BOOL` comes back
     // in the low byte on both architectures), as [`super::tiles`]'s wait.
     let reached = unsafe {
@@ -837,6 +952,12 @@ unsafe fn wait(p: &mut Mtl4Params) -> Result<(), String> {
             -> u8
         ) != 0
     };
+    if trace {
+        eprintln!(
+            "mtl4: wait (event {}, value {}, timeout {} ms, reached {})",
+            p.event, p.value, p.timeout_ms, reached
+        );
+    }
     if reached {
         Ok(())
     } else {
@@ -915,7 +1036,7 @@ unsafe fn dispatch_threadgroups(encoder: Id, grid: &Size, threadgroup: &Size) {
     }
 }
 
-/// `[encoder dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:
+/// `[encoder dispatchThreadgroupsWithIndirectBuffer:
 /// threadsPerThreadgroup:]`: as [`dispatch_threadgroups`], with the grid read
 /// from the buffer.
 ///
@@ -923,12 +1044,13 @@ unsafe fn dispatch_threadgroups(encoder: Id, grid: &Size, threadgroup: &Size) {
 /// As [`dispatch_threadgroups`]; `buffer` is a live `id<MTLBuffer>`.
 unsafe fn dispatch_threadgroups_indirect(encoder: Id, buffer: Id, offset: u64, threadgroup: &Size) {
     // SAFETY: by the caller; the buffer and the size are live for the call.
+    // Metal 4 takes the arguments' GPU address, offset included.
     unsafe {
+        let address = send!(buffer, c"gpuAddress"; -> u64) + offset;
         send!(
             encoder,
-            c"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
-            buffer => Id,
-            offset => u64,
+            c"dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:",
+            address => u64,
             *threadgroup => Size;
             -> ()
         );
