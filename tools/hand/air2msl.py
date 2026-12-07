@@ -520,7 +520,9 @@ def translate(path, entry, tg=None):
     out.append('#pragma METAL fp math_mode(safe)')
     out.append('#pragma METAL fp contract(off)')
     out.append('')
-    out.append(f'kernel void {entry}(')
+    mw = re.search(r'air\.max_work_group_size", i32 (\d+)', text)
+    attr = f', max_total_threads_per_threadgroup({mw.group(1)})' if mw else ''
+    out.append(f'[[kernel{attr}]] void {entry}(' if attr else f'kernel void {entry}(')
     out.append('    ' + ',\n    '.join(p for p in sig_params if p) + ') {')
     for d in tg_decls:
         out.append('    ' + d)
