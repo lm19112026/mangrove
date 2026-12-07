@@ -145,15 +145,62 @@ const _: () = assert!(size_of::<InputLayout>() == 1008);
 /// threads of a group.
 const COMPATIBILITY: u32 = 1 | (1 << 2) | (1 << 3) | (1 << 9) | (1 << 10);
 
-/// Whether the bounds check stays in (`MANGROVE_IR_BOUNDS_CHECK=0` leaves
-/// it out — D2 step 3's converter check, the plan's "further approaches":
-/// the converter's per-read clamping goes, and a read past a buffer's or
-/// texture's end reads what is there instead of zero; where it is provably
-/// safe — constant indices, ranges known from root constants — the check is
-/// ours to drop per shader, and the morning's run measures whether it is
-/// safe at all).
-fn bounds_check() -> bool {
-    std::env::var("MANGROVE_IR_BOUNDS_CHECK").as_deref() != Ok("0")
+/// Whether the bounds check stays in for the shader `dxil`
+/// (`MANGROVE_IR_BOUNDS_CHECK=0` leaves it out of every shader;
+/// `MANGROVE_IR_BOUNDS_CHECK_OFF=<digest>,<digest>…` out of the listed
+/// ones only; D2 step 3's converter check, the plan's "further
+/// approaches"): the converter's per-read clamping goes, and a read past a
+/// buffer's or texture's end reads what is there instead of zero. A null
+/// view reads zero only through that check, so no shader proves its reads
+/// in bounds on its own: a constant index into a view of unknown size
+/// proves nothing, and the sizes are the host's, bound at run time. The
+/// decision is therefore per named shader, made by the tester who ran the
+/// program on its recorded inputs with the check out and found every
+/// output bit-identical, and the default leaves every check in.
+fn bounds_check(dxil: &[u8]) -> bool {
+    bounds_check_from(
+        dxil,
+        std::env::var("MANGROVE_IR_BOUNDS_CHECK").ok().as_deref(),
+        std::env::var("MANGROVE_IR_BOUNDS_CHECK_OFF")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// The first 8 bytes of a DXIL container's digest, in hex: the name the
+/// profile lines and the dumps give a program (`cs 6ac953aa2863ac89`).
+fn digest(dxil: &[u8]) -> String {
+    dxil.get(4..12)
+        .unwrap_or_default()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// [`bounds_check`] over the two switches' values: `all` is
+/// `MANGROVE_IR_BOUNDS_CHECK` (only `0` takes every check out), `listed`
+/// is `MANGROVE_IR_BOUNDS_CHECK_OFF`, a list of digests (hex, separated by
+/// commas or spaces, `cs ` and `0x` prefixes allowed, case ignored); a
+/// shader is left without the check only if its digest is in the list.
+fn bounds_check_from(dxil: &[u8], all: Option<&str>, listed: Option<&str>) -> bool {
+    if all == Some("0") {
+        return false;
+    }
+    let Some(listed) = listed else {
+        return true;
+    };
+    let mine = digest(dxil);
+    if mine.is_empty() {
+        return true;
+    }
+    !listed
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(|name| {
+            name.trim_start_matches("cs")
+                .trim_start_matches("0x")
+                .to_ascii_lowercase()
+        })
+        .any(|name| name == mine)
 }
 
 /// The flags [`bounds_check`] says: every D3D12 compatibility bit above,
@@ -181,6 +228,48 @@ mod tests {
         assert_eq!(lean & 1, 0, "the check is out");
         assert_eq!(lean, full & !1, "and only that bit");
         assert_eq!(lean & !COMPATIBILITY, 0, "no other bit comes in");
+    }
+
+    /// A container with the digest `0x11 0x22 … 0x88` at bytes 4 to 12.
+    fn container() -> Vec<u8> {
+        let mut dxil = b"DXBC".to_vec();
+        dxil.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+        dxil.extend_from_slice(&[0; 8]);
+        dxil
+    }
+
+    /// The default keeps every check; `=0` takes every one out; the list
+    /// takes out the listed shaders' only, by digest, however written.
+    #[test]
+    fn the_bounds_check_goes_per_listed_shader_only() {
+        let this = container();
+        let mut other = container();
+        other[4] = 0x12;
+        assert_eq!(digest(&this), "1122334455667788");
+        // Unset: in everywhere.
+        assert!(bounds_check_from(&this, None, None));
+        assert!(bounds_check_from(&other, Some("1"), None));
+        // Everywhere out.
+        assert!(!bounds_check_from(&this, Some("0"), None));
+        assert!(!bounds_check_from(&other, Some("0"), Some("")));
+        // Listed: out for that digest only.
+        let list = Some("0000000000000000, cs 1122334455667788");
+        assert!(!bounds_check_from(&this, None, list));
+        assert!(bounds_check_from(&other, None, list));
+        // Spellings: a prefix, upper case, spaces and commas.
+        for spelled in [
+            "1122334455667788",
+            "cs1122334455667788",
+            "0x1122334455667788",
+            "1122334455667788 aa,bb",
+        ] {
+            assert!(!bounds_check_from(&this, None, Some(spelled)), "{spelled}");
+        }
+        // A digest that only starts like it is another shader.
+        assert!(bounds_check_from(&this, None, Some("11223344")));
+        assert!(bounds_check_from(&this, None, Some("")));
+        // No container, no digest: nothing to name, the check stays.
+        assert!(bounds_check_from(b"x", None, Some("")));
     }
 }
 
@@ -357,7 +446,7 @@ impl Converter {
         // and `dxil` outlives the object made over it.
         unsafe {
             let compiler = (f.IRCompilerCreate)();
-            (f.IRCompilerSetCompatibilityFlags)(compiler, compatibility(bounds_check()));
+            (f.IRCompilerSetCompatibilityFlags)(compiler, compatibility(bounds_check(dxil)));
             // A typed buffer view starts where Metal can make a texture-buffer
             // view (an aligned offset), and the descriptor entry says how
             // many elements before the view's first that is (bits 32 to 39
