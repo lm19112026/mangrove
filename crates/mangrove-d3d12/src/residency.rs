@@ -59,6 +59,25 @@ fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The lane's residency set (`State::set`, or the second lane's own):
+/// what a Metal 4 command buffer takes (`mtl4`'s `BEGIN`). 0 where none
+/// is made (residency off, or the lane has no set yet).
+pub(crate) fn set_of(lane: usize) -> Handle {
+    let s = state();
+    if lane == 1 { s.lane_set } else { s.set }
+}
+
+/// The tiles' set ([`TILES`]): what the placement heaps and the sparse
+/// buffers joined ([`add_tiles`]). A Metal 4 command buffer takes it next
+/// to its lane's set ([`set_of`]): a command buffer reaches only the
+/// resources of the sets it declares, and a run whose kernels write title
+/// memory would drop those writes otherwise. 0 where the heaps have no
+/// set of their own (they joined the lane's, which [`set_of`] covers) or
+/// none was made.
+pub(crate) fn tiles_set() -> Handle {
+    tiles().set
+}
+
 /// Whether every allocation is resident through the set
 /// (`MANGROVE_D3D12_NO_RESIDENCY` turns the set off, for comparing).
 pub(crate) fn active() -> bool {
@@ -211,6 +230,13 @@ pub(crate) fn add(h: Handle) {
     if h != 0 {
         state().pending.push(h);
     }
+}
+
+/// How many additions wait for the next flush. A Metal 4 run's begin checks
+/// this before its command buffer takes the set, so a chain's argument
+/// buffer's chunk is resident before that chain's commands encode.
+pub(crate) fn pending_len() -> usize {
+    state().pending.len()
 }
 
 /// `h` is let go: it leaves the set and is released, once the work sent
