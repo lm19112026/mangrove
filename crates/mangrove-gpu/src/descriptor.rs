@@ -16,6 +16,7 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 pub(crate) mod gpu;
 #[cfg(windows)]
 pub(crate) mod gpu_views;
+pub(crate) mod head_check;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
@@ -533,6 +534,9 @@ pub(crate) fn log_sync(frames: f64) {
     gpu_views::log_stats(frames);
     #[cfg(windows)]
     gpu_views::log_head_stats(frames);
+    if let Some(line) = head_check::line(frames) {
+        tracing::info!("{line}");
+    }
     // Records mode: its line.
     #[cfg(windows)]
     if crate::records::on() {
@@ -836,6 +840,9 @@ pub(crate) fn sync_heaps_held() {
             }
             owed
         };
+        if head_check::enabled() {
+            head_check::drain(landed, &owed);
+        }
         // Consecutive slots in one range, read and made as the page path
         // reads and makes them.
         let mut drain_heap =
@@ -908,6 +915,7 @@ pub(crate) fn sync_heaps_held() {
         // does take keep theirs until the call says it queued them.
         let mut fell_back: Vec<Written> = Vec::new();
         let mut translated: Vec<Written> = Vec::new();
+        let mut head_check_runs: Vec<head_check::HeadRuns> = Vec::new();
         for (start, at, ranges) in head_work.drain(..) {
             // SAFETY: listed under the lock we hold, so not yet dropped.
             let heap = unsafe { &*(at as *const Heap) };
@@ -993,12 +1001,18 @@ pub(crate) fn sync_heaps_held() {
                 sync_stat(SyncStat::Slots, u64::from(last - first));
                 crate::records::tell(at, start, host.count(), first, last - first);
             }
+            if head_check::enabled() {
+                head_check_runs.push((at, start, step, merged.clone()));
+            }
             translated.push((start, at, ranges));
         }
         let queued = if !args.is_empty() && !runs.is_empty() {
             let started = std::time::Instant::now();
             match gpu_views::translate_heaps_ahead(&args, &runs, 0) {
                 Some(dying) => {
+                    for (at, start, step, runs) in &head_check_runs {
+                        head_check::queue(*at, prep_fence, *start, *step, runs);
+                    }
                     gpu_views::record_head_stats(
                         args.len() as u64,
                         runs.len() as u64,
