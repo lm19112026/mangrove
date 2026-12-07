@@ -109,6 +109,16 @@ fn key(parts: &[&[u8]]) -> u128 {
     };
     eat(&FORMAT.to_le_bytes());
     eat(&converter().to_le_bytes());
+    // The converter's switches are read in its unix library, from the same
+    // environment: a conversion made with another setting is another one.
+    for name in ["MANGROVE_IR_BOUNDS_CHECK", "MANGROVE_IR_BOUNDS_CHECK_OFF"] {
+        // Unset adds nothing: the conversions made before stay found.
+        if let Ok(value) = std::env::var(name) {
+            eat(name.as_bytes());
+            eat(&(value.len() as u64).to_le_bytes());
+            eat(value.as_bytes());
+        }
+    }
     for p in parts {
         eat(&(p.len() as u64).to_le_bytes());
         eat(p);
