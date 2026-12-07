@@ -355,7 +355,11 @@ fn start() {
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new()
             .name("mangrove-prep-next".into())
-            .spawn(run);
+            .spawn(|| {
+                // `MANGROVE_PREP_NEXT_QOS=1`: on the fastest cores (D3 step 6).
+                crate::cores::started(crate::cores::Role::PrepNext);
+                run()
+            });
     });
 }
 

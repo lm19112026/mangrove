@@ -57,6 +57,10 @@ pub enum Role {
     Submit,
     /// `mangrove-flight`: lands them once the GPU is done.
     Flight,
+    /// `mangrove-prep-next` (`MANGROVE_PREP_OVERLAP`): prepares the next
+    /// flight while the GPU runs this one (D3 step 6). Raised with
+    /// `MANGROVE_PREP_NEXT_QOS=1` ([`prep_next_qos`]), counted in the plan.
+    PrepNext,
     /// `mangrove-translate-*`: translates the title's lists
     /// (`MANGROVE_DEFER_RECORD`).
     Translate,
@@ -75,6 +79,7 @@ impl Role {
         match self {
             Role::Submit => "mangrove-submit",
             Role::Flight => "mangrove-flight",
+            Role::PrepNext => "mangrove-prep-next",
             Role::Translate => "mangrove-translate",
             Role::SyncPart => "mangrove-sync-par",
             Role::SyncHelp => "mangrove-sync-help",
@@ -103,6 +108,12 @@ pub fn chain() -> Vec<(Role, u32)> {
     #[cfg(not(windows))]
     let parts = 0;
     let mut chain = CHAIN.to_vec();
+    // D3 step 6: the thread that prepares the next flight is on the fastest
+    // cores too, so the overlap does not run on an efficiency core; the plan
+    // counts it, so the raised threads stay at most the fastest level's cores.
+    if prep_next_qos() {
+        chain.push((Role::PrepNext, 1));
+    }
     chain.push((Role::SyncPart, parts));
     chain
 }
@@ -110,9 +121,25 @@ pub fn chain() -> Vec<(Role, u32)> {
 const THREAD_PRIORITY_HIGHEST: i32 = 2;
 const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
 
+/// `MANGROVE_PREP_NEXT_QOS=1` (off by default, D3 step 6): `mangrove-prep-next`
+/// (the thread of `MANGROVE_PREP_OVERLAP=1`) is raised to
+/// `THREAD_PRIORITY_HIGHEST` as the submit worker is: by the plan of
+/// `MANGROVE_CORES=auto`, which counts it among the threads kept at most the
+/// fastest level's cores, or with `MANGROVE_HOST_QOS`. A QoS class cannot do
+/// this under Wine (the wineserver owns each thread's Mach policies and
+/// `pthread_set_qos_class_self_np` fails with EPERM), so the Windows priority
+/// is the lever.
+pub fn prep_next_qos() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MANGROVE_PREP_NEXT_QOS"))
+}
+
 /// The calling thread does `role`: raised if `MANGROVE_CORES`' plan says so,
 /// else with `MANGROVE_HOST_QOS`. Called once, as the thread starts.
 pub fn started(role: Role) {
+    if role == Role::PrepNext && !prep_next_qos() {
+        return;
+    }
     if let Some(plan) = plan() {
         if plan.raises(role) {
             raise_this_thread(THREAD_PRIORITY_HIGHEST);
@@ -282,8 +309,25 @@ impl Plan {
     /// level beside the rest of the chain ([`sync_fit`]), the others are
     /// `mangrove-sync-help`, as started.
     pub fn of_split(layout: &crate::darwin::Layout, sync_pool: u32, overlap: bool) -> Self {
+        Self::of_split_with(layout, sync_pool, overlap, overlap && prep_next_qos())
+    }
+
+    /// [`Self::of_split`] with `prep_next`: mangrove-prep-next is raised too
+    /// (`MANGROVE_PREP_NEXT_QOS`); it is the thread [`sync_fit`] already keeps
+    /// a core for, so the raised threads stay within the fastest level.
+    pub fn of_split_with(
+        layout: &crate::darwin::Layout,
+        sync_pool: u32,
+        overlap: bool,
+        prep_next: bool,
+    ) -> Self {
         let fit = sync_fit(layout, overlap).min(sync_pool);
-        let mut plan = Self::of(layout, &[(Role::Submit, 1), (Role::SyncPart, fit)]);
+        let mut chain = vec![(Role::Submit, 1)];
+        if prep_next {
+            chain.push((Role::PrepNext, 1));
+        }
+        chain.push((Role::SyncPart, fit));
+        let mut plan = Self::of(layout, &chain);
         if sync_pool > fit {
             plan.helping = vec![(Role::SyncHelp, sync_pool - fit)];
         }
@@ -671,6 +715,26 @@ mod tests {
     /// fit beside the rest of the chain, the others help as started; no
     /// role is left out because its whole does not fit.
     #[test]
+    fn prep_next_is_raised_inside_the_fastest_levels_budget() {
+        let m5max = layout(&[("Super", 6), ("Performance", 12)]);
+        let p = Plan::of_split_with(&m5max, 7, true, true);
+        assert_eq!(
+            p.raised,
+            [(Role::Submit, 1), (Role::PrepNext, 1), (Role::SyncPart, 4)]
+        );
+        assert!(p.raises(Role::PrepNext));
+        assert_eq!(p.threads(), 6);
+        assert!(p.threads() <= p.top);
+        let off = Plan::of_split_with(&m5max, 7, true, false);
+        assert!(!off.raises(Role::PrepNext));
+        // Without enough cores the whole role is left as started.
+        let small = layout(&[("Performance", 1)]);
+        let p = Plan::of_split_with(&small, 0, true, true);
+        assert_eq!(p.raised, [(Role::Submit, 1)]);
+        assert_eq!(p.left, [(Role::PrepNext, 1)]);
+    }
+
+    #[test]
     fn the_split_plan_raises_the_parts_that_fit_and_leaves_the_rest_helping() {
         let m5max = layout(&[("Super", 6), ("Performance", 12)]);
         assert_eq!(sync_fit(&m5max, true), 4);
@@ -734,7 +798,13 @@ mod tests {
         assert_eq!(parse_qos(Some("1")), Some(Qos::Highest));
         assert_eq!(parse_qos(Some("critical")), Some(Qos::Critical));
         assert_eq!(parse_qos(Some("15")), Some(Qos::Critical));
-        for role in [Role::Submit, Role::Flight, Role::Translate, Role::SyncPart] {
+        for role in [
+            Role::Submit,
+            Role::Flight,
+            Role::PrepNext,
+            Role::Translate,
+            Role::SyncPart,
+        ] {
             assert_eq!(role.raised_to(Qos::Highest), THREAD_PRIORITY_HIGHEST);
         }
         assert_eq!(
@@ -812,6 +882,7 @@ mod tests {
     #[test]
     fn the_kernels_account_groups_threads_and_reads_as_shares() {
         use crate::darwin::{LevelCounts, Thread};
+        assert_eq!(group_name("mangrove-prep-next"), "mangrove-prep-next");
         assert_eq!(group_name("mangrove-translate-3"), "mangrove-translate");
         assert_eq!(group_name("mangrove-sync-par 2"), "mangrove-sync-par");
         assert_eq!(group_name("mangrove-submit"), "mangrove-submit");

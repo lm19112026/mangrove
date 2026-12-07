@@ -2294,6 +2294,9 @@ pub(crate) fn log_frame(frames: f64) {
     if let Some(line) = marks_behind_line(frames) {
         tracing::info!("{line}");
     }
+    if let Some(line) = crate::fence::take_wait_probe(frames) {
+        tracing::info!("{line}");
+    }
     if let Some(line) = crate::title_priority::line(frames) {
         tracing::info!("{line}");
     }
@@ -2645,6 +2648,22 @@ struct BopWrite {
     value: u64,
 }
 
+/// The last write in `writes` at `addr` of at least `need` bytes, and
+/// whether its value satisfies `wait`; `None` if there is none (the same rule
+/// as [`HostList::will_write`]).
+fn bop_write_satisfies(
+    writes: &[BopWrite],
+    addr: usize,
+    need: usize,
+    wait: &crate::hold::ValueWait,
+) -> Option<bool> {
+    writes
+        .iter()
+        .rev()
+        .find(|w| w.address == addr && w.bytes >= need)
+        .map(|w| wait.holds_for(w.value) == Some(true))
+}
+
 struct InFlight {
     fence_value: u64,
     queue_fence_value: u64,
@@ -2730,14 +2749,17 @@ impl Host {
         let need = usize::from(wait.bytes);
         let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
         for f in state.flights.iter().rev() {
-            let hit = f.bop_writes.iter().rev().any(|w| {
-                w.address == addr && w.bytes >= need && wait.holds_for(w.value) == Some(true)
-            });
-            if hit {
-                return Some(crate::hold::InAir {
-                    is_async: f.is_async,
-                    queue_fence_value: f.queue_fence_value,
-                });
+            // The newest flight that writes the address decides, by its last
+            // write there: an older flight's value is overwritten by it.
+            match bop_write_satisfies(&f.bop_writes, addr, need, wait) {
+                Some(true) => {
+                    return Some(crate::hold::InAir {
+                        is_async: f.is_async,
+                        queue_fence_value: f.queue_fence_value,
+                    });
+                }
+                Some(false) => return None,
+                None => {}
             }
         }
         None
@@ -3891,6 +3913,30 @@ fn spawn_flight_worker() {
 
 #[cfg(test)]
 mod tests {
+    /// The newest write at the address decides; an earlier value that a later
+    /// write overwrites does not satisfy a wait (D3 step 0, last-write rule).
+    #[test]
+    fn bop_write_satisfies_uses_the_last_write_at_the_address() {
+        let w = |address, bytes, value| BopWrite {
+            address,
+            bytes,
+            value,
+        };
+        let ask = |reference| crate::hold::ValueWait {
+            address: 16,
+            bytes: 8,
+            comparison: crate::hold::EQUAL,
+            reference,
+            mask: u64::MAX,
+        };
+        let writes = [w(16, 8, 7), w(24, 8, 9), w(16, 8, 0)];
+        assert_eq!(bop_write_satisfies(&writes, 16, 8, &ask(7)), Some(false));
+        assert_eq!(bop_write_satisfies(&writes, 16, 8, &ask(0)), Some(true));
+        assert_eq!(bop_write_satisfies(&writes, 32, 8, &ask(7)), None);
+        // A narrower write does not stand for the wait's byte count.
+        assert_eq!(bop_write_satisfies(&[w(16, 4, 7)], 16, 8, &ask(7)), None);
+    }
+
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};

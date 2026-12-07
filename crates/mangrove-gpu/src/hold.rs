@@ -33,7 +33,7 @@ pub(crate) struct ValueWait {
 /// D3D12 comparison functions (`D3D12_COMPARISON_FUNC`).
 const NEVER: u32 = 1;
 const LESS: u32 = 2;
-const EQUAL: u32 = 3;
+pub(crate) const EQUAL: u32 = 3;
 const LESS_EQUAL: u32 = 4;
 const GREATER: u32 = 5;
 const NOT_EQUAL: u32 = 6;
