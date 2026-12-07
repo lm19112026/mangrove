@@ -925,9 +925,11 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         let mut batch = submit::Batch::on_lane(gpu, queue, lists.len(), self.lane);
         drop(locking);
         // View rows written ahead (`gpu_views`), then views written since
-        // the last submission, in GPU order.
+        // the last submission, in GPU order; then the heaps' translations
+        // queued for one dispatch each (`MANGROVE_GPU_VIEWS_HEAD=1`).
         gpu_views::apply_writes(&mut batch);
         patches::apply(&mut batch);
+        gpu_views::encode_ahead_all(&mut batch);
         let mut exec_state = exec::State::default();
         HEAD_DRAINED.fetch_add(1, std::sync::atomic::Ordering::Release);
         // Where passes' attachments are counted (`actions`), the lists'
