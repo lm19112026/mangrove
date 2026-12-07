@@ -249,6 +249,7 @@ struct Ticket {
     /// The base of the host allocation holding `at` when the ticket was
     /// made: freeing that allocation whole ([`unmapping`] with no length)
     /// drops the readback without asking the host on each free.
+    #[cfg_attr(not(windows), allow(dead_code))]
     base: usize,
     valid: AtomicBool,
     landed: AtomicBool,
@@ -328,6 +329,7 @@ pub(crate) fn remapped(at: usize, len: usize) {
 /// they are made ([`remapped`]), and the address may be another
 /// allocation's at once after a free, so this has to be told before.
 #[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn unmapping(at: usize, len: usize) {
     if at == 0 || !TRACKING.load(Ordering::Acquire) {
         return;

@@ -6,6 +6,7 @@
 //! moves whole ones. Render target and depth views are ours alone; 128 bytes
 //! leaves room for whatever stride a title assumes.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
+#![cfg_attr(not(windows), allow(dead_code))]
 
 #[cfg(windows)]
 use crate::backend::HostGpu;

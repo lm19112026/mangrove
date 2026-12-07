@@ -9,6 +9,7 @@
 //! (decision 0007); draw state lives in `crate::draw`. Methods not
 //! written yet log once with their caller, so a run lists what to do next.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::mem::offset_of;
 

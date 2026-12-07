@@ -316,6 +316,7 @@ pub use mangrove_pipeline::make_dir;
 /// such host) says so loudly, counted, and fails instead with
 /// `MANGROVE_TEST_NO_SKIP=1`: a skipped test must not read as one that ran.
 #[cfg(test)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn skipped_gpu_test(why: &str) {
     static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;

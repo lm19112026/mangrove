@@ -93,6 +93,7 @@ impl<T> ReadMostly<T> {
     /// Whether a writer holds the lock or waits to: a reader that finds it
     /// raised knows a write is under way without waiting for it
     /// (`SlotKeys::one_try` for `MANGROVE_MIRROR_DEFER`).
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn writing(&self) -> bool {
         self.writing.load(Relaxed)
     }

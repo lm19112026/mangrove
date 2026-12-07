@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 /// Default waiting budget per title frame for graphics pipelines (and for
 /// compute pipelines when `MANGROVE_SYNC_COMPUTE_PSO=0` or after a pipeline
 /// exceeds [`COMPUTE_BUDGET`]).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const GRAPHICS_BUDGET: Duration = Duration::from_millis(500);
 
 /// How long a worker may take to make one compute pipeline (from when it

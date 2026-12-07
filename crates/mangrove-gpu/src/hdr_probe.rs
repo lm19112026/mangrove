@@ -13,6 +13,8 @@
 //! center-pixel RGBA. Bounded to [`MAX_PROBES`] targets per frame so it
 //! completes quickly without exhausting memory.
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 

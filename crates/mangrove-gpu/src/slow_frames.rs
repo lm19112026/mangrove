@@ -6,6 +6,8 @@
 //! after they were given up under memory pressure. Frames under the threshold
 //! log nothing. Unset (or `0`), nothing is taken.
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 

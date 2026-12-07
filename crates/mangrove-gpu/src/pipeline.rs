@@ -187,6 +187,7 @@ fn spill_to(dir: &std::path::Path, shader: &Shader, full: &[u8; 32]) {
 }
 
 impl Shader {
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn new(stage: &'static str, bytes: &[u8]) -> Shader {
         Self::with_hash(stage, bytes, blake3::hash(bytes))
     }
@@ -1289,6 +1290,7 @@ fn note_leave_out(hash: &str, container: &[u8]) {
 }
 
 /// Whether `this` has a shader [`note_leave_out`] left out.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn left_out(this: This) -> bool {
     if leave_out_names().is_empty() || this.is_null() {
         return false;
@@ -1299,6 +1301,7 @@ pub(crate) fn left_out(this: This) -> bool {
 
 /// The hash of a shader of `this` that `MANGROVE_TRACE_DISPATCH` lists
 /// (comma-separated 16-digit hashes), whose dispatches' sizes are logged.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn traced_dispatch(this: This) -> Option<String> {
     static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let list = LIST.get_or_init(|| {

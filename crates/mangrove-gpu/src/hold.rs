@@ -14,6 +14,7 @@
 //! again until none can move. Order within a queue never changes, only the
 //! interleaving across queues.
 
+#![cfg_attr(not(windows), allow(dead_code))]
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 

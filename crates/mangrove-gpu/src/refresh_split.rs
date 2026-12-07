@@ -28,6 +28,7 @@
 //! already and guarded anew, single-range splits, and of the neighbouring
 //! ranges in a batch those that belong to another copy.
 
+#![cfg_attr(not(windows), allow(dead_code))]
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;

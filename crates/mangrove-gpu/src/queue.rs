@@ -262,6 +262,7 @@ pub(crate) fn map_pages_for_test(
 /// read-backs, captures, page mappings), our timer, or a completed Flight-1
 /// landing.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum Why {
     Submission,
     Signal,
@@ -2067,6 +2068,7 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }

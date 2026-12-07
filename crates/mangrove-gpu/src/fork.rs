@@ -22,6 +22,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 /// Whether our pools replace rayon's (`MANGROVE_POOL_WAITS=1`, off by
 /// default).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
