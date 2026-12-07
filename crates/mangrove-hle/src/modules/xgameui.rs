@@ -454,6 +454,7 @@ mod tests {
             .push((title.to_owned(), password));
     }
 
+    #[cfg(windows)]
     fn asked_password(title: &str) -> Option<bool> {
         ASKED
             .lock()
