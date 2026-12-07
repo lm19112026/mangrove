@@ -238,11 +238,15 @@ fn relevant_build(options: &mangrove_shader::emit::Options, features: Features) 
     h.update(&[match options.write_marks {
         mangrove_shader::emit::WriteMarks::All => 0,
         mangrove_shader::emit::WriteMarks::HeapOnly => 1,
+        mangrove_shader::emit::WriteMarks::None => 2,
     }]);
     h.update(&[u8::from(options.per_vertex_center)]);
     h.update(&[u8::from(options.thread_limits)]);
     if mangrove_shader::emit::cap_barriers_refused() {
         h.update(b"cap barriers");
+    }
+    if mangrove_shader::emit::heap_indices_in_range() {
+        h.update(b"heap indices in range");
     }
     // One program's features: the option's value only where its feature is.
     let mut option = |bit: Features, on: bool, tag: &[u8]| {
@@ -335,6 +339,89 @@ fn atomic_locks() -> bool {
         Ok("1") => true,
         _ => under_wine(),
     })
+}
+
+/// The write marks [`MANGROVE_DIRECT_WRITE_MARKS`] forces, if it names one
+/// (`emit`, "Write marks"): `heap-only` leaves the tables' views unmarked,
+/// `none` leaves every write unmarked (D2 step 3 of the plan: a program
+/// whose written views are all read in place), anything else marks all, as
+/// today. Unset, each pipeline's marks are decided from the views' kinds
+/// ([`per_pipeline_write_marks`]); the morning's `d2s3-new` run measures
+/// whether the top four are such programs at all.
+pub(crate) fn write_marks_override() -> Option<mangrove_shader::emit::WriteMarks> {
+    static MARKS: OnceLock<Option<mangrove_shader::emit::WriteMarks>> = OnceLock::new();
+    *MARKS.get_or_init(
+        || match std::env::var("MANGROVE_DIRECT_WRITE_MARKS").as_deref() {
+            Ok("heap-only") => Some(mangrove_shader::emit::WriteMarks::HeapOnly),
+            Ok("none") => Some(mangrove_shader::emit::WriteMarks::None),
+            Ok(_) => Some(mangrove_shader::emit::WriteMarks::All),
+            Err(_) => None,
+        },
+    )
+}
+
+/// The marks a container's pipeline needs (D2 step 3 of the plan): the
+/// marks' per-store atomics exist for the copy-back of host copies, and a
+/// program that writes no unordered view at all — or whose written
+/// unordered views all have no host copy (read in place, zero copy) —
+/// copies nothing back, and the marks are no cost of it
+/// ([`WriteMarks::None`]). A written unordered view and a host copy
+/// somewhere in the current views: `All`; no unordered view recorded yet
+/// (a pipeline made before the title binds its first heap): `All` too,
+/// the state is unknown. Which written view has the copy is a per-slot
+/// fact of the dispatch, and narrowing it further is the follow-up. An
+/// unknown (a tracking failure, a second program in the container, a
+/// container that does not parse) keeps `All`, as today.
+pub(crate) fn per_pipeline_write_marks(container: &[u8]) -> mangrove_shader::emit::WriteMarks {
+    let Ok(c) = mangrove_shader::Container::parse(container) else {
+        return mangrove_shader::emit::WriteMarks::All;
+    };
+    let Some(part) = c
+        .part(mangrove_shader::FourCC::DXIL)
+        .or(c.part(mangrove_shader::FourCC::ACCC))
+    else {
+        return mangrove_shader::emit::WriteMarks::All;
+    };
+    let Ok(programs) = mangrove_shader::native_programs(part.data) else {
+        return mangrove_shader::emit::WriteMarks::All;
+    };
+    let Some(program) = programs.iter().find(|p| {
+        matches!(
+            p.stage,
+            HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
+        )
+    }) else {
+        return mangrove_shader::emit::WriteMarks::All;
+    };
+    if programs.len() > 1 {
+        // Another stage in the container could store through a shared view.
+        return mangrove_shader::emit::WriteMarks::All;
+    }
+    let (written, unknown) = crate::pipeline::written_used(program, &program.used);
+    let writes_uav = unknown
+        || written
+            .iter()
+            .zip(&program.used)
+            .any(|(&w, u)| w && u.kind == mangrove_shader::ResourceType::Uav);
+    marks_for(writes_uav, crate::descriptor::uav_host_copy_state())
+}
+
+/// The marks [`per_pipeline_write_marks`] decides from the two facts it
+/// knows: whether the container writes an unordered view, and what the
+/// current unordered views say about host copies ([`None`]: none recorded
+/// yet — a pipeline made before the title binds its first heap). Nothing
+/// written: [`WriteMarks::None`]. Written and the state unknown or a host
+/// copy somewhere: `All` (which written view has the copy is a per-slot
+/// fact of the dispatch, and narrowing it further is the follow-up).
+/// Written and every current view read in place: `None`, the plan's
+/// per-pipeline decision; a view changing kind after the pipeline is the
+/// staleness edge.
+fn marks_for(writes_uav: bool, host_copy_uav: Option<bool>) -> mangrove_shader::emit::WriteMarks {
+    if writes_uav && host_copy_uav.unwrap_or(true) {
+        mangrove_shader::emit::WriteMarks::All
+    } else {
+        mangrove_shader::emit::WriteMarks::None
+    }
 }
 
 /// Whether the lanes of a wave first try their 64-bit atomics' locks in
@@ -532,8 +619,8 @@ pub(crate) fn under_wine() -> bool {
 
 /// [`build`] for translations with host workarounds (atomic locks, their
 /// rounds and umax reduction, bias as gradients, narrow waves, level-0
-/// size queries on writable images, and literal halves): their own cache
-/// entries, one per combination.
+/// size queries on writable images, literal halves, and unclamped heap
+/// indices): their own cache entries, one per combination.
 pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'static [u8; 32] {
     let locks = options.atomic_locks;
     let bias = options.bias_as_gradients;
@@ -547,6 +634,7 @@ pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'st
     let apart = options.host_wave32 && !options.halves_rendezvous;
     let cap_barriers = mangrove_shader::emit::cap_barriers_refused();
     let root_bounds = mangrove_shader::emit::root_bounds();
+    let heap_in_range = mangrove_shader::emit::heap_indices_in_range();
     let limits = options.thread_limits;
     let first_meet = options.host_wave32 && options.halves_rendezvous && options.halves_first_meet;
     let reduce_meet =
@@ -559,6 +647,7 @@ pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'st
         && !uav_level0
         && !apart
         && !cap_barriers
+        && !heap_in_range
         && !root_bounds
         && !limits
         && !first_meet
@@ -567,7 +656,7 @@ pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'st
     {
         return build();
     }
-    static BUILDS: [OnceLock<[u8; 32]>; 32768] = [const { OnceLock::new() }; 32768];
+    static BUILDS: [OnceLock<[u8; 32]>; 65536] = [const { OnceLock::new() }; 65536];
     let n = usize::from(locks)
         | usize::from(bias) << 1
         | usize::from(narrow) << 2
@@ -582,7 +671,8 @@ pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'st
         | usize::from(first_meet) << 11
         | usize::from(root_bounds) << 12
         | usize::from(reduce_meet) << 13
-        | usize::from(wide_meet) << 14;
+        | usize::from(wide_meet) << 14
+        | usize::from(heap_in_range) << 15;
     BUILDS[n].get_or_init(|| {
         let mut h = blake3::Hasher::new();
         h.update(build());
@@ -625,6 +715,9 @@ pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'st
         if cap_barriers {
             h.update(b"cap barriers refused");
         }
+        if heap_in_range {
+            h.update(b"heap indices in range");
+        }
         if limits {
             h.update(b"thread limits");
         }
@@ -643,7 +736,7 @@ pub(crate) fn runtime_options() -> mangrove_shader::emit::Options {
     // 32-lane waves, wave64 programs run in halves (`build` keys on it).
     mangrove_shader::emit::Options {
         view_marks: true,
-        write_marks: mangrove_shader::emit::WriteMarks::All,
+        write_marks: write_marks_override().unwrap_or(mangrove_shader::emit::WriteMarks::All),
         atomic_locks: atomic_locks(),
         atomic_lock_rounds: atomic_lock_rounds(),
         atomic_umax: atomic_umax(),
@@ -854,6 +947,13 @@ pub(crate) fn host_shader_with(
     let mut options = options;
     // One program at a time, if the switch lists hashes.
     options.uav_size_level0 = uav_size_level0_for(container);
+    // The switch unset: each pipeline's write marks from the views' kinds
+    // (D2 step 3 of the plan); the switch set, its value for every
+    // pipeline (runtime_options already took it).
+    #[cfg(any(windows, test))]
+    if write_marks_override().is_none() {
+        options.write_marks = per_pipeline_write_marks(container);
+    }
     if per_shader_keys() {
         return match CACHE.get() {
             Some(cache) => host_shader_per_shader(cache, container, options),
@@ -2144,5 +2244,32 @@ mod tests {
         let refusal = Err("GFX10 code at 0x10: x is not supported".to_owned());
         assert_eq!(decode(&encode(&refusal)), Some(refusal));
         assert_eq!(decode(&[b"VSHE".as_slice(), &[0xff]].concat()), None);
+    }
+
+    /// The marks D2 step 3 decides from the two facts (item 3): nothing
+    /// written needs no marks; a written unordered view keeps the marks
+    /// while the views' state is unknown (no view recorded yet) or a host
+    /// copy is somewhere, and drops them only while every current view is
+    /// read in place.
+    #[test]
+    fn marks_for_the_two_facts() {
+        use mangrove_shader::emit::WriteMarks;
+        assert_eq!(marks_for(false, None), WriteMarks::None);
+        assert_eq!(marks_for(false, Some(true)), WriteMarks::None);
+        assert_eq!(marks_for(false, Some(false)), WriteMarks::None);
+        assert_eq!(marks_for(true, None), WriteMarks::All);
+        assert_eq!(marks_for(true, Some(true)), WriteMarks::All);
+        assert_eq!(marks_for(true, Some(false)), WriteMarks::None);
+    }
+
+    /// A container that does not parse keeps today's marks: a tracking
+    /// failure or a foreign container must not silently drop them.
+    #[test]
+    fn per_pipeline_write_marks_of_a_junk_container_is_all() {
+        use mangrove_shader::emit::WriteMarks;
+        assert_eq!(
+            per_pipeline_write_marks(b"not a container at all"),
+            WriteMarks::All
+        );
     }
 }

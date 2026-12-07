@@ -126,8 +126,8 @@ pub(super) enum Cmd {
 }
 
 /// The title methods [`Cmd`]s stand for, by [`Cmd::code`] (the watchdog's
-/// report).
-const NAMES: [&str; 34] = [
+/// report; [`crate::translate_prof`]'s line too).
+pub(crate) const NAMES: [&str; 34] = [
     "DrawInstanced",
     "DrawIndexedInstanced",
     "Dispatch",
@@ -501,7 +501,11 @@ fn replay(this: This, cmds: &[Cmd], progress: &watchdog::Progress) {
     use super::state;
     for (at, &cmd) in cmds.iter().enumerate() {
         progress.at.store(at as u32, Relaxed);
-        progress.cmd.store(cmd.code(), Relaxed);
+        let code = cmd.code();
+        progress.cmd.store(code, Relaxed);
+        // `MANGROVE_TRANSLATE_PROFILE=1`: the command's translation, timed
+        // by its kind (`crate::translate_prof`).
+        let _timed = crate::translate_prof::time(code);
         match cmd {
             Cmd::Draw(v, i, f, fi) => state::draw(this, v, i, f, fi),
             Cmd::DrawIndexed(n, i, f, b, fi) => state::draw_indexed(this, n, i, f, b, fi),

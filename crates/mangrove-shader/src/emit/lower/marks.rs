@@ -100,15 +100,18 @@ impl<'a> Lower<'a> {
 
     /// Whether stores through the unordered view `h` mark their pages
     /// ([`Self::mark_view_write`]): with [`Parts::view_marks`], all of them
-    /// ([`WriteMarks::All`]), or with [`WriteMarks::HeapOnly`] those through
+    /// ([`WriteMarks::All`]), with [`WriteMarks::HeapOnly`] those through
     /// views no table names ([`Lower::untabled_writes`]): the heap itself's
-    /// and root views. A table's view marks nothing then: the host takes
-    /// the range it declares for it as written.
+    /// and root views, or none of them ([`WriteMarks::None`], D2 step 3: a
+    /// program whose written views are all read in place). A table's view
+    /// marks nothing then: the host takes the range it declares for it as
+    /// written.
     pub(super) fn writes_marked(&self, h: V) -> bool {
         self.x.view_marks
             && match self.x.write_marks {
                 WriteMarks::All => true,
                 WriteMarks::HeapOnly => self.untabled_writes.contains(&h),
+                WriteMarks::None => false,
             }
     }
 

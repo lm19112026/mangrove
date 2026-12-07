@@ -3258,6 +3258,32 @@ fn heap_constants(op: u32) -> Lowered {
     lower_with(&stored(2, &body, 32, 1 << (op - 8), false), layout, used).unwrap()
 }
 
+/// The heap index clamps go out where the host's heaps hold the index (D2
+/// step 3 (b) of the plan): every handle's clamp and the stride guard's
+/// clamp lose their compare and select; the loads the guard and the access
+/// need stay.
+#[test]
+fn the_heap_index_clamps_go_out_when_the_index_is_in_range() {
+    use super::super::with_heap_indices_in_range;
+    let clamped = heap_constants(12);
+    let unclamped = with_heap_indices_in_range(true, || heap_constants(12));
+    // Three clamps, two instructions (a compare and a select) each: the
+    // heap-direct load's handle and the stride guard's, and the store's
+    // handle (every descriptor handle clamps, a table view's too).
+    assert_eq!(
+        clamped.shape.instructions - unclamped.shape.instructions,
+        6,
+        "{:?} against {:?}",
+        clamped.shape,
+        unclamped.shape
+    );
+    // The stride guard's load and the access's own stay, as they were.
+    assert_eq!(unclamped.raw_load_args.len(), 5);
+    assert_eq!(wide_loads(&unclamped), wide_loads(&clamped));
+    // The two modules are not the same module.
+    assert_ne!(clamped.dxil, unclamped.dxil);
+}
+
 /// A buffer descriptor built around the root CBV at s[0:1], in s[8:11].
 const ROOT_CBV_DESCRIPTOR: [u32; 5] = [
     0xBE88_0300, // s_mov_b32 s8, s0

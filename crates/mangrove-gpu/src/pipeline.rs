@@ -513,8 +513,8 @@ fn decode_written(bytes: &[u8], used: usize) -> Option<(Vec<bool>, bool)> {
 /// table_offset_dwords)` descriptor; any store whose target cannot be resolved
 /// to a known root or table descriptor (or goes through the dynamic resource
 /// heap) sets `write_unknown` so all table UAVs keep writeback.
-#[cfg(windows)]
-fn written_used(
+#[cfg(any(windows, test))]
+pub(crate) fn written_used(
     program: &mangrove_shader::NativeProgram,
     used: &[mangrove_shader::UsedResource],
 ) -> (Vec<bool>, bool) {
@@ -697,6 +697,8 @@ fn make_thread_limited(shader: &Shader) -> Option<&'static host::HostPipeline> {
         thread_limits: true,
         ..crate::shader_cache::runtime_options()
     };
+    // The per-pipeline marks (D2 step 3) apply inside `host_shader_with`
+    // when the switch is unset; this path translates through it.
     let host = match crate::shader_cache::host_shader_with(&bytes, options).0 {
         Ok(host) => host,
         Err(e) => {
@@ -911,6 +913,18 @@ fn build_linked_pair(
     let pixel_bytes = ps.map(Shader::container_bytes);
     let mut options = crate::shader_cache::runtime_options();
     options.per_vertex_center = per_vertex_center;
+    if crate::shader_cache::write_marks_override().is_none() {
+        // A linked pair's marks are the two stages' marks' worst case.
+        let ms = crate::shader_cache::per_pipeline_write_marks(&mesh_bytes);
+        let ps = pixel_bytes
+            .as_deref()
+            .map(crate::shader_cache::per_pipeline_write_marks);
+        options.write_marks = if ps == Some(mangrove_shader::emit::WriteMarks::All) {
+            mangrove_shader::emit::WriteMarks::All
+        } else {
+            ms
+        };
+    }
     match mangrove_shader::emit::translate_linked(&mesh_bytes, pixel_bytes.as_deref(), options) {
         Ok((ms_host, ps_host)) => {
             let ms_bytes = metal_mesh_output_bytes(&ms_host.dxil);
@@ -982,6 +996,9 @@ pub(crate) fn translate_pixel_center(ps: &Shader) -> Option<Arc<Shader>> {
     } else {
         let mut options = crate::shader_cache::runtime_options();
         options.per_vertex_center = true;
+        if crate::shader_cache::write_marks_override().is_none() {
+            options.write_marks = crate::shader_cache::per_pipeline_write_marks(&bytes);
+        }
         match mangrove_shader::emit::translate_with(&bytes, options) {
             Ok(host) => {
                 let ps_t = ps.translated()?;

@@ -2337,6 +2337,27 @@ pub(crate) fn view(handle: u64) -> Option<ViewPin> {
     (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten()
 }
 
+/// What the current unordered-access views say about host copies (the
+/// canonical CPU mirrors behind them): `Some(true)` a view's resource has
+/// one, `Some(false)` none does (every current UAV view is read in place),
+/// `None` no unordered view is recorded at all — a pipeline translated
+/// before the title binds its first heap knows nothing yet, and its marks
+/// stay as today (`shader_cache::per_pipeline_write_marks`, D2 step 3 of
+/// the plan).
+#[cfg(any(windows, test))]
+pub(crate) fn uav_host_copy_state() -> Option<bool> {
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+    let mut seen = false;
+    let mut any = false;
+    for (view, _) in views.list.iter() {
+        if let View::Unordered(resource, _, _) = view {
+            seen = true;
+            any |= crate::resource::host_copy(*resource as crate::object::This).is_some();
+        }
+    }
+    seen.then_some(any)
+}
+
 /// Like [`view`], but reads the title descriptor slot through
 /// [`crate::host::read_into`] so unmapped heap pages never fault.
 #[cfg(windows)]
