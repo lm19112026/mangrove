@@ -118,6 +118,15 @@ pub const SIGNAL: u32 = 7;
 pub const RELEASE: u32 = 8;
 /// [`WAIT`]: waits (up to `timeout_ms`) for the event to reach `value`.
 pub const WAIT: u32 = 9;
+/// The run's MTL4 queue (`mtl4`) waits for the tile mappings' event of
+/// Metal queue `queue` to reach `value`, before the next [`COMMIT`]: the
+/// run's work starts behind the mapping that set it (D6: the run and the
+/// mappings sit on two MTL4 queues with no order between them).
+pub const WAIT_TILES: u32 = 10;
+/// The tile mappings' MTL4 queue of Metal queue `queue` waits for `event`
+/// to reach `value`, before the mapping asked for next: a mapping applies
+/// behind the run before it, which signals `event` at its end.
+pub const TILES_WAIT: u32 = 11;
 
 /// `WMTCommandType` of the compute commands (`mangrove_metal::compute`).
 pub mod compute {
@@ -383,6 +392,8 @@ pub unsafe fn run(p: &mut Mtl4Params) -> Result<(), String> {
             SIGNAL => signal(p),
             RELEASE => release(p),
             WAIT => wait(p),
+            WAIT_TILES => wait_tiles(p),
+            TILES_WAIT => tiles_wait(p),
             op => Err(format!("an unknown Metal 4 op {op}")),
         };
         objc_autoreleasePoolPop(pool);
@@ -417,6 +428,56 @@ unsafe fn queue(p: &mut Mtl4Params) -> Result<(), String> {
     queues.insert(p.queue, (mtl4, event));
     p.mtl4 = mtl4;
     p.event = event;
+    Ok(())
+}
+
+/// [`WAIT_TILES`].
+///
+/// # Safety
+/// `p.mtl4` is the run's live queue and `p.queue` a live Metal queue.
+unsafe fn wait_tiles(p: &mut Mtl4Params) -> Result<(), String> {
+    if p.mtl4 == 0 || p.queue == 0 {
+        return Err("no Metal 4 queue or no queue".into());
+    }
+    // SAFETY: by the caller; the queue's method with its signature.
+    unsafe {
+        let (_, event) = super::tiles::mapping_queue(p.queue)?;
+        if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
+            eprintln!("mtl4: run queue waits for tiles event {event} value {}", p.value);
+        }
+        send!(
+            p.mtl4 as Id,
+            c"waitForEvent:value:",
+            event as Id => Id,
+            p.value => u64;
+            -> ()
+        );
+    }
+    Ok(())
+}
+
+/// [`TILES_WAIT`].
+///
+/// # Safety
+/// `p.queue` is a live Metal queue and `p.event` a live shared event.
+unsafe fn tiles_wait(p: &mut Mtl4Params) -> Result<(), String> {
+    if p.queue == 0 || p.event == 0 {
+        return Err("no queue or no event".into());
+    }
+    // SAFETY: by the caller; the queue's method with its signature.
+    unsafe {
+        let (mtl4, _) = super::tiles::mapping_queue(p.queue)?;
+        if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
+            eprintln!("mtl4: mapping queue waits for run event {} value {}", p.event, p.value);
+        }
+        send!(
+            mtl4 as Id,
+            c"waitForEvent:value:",
+            p.event as Id => Id,
+            p.value => u64;
+            -> ()
+        );
+    }
     Ok(())
 }
 

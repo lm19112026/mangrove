@@ -1529,6 +1529,12 @@ pub mod mtl4_op {
     pub const RELEASE: u32 = 8;
     /// Waits (up to `timeout_ms`) for the queue's event to reach `value`.
     pub const WAIT: u32 = 9;
+    /// The run's MTL4 queue waits for the tile mappings' event of Metal
+    /// queue `queue` to reach `value` (before the next commit).
+    pub const WAIT_TILES: u32 = 10;
+    /// The tile mappings' MTL4 queue of Metal queue `queue` waits for
+    /// `event` to reach `value` (before the mapping asked for next).
+    pub const TILES_WAIT: u32 = 11;
 }
 
 /// A placement heap of shared memory ([`Msc::tiles_heap_create`]): an
