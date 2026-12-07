@@ -2210,6 +2210,51 @@ pub(crate) mod tests {
         assert!(attempted && read > 0 && upload.is_none());
     }
 
+    /// Per-slot staging (D3 step 3): the staging space a flight slot's
+    /// preparation took is not handed out again while that slot's flight may
+    /// still run: recycling the next slots (the preparation behind it) never
+    /// frees or rewinds it; only the slot's own recycle does.
+    #[test]
+    fn staging_space_of_a_slot_is_not_rewound_by_the_next_slots() {
+        let Some(_host) = host() else {
+            return; // no host GPU here
+        };
+        let _serial = STAGING_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let at = |(_, offset, data): (ID3D12Resource, u64, *mut u8)| (data as usize, offset);
+        recycle_slot(0);
+        recycle_slot(1);
+        recycle_slot(0);
+        let first = at(staging_space(4096).expect("slot 0 staging"));
+        // The next slot's preparation: it must not be given slot 0's bytes.
+        recycle_slot(1);
+        let second = at(staging_space(4096).expect("slot 1 staging"));
+        recycle_slot(2);
+        let third = at(staging_space(4096).expect("slot 2 staging"));
+        let end = |(data, _): (usize, u64)| data..data + 4096;
+        for other in [second, third] {
+            let (a, b) = (end(first), end(other));
+            assert!(a.end <= b.start || b.end <= a.start, "{first:?} {other:?}");
+        }
+        let (a, b) = (end(second), end(third));
+        assert!(a.end <= b.start || b.end <= a.start);
+        // Slot 0's own recycle frees its chunk again: its space is reusable.
+        recycle_slot(0);
+        let chunk_of = |(data, offset): (usize, u64)| data - offset as usize;
+        let free = CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+        let held = |chunk: usize| {
+            free.free.iter().any(|(_, data)| *data == chunk)
+                || free.in_use.iter().flatten().any(|(_, data)| *data == chunk)
+                || free
+                    .current
+                    .as_ref()
+                    .is_some_and(|(_, data)| *data == chunk)
+        };
+        assert!(held(chunk_of(first)), "the chunk is kept, not lost");
+        assert!(held(chunk_of(second)) && held(chunk_of(third)));
+    }
+
+    static STAGING_TEST: Mutex<()> = Mutex::new(());
+
     #[test]
     fn dirty_rows_switch_defaults_on_and_honors_zero() {
         use std::ffi::OsStr;
