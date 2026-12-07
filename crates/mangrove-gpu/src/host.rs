@@ -11176,6 +11176,7 @@ impl Meter {
             crate::twin::log(report_frames);
             crate::census::log(report_frames);
             crate::draw::table_memo_line(report_frames);
+            crate::draw::table_share_line(report_frames);
             if let Some(line) = crate::list::defer_line(report_frames) {
                 tracing::info!("{line}");
             }
