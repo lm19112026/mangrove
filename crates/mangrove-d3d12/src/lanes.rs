@@ -357,6 +357,66 @@ pub(crate) fn wait(
     Ok(true)
 }
 
+/// `MangroveQueueWaitCpu`: the queue at `queue` (its address) of lane
+/// `lane` waits on the GPU until `fence` reaches `value`, for a fence only
+/// the CPU signals (`ID3D12Fence::Signal`), on every lane count. Ok(true)
+/// where the wait holds on the GPU (or the fence has reached the value);
+/// Ok(false) where it cannot (no shared events, or work waited for piece by
+/// piece): the caller waits on the CPU instead.
+///
+/// The fence's event is made as for a wait between lanes ([`wait`]), at the
+/// value the fence has reached; the CPU's signals set it from then on
+/// (`Fence::event_follows`). The lane's next command buffer waits for the
+/// event, then an encoder behind the lane's chain, so every later encoder
+/// of the lane waits for it. A Metal 4 run is not ordered behind that wait
+/// by the chain's fences, so batches keep their work on Metal 3 until the
+/// fence reached the value ([`mtl4::hold_runs_for`]).
+pub(crate) fn wait_cpu(
+    gpu: &'static Gpu,
+    lane: usize,
+    queue: usize,
+    fence: &ID3D12Fence,
+    value: u64,
+) -> windows_core::Result<bool> {
+    let f = fence.cast_object_ref::<Fence>()?;
+    let Some(events) = gpu.wm.events.as_ref() else {
+        return Ok(false);
+    };
+    if submit::sync() || submit::fence(gpu) == 0 {
+        return Ok(false);
+    }
+    let mut batch = submit::Batch::on_lane(gpu, queue, 0, lane);
+    let event = {
+        let mut g = f.gpu_side();
+        if g.event == 0 {
+            // SAFETY: a winemetal call on our device; the event is the
+            // fence's from now on, released with it.
+            let e = unsafe { (events.MTLDevice_newSharedEvent)(gpu.device) };
+            if e == 0 {
+                return Ok(false);
+            }
+            // What the fence reached so far (a signal meanwhile sets the
+            // event once this lock is let go).
+            let reached = f.value.lock().unwrap_or_else(|e| e.into_inner()).0;
+            // SAFETY: our new event.
+            unsafe { (events.MTLSharedEvent_signalValue)(e, reached) };
+            g.event = e;
+        }
+        g.event
+    };
+    if f.value.lock().unwrap_or_else(|e| e.into_inner()).0 >= value {
+        return Ok(true);
+    }
+    crate::mtl4::hold_runs_for(fence, value);
+    batch.metal(None, |cmdbuf, chain| {
+        encode_wait(gpu, cmdbuf, chain, event, value)
+    });
+    submit::add(submit::S::CpuFenceWaits, 1);
+    drop(batch);
+    submit::queue_wait(queue, fence, value);
+    Ok(true)
+}
+
 impl Drop for Fence {
     fn drop(&mut self) {
         let event = self.gpu.get_mut().map_or(0, |g| g.event);

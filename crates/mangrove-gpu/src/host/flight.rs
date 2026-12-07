@@ -84,6 +84,9 @@ struct LaunchJob {
     /// (`super::held`): the hold begins first, and the lists and their
     /// signal are held behind it until the release.
     held: Option<Arc<super::held::HeldLaunch>>,
+    /// `MANGROVE_FLIGHTS_OVERLAP=1`: the flight value whose landing the
+    /// queue waits for on the GPU before its lists (`super::overlap`).
+    landed_wait: Option<u64>,
 }
 
 static LAUNCH_QUEUE: Mutex<VecDeque<LaunchJob>> = Mutex::new(VecDeque::new());
@@ -192,6 +195,12 @@ fn ensure_launch_worker() {
                             if let Err(e) = queue.Wait(wait_fence, wait.queue_fence_value) {
                                 tracing::warn!(error = %e, "early-pump fence wait failed");
                             }
+                        }
+                        // `MANGROVE_FLIGHTS_OVERLAP=1`: behind the landing of
+                        // a flight whose bottom-of-pipe writes it may read in
+                        // place, on the GPU.
+                        if let Some(v) = job.landed_wait {
+                            super::overlap::gpu_wait(host, &queue, v);
                         }
                         queue.ExecuteCommandLists(&job.lists.0);
                         if let Err(e) = queue.Signal(fence, job.queue_fence_value).and_then(|()| {
@@ -863,6 +872,11 @@ pub(crate) enum Early {
     /// `MANGROVE_SPEC_PREP=1`: the GPU had run the flight in the air, which
     /// lands at once for what waits on its fences ([`land_if_done`]).
     Done,
+    /// `MANGROVE_FLIGHTS_OVERLAP=1`: the flight in the air writes
+    /// bottom-of-pipe values into memory read in place at its landing, and
+    /// the new one cannot wait for that landing on the GPU (a launch split
+    /// over two queues, or no such wait here): it lands first.
+    InPlace,
     /// `MANGROVE_SPEC_PREP=1`: the settle of a preparation behind a flight
     /// writing title memory at addresses known only at its landing
     /// ([`Writes::unknown`]).
@@ -931,6 +945,10 @@ pub(crate) struct Writes {
     /// launching, then asks again for what it asked meanwhile (the settle,
     /// `Batch::settle`).
     unknown: u8,
+    /// `MANGROVE_FLIGHTS_OVERLAP=1`: its landing writes bottom-of-pipe values
+    /// into memory read in place, taken as known: a flight launched behind
+    /// it waits for its landing on the GPU (`super::overlap`).
+    in_place: bool,
 }
 
 impl Writes {
@@ -946,6 +964,18 @@ impl Writes {
         Unknown::ALL
             .into_iter()
             .find(|&why| self.unknown & (1 << why as u8) != 0)
+    }
+
+    /// Its landing writes into memory read in place, taken as known
+    /// (`MANGROVE_FLIGHTS_OVERLAP=1`): a flight behind it runs only once it
+    /// landed.
+    pub(crate) fn in_place(&mut self) {
+        self.in_place = true;
+    }
+
+    /// Whether a flight behind it must wait for its landing ([`Self::in_place`]).
+    pub(crate) fn is_in_place(&self) -> bool {
+        self.in_place
     }
 
     /// Adds host copy `copy` whole, by address only: shaders write it at
@@ -1001,6 +1031,7 @@ impl Writes {
         self.marks |= other.marks;
         self.tables |= other.tables;
         self.unknown |= other.unknown;
+        self.in_place |= other.in_place;
     }
 
     /// Sorts and merges the spans.
@@ -2246,7 +2277,8 @@ fn blocked_line(frames: f64) -> Option<String> {
          prepared behind it, then landed it for: eviction {:.1}, view remake {:.1}, barrier lists {:.1}, heap fill \
          {:.1}, title copies {:.1}, write marks of the new one {:.1}, no second mark {:.1}, what it writes {:.1}, CPU \
          reads {:.1}, page tables it reads {:.1}, first reads it may make {:.1}, its run done {:.1}, the settle of \
-         its writes at unknown addresses {:.1} (MANGROVE_FLY_BEHIND: {rules}; MANGROVE_SPEC_PREP {})",
+         its writes at unknown addresses {:.1}, bottom-of-pipe writes into memory read in place with no GPU wait \
+         {:.1} (MANGROVE_FLY_BEHIND: {rules}; MANGROVE_SPEC_PREP {})",
         n.iter().sum::<u64>() as f64 / frames.max(f64::MIN_POSITIVE),
         per(Blocked::Behind as usize),
         per(Blocked::NoneInAir as usize),
@@ -2270,6 +2302,7 @@ fn blocked_line(frames: f64) -> Option<String> {
         early(Early::Owing),
         early(Early::Done),
         early(Early::Settle),
+        early(Early::InPlace),
         on(spec_prep_enabled()),
     ))
 }
@@ -2279,6 +2312,7 @@ fn blocked_line(frames: f64) -> Option<String> {
 pub(crate) fn log_frame(frames: f64) {
     crate::slot_group::log(frames);
     super::held::log(frames);
+    super::overlap::log(frames);
     split::log_frame(frames);
     let (flights, us) = take_flight_times();
     let worker = crate::queue::take_worker_us();
@@ -2729,6 +2763,10 @@ struct InFlight {
     /// Its programs mark reads of slots of heaps they index
     /// ([`owing_exact`]).
     reads_heaps: bool,
+    /// `MANGROVE_FLIGHTS_OVERLAP=check`: its landing's writes are not known
+    /// only for bottom-of-pipe writes into memory read in place; with the
+    /// switch on they would be.
+    would_overlap: bool,
 }
 
 impl HostList {
@@ -2847,8 +2885,26 @@ impl Host {
         // (`MANGROVE_PREP_AHEAD=ranges`) has known writes: union what the
         // preparation must keep off.
         let mut shown = false;
+        // `MANGROVE_FLIGHTS_OVERLAP=1`: the newest flight in the air whose
+        // landing writes into memory read in place, which this one waits
+        // for on the GPU; `=check`: whether the flights in the air would
+        // have let this one be prepared behind them.
+        let mut landed_wait = None;
+        let mut would_overlap = false;
         let (behind, ahead_of) = if ahead {
             let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+            landed_wait = state
+                .flights
+                .iter()
+                .filter(|f| f.writes.as_ref().is_some_and(Writes::is_in_place))
+                .map(|f| f.fence_value)
+                .max();
+            would_overlap = super::overlap::check()
+                && state.flights.iter().any(|f| f.would_overlap)
+                && state
+                    .flights
+                    .iter()
+                    .all(|f| f.quiet || f.writes.is_some() || f.would_overlap);
             if state.flights.is_empty() {
                 (false, None)
             } else if state.flights.iter().all(|f| f.quiet) {
@@ -2914,6 +2970,10 @@ impl Host {
             // touches any shared Shadow, upload staging pool, or Mark
             // buffer (and, without `MANGROVE_SYNC_EARLY`, descriptor heap).
             self.finish_flight_locked(&mut submitted, None, None);
+            if would_overlap {
+                super::overlap::add(super::overlap::Count::Would, 1);
+                super::overlap::add_wait(asked.elapsed());
+            }
         }
         let landed = std::time::Instant::now();
 
@@ -2993,6 +3053,23 @@ impl Host {
         }
         if behind && self.has_in_flight() && self.mark_for_slot(slot).is_none() {
             land_ahead(Early::NoMark);
+        }
+        // `MANGROVE_FLIGHTS_OVERLAP=1`: behind a flight whose landing writes
+        // into memory read in place, the queue waits for that landing on the
+        // GPU before this one's lists; held, the release comes after it; a
+        // launch split over two queues, or no such wait here, lands it first.
+        let mut landed_wait = landed_wait.filter(|_| behind);
+        if landed_wait.is_some() {
+            super::overlap::add(super::overlap::Count::Behind, 1);
+            if hold {
+                landed_wait = None;
+            } else if splitting || !super::overlap::gpu_wait_available(self) {
+                if self.has_in_flight() {
+                    super::overlap::add(super::overlap::Count::LandedFirst, 1);
+                    land_ahead(Early::InPlace);
+                }
+                landed_wait = None;
+            }
         }
         PREPARING_AHEAD.with(|c| c.set(None));
         AHEAD_OF.with(|w| w.borrow_mut().take());
@@ -3127,6 +3204,7 @@ impl Host {
                     launch_seq,
                     waits: in_air_waits.to_vec(),
                     held: held.clone(),
+                    landed_wait,
                 });
             }
             LAUNCH_WORK.notify_one();
@@ -3165,6 +3243,10 @@ impl Host {
                     if let Err(e) = queue.Wait(wait_fence, wait.queue_fence_value) {
                         tracing::warn!(error = %e, "early-pump fence wait failed");
                     }
+                }
+                // `MANGROVE_FLIGHTS_OVERLAP=1` (never split, see above).
+                if let Some(v) = landed_wait {
+                    super::overlap::gpu_wait(self, &queue, v);
                 }
                 if let Some(plan) = &plan {
                     #[cfg(test)]
@@ -3230,7 +3312,7 @@ impl Host {
         // `MANGROVE_SPEC_PREP=1`: writes at addresses known only at its
         // landing are taken too (`Writes::unknown`); the preparation behind
         // it settles.
-        let (writes, unknown) = if !quiet && prep_ranges_enabled() {
+        let (writes, unknown, would_overlap) = if !quiet && prep_ranges_enabled() {
             let mut w = Writes::default();
             let spec = spec_prep_enabled();
             match segments
@@ -3239,12 +3321,23 @@ impl Host {
             {
                 Ok(()) => {
                     let first = w.first_unknown();
-                    (Some(w), first)
+                    (Some(w), first, false)
                 }
-                Err(why) => (None, Some(why)),
+                Err(why) => {
+                    // `MANGROVE_FLIGHTS_OVERLAP=check`: would they be known
+                    // with bottom-of-pipe writes into memory read in place
+                    // known (asked dry: nothing held)?
+                    let would = why == Unknown::BottomOfPipe && super::overlap::check() && {
+                        let mut dry = Writes::default();
+                        segments
+                            .iter()
+                            .all(|s| s.ahead_writes_as(&mut dry, spec, true, true).is_ok())
+                    };
+                    (None, Some(why), would)
+                }
             }
         } else {
-            (None, None)
+            (None, None, false)
         };
         let split_count = native_boundaries.len();
         let reads_heaps = marks && !prep.heaps.is_empty();
@@ -3293,6 +3386,7 @@ impl Host {
             peeks_marks: false,
             in_place_marks: !marks || matches!(in_place_marks, Some(Ok(()))),
             reads_heaps,
+            would_overlap,
         };
         if holding {
             HELD_IN_AIR.fetch_add(1, Ordering::AcqRel);
@@ -3753,6 +3847,9 @@ impl Host {
             };
             if let Some((is_async, v)) = newest {
                 wait_all_launched();
+                // A newer flight may wait on the GPU for this landing
+                // (`MANGROVE_FLIGHTS_OVERLAP=1`): let it run first.
+                super::overlap::landed(flight.fence_value, gpu_done);
                 self.wait_for_queue(is_async, v);
             }
             self.lost(submitted, mark);
@@ -3799,6 +3896,9 @@ impl Host {
         for copy in &flight.armed {
             copy.disarm_undeclared();
         }
+        // Its writes are in title memory: flights waiting on the GPU for
+        // this landing run (`MANGROVE_FLIGHTS_OVERLAP=1`).
+        super::overlap::landed(done, gpu_done);
 
         let (probe, land_why) = (prep_ahead_enabled(), crate::land_why::on());
         if probe || land_why {
@@ -3963,6 +4063,7 @@ mod tests {
 
     mod known_tests;
     mod marks_behind_tests;
+    mod overlap_tests;
 
     use super::*;
     use crate::backend::{
