@@ -517,8 +517,10 @@ fn open(
     // A draw pass's encoder put off to its end, where its store actions
     // are known (`actions`): only where its draws are kept for it until
     // then.
-    let later =
-        clear.is_none() && actions::on() && batch.batching_encoders() && debug::msc(gpu).is_none();
+    let later = clear.is_none()
+        && (actions::on() || actions::memoryless())
+        && batch.batching_encoders()
+        && debug::msc(gpu).is_none();
     let encoder = if later {
         if !batch.render_later(&info) {
             return false;

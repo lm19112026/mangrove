@@ -54,6 +54,12 @@ pub struct ConstMemoryPointer {
 pub const STORAGE_SHARED: u64 = 0;
 /// `WMTResourceOptions`: only the GPU reaches the memory.
 pub const STORAGE_PRIVATE: u64 = 32;
+/// `WMTResourceOptions`: the memory is the render pass's tiles. A
+/// memoryless texture has no device memory of its own: it is an attachment
+/// of a render pass and nothing else (no sampler, no copy, no later pass
+/// reads it), its contents living and dying with the pass (D4 step 2,
+/// memoryless intermediates).
+pub const STORAGE_MEMORYLESS: u64 = 48;
 /// `WMTResourceOptions`: hazards not tracked by Metal (we place barriers).
 pub const HAZARD_UNTRACKED: u64 = 256;
 
