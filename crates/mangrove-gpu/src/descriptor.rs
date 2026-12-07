@@ -1800,7 +1800,7 @@ impl<K: Ord + Eq + std::hash::Hash, V> Lookup<K, V> {
     fn len(&self) -> usize {
         self.tree.len() + self.hash.len()
     }
-    #[cfg(test)]
+    #[cfg(any(windows, test))]
     fn keys(&self) -> impl Iterator<Item = &K> {
         self.tree.keys().chain(self.hash.keys())
     }
@@ -2115,6 +2115,52 @@ impl Views {
         self.index.insert(view, i);
         (i, generation)
     }
+
+    /// Whether a current entry holds an unordered-access view, and the
+    /// distinct non-null resources those views name. Freed entries are left
+    /// out: their resources may be gone ([`uav_host_copy_state`]).
+    #[cfg(any(windows, test))]
+    fn current_unordered(&self) -> (bool, Vec<usize>) {
+        let mut seen = false;
+        let mut resources = Vec::new();
+        for view in self.index.keys() {
+            if let View::Unordered(resource, _, _) = view {
+                seen = true;
+                if *resource != 0 {
+                    resources.push(*resource);
+                }
+            }
+        }
+        resources.sort_unstable();
+        resources.dedup();
+        (seen, resources)
+    }
+
+    /// The table's part of [`forget`]: frees the entries that name
+    /// `resource` under a new generation; returns each freed entry's index
+    /// and old generation. The lock-free generation mirror is the caller's
+    /// to clear (as for [`Views::entry_kept`]).
+    fn forget_resource(&mut self, resource: usize) -> Vec<(u32, u32)> {
+        let mut gone = Vec::new();
+        let Some(entries) = self.by_resource.remove(&resource) else {
+            return gone;
+        };
+        for i in entries {
+            let (view, generation) = self.list[i as usize].clone();
+            // Entries freed through a view's other resource may hold another
+            // view by now.
+            if self.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
+                continue;
+            }
+            self.index.remove(&view);
+            self.list[i as usize].1 = next_generation(generation);
+            // The view's other resource (a counter) keeps a stale entry, which
+            // `forget` of that resource skips.
+            self.free.push(i);
+            gone.push((i, generation));
+        }
+        gone
+    }
 }
 
 /// O(1) view-table counts for diagnostics: `[slots_total, live, cbv_live, placed_live]`.
@@ -2268,36 +2314,18 @@ pub(crate) fn views_forgot() -> u64 {
 
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
-    #[cfg(windows)]
-    let mut gone: Vec<(u32, u32)> = Vec::new();
-    let removed = {
+    let gone = {
         let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
-        let Some(entries) = views.by_resource.remove(&resource) else {
-            return;
-        };
-        let mut removed = false;
-        for i in entries {
-            let (view, generation) = views.list[i as usize].clone();
-            // Entries freed through a view's other resource may hold another
-            // view by now.
-            if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
-                continue;
-            }
-            views.index.remove(&view);
-            views.list[i as usize].1 = next_generation(generation);
+        let gone = views.forget_resource(resource);
+        for &(i, _) in &gone {
             set_view_gen(i, 0);
-            // The view's other resource (a counter) keeps a stale entry, which
-            // `forget` of that resource skips.
-            views.free.push(i);
-            removed = true;
-            #[cfg(windows)]
-            gone.push((i, generation));
         }
-        if removed {
+        if !gone.is_empty() {
             VIEWS_FORGOT.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
-        removed
+        gone
     };
+    let removed = !gone.is_empty();
     #[cfg(windows)]
     if removed {
         gpu_views::on_resource_forgot(resource);
@@ -2489,24 +2517,50 @@ pub(crate) fn view(handle: u64) -> Option<ViewPin> {
 /// before the title binds its first heap knows nothing yet, and its marks
 /// stay as today (`shader_cache::per_pipeline_write_marks`, D2 step 3 of
 /// the plan).
+///
+/// Only current entries count: a freed entry keeps its old view in
+/// [`Views::list`], and the resource it names may be gone (its memory freed
+/// and reused). The resources are pinned under the shared lock and asked
+/// after it is released: asking may make a host texture (`shared_texture`,
+/// the memory maps, D3D12 calls), and a reader that waits while it holds
+/// `VIEWS` stops every writer for good, and behind the writer every other
+/// reader (the 7 Dec freezes: the title stopped submitting while a shader's
+/// translation asked here, which every translation does).
 #[cfg(any(windows, test))]
 pub(crate) fn uav_host_copy_state() -> Option<bool> {
-    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
-    let mut seen = false;
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut any = false;
-    for (view, _) in views.list.iter() {
-        if let View::Unordered(resource, _, _) = view {
-            seen = true;
-            #[cfg(windows)]
-            {
-                any |= crate::resource::host_copy(*resource as crate::object::This).is_some();
-            }
-            // Host copies exist only on Windows; the host unit tests see none.
-            #[cfg(not(windows))]
-            let _ = resource;
-        }
-    }
+    let (seen, pins) = {
+        let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+        let (seen, resources) = views.current_unordered();
+        // Host copies exist only on Windows: the host unit tests' views
+        // name no resource objects to pin.
+        #[cfg(not(windows))]
+        let pins: Vec<ViewPin> = {
+            drop(resources);
+            Vec::new()
+        };
+        // Current entries' resources are alive while the shared lock is
+        // held (their release forgets them under the exclusive one first).
+        #[cfg(windows)]
+        let pins: Vec<ViewPin> = resources
+            .into_iter()
+            .filter(|&r| crate::object::try_add_ref(r as This))
+            .map(|r| ViewPin {
+                view: View::Unordered(r, 0, None),
+                held: [r, 0],
+            })
+            .collect();
+        (seen, pins)
+    };
+    // Host copies exist only on Windows; the host unit tests see none.
+    #[cfg(windows)]
+    let any = pins
+        .iter()
+        .any(|pin| crate::resource::host_copy(pin.held[0] as This).is_some());
+    #[cfg(not(windows))]
+    let any = false;
+    // A pin's release may be the resource's last (its `forget` takes the
+    // exclusive lock): dropped here, with the lock released.
+    drop(pins);
     seen.then_some(any)
 }
 
@@ -4232,6 +4286,45 @@ pub(crate) mod tests {
         assert_eq!(views.address_entries, [5000, 5000]);
         assert_eq!(views.address_entries, live_counts(&views));
         let _ = views_kept();
+    }
+
+    /// The unordered views `uav_host_copy_state` asks about are the current
+    /// entries only: a freed entry keeps its old view in the list, and its
+    /// resource may be gone, its memory reused (the 7 Dec freezes: a
+    /// shader's translation asked a freed resource's host texture lock
+    /// under `VIEWS`, and every writer, then every title thread, waited for
+    /// good).
+    #[test]
+    fn only_current_unordered_entries_are_asked_about() {
+        for hashed in [false, true] {
+            let mut views = Views::default();
+            views.index.pinned = Some(hashed);
+            views.by_resource.pinned = Some(hashed);
+            assert_eq!(views.current_unordered(), (false, vec![]), "none recorded");
+            let (gone, alive, counter) = (0x1000usize, 0x2000usize, 0x3000usize);
+            let freed = views.entry_kept(View::Unordered(gone, counter, None));
+            views.entry_kept(View::Unordered(alive, 0, Some([7; 10])));
+            views.entry_kept(View::Unordered(alive, 0, Some([8; 10])));
+            views.entry_kept(View::Unordered(0, 0, None));
+            views.entry_kept(View::Constant(0x5678, 256));
+            assert_eq!(
+                views.current_unordered(),
+                (true, vec![gone, alive]),
+                "each live resource once, the null view's none"
+            );
+            // The title releases `gone`: its entry is freed, its view stays
+            // in the list under a new generation, and is not asked about.
+            assert_eq!(views.forget_resource(gone), vec![freed]);
+            let (i, generation) = freed;
+            assert!(matches!(views.list[i as usize].0, View::Unordered(r, ..) if r == gone));
+            assert_ne!(views.list[i as usize].1, generation);
+            assert_eq!(views.current_unordered(), (true, vec![alive]));
+            // Its counter's entry went with it: nothing left to forget.
+            assert_eq!(views.forget_resource(counter), vec![]);
+            // Only the null view left: seen, with no resource to ask.
+            views.forget_resource(alive);
+            assert_eq!(views.current_unordered(), (true, vec![]));
+        }
     }
 
     #[test]
