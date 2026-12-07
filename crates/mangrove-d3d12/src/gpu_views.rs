@@ -484,7 +484,7 @@ pub struct HeapTrans {
     pub miss: u64,
     /// The heap's slots translated.
     pub count: u32,
-    /// Bytes a record takes (a multiple of 4, at least 12).
+    /// Dwords a record takes (the kernel steps a `uint` pointer by it).
     pub stride: u32,
     /// The records' tag.
     pub tag: u32,
@@ -750,7 +750,9 @@ pub unsafe extern "system" fn MangroveTranslateHeapsAhead(
             addresses: a.addresses,
             miss: a.miss,
             count: a.count,
-            stride: a.stride,
+            // The kernel steps a `uint` pointer: the record's size in dwords,
+            // as the single-heap translation passes it (`record_stride / 4`).
+            stride: a.stride / 4,
             tag: a.tag,
             side_slots,
             address_slots,
