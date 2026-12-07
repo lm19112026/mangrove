@@ -26,6 +26,12 @@ mod archive;
 mod clock_probe_tests;
 mod debug;
 mod dxbc;
+mod icb;
+#[cfg(test)]
+mod icb_tests;
+mod mtl4;
+#[cfg(test)]
+mod mtl4_tests;
 mod pipeline;
 mod residency;
 mod sizes;
@@ -417,6 +423,37 @@ unsafe extern "C" fn tiles(args: *mut c_void) -> u32 {
     }
 }
 
+/// Unix call 12: Metal 4 command encoding for the title's compute and copy
+/// work (`mtl4`, D6).
+unsafe extern "C" fn mtl4(args: *mut c_void) -> u32 {
+    // SAFETY: the DLL passes an `Mtl4Params` it owns for the call.
+    let p = unsafe { &mut *args.cast::<mtl4::Mtl4Params>() };
+    // SAFETY: the caller's Metal objects and command chain, live for the
+    // call.
+    match unsafe { mtl4::run(p) } {
+        Ok(()) => {
+            p.error[0] = 0;
+            OK
+        }
+        Err(why) => fail_with(&mut p.error, &why),
+    }
+}
+
+/// Unix call 13: indirect command buffers for `ExecuteIndirect`'s dispatches
+/// (`icb`, D8).
+unsafe extern "C" fn icb_call(args: *mut c_void) -> u32 {
+    // SAFETY: the DLL passes an `IcbParams` it owns for the call.
+    let p = unsafe { &mut *args.cast::<icb::IcbParams>() };
+    // SAFETY: the caller's Metal objects, live for the call.
+    match unsafe { icb::run(p) } {
+        Ok(()) => {
+            p.error[0] = 0;
+            OK
+        }
+        Err(why) => fail_with(&mut p.error, &why),
+    }
+}
+
 /// The pipeline archive's call numbers ([`archive::call`],
 /// [`archive::pipeline`]).
 pub const ARCHIVE_CALLS: [usize; 2] = [9, 10];
@@ -424,9 +461,15 @@ pub const ARCHIVE_CALLS: [usize; 2] = [9, 10];
 /// The tiles call's number ([`tiles`]).
 pub const TILES_CALL: usize = 11;
 
+/// The Metal 4 encoding call's number ([`mtl4`]).
+pub const MTL4_CALL: usize = 12;
+
+/// The indirect command buffer call's number ([`icb_call`]).
+pub const ICB_CALL: usize = 13;
+
 /// Wine's table of this library's calls, by number.
 #[unsafe(no_mangle)]
-pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 12] = [
+pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 14] = [
     convert,
     release,
     render_pipeline,
@@ -439,7 +482,11 @@ pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 12
     archive::call,
     archive::pipeline,
     tiles,
+    mtl4,
+    icb_call,
 ];
 
 const _: () = assert!(ARCHIVE_CALLS[1] + 1 == TILES_CALL);
-const _: () = assert!(TILES_CALL + 1 == __wine_unix_call_funcs.len());
+const _: () = assert!(TILES_CALL + 1 == MTL4_CALL);
+const _: () = assert!(MTL4_CALL + 1 == ICB_CALL);
+const _: () = assert!(ICB_CALL + 1 == __wine_unix_call_funcs.len());

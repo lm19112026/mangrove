@@ -62,7 +62,10 @@ pub(crate) extern "system" fn set_interval(
         us => Duration::from_micros(u64::from(us)),
     };
     #[cfg(feature = "diagnostics")]
-    let interval = test_interval(requested, std::env::var("MANGROVE_FRAME_HZ").ok().as_deref());
+    let interval = test_interval(
+        requested,
+        std::env::var("MANGROVE_FRAME_HZ").ok().as_deref(),
+    );
     #[cfg(not(feature = "diagnostics"))]
     let interval = requested;
     if interval != requested {
@@ -185,6 +188,10 @@ pub(crate) extern "system" fn wait(
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
         }
+        // The stall watcher starts with the first frame begun
+        // (`MANGROVE_STALL_S`; no watcher and no notes with it 0).
+        #[cfg(windows)]
+        crate::stall::start();
     }
     #[cfg(feature = "diagnostics")]
     tracing::debug!(
@@ -220,7 +227,9 @@ pub(crate) fn presented() {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn log() {
     let [waits, at_once, shared] = [0, 1, 2].map(|i| WAITS[i].swap(0, Ordering::Relaxed));
-    tracing::info!("frame waits: {waits}, {at_once} of them ended at once; presents sharing a flip tick: {shared}");
+    tracing::info!(
+        "frame waits: {waits}, {at_once} of them ended at once; presents sharing a flip tick: {shared}"
+    );
 }
 
 /// Device method: no statistics are kept, so none are returned.

@@ -1613,7 +1613,10 @@ mod tests {
     fn duplicate_handle_requires_a_queue_and_an_output_slot() {
         let mut original = std::ptr::null();
         assert_eq!(XTaskQueueCreate(0, 0, &mut original), S_OK);
-        assert_eq!(XTaskQueueDuplicateHandle(original, std::ptr::null_mut()), E_POINTER);
+        assert_eq!(
+            XTaskQueueDuplicateHandle(original, std::ptr::null_mut()),
+            E_POINTER
+        );
 
         let mut duplicate = original;
         assert_eq!(
@@ -1664,7 +1667,8 @@ mod tests {
                 .output()
                 .unwrap();
             assert!(
-                result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
                 "{}{}",
                 String::from_utf8_lossy(&result.stdout),
                 String::from_utf8_lossy(&result.stderr)
@@ -1680,15 +1684,32 @@ mod tests {
         };
         let id = std::ptr::null();
         XTaskQueueSetCurrentProcessTaskQueue(std::ptr::null());
-        assert_eq!(XAsyncBegin(&mut block, std::ptr::null_mut(), id, id.cast(), Some(provider)),
-                   E_NO_TASK_QUEUE);
+        assert_eq!(
+            XAsyncBegin(
+                &mut block,
+                std::ptr::null_mut(),
+                id,
+                id.cast(),
+                Some(provider)
+            ),
+            E_NO_TASK_QUEUE
+        );
         assert_eq!(block.internal, [0; 4]);
 
         let (mut first, mut second) = (std::ptr::null(), std::ptr::null());
         assert_eq!(XTaskQueueCreate(0, 0, &mut first), S_OK);
         assert_eq!(XTaskQueueCreate(0, 0, &mut second), S_OK);
         XTaskQueueSetCurrentProcessTaskQueue(first);
-        assert_eq!(XAsyncBegin(&mut block, std::ptr::null_mut(), id, id.cast(), Some(provider)), S_OK);
+        assert_eq!(
+            XAsyncBegin(
+                &mut block,
+                std::ptr::null_mut(),
+                id,
+                id.cast(),
+                Some(provider)
+            ),
+            S_OK
+        );
         XTaskQueueSetCurrentProcessTaskQueue(second);
 
         assert!(XTaskQueueDispatch(first, WORK, 0));
@@ -2057,7 +2078,10 @@ mod tests {
         unsafe { SetEvent(event) };
         assert!(XTaskQueueDispatch(q, WORK, 5000));
         assert_eq!(GATE.state.lock().unwrap().0, 3);
-        assert_eq!(XTaskQueueTerminate(q, false, std::ptr::null_mut(), None), S_OK);
+        assert_eq!(
+            XTaskQueueTerminate(q, false, std::ptr::null_mut(), None),
+            S_OK
+        );
         assert!(!XTaskQueueDispatch(q, WORK, 50));
         assert_eq!(GATE.state.lock().unwrap().0, 3);
         XTaskQueueUnregisterWaiter(q, token);
@@ -2687,7 +2711,12 @@ mod tests {
 
         let q_addr = q as usize;
         let term = std::thread::spawn(move || {
-            XTaskQueueTerminate(q_addr as *const Queue, true, std::ptr::null_mut(), Some(terminated))
+            XTaskQueueTerminate(
+                q_addr as *const Queue,
+                true,
+                std::ptr::null_mut(),
+                Some(terminated),
+            )
         });
 
         std::thread::sleep(Duration::from_millis(30));

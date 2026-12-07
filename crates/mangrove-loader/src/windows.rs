@@ -189,14 +189,16 @@ fn is_simple_title_dll_name(name: &str) -> bool {
 /// Look for an exact path first, then handle case-sensitive volumes.
 fn find_title_dll_file(dir: &Path, name: &str) -> Option<PathBuf> {
     let exact = dir.join(name);
-    exact.is_file().then_some(exact).or_else(|| scan_title_dll_file(dir, name))
+    exact
+        .is_file()
+        .then_some(exact)
+        .or_else(|| scan_title_dll_file(dir, name))
 }
 
 fn scan_title_dll_file(dir: &Path, name: &str) -> Option<PathBuf> {
     std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
         let path = entry.path();
-        (entry.file_name().to_str()?.eq_ignore_ascii_case(name) && path.is_file())
-            .then_some(path)
+        (entry.file_name().to_str()?.eq_ignore_ascii_case(name) && path.is_file()).then_some(path)
     })
 }
 

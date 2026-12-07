@@ -1424,6 +1424,10 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     // Held heaps are let go at a later batch, empty if need be.
     PENDING.store(
         state.book.has_pending()
+            || !REFRESHES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
             || WROTE_SHARED.load(Ordering::Acquire) > WAITED.load(Ordering::Acquire)
             || !state.let_go.is_empty()
             || !state.let_go_buffers.is_empty()
@@ -1651,6 +1655,199 @@ impl Drop for Timed {
     }
 }
 
+/// GPU copy-backs of host copies' writes into the spans since the last
+/// report (`HostList::flush_direct_backs`, `MANGROVE_DIRECT_COPY_SYNC`):
+/// done (count, bytes), and left out across two pieces (count).
+static COPY_BACKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A host copy's writes went into a span on the GPU (`done`), or could not
+/// (a range across two pieces).
+pub(crate) fn note_copy_back(done: bool, len: usize) {
+    if done {
+        COPY_BACKS[0].fetch_add(1, Ordering::Relaxed);
+        COPY_BACKS[1].fetch_add(len as u64, Ordering::Relaxed);
+    } else {
+        COPY_BACKS[2].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Copies refreshed on the GPU from the spans since the last report
+/// (`refresh_on_gpu`, `MANGROVE_DIRECT_COPY_SYNC`).
+static GPU_REFRESHES: AtomicU64 = AtomicU64::new(0);
+
+/// Copies from the spans into host copies since the last report
+/// (`HostList::copy_from_span`, `MANGROVE_DIRECT_MIRROR`): count and bytes.
+static FROM_SPANS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A copy took `len` bytes from a span on the GPU.
+pub(crate) fn note_copy_from_span(len: u64) {
+    FROM_SPANS[0].fetch_add(1, Ordering::Relaxed);
+    FROM_SPANS[1].fetch_add(len, Ordering::Relaxed);
+}
+
+/// Direct writes declared lately (shaders writing a span through its own
+/// buffer): the submission number handed over when declared, and the range.
+/// A host copy over those bytes asked after them reads them from the span on
+/// the GPU (`Shadow::refresh`): its CPU refresh at the preparation came
+/// before they ran. Kept until eight submissions after.
+static RECENT_WRITES: std::sync::Mutex<std::collections::VecDeque<(u64, usize, usize)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+static RECENT_ANY: AtomicBool = AtomicBool::new(false);
+
+/// Whether direct writes asked after are taken from the spans on the GPU
+/// (`MANGROVE_DIRECT_MIRROR=1`, off): every ask over direct memory then
+/// looks through the writes of eight submissions.
+fn mirror() -> bool {
+    #[cfg(test)]
+    if TEST_MIRROR.with(std::cell::Cell::get) {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MANGROVE_DIRECT_MIRROR"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The mirror on in this thread's asks ([`mirror`]).
+    pub(crate) static TEST_MIRROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Shaders write `[at, at + len)` of a span directly ([`RECENT_WRITES`]).
+pub(crate) fn note_direct_write(at: usize, len: usize) {
+    if len == 0 || !mirror() {
+        return;
+    }
+    let mut r = RECENT_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let begun = crate::host::submissions_begun();
+    let done = crate::host::submissions_done();
+    while r.front().is_some_and(|&(b, ..)| b + 8 < done) {
+        r.pop_front();
+    }
+    if r.len() >= 4096 {
+        r.pop_front();
+    }
+    r.push_back((begun, at, at.saturating_add(len)));
+    RECENT_ANY.store(true, Ordering::Release);
+}
+
+/// The part of `[at, at + len)` direct writes declared lately cover (from
+/// their lowest start to their highest end within it), if any.
+pub(crate) fn written_recently(at: usize, len: usize) -> Option<(usize, usize)> {
+    if !RECENT_ANY.load(Ordering::Acquire) || len == 0 {
+        return None;
+    }
+    let end = at.saturating_add(len);
+    let done = crate::host::submissions_done();
+    let r = RECENT_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut lo, mut hi) = (usize::MAX, 0);
+    for &(b, s, e) in r.iter() {
+        if b + 8 >= done && s < end && at < e {
+            lo = lo.min(s.max(at));
+            hi = hi.max(e.min(end));
+        }
+    }
+    (lo < hi).then_some((lo, hi))
+}
+
+/// Whether host copies over direct memory are kept in step with the spans
+/// on the GPU (`MANGROVE_DIRECT_COPY_SYNC=1`, off): what shaders write into
+/// such a copy is copied into the span before the list's next command
+/// (`HostList::flush_direct_backs`), and the copies a submission reads are
+/// refreshed from the spans at its head ([`note_refresh`]). Off by default:
+/// a typed view's declared write is its whole range, and in GTA (mt287)
+/// that was 48 GB of copies a frame, each splitting a pass.
+pub(crate) fn copy_sync() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_COPY_SYNC.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MANGROVE_DIRECT_COPY_SYNC"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`copy_sync`] on this test's thread.
+    pub(crate) static TEST_COPY_SYNC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Host copies over direct memory (typed views' copies of their own,
+/// copies of pages shown twice) that a submission being prepared reads:
+/// refreshed on the CPU at its preparation, which earlier work still in the
+/// air may write through the spans after. So they are refreshed again on
+/// the GPU, from the spans, at the head of the submission, after all work
+/// before it in the queue's order (the mirror of
+/// `HostList::flush_direct_backs`). A direct write earlier in the same
+/// submission is not covered yet.
+static REFRESHES: std::sync::Mutex<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Lists of copies' GPU refreshes, held until their submission is done.
+static REFRESH_LISTS: std::sync::Mutex<Vec<(u64, crate::host::HostList)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// A submission being prepared reads `[at, at + len)` of host copy `copy`
+/// over direct memory ([`REFRESHES`]).
+pub(crate) fn note_refresh(copy: &std::sync::Arc<crate::shadow::Shadow>, at: usize, len: usize) {
+    REFRESHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((copy.clone(), at, len));
+    PENDING.store(true, Ordering::Release);
+}
+
+/// Copies `refreshes` (host copies over direct memory) from the spans on
+/// `queue`, as a list of their own ahead of submission `value`'s lists.
+fn refresh_on_gpu(
+    queue: &ID3D12CommandQueue,
+    value: u64,
+    refreshes: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+) {
+    use crate::backend::HostGpu;
+    use windows::core::Interface;
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Ok(list) = host.new_list() else { return };
+    let mut n = 0u64;
+    let mut seen = std::collections::HashSet::new();
+    for (copy, at, len) in refreshes {
+        let key = (std::sync::Arc::as_ptr(copy) as usize, *at, *len);
+        if !seen.insert(key) {
+            continue;
+        }
+        let (a, end) = (*at as u64, (*at + *len) as u64);
+        let Some(span) = crate::shadow::find_aliased_covering(a, end).filter(|s| s.is_aliased())
+        else {
+            continue;
+        };
+        let len = (*len as u64).min(copy.left(a));
+        // SAFETY: an open list; live buffers holding both ranges.
+        unsafe {
+            list.list.CopyBufferRegion(
+                &copy.buffer,
+                copy.offset(a),
+                &span.buffer,
+                span.offset(a),
+                len,
+            );
+        }
+        list.keep(&copy.buffer);
+        list.keep(&span.buffer);
+        n += 1;
+    }
+    crate::backend::HostCommands::close(&list);
+    if n > 0 {
+        // SAFETY: a closed list of ours, on the host queue.
+        unsafe { queue.ExecuteCommandLists(&[list.list.cast().ok()]) };
+        GPU_REFRESHES.fetch_add(n, Ordering::Relaxed);
+    }
+    let done = crate::host::submissions_done();
+    let mut lists = REFRESH_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    lists.retain(|(v, _)| *v > done);
+    lists.push((value, list));
+}
+
 /// Refreshes of copies over pages shown twice since the last report.
 static SHARED_REFRESHES: AtomicU64 = AtomicU64::new(0);
 
@@ -1670,7 +1867,7 @@ pub(crate) fn log_frame(frames: f64) {
         .each_ref()
         .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
-        "title memory arena per frame: {:.1} batches, {:.1} runs, {:.0} tiles mapped, {:.0} to zeros; {:.1} lookups over pages shown twice ({:.1} refreshes of copies of them, {:.1} event boundaries), {:.2} holes written; lookups over memory in no heap {:.1}; shader writes into host copies over direct memory {:.1} ({:.2} MB); lookups in its state {:.0} taking {:.2} ms, refresh asks {:.0} taking {:.2} ms; taken off direct for typed views {:.2} MB; lookup state rebuilt {:.1} times taking {:.3} ms; heaps mapped for the first time {:.1}; windows made {} (MANGROVE_DIRECT_WINDOWS{}); unmaps left mapped {:.1}, of them mapped to zeros as their tile went elsewhere {:.1}, maps found already there {:.1} (MANGROVE_DIRECT_LAZY_UNMAP{}); lookups by refuses {:.0}, covers {:.0}, shares {:.0}, found in the threads' memos {:.0}%; lookups over pages shown twice that one mapping per tile would serve (MANGROVE_DIRECT_CANON=count): in place {:.1} ({:.2} MB), through one run elsewhere {:.1} ({:.2} MB), neither {:.1} ({:.2} MB), tiles moved {:.1}; GPU heaps alive {} MB (wired whole once resident); title memory direct {} MB, committed not direct {} MB over the run",
+        "title memory arena per frame: {:.1} batches, {:.1} runs, {:.0} tiles mapped, {:.0} to zeros; {:.1} lookups over pages shown twice ({:.1} refreshes of copies of them, {:.1} event boundaries), {:.2} holes written; lookups over memory in no heap {:.1}; shader writes into host copies over direct memory {:.1} ({:.2} MB), copied into the spans on the GPU {:.1} ({:.2} MB, {:.1} across pieces left out); lookups in its state {:.0} taking {:.2} ms, refresh asks {:.0} taking {:.2} ms; copies refreshed from the spans on the GPU {:.1}; taken off direct for typed views {:.2} MB; copies taking direct writes from the spans {:.1} ({:.2} MB); lookup state rebuilt {:.1} times taking {:.3} ms; heaps mapped for the first time {:.1}; windows made {} (MANGROVE_DIRECT_WINDOWS{}); unmaps left mapped {:.1}, of them mapped to zeros as their tile went elsewhere {:.1}, maps found already there {:.1} (MANGROVE_DIRECT_LAZY_UNMAP{}); lookups by refuses {:.0}, covers {:.0}, shares {:.0}, found in the threads' memos {:.0}%; lookups over pages shown twice that one mapping per tile would serve (MANGROVE_DIRECT_CANON=count): in place {:.1} ({:.2} MB), through one run elsewhere {:.1} ({:.2} MB), neither {:.1} ({:.2} MB), tiles moved {:.1}; GPU heaps alive {} MB (wired whole once resident); title memory direct {} MB, committed not direct {} MB over the run",
         c[0],
         c[1],
         c[2],
@@ -1682,11 +1879,17 @@ pub(crate) fn log_frame(frames: f64) {
         FOREIGN_LOOKUPS.swap(0, Ordering::Relaxed) as f64 / frames,
         COPY_WRITES[0].swap(0, Ordering::Relaxed) as f64 / frames,
         COPY_WRITES[1].swap(0, Ordering::Relaxed) as f64 / frames / 1e6,
+        COPY_BACKS[0].swap(0, Ordering::Relaxed) as f64 / frames,
+        COPY_BACKS[1].swap(0, Ordering::Relaxed) as f64 / frames / 1e6,
+        COPY_BACKS[2].swap(0, Ordering::Relaxed) as f64 / frames,
         LOOKUP_TIME[0].swap(0, Ordering::Relaxed) as f64 / frames,
         LOOKUP_TIME[1].swap(0, Ordering::Relaxed) as f64 / frames / 1e6,
         ASK_TIME[0].swap(0, Ordering::Relaxed) as f64 / frames,
         ASK_TIME[1].swap(0, Ordering::Relaxed) as f64 / frames / 1e6,
+        GPU_REFRESHES.swap(0, Ordering::Relaxed) as f64 / frames,
         TYPED_BYTES.swap(0, Ordering::Relaxed) as f64 / frames / 1e6,
+        FROM_SPANS[0].swap(0, Ordering::Relaxed) as f64 / frames,
+        FROM_SPANS[1].swap(0, Ordering::Relaxed) as f64 / frames / 1e6,
         REBUILDS[0].swap(0, Ordering::Relaxed) as f64 / frames,
         REBUILDS[1].swap(0, Ordering::Relaxed) as f64 / frames / 1e6,
         FIRST_HEAPS.swap(0, Ordering::Relaxed) as f64 / frames,
@@ -2588,6 +2791,10 @@ pub(crate) struct Batch {
     /// have written pages shown twice that this one reads through another
     /// address (spike B4).
     wait: Option<u64>,
+    /// Host copies over direct memory the submission reads, brought up to
+    /// date on the GPU from the spans before its lists
+    /// ([`crate::direct::note_refresh`]).
+    refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
 }
 
 /// The title submits lists now (`crate::queue`): the lookups made for them
@@ -2633,8 +2840,11 @@ pub(crate) fn take(value: u64) -> Option<Batch> {
             let_go_buffers: std::mem::take(&mut s.let_go_buffers),
             value,
             wait,
+            refreshes: Vec::new(),
         }
     });
+    let mut batch = batch;
+    batch.refreshes = std::mem::take(&mut *REFRESHES.lock().unwrap_or_else(|e| e.into_inner()));
     Some(batch)
 }
 
@@ -2820,6 +3030,9 @@ pub(crate) fn apply(queue: &ID3D12CommandQueue, batch: Batch) {
     }
     if !first_heaps.is_empty() {
         FIRST_HEAPS.fetch_add(first_heaps.len() as u64, Ordering::Relaxed);
+    }
+    if !batch.refreshes.is_empty() {
+        refresh_on_gpu(queue, batch.value, &batch.refreshes);
     }
     if !batch.runs.is_empty() {
         note(0, 1);
@@ -3018,7 +3231,10 @@ mod tests {
         assert!(!decide(Some("0"), Some(128 * GIB)));
         assert!(decide(Some("1"), Some(128 * GIB)));
         assert!(decide(Some("1"), Some(32 * GIB)));
-        assert!(decide(Some("1"), Some(32 * GIB - 4096)), "a 32 GB Mac under Wine");
+        assert!(
+            decide(Some("1"), Some(32 * GIB - 4096)),
+            "a 32 GB Mac under Wine"
+        );
         assert!(
             !decide(Some("1"), Some(24 * GIB)),
             "24 GB Macs: GTA's 11.7 GB of heaps are wired"

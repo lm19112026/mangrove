@@ -12,11 +12,11 @@
 //! calls it unless Mangrove does (design: `design-descriptor-heaps.md`).
 
 use super::*;
-use submit::Batch;
 use mangrove_metal::{
     CmdBase, CmdDispatch, CmdMemoryBarrier, CmdSetBuffer, CmdSetPso, CmdUseResource, Size, compute,
     scope,
 };
+use submit::Batch;
 
 /// A view table's row: the entry the view writes (its converter
 /// `IRDescriptorTableEntry`), the generation it is current at, and flags

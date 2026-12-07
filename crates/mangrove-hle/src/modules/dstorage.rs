@@ -418,13 +418,56 @@ impl Files {
     }
 }
 
-/// Worker pool size (`MANGROVE_DSTORAGE_WORKERS`, else logical CPU count).
+/// `MANGROVE_DSTORAGE_LOW=1` (off by default): the decode workers run below
+/// normal priority and, unless `MANGROVE_DSTORAGE_WORKERS` says otherwise,
+/// there are a third as many as logical CPUs (at least 4, [`low_workers`])
+/// instead of one per CPU. The title's Rosetta threads and the workers
+/// compete for the same fast cores, and a lower priority is what keeps a
+/// worker off them (the Mach priority decides the core, `mangrove-gpu`'s
+/// `cores.rs`); a read waits a little longer, no read is skipped.
+fn low() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("MANGROVE_DSTORAGE_LOW")
+            .is_some_and(|v| !v.is_empty() && v != "0" && v != "off")
+    })
+}
+
+/// Workers with `MANGROVE_DSTORAGE_LOW=1` on a machine of `cpus` logical
+/// CPUs: a third, at least 4 (never more than the CPUs).
+fn low_workers(cpus: usize) -> usize {
+    (cpus / 3).max(4).min(cpus.max(1))
+}
+
+/// The Windows priority of the workers: `THREAD_PRIORITY_BELOW_NORMAL` with
+/// `MANGROVE_DSTORAGE_LOW=1`, else as started.
+fn worker_priority(low: bool) -> Option<i32> {
+    low.then_some(-1)
+}
+
+/// Gives the calling worker thread its priority ([`worker_priority`]).
+fn lower_this_thread() {
+    #[cfg(windows)]
+    if let Some(priority) = worker_priority(low()) {
+        // SAFETY: the calling thread's own pseudo-handle.
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+            SetThreadPriority(GetCurrentThread(), priority);
+        }
+    }
+}
+
+/// Worker pool size (`MANGROVE_DSTORAGE_WORKERS`, else logical CPU count, or
+/// with `MANGROVE_DSTORAGE_LOW=1` [`low_workers`] of it).
 fn workers() -> usize {
     std::env::var("MANGROVE_DSTORAGE_WORKERS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&n| (1..=256).contains(&n))
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+        .unwrap_or_else(|| {
+            let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+            if low() { low_workers(cpus) } else { cpus }
+        })
 }
 
 thread_local! {
@@ -814,6 +857,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .name(format!("dstorage {i}"))
                     .spawn(move || {
                         WORKER_SLOT.set(Some(i));
+                        lower_this_thread();
                         work(scheduler);
                     })
                     .is_ok()
@@ -1130,7 +1174,11 @@ impl Lanes {
             .filter(|(_, l)| l.class == class)
             .filter_map(|(&id, l)| {
                 let first = l.reads.front()?.0;
-                Some(if oldest { (first, 0, id) } else { (l.clock, first, id) })
+                Some(if oldest {
+                    (first, 0, id)
+                } else {
+                    (l.clock, first, id)
+                })
             })
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
@@ -1261,7 +1309,11 @@ impl Lanes {
         let reorder_reads = !commands.is_empty() && !lane.reads.is_empty();
         // A late release only applies to commands the queue already submitted.
         // New page lists can still name pages the title has not picked.
-        let new_count = if by == By::Late { 0 } else { lane.unsubmitted.len() };
+        let new_count = if by == By::Late {
+            0
+        } else {
+            lane.unsubmitted.len()
+        };
         let new = lane.unsubmitted.drain(..new_count).map(|command| {
             let seq = self.next_seq;
             self.next_seq += 1;
@@ -1309,7 +1361,9 @@ impl Lanes {
         // (The seq order wins over the cost order when both apply: it is
         // what makes a released batch's reads runnable at all.)
         if reorder_reads {
-            lane.reads.make_contiguous().sort_unstable_by_key(|(seq, _)| *seq);
+            lane.reads
+                .make_contiguous()
+                .sort_unstable_by_key(|(seq, _)| *seq);
         }
         lane.flush();
         lane.note_batch();
@@ -1427,7 +1481,10 @@ fn staging_bytes(request: &Request) -> u64 {
 fn order_oldest() -> bool {
     static OLDEST: OnceLock<bool> = OnceLock::new();
     *OLDEST.get_or_init(|| {
-        match std::env::var("MANGROVE_DSTORAGE_ORDER").as_deref().map(str::trim) {
+        match std::env::var("MANGROVE_DSTORAGE_ORDER")
+            .as_deref()
+            .map(str::trim)
+        {
             Ok("oldest") => true,
             Ok("fair") => false,
             _ => mangrove_gpu::soft_pages_level() > 0,
@@ -1924,7 +1981,9 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         .state
         .files;
     let started = std::time::Instant::now();
-    let result = read_exact_at(out, request.offset, |out, offset| files.read_at(out, offset));
+    let result = read_exact_at(out, request.offset, |out, offset| {
+        files.read_at(out, offset)
+    });
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     if waits::on() {
         waits::add(&waits::READ_NS, started);
@@ -2111,26 +2170,29 @@ mod tests {
     fn positional_read_retries_interruptions_after_a_short_read() {
         let mut out = [0; 4];
         let mut calls = 0;
-        assert_eq!(read_exact_at(&mut out, 100, |remaining, offset| {
-            calls += 1;
-            match calls {
-                1 => {
-                    assert_eq!(offset, 100);
-                    remaining[..2].copy_from_slice(b"ab");
-                    Ok(2)
+        assert_eq!(
+            read_exact_at(&mut out, 100, |remaining, offset| {
+                calls += 1;
+                match calls {
+                    1 => {
+                        assert_eq!(offset, 100);
+                        remaining[..2].copy_from_slice(b"ab");
+                        Ok(2)
+                    }
+                    2 => {
+                        assert_eq!(offset, 102);
+                        Err(std::io::ErrorKind::Interrupted.into())
+                    }
+                    3 => {
+                        assert_eq!(offset, 102);
+                        remaining.copy_from_slice(b"cd");
+                        Ok(2)
+                    }
+                    _ => panic!("unexpected extra read"),
                 }
-                2 => {
-                    assert_eq!(offset, 102);
-                    Err(std::io::ErrorKind::Interrupted.into())
-                }
-                3 => {
-                    assert_eq!(offset, 102);
-                    remaining.copy_from_slice(b"cd");
-                    Ok(2)
-                }
-                _ => panic!("unexpected extra read"),
-            }
-        }), Ok(()));
+            }),
+            Ok(())
+        );
         assert_eq!(&out, b"abcd");
         assert_eq!(calls, 3);
     }
@@ -2689,7 +2751,10 @@ mod tests {
             let req = request(ZLIB, out.as_mut_ptr().cast(), 1, file, offset, size);
             let source = read_source(&req, &mut scratch).expect("file read");
             assert!(matches!(&source, Cow::Borrowed(_)));
-            assert_eq!(source.as_ref(), &bytes[offset as usize..offset as usize + size]);
+            assert_eq!(
+                source.as_ref(),
+                &bytes[offset as usize..offset as usize + size]
+            );
         }
         let reused = scratch.as_ptr();
         let oversized = request(ZLIB, out.as_mut_ptr().cast(), 1, file, 0, bytes.len());
@@ -2699,10 +2764,20 @@ mod tests {
         drop(source);
         assert_eq!(scratch.as_ptr(), reused);
 
-        let short = request(ZLIB, out.as_mut_ptr().cast(), 1, file, bytes.len() as u64 - 2, 8);
+        let short = request(
+            ZLIB,
+            out.as_mut_ptr().cast(),
+            1,
+            file,
+            bytes.len() as u64 - 2,
+            8,
+        );
         assert!(read_source(&short, &mut scratch).is_err());
         let valid = request(ZLIB, out.as_mut_ptr().cast(), 1, file, 1, 8);
-        assert_eq!(read_source(&valid, &mut scratch).unwrap().as_ref(), &bytes[1..9]);
+        assert_eq!(
+            read_source(&valid, &mut scratch).unwrap().as_ref(),
+            &bytes[1..9]
+        );
     }
 
     #[test]
@@ -2722,7 +2797,12 @@ mod tests {
         let (_dir, file) = file_with(&compressed);
         let mut out = vec![0u8; plain.len()];
         let job = request(
-            ZLIB, out.as_mut_ptr().cast(), out.len(), file, 0, compressed.len(),
+            ZLIB,
+            out.as_mut_ptr().cast(),
+            out.len(),
+            file,
+            0,
+            compressed.len(),
         );
         let mut input = Vec::new();
         for sample in 0..=7 {
@@ -2736,7 +2816,10 @@ mod tests {
             let duration = start.elapsed();
             assert_eq!(out, plain);
             if sample > 0 {
-                eprintln!("dstorage-input sample={sample} requests={REQUESTS} wall_ns={}", duration.as_nanos());
+                eprintln!(
+                    "dstorage-input sample={sample} requests={REQUESTS} wall_ns={}",
+                    duration.as_nanos()
+                );
             }
         }
     }
@@ -2986,11 +3069,15 @@ mod tests {
         read(&mut l, 0, 0, 100);
         read(&mut l, 0, 0, 100);
         add_ref_instance(array);
-        l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Status(Status {
-            array,
-            index: 0,
-            event: 0,
-        }));
+        l.lanes
+            .get_mut(&0)
+            .unwrap()
+            .unsubmitted
+            .push(Command::Status(Status {
+                array,
+                index: 0,
+                event: 0,
+            }));
         read(&mut l, 0, 0, 100); // behind the status: not what it waits on
         read(&mut l, 1, 0, 300);
         l.submit(0);
@@ -3077,10 +3164,19 @@ mod tests {
         let intermediate = 24 << 20;
         for out in &mut outputs {
             let mut r = request(
-                options, out.as_mut_ptr().cast(), 16, packed.as_ptr().cast(), 0, packed.len(),
+                options,
+                out.as_mut_ptr().cast(),
+                16,
+                packed.as_ptr().cast(),
+                0,
+                packed.len(),
             );
             r.intermediate_size = intermediate;
-            l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Read(r));
+            l.lanes
+                .get_mut(&0)
+                .unwrap()
+                .unsubmitted
+                .push(Command::Read(r));
         }
         l.submit(0);
         let first = l.start().expect("first read has space");
@@ -3092,7 +3188,10 @@ mod tests {
             u64::from(intermediate),
             "charge allocated scratch, even for memory input"
         );
-        assert!(second.is_none(), "two 24 MiB intermediates exceed the 32 MiB budget");
+        assert!(
+            second.is_none(),
+            "two 24 MiB intermediates exceed the 32 MiB budget"
+        );
         l.finish(&first, Ok(()));
         let second = l.start().expect("first completion frees space");
         assert_eq!(execute(&second.request, &mut Vec::new()), Ok(()));
@@ -3337,7 +3436,10 @@ mod tests {
                 .expect("run the held-status regression in a child");
             let stdout = String::from_utf8_lossy(&result.stdout);
             let stderr = String::from_utf8_lossy(&result.stderr);
-            assert!(result.status.success() && stdout.contains("1 passed"), "{stdout}{stderr}");
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "{stdout}{stderr}"
+            );
             print!("{stdout}{stderr}");
             return;
         }
@@ -3406,7 +3508,11 @@ mod tests {
             let lanes = scheduler.lock();
             // SAFETY: the test holds a reference on its own queue.
             let id = unsafe { &*queue.cast::<Instance<Queue>>() }.state.id;
-            assert_eq!(lanes.lanes[&id].held.len(), 3, "page and both statuses held");
+            assert_eq!(
+                lanes.lanes[&id].held.len(),
+                3,
+                "page and both statuses held"
+            );
         }
         assert_eq!([result(array, 0), result(array, 1)], [E_PENDING; 2]);
 
@@ -3474,7 +3580,11 @@ mod tests {
                 (PAGE_DESTINATION, 16)
             );
             l.finish(&page, Ok(()));
-            assert_eq!(result(array.cast(), 0), S_OK, "later running={later_running}");
+            assert_eq!(
+                result(array.cast(), 0),
+                S_OK,
+                "later running={later_running}"
+            );
             assert_eq!(result(array.cast(), 1), E_PENDING);
             let later = first_later.unwrap_or_else(|| l.start().unwrap());
             assert_eq!(
@@ -3715,5 +3825,31 @@ mod abi {
             options: 0, destination: 8, page_offset: 16, destination_size: 24, source: 32,
             offset: 40, source_size: 48, intermediate_size: 52, tag: 56, name: 64,
         });
+    }
+}
+
+#[cfg(test)]
+mod low_priority_tests {
+    use super::*;
+
+    /// `MANGROVE_DSTORAGE_LOW=1`: a third of the CPUs (at least 4, at most
+    /// all of them), below normal priority; off, the pool is as it was.
+    #[test]
+    fn the_low_pool_is_a_third_of_the_cpus_below_normal() {
+        assert_eq!(low_workers(18), 6);
+        assert_eq!(low_workers(8), 4);
+        assert_eq!(low_workers(2), 2);
+        assert_eq!(low_workers(0), 1);
+        assert_eq!(worker_priority(true), Some(-1));
+        assert_eq!(worker_priority(false), None);
+        // Not asked for in the test environment: one worker per CPU.
+        if std::env::var_os("MANGROVE_DSTORAGE_LOW").is_none()
+            && std::env::var_os("MANGROVE_DSTORAGE_WORKERS").is_none()
+        {
+            assert_eq!(
+                workers(),
+                std::thread::available_parallelism().map_or(4, |n| n.get())
+            );
+        }
     }
 }

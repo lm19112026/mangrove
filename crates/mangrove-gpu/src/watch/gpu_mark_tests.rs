@@ -350,12 +350,26 @@ fn notify_written_runs_batches_multiple_runs_in_guarded_and_open_modes() {
             (base + 3 * PAGE, PAGE),
         ]);
         let (p, q) = (base / PAGE, other_at / PAGE);
-        assert!(copy.changed(p) && !copy.changed(p + 1) && copy.changed(p + 2) && copy.changed(p + 3));
-        assert!(other.changed(q) && !other.changed(q + 1) && other.changed(q + 2) && other.changed(q + 3));
+        assert!(
+            copy.changed(p) && !copy.changed(p + 1) && copy.changed(p + 2) && copy.changed(p + 3)
+        );
+        assert!(
+            other.changed(q)
+                && !other.changed(q + 1)
+                && other.changed(q + 2)
+                && other.changed(q + 3)
+        );
         assert_eq!(read_only(base), guarded, "page 0 guard matches mode");
         assert!(read_only(base + PAGE), "untouched page 1 stays guarded");
-        assert!(!read_only(base + 2 * PAGE), "recently stored page 2 is opened");
-        assert_eq!(read_only(base + 3 * PAGE), guarded, "page 3 guard matches mode");
+        assert!(
+            !read_only(base + 2 * PAGE),
+            "recently stored page 2 is opened"
+        );
+        assert_eq!(
+            read_only(base + 3 * PAGE),
+            guarded,
+            "page 3 guard matches mode"
+        );
 
         drop(copy);
         drop(other);

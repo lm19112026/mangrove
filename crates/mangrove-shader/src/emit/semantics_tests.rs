@@ -1687,7 +1687,13 @@ fn conversion_probes() -> Vec<Probe> {
         0xBF80_0000,
         0x7FC0_0000,
     ]);
-    for m in [NONE, M { clamp: true, ..NONE }] {
+    for m in [
+        NONE,
+        M {
+            clamp: true,
+            ..NONE
+        },
+    ] {
         p.push(probe(
             vop3(0x18A, 5, [v(1), 0, 0], m),
             exact.clone(),
@@ -3251,7 +3257,9 @@ fn lds_out_of_bounds_reads_zero_and_drops_writes() {
     assert_clean(check(&[
         probe(plain, inputs.clone(), INT, |i| vec![i[0], 0, 0, 0]),
         probe(more, inputs.clone(), INT, |i| vec![i[0], 0, 0, i[0]]),
-        probe(masked, inputs, INT, |i| vec![if i[0] > i[1] { 0 } else { OLD }]),
+        probe(masked, inputs, INT, |i| {
+            vec![if i[0] > i[1] { 0 } else { OLD }]
+        }),
     ]));
 }
 

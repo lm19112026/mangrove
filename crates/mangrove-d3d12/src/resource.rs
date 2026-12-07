@@ -32,6 +32,7 @@ pub(crate) fn committed(
             wrapped: 0,
             base: 0,
             tiles: None,
+            destroyed: std::sync::OnceLock::new(),
         });
     }
     recycle::note_site(desc.Width);
@@ -43,7 +44,11 @@ pub(crate) fn committed(
         None => {
             let (buffer, va, cpu) = gpu
                 .wm
-                .new_buffer(gpu.device, desc.Width.max(1), mangrove_metal::STORAGE_SHARED)
+                .new_buffer(
+                    gpu.device,
+                    desc.Width.max(1),
+                    mangrove_metal::STORAGE_SHARED | crate::untracked(),
+                )
                 .ok_or(windows_core::Error::from(E_OUTOFMEMORY))?;
             // Metal's new buffers are zero-filled (`recycle`).
             if recycle::cpu_zero() {
@@ -78,6 +83,7 @@ pub(crate) fn committed(
         wrapped: 0,
         base: 0,
         tiles: None,
+        destroyed: std::sync::OnceLock::new(),
     })
 }
 
@@ -106,7 +112,7 @@ pub(crate) fn allocation(gpu: &Gpu, desc: &D3D12_RESOURCE_DESC) -> Option<(u64, 
     if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         q.kind = 0;
         q.length = desc.Width.max(1);
-        q.options = mangrove_metal::STORAGE_SHARED;
+        q.options = mangrove_metal::STORAGE_SHARED | crate::untracked();
     } else {
         let (info, mips, _) = textures::describe(desc).ok()?;
         q.kind = 1;
@@ -184,6 +190,11 @@ pub(crate) fn of(r: Option<&ID3D12Resource>) -> Option<&Resource> {
 impl Drop for Resource {
     fn drop(&mut self) {
         crate::private::drop_all(std::ptr::from_ref(self) as usize);
+        // A counted buffer tells when it goes, whoever let it go last.
+        if let Some((Some(callback), data)) = self.destroyed.get() {
+            // SAFETY: the callback takes the data it was registered with.
+            unsafe { callback(data.cast_mut()) };
+        }
         // A resource of `tiles`: what it holds releases it, as it drops.
         if self.tiles.is_some() {
             return;

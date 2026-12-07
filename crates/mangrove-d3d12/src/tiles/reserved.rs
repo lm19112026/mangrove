@@ -432,6 +432,7 @@ pub(crate) fn create(
             api,
             map: Mutex::new(BTreeMap::new()),
         })),
+        destroyed: std::sync::OnceLock::new(),
     })
 }
 
@@ -1032,6 +1033,7 @@ fn mapped(
         // No commit of the residency set while the mapping is in flight
         // ([`residency_hold`]).
         let _resident = residency_hold().then(residency::hold);
+        crate::mtl4::mapping_after_runs(gpu);
         match api.map(gpu.queue, buffer, &ops, &unmaps, 0, signal) {
             Ok(()) => {
                 mapped = true;
@@ -1089,6 +1091,7 @@ fn mapped(
                 }
             }
             let wait_for = if no_hazard { 0 } else { after };
+            crate::mtl4::mapping_after_runs(gpu);
             if let Err(why) = api.map(gpu.queue, buffer, &ops, &unmaps, wait_for, signal) {
                 failed = Some(why);
                 return;
@@ -1111,6 +1114,7 @@ fn mapped(
     if !mapped {
         return;
     }
+    LAST_MAPPED.fetch_max(signal, Ordering::AcqRel);
     // The other lane's later work behind the mapping (`lanes`); waited for
     // on the CPU, it was made before anything after it is committed.
     if !on_cpu
@@ -1216,6 +1220,19 @@ pub(crate) fn wait_boundary() -> bool {
         }
         on
     })
+}
+
+/// The value the last mapping signals on the tiles event (0: none).
+static LAST_MAPPED: AtomicU64 = AtomicU64::new(0);
+
+/// The tiles event value the work recorded from now on is behind (0: none
+/// yet): the last mapping's or event boundary's signal. A Metal 4 run
+/// ([`crate::mtl4`]) commits on an MTL4 queue of its own, which no mapping
+/// is in the order of: the run waits for this value on that queue.
+pub(crate) fn last_signal() -> u64 {
+    LAST_MAPPED
+        .load(Ordering::Acquire)
+        .max(LAST_BOUNDARY.load(Ordering::Acquire))
 }
 
 /// The value the last [`boundary`] signals on the tiles event (0: none):

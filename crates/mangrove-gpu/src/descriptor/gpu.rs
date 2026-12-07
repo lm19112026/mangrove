@@ -113,10 +113,7 @@ pub(crate) fn enabled() -> bool {
 /// GPU-visible backing of a title descriptor heap's record memory.
 pub(crate) enum RecordsBacking {
     /// Already covered by a zero-copy `ALIASED` shadow (no extra Metal buffer).
-    Aliased {
-        _shadow: Arc<Shadow>,
-        gpu: u64,
-    },
+    Aliased { _shadow: Arc<Shadow>, gpu: u64 },
     /// Wrapped read-only via `OpenExistingHeapFromAddress` + `CreatePlacedResource`.
     Opened {
         _resource: ID3D12Resource,
@@ -135,10 +132,7 @@ impl RecordsBacking {
     /// Wraps title descriptor memory `[start, start + size)` for GPU read-only
     /// access by `heap_translate`.
     pub(crate) fn wrap(start: u64, size: u64) -> Option<Self> {
-        if start == 0
-            || size == 0
-            || !(enabled() || crate::descriptor::gpu_views::enabled())
-        {
+        if start == 0 || size == 0 || !(enabled() || crate::descriptor::gpu_views::enabled()) {
             return None;
         }
         let end = start.checked_add(size)?;
@@ -172,16 +166,17 @@ impl RecordsBacking {
         // SAFETY: `base` is page-aligned and `[base, base + len)` is committed.
         // `heap_translate` only reads `records`, so read-only / write-watched
         // tracking pages are safe to wrap for GPU reads.
-        let heap: ID3D12Heap = unsafe { device3.OpenExistingHeapFromAddress(base as *const c_void) }
-            .inspect_err(|error| {
-                tracing::warn!(
-                    start = format_args!("{start:#x}"),
-                    size,
-                    %error,
-                    "GPU heap translation: OpenExistingHeapFromAddress failed"
-                );
-            })
-            .ok()?;
+        let heap: ID3D12Heap =
+            unsafe { device3.OpenExistingHeapFromAddress(base as *const c_void) }
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        start = format_args!("{start:#x}"),
+                        size,
+                        %error,
+                        "GPU heap translation: OpenExistingHeapFromAddress failed"
+                    );
+                })
+                .ok()?;
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: len as u64,
@@ -288,9 +283,21 @@ pub(crate) fn decode_constant(view: u32, generation: u32) -> Option<(u64, u32)> 
     (size >= 4 && size.is_multiple_of(4)).then_some((address, size))
 }
 
-/// Builds the sorted `HeapRange` slice from `shadow::aliased_heap_ranges()`.
-pub(crate) fn aliased_ranges() -> Vec<HeapRange> {
-    crate::shadow::aliased_heap_ranges()
+/// Every live copy of title memory as `HeapRange`s: the in-place buffers
+/// over watched regions and the host copies, sorted and disjoint
+/// ([`shadow::copy_ranges`]). Rebuilt only when `shadow::lookup_epoch` moves
+/// (a buffer registered, forgotten or remapped); between rebuilds every
+/// caller shares the one table.
+pub(crate) fn copy_ranges() -> Vec<HeapRange> {
+    static CACHE: std::sync::Mutex<Option<(u64, Vec<HeapRange>)>> = std::sync::Mutex::new(None);
+    let epoch = crate::shadow::lookup_epoch();
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached, ranges)) = guard.as_ref()
+        && *cached == epoch
+    {
+        return ranges.clone();
+    }
+    let ranges: Vec<HeapRange> = crate::shadow::copy_ranges()
         .into_iter()
         .map(|(start, end, gpu)| HeapRange {
             start,
@@ -298,7 +305,9 @@ pub(crate) fn aliased_ranges() -> Vec<HeapRange> {
             gpu,
             unused: 0,
         })
-        .collect()
+        .collect();
+    *guard = Some((epoch, ranges.clone()));
+    ranges
 }
 
 /// Whether `[address, address + size)` lies wholly inside one of the sorted
@@ -343,6 +352,14 @@ pub(crate) fn record_stats(slots: u64, runs: u64, cpu_us: u64) {
     STATS[1].fetch_add(runs, Ordering::Relaxed);
     STATS[2].fetch_add(1, Ordering::Relaxed);
     STATS[3].fetch_add(cpu_us, Ordering::Relaxed);
+}
+
+/// The counters [`record_stats`] keeps, `[slots, runs, calls, cpu_us]`, for
+/// tests and reports. [`log_stats`] swaps them to zero at every frame
+/// report, so a reading is since the last report or the start.
+#[cfg(all(test, windows))]
+pub(crate) fn stats() -> [u64; 4] {
+    STATS.each_ref().map(|c| c.load(Ordering::Relaxed))
 }
 
 pub(crate) fn log_stats(frames: f64) {

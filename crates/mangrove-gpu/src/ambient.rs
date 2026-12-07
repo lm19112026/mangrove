@@ -86,9 +86,16 @@ pub(crate) fn note_program(hash: &str, container: &[u8]) {
     // The estimate's own programs (none while it is off).
     let more = crate::ambient_estimate::role_of(container);
     if role | more != 0 {
-        let name = if more != 0 { crate::ambient_estimate::role_name(more) } else { set::role_name(role) };
+        let name = if more != 0 {
+            crate::ambient_estimate::role_name(more)
+        } else {
+            set::role_name(role)
+        };
         tracing::info!(hash, "a program the ambient light follows: it {name}");
-        FOLLOWED.lock().unwrap_or_else(|e| e.into_inner()).push((hash.to_owned(), role | more));
+        FOLLOWED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((hash.to_owned(), role | more));
     }
 }
 
@@ -169,7 +176,9 @@ static SKY_IMAGE: Mutex<Option<std::sync::Arc<HostTexture>>> = Mutex::new(None);
 
 /// The sky program draws into the title texture `image`.
 pub(crate) fn sky_drawn(image: usize) {
-    let Some(copy) = crate::resource::host_copy(image as This) else { return };
+    let Some(copy) = crate::resource::host_copy(image as This) else {
+        return;
+    };
     // SAFETY: a live resource.
     let d = unsafe { copy.texture.GetDesc() };
     if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -178,7 +187,10 @@ pub(crate) fn sky_drawn(image: usize) {
         return;
     }
     let mut held = SKY_IMAGE.lock().unwrap_or_else(|e| e.into_inner());
-    if !held.as_ref().is_some_and(|h| std::sync::Arc::ptr_eq(h, &copy)) {
+    if !held
+        .as_ref()
+        .is_some_and(|h| std::sync::Arc::ptr_eq(h, &copy))
+    {
         *held = Some(copy);
     }
 }
@@ -188,7 +200,12 @@ pub(crate) fn sky_drawn(image: usize) {
 /// least level and power with which it follows the sky (if it does), and
 /// the sky image the title last drew (if any).
 #[allow(clippy::type_complexity)]
-pub(crate) fn light_now() -> (f32, [f32; 3], Option<[f32; 3]>, Option<std::sync::Arc<HostTexture>>) {
+pub(crate) fn light_now() -> (
+    f32,
+    [f32; 3],
+    Option<[f32; 3]>,
+    Option<std::sync::Arc<HostTexture>>,
+) {
     let sky = SKY_IMAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     (live_level().unwrap_or_else(level), tint(), follow(), sky)
 }
@@ -241,18 +258,24 @@ fn live_level() -> Option<f32> {
         if !cfg!(feature = "diagnostics") {
             return;
         }
-        let Some(file) = std::env::var_os("MANGROVE_AMBIENT_FILE") else { return };
-        let _ = std::thread::Builder::new().name("mangrove-ambient".into()).spawn(move || {
-            loop {
-                // Not `read_to_string`: it asks for the file's metadata,
-                // which can hang a thread under Wine (`crate::read_file`).
-                let text = crate::read_file(std::path::Path::new(&file)).unwrap_or_default();
-                read_live(&String::from_utf8_lossy(&text));
-                std::thread::sleep(std::time::Duration::from_millis(500));
-            }
-        });
+        let Some(file) = std::env::var_os("MANGROVE_AMBIENT_FILE") else {
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("mangrove-ambient".into())
+            .spawn(move || {
+                loop {
+                    // Not `read_to_string`: it asks for the file's metadata,
+                    // which can hang a thread under Wine (`crate::read_file`).
+                    let text = crate::read_file(std::path::Path::new(&file)).unwrap_or_default();
+                    read_live(&String::from_utf8_lossy(&text));
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            });
     });
-    LIVE.lock().unwrap_or_else(|e| e.into_inner()).map(|(level, _)| level)
+    LIVE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|(level, _)| level)
 }
 
 /// Takes what the file's text sets (`set::from_file`).
@@ -266,11 +289,21 @@ fn read_live(text: &str) {
             let mut live = FOLLOW.lock().unwrap_or_else(|e| e.into_inner());
             if *live != new {
                 let [gain, least, power] = follow;
-                tracing::info!(gain, least, power, "ambient light follows the sky, set from the file");
+                tracing::info!(
+                    gain,
+                    least,
+                    power,
+                    "ambient light follows the sky, set from the file"
+                );
                 *live = new;
             }
         }
-        Some(set::FromFile::Constant { level, tint, shade, reflections }) => {
+        Some(set::FromFile::Constant {
+            level,
+            tint,
+            shade,
+            reflections,
+        }) => {
             *FOLLOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(None);
             if shade.is_some() {
                 *SHADE.lock().unwrap_or_else(|e| e.into_inner()) = shade;
@@ -313,7 +346,10 @@ fn make(host: &Host) -> windows::core::Result<Pass> {
     use crate::compute::{Param, srv, uav};
     let ranges = [uav(0, 1), srv(0, 2)];
     let params = [
-        Param::Constants { register: 0, count: set::CONSTANTS as u32 },
+        Param::Constants {
+            register: 0,
+            count: set::CONSTANTS as u32,
+        },
         Param::Table(&ranges),
     ];
     let (root, pso) = crate::compute::pipeline(set::SOURCE, s!("ambient"), 0, &params)?;
@@ -388,7 +424,8 @@ fn record(list: &HostList, light: This, depth: Option<This>, held: f32) -> bool 
     let d = unsafe { light.texture.GetDesc() };
     static REFUSED: std::sync::Once = std::sync::Once::new();
     if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        || !(d.Format == DXGI_FORMAT_R32_TYPELESS || viewed_as(&light, d.Format, DXGI_FORMAT_R32_UINT))
+        || !(d.Format == DXGI_FORMAT_R32_TYPELESS
+            || viewed_as(&light, d.Format, DXGI_FORMAT_R32_UINT))
     {
         REFUSED.call_once(|| {
             tracing::warn!(

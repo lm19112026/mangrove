@@ -369,6 +369,7 @@ dependencies = [
 name = "mangrove-alloc"
 version = "0.1.0"
 dependencies = [
+ "mangrove-core",
  "mimalloc",
  "windows-sys",
 ]
@@ -383,6 +384,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
+ "tracing",
  "tracing-subscriber",
 ]
 
@@ -425,6 +427,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "mangrove-alloc",
+ "mangrove-core",
  "mangrove-formats",
  "mangrove-game",
  "mangrove-gpu",
@@ -447,10 +450,12 @@ dependencies = [
 name = "mangrove-hle"
 version = "0.1.0"
 dependencies = [
+ "mangrove-core",
  "mangrove-formats",
  "mangrove-gpu",
  "mangrove-loader",
  "mangrove-metal",
+ "mangrove-mp-api",
  "mangrove-pe",
  "miniz_oxide",
  "opus-pure",
@@ -482,6 +487,10 @@ version = "0.1.0"
 dependencies = [
  "windows-sys",
 ]
+
+[[package]]
+name = "mangrove-mp-api"
+version = "0.1.0"
 
 [[package]]
 name = "mangrove-pe"

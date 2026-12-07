@@ -83,7 +83,9 @@ impl<'a> Container<'a> {
         for i in 0..count {
             let offset = u32_at(data, HEADER_SIZE + 4 * i)? as usize;
             if offset < table_end {
-                return Err(ShaderError::Malformed("part overlaps container header or offset table"));
+                return Err(ShaderError::Malformed(
+                    "part overlaps container header or offset table",
+                ));
             }
             let header = checked_bytes(data, offset, 8)
                 .ok_or(ShaderError::Malformed("part header out of bounds"))?;

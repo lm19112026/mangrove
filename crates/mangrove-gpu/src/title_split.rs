@@ -34,8 +34,8 @@
 //! the cost of an empty pair, measured once at start.
 
 use std::cell::Cell;
-use std::sync::OnceLock;
 use std::panic::Location;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
@@ -177,7 +177,11 @@ fn take_sites() -> Vec<(&'static Location<'static>, u64, u64)> {
 }
 
 /// The sites' report: the busiest `most`, in ms and calls a frame.
-fn sites_line(sites: &[(&'static Location<'static>, u64, u64)], frames: f64, most: usize) -> String {
+fn sites_line(
+    sites: &[(&'static Location<'static>, u64, u64)],
+    frames: f64,
+    most: usize,
+) -> String {
     let all: u64 = sites.iter().map(|s| s.1).sum();
     let named: Vec<String> = sites
         .iter()
@@ -220,7 +224,7 @@ thread_local! {
 }
 
 /// Whether a thread of this name is ours.
-fn ours(name: Option<&str>) -> bool {
+pub(crate) fn ours(name: Option<&str>) -> bool {
     name.is_some_and(|n| n.starts_with("mangrove") || n.starts_with("dstorage"))
 }
 
@@ -259,13 +263,21 @@ pub(crate) struct Span {
 }
 
 impl Span {
-    const NONE: Self = Self { slot: OURS, kind: 0, start: None, at: None };
+    const NONE: Self = Self {
+        slot: OURS,
+        kind: 0,
+        start: None,
+        at: None,
+    };
 }
 
 /// Enters a call of `kind`; time it by keeping the span until it returns.
 #[inline]
 #[track_caller]
 pub(crate) fn enter(kind: Kind) -> Span {
+    // A title thread of ours, raised the first time it enters
+    // (`MANGROVE_TITLE_PRIORITY`).
+    crate::title_priority::seen();
     if !on() {
         return Span::NONE;
     }
@@ -283,15 +295,30 @@ fn enter_on(kind: usize, at: &'static Location<'static>) -> Span {
         SLOTS[s].calls[kind].fetch_add(1, Relaxed);
         // A call inside another of ours is in that one's time already.
         if depth > 0 {
-            return Span { slot: s, kind, start: None, at: None };
+            return Span {
+                slot: s,
+                kind,
+                start: None,
+                at: None,
+            };
         }
         let n = l.calls[kind].get().wrapping_add(1);
         l.calls[kind].set(n);
         if !n.is_multiple_of(every()) {
-            return Span { slot: s, kind, start: None, at: None };
+            return Span {
+                slot: s,
+                kind,
+                start: None,
+                at: None,
+            };
         }
         l.sampling.set(true);
-        Span { slot: s, kind, start: Some(Instant::now()), at: Some(at) }
+        Span {
+            slot: s,
+            kind,
+            start: Some(Instant::now()),
+            at: Some(at),
+        }
     })
 }
 
@@ -331,7 +358,11 @@ pub(crate) struct WaitSpan {
 /// over when the span is dropped (right after the lock is had).
 #[inline]
 pub(crate) fn wait(wait: Wait) -> WaitSpan {
-    let none = WaitSpan { slot: OURS, wait: 0, start: None };
+    let none = WaitSpan {
+        slot: OURS,
+        wait: 0,
+        start: None,
+    };
     if !on() {
         return none;
     }
@@ -340,7 +371,11 @@ pub(crate) fn wait(wait: Wait) -> WaitSpan {
         if s >= THREADS || !l.sampling.get() {
             return none;
         }
-        WaitSpan { slot: s, wait: wait as usize, start: Some(Instant::now()) }
+        WaitSpan {
+            slot: s,
+            wait: wait as usize,
+            start: Some(Instant::now()),
+        }
     })
 }
 
@@ -348,7 +383,8 @@ impl Drop for WaitSpan {
     fn drop(&mut self) {
         if let Some(t) = self.start {
             let slot = &SLOTS[self.slot];
-            slot.waits[self.wait].fetch_add(t.elapsed().as_nanos() as u64 * u64::from(every()), Relaxed);
+            slot.waits[self.wait]
+                .fetch_add(t.elapsed().as_nanos() as u64 * u64::from(every()), Relaxed);
             slot.wait_samples.fetch_add(1, Relaxed);
         }
     }
@@ -366,16 +402,30 @@ pub(crate) struct FaultSpan {
 #[inline]
 pub(crate) fn fault(at: usize) -> FaultSpan {
     if !on() {
-        return FaultSpan { slot: OURS, heap: false, start: None };
+        return FaultSpan {
+            slot: OURS,
+            heap: false,
+            start: None,
+        };
     }
     // No slot taken here: that may allocate (the thread's name).
     let s = LOCAL.with(|l| l.slot.get());
     let s = match s {
-        OURS => return FaultSpan { slot: OURS, heap: false, start: None },
+        OURS => {
+            return FaultSpan {
+                slot: OURS,
+                heap: false,
+                start: None,
+            };
+        }
         UNSET => OTHERS,
         s => s,
     };
-    FaultSpan { slot: s, heap: in_heap(at as u64), start: Some(Instant::now()) }
+    FaultSpan {
+        slot: s,
+        heap: in_heap(at as u64),
+        start: Some(Instant::now()),
+    }
 }
 
 impl Drop for FaultSpan {
@@ -417,11 +467,17 @@ pub(crate) fn set_heaps(heaps: &[(u64, u64, usize)]) {
 
 fn in_heap(at: u64) -> bool {
     let n = HEAP_COUNT.load(std::sync::atomic::Ordering::Acquire);
-    HEAP_RANGES[..n].iter().any(|r| (r[0].load(Relaxed)..r[1].load(Relaxed)).contains(&at))
+    HEAP_RANGES[..n]
+        .iter()
+        .any(|r| (r[0].load(Relaxed)..r[1].load(Relaxed)).contains(&at))
 }
 
 /// The title presents on this thread (`crate::queue`).
 pub(crate) fn presented() {
+    // The presenting thread is a title thread like any other
+    // (`MANGROVE_TITLE_PRIORITY`).
+    crate::title_priority::seen();
+    crate::title_priority::presenting();
     if !on() {
         return;
     }
@@ -574,7 +630,13 @@ pub(crate) fn log(frames: f64) {
     let busiest: Vec<String> = busiest
         .iter()
         .take(4)
-        .map(|&i| format!("slot {i} ({}) {:.1} ms", named(i), taken[i].ours_ns() as f64 / 1e6 / frames))
+        .map(|&i| {
+            format!(
+                "slot {i} ({}) {:.1} ms",
+                named(i),
+                taken[i].ours_ns() as f64 / 1e6 / frames
+            )
+        })
         .collect();
     let pairs = all.pairs();
     tracing::info!(
@@ -630,8 +692,14 @@ mod tests {
             ..Taken::default()
         };
         let line = t.line(2.0);
-        assert!(line.starts_with("list calls 4900 (10.0 ms), view calls 1200 (2.0 ms;"), "{line}");
-        assert!(line.contains("faults 600 (9.0 ms; on descriptor heap pages 150, 2.5 ms)"), "{line}");
+        assert!(
+            line.starts_with("list calls 4900 (10.0 ms), view calls 1200 (2.0 ms;"),
+            "{line}"
+        );
+        assert!(
+            line.contains("faults 600 (9.0 ms; on descriptor heap pages 150, 2.5 ms)"),
+            "{line}"
+        );
         assert_eq!(t.ours_ns(), 42_000_000);
     }
 
@@ -679,10 +747,20 @@ mod tests {
         assert_eq!(sites.len(), 2);
         assert!(std::ptr::eq(sites[0].0, b), "the busiest site comes first");
         let line = sites_line(&sites, 2.0, 16);
-        assert!(line.starts_with("4.0 ms sampled over 2 sites: title_split.rs:"), "{line}");
-        assert!(line.contains(" 3.0 ms (") && line.contains(" 1.0 ms ("), "{line}");
+        assert!(
+            line.starts_with("4.0 ms sampled over 2 sites: title_split.rs:"),
+            "{line}"
+        );
+        assert!(
+            line.contains(" 3.0 ms (") && line.contains(" 1.0 ms ("),
+            "{line}"
+        );
         // Taken: nothing is left for the next report.
-        assert!(take_sites().iter().all(|s| !std::ptr::eq(s.0, a) && !std::ptr::eq(s.0, b)));
+        assert!(
+            take_sites()
+                .iter()
+                .all(|s| !std::ptr::eq(s.0, a) && !std::ptr::eq(s.0, b))
+        );
     }
 
     #[test]

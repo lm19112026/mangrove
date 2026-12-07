@@ -324,7 +324,7 @@ fn lanes_below(limit: u32) -> Vec<u32> {
     w.extend([
         0x3420_0085, // v_lshlrev_b32 v16, 5, v0
         0x7D88_00FF,
-        limit, // v_cmp_gt_u32 vcc, limit, v0
+        limit,       // v_cmp_gt_u32 vcc, limit, v0
         0xBE8C_106A, // s_bcnt1_i32_b64 s12, vcc
         0x7E02_020C, // v_mov_b32 v1, s12
         0x7E04_026B, // v_mov_b32 v2, vcc_hi
@@ -349,7 +349,11 @@ fn console_lanes_below(limit: u32, threads: u32, l: u32) -> [u32; 3] {
     let high = below(wave + 64).saturating_sub(32);
     [
         below(wave + 64),
-        if high == 32 { u32::MAX } else { (1 << high) - 1 },
+        if high == 32 {
+            u32::MAX
+        } else {
+            (1 << high) - 1
+        },
         below(l),
     ]
 }
@@ -751,7 +755,10 @@ fn lane_masks_read_as_data_pass_between_halves() {
     // v_cmp_gt_u32 vcc, 40, v0; s_bcnt1_i32_b64 s12, vcc
     let counted = in_a_loop(&[0x7D88_00A8, 0xBE8C_106A], 12, Count::FirstLane);
     let why = refusal(&counted, 64, 0);
-    assert!(why.contains("a lane mask read as data (wave64 on a 32-lane host)"), "{why}");
+    assert!(
+        why.contains("a lane mask read as data (wave64 on a 32-lane host)"),
+        "{why}"
+    );
     assert_eq!(refusal(&counted, 32, 0), "translated");
     // For 64-lane hosts it is read in one wave, as before.
     assert!(lowered(&native(&counted, true, 64, 0), false).is_ok());
@@ -802,7 +809,10 @@ fn reductions_and_prefixes_pass_between_halves() {
     }
     let body = &sum[PROLOGUE.len() + 1..sum.len() - 3];
     for threads in [64, 96, 128] {
-        assert_eq!(refusal(&in_a_loop(body, 15, Count::Two), threads, 0), "translated");
+        assert_eq!(
+            refusal(&in_a_loop(body, 15, Count::Two), threads, 0),
+            "translated"
+        );
     }
     let looped = in_a_loop(body, 15, Count::FirstLane);
     let why = refusal(&looped, 64, 0);
@@ -1421,9 +1431,9 @@ fn first_lane_of_a_buffer_load(offset: u32) -> Vec<u32> {
         0x7E06_0284, // v_mov_b32 v3, 4
         0xE030_1000,
         0x800B_0400 | offset, // buffer_load_dword v4, v<offset>, s[44:47], 0 offen
-        0xBF8C_3F70,         // s_waitcnt vmcnt(0)
-        0x7E18_0504,         // v_readfirstlane_b32 s12, v4
-        0x7E0A_020C,         // v_mov_b32 v5, s12
+        0xBF8C_3F70,          // s_waitcnt vmcnt(0)
+        0x7E18_0504,          // v_readfirstlane_b32 s12, v4
+        0x7E0A_020C,          // v_mov_b32 v5, s12
     ]);
     w.extend(store(5, 0));
     w.push(S_ENDPGM);
@@ -1533,7 +1543,9 @@ fn bounded_code_scalar_load_removes_only_the_proven_exchange() {
             let shader = super::translate_with(&compute_container(&n), scalar_first_lane_options())
                 .expect("production translation");
             let dxil = crate::dxbc::Container::parse(&shader.dxil).expect("emitted container");
-            let psv = dxil.part(crate::dxbc::FourCC::PSV0).expect("compute runtime info");
+            let psv = dxil
+                .part(crate::dxbc::FourCC::PSV0)
+                .expect("compute runtime info");
             // The runtime-info size prefix occupies the first four bytes.
             let min_wave = u32::from_le_bytes(psv.data[20..24].try_into().unwrap());
             let max_wave = u32::from_le_bytes(psv.data[24..28].try_into().unwrap());
@@ -2486,8 +2498,16 @@ fn literal_wave64_recovers_refusals_in_exactly_one_wave() {
         ),
         (literal_lane_reads(false), 0, "a lane read that may cross"),
         (literal_lane_reads(true), 0, "a first-lane read"),
-        (literal_exec_dwords(), 0, "a lane mask holding lanes elsewhere read as data"),
-        (literal_lane_write(), 0, "a lane write in a predicated block"),
+        (
+            literal_exec_dwords(),
+            0,
+            "a lane mask holding lanes elsewhere read as data",
+        ),
+        (
+            literal_lane_write(),
+            0,
+            "a lane write in a predicated block",
+        ),
         (literal_mask_loop(false), 0, "a lane read that may cross"),
         (literal_mask_loop(true), 0, "a lane read that may cross"),
         (literal_swizzles(), 0, "a lane read that may cross"),
@@ -3799,7 +3819,8 @@ fn thread_ticket_relabels_2d_and_partial_tail_groups_bijectively() {
     );
     #[cfg(windows)]
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut with_ticket.dxil.clone()).expect("DXIL validation (2-D ticket)");
+        v.validate(&mut with_ticket.dxil.clone())
+            .expect("DXIL validation (2-D ticket)");
     }
 
     // Partial tail group: 40x1 (1 full wave of 32 + 1 partial wave of 8).
@@ -3817,7 +3838,8 @@ fn thread_ticket_relabels_2d_and_partial_tail_groups_bijectively() {
     let lowered_40 = lower_prog(&prog_40, true);
     #[cfg(windows)]
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut lowered_40.dxil.clone()).expect("DXIL validation (40-thread partial tail)");
+        v.validate(&mut lowered_40.dxil.clone())
+            .expect("DXIL validation (40-thread partial tail)");
     }
 
     assert!(!lowered_40.dxil.is_empty());
@@ -3860,10 +3882,18 @@ fn check_ticket_dispatches(with_ticket: lower::Lowered, lowered_40: lower::Lower
     };
 
     let got_2d = run(with_ticket, 64);
-    assert_eq!(got_2d, vec![1u32; 64], "all 64 threads of 32x2 group must run once");
+    assert_eq!(
+        got_2d,
+        vec![1u32; 64],
+        "all 64 threads of 32x2 group must run once"
+    );
 
     let got_40 = run(lowered_40, 40);
-    assert_eq!(got_40, vec![1u32; 40], "all 40 threads (32 full + 8 partial) must run once");
+    assert_eq!(
+        got_40,
+        vec![1u32; 40],
+        "all 40 threads (32 full + 8 partial) must run once"
+    );
 }
 
 // ---- the halves meet in divergent code (`lower::meet`) ----
@@ -4086,11 +4116,16 @@ fn lane_masks_in_divergent_code_meet_between_halves() {
     ];
     for words in &programs {
         for threads in [32, 64, 96, 128] {
-            assert_eq!(refusal(words, threads, 0), "translated", "{threads} threads");
+            assert_eq!(
+                refusal(words, threads, 0),
+                "translated",
+                "{threads} threads"
+            );
         }
         let halves = lowered(&native(words, true, 128, 0), true).expect("halves");
         assert_eq!(halves.wave_size, Some(32));
-        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref())
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
         {
             v.validate(&mut halves.dxil.clone())
                 .expect("DXIL validation failed");
@@ -4136,7 +4171,10 @@ fn lane_masks_in_divergent_code_meet_between_halves() {
         halves_wide_meet: false,
         host_wave32: true,
     });
-    let why = off.err().map(|e| e.to_string()).unwrap_or_else(|| "translated".into());
+    let why = off
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "translated".into());
     assert!(
         why == "translated" || why.contains("a lane mask read as data (wave64 on a 32-lane host)"),
         "{why}"
@@ -4171,7 +4209,12 @@ fn lane_masks_in_divergent_code_match_the_console_on_every_gpu() {
                 }
             })
             .collect();
-        failed.extend(differences(&ballot_in_an_if(side, limit), threads, 2, &want));
+        failed.extend(differences(
+            &ballot_in_an_if(side, limit),
+            threads,
+            2,
+            &want,
+        ));
     }
     for (side, limit, other, threads) in [
         (Side::Even, 50, 40, 64),
@@ -4425,10 +4468,7 @@ fn the_readfirstlane_branch_programs_are_what_their_comments_say() {
         ),
         (
             readfirstlane_offset_in_branch(&MASK_EMPTY, true, false),
-            &[
-                "v_cmp_eq_u32 vcc, 64, v3",
-                "v_readfirstlane_b32 s12, v4",
-            ],
+            &["v_cmp_eq_u32 vcc, 64, v3", "v_readfirstlane_b32 s12, v4"],
         ),
     ];
     for (words, wants) in programs {
@@ -5110,8 +5150,18 @@ fn readfirstlane_in_branch_matches_the_console_on_every_gpu() {
     }
     // Single-host-wave (32), partial-tail (96), and multi-wave (128) groups:
     for (label, mask, threads, expected) in [
-        ("wave32_8_9", &MASK_LANES_8_9, 32u32, (0..32).map(|_| 8 + 7).collect::<Vec<_>>()),
-        ("wave32_empty", &MASK_EMPTY, 32u32, (0..32).map(|_| 7).collect::<Vec<_>>()),
+        (
+            "wave32_8_9",
+            &MASK_LANES_8_9,
+            32u32,
+            (0..32).map(|_| 8 + 7).collect::<Vec<_>>(),
+        ),
+        (
+            "wave32_empty",
+            &MASK_EMPTY,
+            32u32,
+            (0..32).map(|_| 7).collect::<Vec<_>>(),
+        ),
         (
             "wave96_both_12_44",
             &MASK_LANES_12_44,
@@ -5183,13 +5233,20 @@ fn v_add_f64_count_reduction_and_cvt_f32_f64_match_console_on_every_gpu() {
                 let wave_lanes = (threads - wave_base).min(64);
                 let count = hi.min(wave_lanes).saturating_sub(lo.min(wave_lanes));
                 let bits = f64::from(count).to_bits();
-                [bits as u32, (bits >> 32) as u32, (count as f32).to_bits(), 0]
+                [
+                    bits as u32,
+                    (bits >> 32) as u32,
+                    (count as f32).to_bits(),
+                    0,
+                ]
             })
             .collect();
         failed.extend(differences(&words, threads, 4, &want));
         if threads == 64 {
             // Also verify under literal wave64 halves (`self.x.st.literal == true`).
-            failed.extend(differences_in(true, &words, threads, 4, &want, 0, false, true));
+            failed.extend(differences_in(
+                true, &words, threads, 4, &want, 0, false, true,
+            ));
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
@@ -5642,7 +5699,10 @@ fn the_mac_read_programs_are_what_their_comments_say() {
             "v_mov_b32 v2, s12",
             "s_mov_b64 exec, s[0:1]",
         ] {
-            assert!(all.contains(want), "per_lane={per_lane}: {want:?} not in:\n{all}");
+            assert!(
+                all.contains(want),
+                "per_lane={per_lane}: {want:?} not in:\n{all}"
+            );
         }
     }
 }
@@ -5664,7 +5724,10 @@ fn a_first_lane_read_of_a_multiply_accumulate_is_made_in_each_half() {
         assert_eq!(alike.barriers, 0, "{threads} threads: no exchange");
         let per_lane = of(true);
         assert_eq!(per_lane.wave_size, Some(32));
-        assert!(per_lane.barriers > 0, "{threads} threads: the halves pass the first lane");
+        assert!(
+            per_lane.barriers > 0,
+            "{threads} threads: the halves pass the first lane"
+        );
     }
 }
 
@@ -5678,7 +5741,12 @@ fn a_first_lane_read_of_a_multiply_accumulate_matches_the_console_on_every_gpu()
     let masks: [(&str, &[u32; 2], InRegion, &[u32]); 3] = [
         ("lower_8_9", &MASK_LANES_8_9, |t| t >> 1 == 4, &[64]),
         ("upper_40_41", &MASK_LANES_40_41, |t| t >> 1 == 20, &[64]),
-        ("both_12_44", &MASK_LANES_12_44, |t| t & 31 == 12, &[64, 128]),
+        (
+            "both_12_44",
+            &MASK_LANES_12_44,
+            |t| t & 31 == 12,
+            &[64, 128],
+        ),
     ];
     let mut failed = Vec::new();
     for (label, mask, in_region, groups) in masks {
@@ -5697,7 +5765,15 @@ fn a_first_lane_read_of_a_multiply_accumulate_matches_the_console_on_every_gpu()
                     })
                     .collect();
                 let found = differences_with_buffer(
-                    true, &words, threads, 1, &want, 0, false, false, &[41, 0, 0, 0],
+                    true,
+                    &words,
+                    threads,
+                    1,
+                    &want,
+                    0,
+                    false,
+                    false,
+                    &[41, 0, 0, 0],
                 );
                 failed.extend(
                     found
@@ -6914,8 +6990,14 @@ fn the_break_loop_programs_are_what_their_comments_say() {
     }
     assert!(all.iter().any(|t| t == "v_mov_b32 v4, s30"), "{all:?}");
     let has = |words: &[u32], want: &str| text(words).iter().any(|t| t == want);
-    assert!(has(&break_loop(Breaks::ByLane, false), "v_and_b32 v5, 3, v0"));
-    assert!(has(&break_loop(Breaks::AllEarly, false), "v_and_b32 v5, 1, v0"));
+    assert!(has(
+        &break_loop(Breaks::ByLane, false),
+        "v_and_b32 v5, 3, v0"
+    ));
+    assert!(has(
+        &break_loop(Breaks::AllEarly, false),
+        "v_and_b32 v5, 1, v0"
+    ));
     let all = text(&nested_guards_first_lane(true));
     let want = [
         "v_lshlrev_b32 v16, 5, v0",
@@ -7427,13 +7509,13 @@ fn alike_reads_in_a_region(mask_words: &[u32], with_mbcnt: bool, inside: bool) -
         0x7E0C_020D, // v_mov_b32 v6, s13
     ];
     w.extend([
-        0xBE80_246A,                               // s_and_saveexec_b64 s[0:1], vcc
+        0xBE80_246A,                         // s_and_saveexec_b64 s[0:1], vcc
         0xBF88_0005 + 2 * u32::from(inside), // s_cbranch_execz (past the region)
-        0x7E08_02AA,                               // v_mov_b32 v4, 42
-        0x0608_08F2,                               // v_add_f32 v4, 1.0, v4
-        0x7E18_0504,                               // v_readfirstlane_b32 s12, v4
-        0x060A_08F2,                               // v_add_f32 v5, 1.0, v4
-        0x7E1A_0505,                               // v_readfirstlane_b32 s13, v5
+        0x7E08_02AA,                         // v_mov_b32 v4, 42
+        0x0608_08F2,                         // v_add_f32 v4, 1.0, v4
+        0x7E18_0504,                         // v_readfirstlane_b32 s12, v4
+        0x060A_08F2,                         // v_add_f32 v5, 1.0, v4
+        0x7E1A_0505,                         // v_readfirstlane_b32 s13, v5
     ]);
     if inside {
         w.extend(moves);
@@ -7524,7 +7606,9 @@ fn a_first_lane_read_of_an_alike_value_in_a_region_matches_the_console_on_every_
                         true, &words, threads, 2, &want, 0, false, false, &[0; 4],
                     );
                     failed.extend(found.into_iter().map(|m| {
-                        format!("{label}(mbcnt={with_mbcnt}, inside={inside}) {threads} threads: {m}")
+                        format!(
+                            "{label}(mbcnt={with_mbcnt}, inside={inside}) {threads} threads: {m}"
+                        )
                     }));
                 }
             }
@@ -8546,7 +8630,8 @@ fn run_guarded_first_pair(
         assert_eq!(out[0].len(), (groups * 128 * 4) as usize);
         for (group, got) in out[0].as_chunks::<{ 128 * 4 }>().0.iter().enumerate() {
             assert_eq!(
-                got.as_slice(), expected,
+                got.as_slice(),
+                expected,
                 "guarded={guarded} threads={threads} sample={sample} group={group}"
             );
         }
@@ -8845,9 +8930,10 @@ fn ds_permute_b32_rotation_in_halves_separates_halves_and_falls_back_on_partial_
             {
                 let want = oracle(threads, u32::from(offset), sparse);
                 let errs = differences_with(&words, threads, 1, &want, 0, true);
-                failed.extend(errs.into_iter().map(|e| {
-                    format!("offset={offset} sparse={sparse} threads={threads}: {e}")
-                }));
+                failed
+                    .extend(errs.into_iter().map(|e| {
+                        format!("offset={offset} sparse={sparse} threads={threads}: {e}")
+                    }));
             }
         }
     }
@@ -8902,12 +8988,7 @@ enum HalfExecMask {
 /// applies `mask` to `EXEC`, runs `Shape::Half(Op::AddH)` with `ident` and
 /// lane `hi`, and stores the result (plus a surviving program LDS dword when
 /// `check_lds` is set).
-fn half_add_buffer_program(
-    ident: u32,
-    hi: u32,
-    mask: HalfExecMask,
-    check_lds: bool,
-) -> Vec<u32> {
+fn half_add_buffer_program(ident: u32, hi: u32, mask: HalfExecMask, check_lds: bool) -> Vec<u32> {
     let mut w = PROLOGUE.to_vec();
     w.extend([
         0xF408_0B02,
@@ -8998,8 +9079,8 @@ fn half_add_and_guarded_first_program(
         body.push(0xBE96_030F); // s_mov_b32 s22, s15
 
         let mut inner = vec![
-            0x7D88_00A8,                            // v_cmp_gt_u32 vcc, 40, v0 (v0 < 40)
-            0xBE8C_106A,                            // s_bcnt1_i32_b64 s12, vcc
+            0x7D88_00A8,                                // v_cmp_gt_u32 vcc, 40, v0 (v0 < 40)
+            0xBE8C_106A,                                // s_bcnt1_i32_b64 s12, vcc
             0xBF84_0000 | (body.len() as u32 & 0xFFFF), // s_cbranch_scc0 past body
         ];
         inner.extend(body);
@@ -9200,16 +9281,16 @@ fn half_add_reduction_grouped_exchange_matches_console_bits_on_gpu() {
     for (i, slot) in inputs.iter_mut().enumerate() {
         let l = i as u32;
         let low_f16: u16 = match l {
-            0 => 0x6400,  // +1024.0
-            32 => 0xE400, // -1024.0 (cancels lane 0 across halves!)
-            1 => 0x3C01,  // 1.0 + 2^-10
-            33 => 0x3800, // 0.5
-            64 => 0x3C00, // +1.0
-            65 => 0x3555, // ~0.33325195 (rounding stress)
-            96 => 0xB800, // -0.5
+            0 => 0x6400,                        // +1024.0
+            32 => 0xE400,                       // -1024.0 (cancels lane 0 across halves!)
+            1 => 0x3C01,                        // 1.0 + 2^-10
+            33 => 0x3800,                       // 0.5
+            64 => 0x3C00,                       // +1.0
+            65 => 0x3555,                       // ~0.33325195 (rounding stress)
+            96 => 0xB800,                       // -0.5
             _ if l.is_multiple_of(7) => 0x3400, // 0.25
             _ if l.is_multiple_of(5) => 0xB000, // -0.125
-            _ => 0x2C00,               // 0.0625
+            _ => 0x2C00,                        // 0.0625
         };
         let high_tag = (0x1000 + l) << 16;
         *slot = high_tag | u32::from(low_f16);
@@ -9231,7 +9312,11 @@ fn half_add_reduction_grouped_exchange_matches_console_bits_on_gpu() {
                 let mut lo_sum = 0.0f32;
                 let mut hi_sum = 0.0f32;
                 for t in wave..end {
-                    let word = if lane_active(t) { data[t as usize] } else { IDENT };
+                    let word = if lane_active(t) {
+                        data[t as usize]
+                    } else {
+                        IDENT
+                    };
                     let val = f16_bits_to_f32((word & 0xFFFF) as u16);
                     if t - wave < 32 {
                         lo_sum += val;
@@ -9267,7 +9352,10 @@ fn half_add_reduction_grouped_exchange_matches_console_bits_on_gpu() {
                 let errs = differences_with_buffer(
                     true, &words, threads, 1, &want, 0, true, false, &inputs,
                 );
-                failed.extend(errs.into_iter().map(|e| format!("hi={hi} threads={threads}: {e}")));
+                failed.extend(
+                    errs.into_iter()
+                        .map(|e| format!("hi={hi} threads={threads}: {e}")),
+                );
             }
         }
     }
@@ -9330,21 +9418,93 @@ fn half_add_reduction_grouped_exchange_matches_console_bits_on_gpu() {
         .collect();
     for lds_bytes in [1024u32, 32256, 32768] {
         let errs = differences_with_buffer(
-            true,
-            &lds_words,
-            128,
-            2,
-            &lds_want,
-            lds_bytes,
-            true,
-            false,
-            &inputs,
+            true, &lds_words, 128, 2, &lds_want, lds_bytes, true, false, &inputs,
         );
-        failed.extend(
-            errs.into_iter()
-                .map(|e| format!("lds={lds_bytes}: {e}")),
-        );
+        failed.extend(errs.into_iter().map(|e| format!("lds={lds_bytes}: {e}")));
     }
 
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// The plan's first condition pinned (D2 step 3 (c)): a wave64 program that
+/// reads no lane but its own translates in halves with no rendezvous — no
+/// group barrier for an exchange (a cross-half exchange has two), no wave
+/// operation, no half mask — in the per-lane form at every group size and,
+/// in the literal halves form the game takes, wherever the group is more
+/// than one console wave. The mt772 census (2,576 programs, each one's
+/// final AIR): 956 programs read no lane but their own, and the top four's
+/// GPU time carries none of the machinery — their only cross-lane ops are
+/// the write marks. At exactly one console wave the literal form coordinates
+/// the split of its two host waves once instead (one barrier, one wave
+/// operation; the top two and four's groups are such), and a group of one
+/// host wave or fewer needs no coordination at all.
+#[test]
+fn a_wave64_program_without_cross_lane_ops_emits_no_rendezvous() {
+    let plain = {
+        let mut w = PROLOGUE.to_vec();
+        w.extend(store(0, 0));
+        w.push(S_ENDPGM);
+        w
+    };
+    for threads in [64, 96, 128] {
+        let l = lowered(&native(&plain, true, threads, 0), true)
+            .unwrap_or_else(|e| panic!("{threads} threads: {e}"));
+        assert_eq!(
+            l.barriers, 0,
+            "{threads} threads: an exchange has two barriers"
+        );
+        assert!(!l.wave_ops, "{threads} threads: no wave op is written");
+        assert!(!l.has_half_wave_mask, "{threads} threads: no half mask");
+    }
+    let literal = lower_halves_limited(&native(&plain, true, 128, 0), true, false, true, false)
+        .expect("halves");
+    assert_eq!(literal.barriers, 0, "128 threads: the literal form");
+    assert!(!literal.wave_ops);
+    assert!(!literal.has_half_wave_mask);
+    // One console wave split between two host waves: the literal form's
+    // single coordination, pinned so the cost stays known (its barrier is
+    // one of the top two and four's three).
+    let coord = lower_halves_limited(&native(&plain, true, 64, 0), true, false, true, false)
+        .expect("halves");
+    assert_eq!(coord.barriers, 1, "one console wave: one coordination");
+    assert!(coord.wave_ops, "the coordination's ballot");
+    // A group of one host wave or fewer has no lane in the upper half: even
+    // a divergent ballot needs no one (mask_dword's single-half path takes
+    // the high dword as zero).
+    for words in [
+        ballot_in_an_if(Side::Even, 50),
+        ballot_in_an_if(Side::Below(20), 64),
+    ] {
+        let l = lower_halves_limited(&native(&words, true, 32, 0), true, false, true, false)
+            .expect("halves");
+        assert_eq!(l.barriers, 0, "32 threads: one host wave");
+    }
+}
+
+/// The census's known cost, pinned until the proof grows: a divergent
+/// region whose lanes are all in one 32-lane half still meets between the
+/// halves today — the same three barriers as a region spanning both —
+/// because the meet layout does not know a region's lanes. A first-lane
+/// read of a per-lane value in a single-half region (`8_9`, `40_41`) pays
+/// the same as one spanning both (`12_44`).
+#[test]
+fn a_divergent_region_in_one_half_still_meets_between_halves() {
+    for threads in [64, 128] {
+        for (name, words) in [
+            ("ballot below 20", ballot_in_an_if(Side::Below(20), 64)),
+            ("mac read 8_9", mac_read_in_a_region(&MASK_LANES_8_9, true)),
+            (
+                "mac read 40_41",
+                mac_read_in_a_region(&MASK_LANES_40_41, true),
+            ),
+            (
+                "mac read 12_44",
+                mac_read_in_a_region(&MASK_LANES_12_44, true),
+            ),
+        ] {
+            let l = lowered(&native(&words, true, threads, 0), true)
+                .unwrap_or_else(|e| panic!("{name} {threads} threads: {e}"));
+            assert_eq!(l.barriers, 3, "{name} {threads} threads: the halves meet");
+        }
+    }
 }

@@ -382,6 +382,28 @@ fn cleared_back_buffers_are_presented_frame_after_frame() {
     assert_eq!(unsafe { chain.GetLastPresentCount() }.expect("a count"), 4);
 }
 
+/// Presents whose result nothing reads: with
+/// `MANGROVE_D3D12_PRESENT_NO_WAIT=1` (run this file with it set) they
+/// return once committed and the next present reads how each ended. Frames
+/// presented that way still count and show, and the next present read back
+/// (which waits) holds the right picture.
+#[test]
+fn presents_not_waited_for_still_show_and_count() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(gpu) = gpu() else { return };
+    let chain = swap_chain(&gpu, 64, 48, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+    for _ in 0..6 {
+        gpu.clear_and_present(&chain, [0.2, 0.0, 1.0, 1.0]);
+    }
+    gpu.arm(&chain);
+    gpu.clear_and_present(&chain, [0.0, 1.0, 0.0, 1.0]);
+    let (frame, pixels) = gpu.presented(&chain);
+    assert_eq!(frame.present, 7);
+    assert!(all(&pixels, &[0, 255, 0, 255]), "{:?}", &pixels[..4]);
+    // SAFETY: our swap chain.
+    assert_eq!(unsafe { chain.GetLastPresentCount() }.expect("a count"), 7);
+}
+
 #[test]
 fn a_copied_picture_is_presented_as_mangrove_presents() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

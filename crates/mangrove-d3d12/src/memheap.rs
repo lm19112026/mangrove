@@ -190,26 +190,119 @@ struct Wrap {
     alias: usize,
 }
 
-/// Every wrapped range, by its number (which its placed buffers keep).
-static WRAPS: Mutex<BTreeMap<usize, Wrap>> = Mutex::new(BTreeMap::new());
+/// The longest range [`WrapTable`] finds by where it starts (16 MiB): a
+/// lookup walks back from the end of what it asks about only this far.
+const SMALL_WRAP: usize = 16 << 20;
+
+/// Every wrapped range, by its number (which its placed buffers keep), and
+/// by where it is, so finding the range that covers some pages, or any
+/// that overlaps them, reads a few ranges instead of all of them. Ported
+/// from VIne (Elesh Vaishnav, 665f4ead5c): on an M5 Air the linear scan of
+/// every range under this lock took host preparation from 54 to 103 ms.
+struct WrapTable {
+    by_key: BTreeMap<usize, Wrap>,
+    /// `(cpu, key)` of the ranges of at most [`SMALL_WRAP`] bytes, to their
+    /// length.
+    small: BTreeMap<(usize, usize), usize>,
+    /// The keys of the longer ranges (a heap wrapped whole; few).
+    large: Vec<usize>,
+}
+
+impl WrapTable {
+    const fn new() -> Self {
+        Self {
+            by_key: BTreeMap::new(),
+            small: BTreeMap::new(),
+            large: Vec::new(),
+        }
+    }
+
+    fn insert(&mut self, key: usize, wrap: Wrap) {
+        if wrap.len <= SMALL_WRAP {
+            self.small.insert((wrap.cpu, key), wrap.len);
+        } else {
+            self.large.push(key);
+        }
+        self.by_key.insert(key, wrap);
+    }
+
+    /// The range of `heap` that covers `[cpu, cpu + len)` with the lowest
+    /// number, as a scan of every range in order found it, if there is one;
+    /// otherwise whether any range of any heap overlaps `[cpu, cpu + len)`.
+    fn covering(&self, heap: usize, cpu: usize, len: usize) -> (Option<usize>, bool) {
+        let end = cpu.saturating_add(len);
+        let (mut found, mut overlap) = (None::<usize>, false);
+        let mut seen = |key: usize, w: &Wrap| {
+            let w_end = w.cpu.saturating_add(w.len);
+            if w.cpu < end && cpu < w_end {
+                if w.heap == heap && w.cpu <= cpu && end <= w_end {
+                    found = Some(found.map_or(key, |f| f.min(key)));
+                } else {
+                    overlap = true;
+                }
+            }
+        };
+        for &key in &self.large {
+            if let Some(w) = self.by_key.get(&key) {
+                seen(key, w);
+            }
+        }
+        // Small ranges starting before `end`, from the nearest back: one
+        // that starts a whole SMALL_WRAP before `cpu` ends before it.
+        for (&(w_cpu, key), _) in self.small.range(..(end, 0)).rev() {
+            if w_cpu.saturating_add(SMALL_WRAP) <= cpu {
+                break;
+            }
+            if let Some(w) = self.by_key.get(&key) {
+                seen(key, w);
+            }
+        }
+        match found {
+            Some(key) => (Some(key), false),
+            None => (None, overlap),
+        }
+    }
+
+    /// One more placed buffer of range `key`: its number, buffer, `cpu`'s
+    /// GPU address and where `cpu` is in the buffer.
+    fn take(&mut self, key: usize, cpu: usize) -> Option<(usize, Handle, u64, u64)> {
+        let w = self.by_key.get_mut(&key)?;
+        w.refs += 1;
+        let at = (cpu - w.cpu) as u64;
+        Some((key, w.buffer, w.gpu + at, at))
+    }
+
+    /// One placed buffer of range `key` goes: the range, if that was its
+    /// last, taken out.
+    fn give_back(&mut self, key: usize) -> Option<Wrap> {
+        let w = self.by_key.get_mut(&key)?;
+        w.refs -= 1;
+        if w.refs > 0 {
+            return None;
+        }
+        let w = self.by_key.remove(&key)?;
+        if w.len <= SMALL_WRAP {
+            self.small.remove(&(w.cpu, key));
+        } else if let Some(at) = self.large.iter().position(|&k| k == key) {
+            self.large.swap_remove(at);
+        }
+        Some(w)
+    }
+}
+
+/// Every wrapped range ([`WrapTable`]).
+static WRAPS: Mutex<WrapTable> = Mutex::new(WrapTable::new());
 
 /// The Metal buffer over `[cpu, cpu + len)` of `heap`: the range's number,
 /// the buffer, `cpu`'s GPU address and where `cpu` is in the buffer. The
 /// buffer of a range of the same heap that covers it already, if one does.
 fn wrap(gpu: &Gpu, heap: usize, cpu: usize, len: usize) -> Option<(usize, Handle, u64, u64)> {
     let mut wraps = WRAPS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((&key, w)) = wraps
-        .iter_mut()
-        .find(|(_, w)| w.heap == heap && w.cpu <= cpu && cpu + len <= w.cpu + w.len)
-    {
-        w.refs += 1;
-        let at = (cpu - w.cpu) as u64;
-        return Some((key, w.buffer, w.gpu + at, at));
+    let (covering, overlap) = wraps.covering(heap, cpu, len);
+    if let Some(key) = covering {
+        return wraps.take(key, cpu);
     }
-    if wraps
-        .values()
-        .any(|w| w.cpu < cpu + len && cpu < w.cpu + w.len)
-    {
+    if overlap {
         static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
             eprintln!(
@@ -250,8 +343,12 @@ fn wrap(gpu: &Gpu, heap: usize, cpu: usize, len: usize) -> Option<(usize, Handle
     // SAFETY: committed memory of this process (or our alias of it), which
     // the caller keeps mapped while the heap and what is placed in it live.
     let Some((buffer, va)) = (unsafe {
-        gpu.wm
-            .buffer_over(gpu.device, over as *mut c_void, len as u64)
+        gpu.wm.buffer_over_with(
+            gpu.device,
+            over as *mut c_void,
+            len as u64,
+            mangrove_metal::STORAGE_SHARED | crate::untracked(),
+        )
     }) else {
         if alias != 0 {
             alias::free(alias, len);
@@ -286,13 +383,15 @@ fn wrap(gpu: &Gpu, heap: usize, cpu: usize, len: usize) -> Option<(usize, Handle
 
 /// One placed buffer of the range `key` goes; the last releases its buffer.
 pub(crate) fn unwrap(gpu: &Gpu, key: usize) {
-    let mut wraps = WRAPS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(w) = wraps.get_mut(&key) else { return };
-    w.refs -= 1;
-    if w.refs > 0 {
+    // The range lock is let go before the buffer books and the buffer's
+    // release (VIne 665f4ead5c).
+    let Some(w) = WRAPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .give_back(key)
+    else {
         return;
-    }
-    let Some(w) = wraps.remove(&key) else { return };
+    };
     BUFFERS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -348,6 +447,7 @@ pub(crate) fn placed(
         wrapped: key,
         base,
         tiles: None,
+        destroyed: std::sync::OnceLock::new(),
     })
 }
 
@@ -436,5 +536,147 @@ impl ID3D12Device3_Impl for Device_Impl {
             f.reach(fencevaluetosignal);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod wrap_table_tests {
+    use super::*;
+
+    fn range_of(heap: usize, cpu: usize, len: usize, id: u64) -> Wrap {
+        Wrap {
+            cpu,
+            len,
+            heap,
+            buffer: id as Handle,
+            gpu: id * 0x1000,
+            refs: 1,
+            alias: 0,
+        }
+    }
+
+    /// What the scan of every range in order, which the table replaces,
+    /// answered: the first covering range of the heap, else whether any
+    /// range overlaps.
+    fn scan(
+        wraps: &BTreeMap<usize, Wrap>,
+        heap: usize,
+        cpu: usize,
+        len: usize,
+    ) -> (Option<usize>, bool) {
+        if let Some((&key, _)) = wraps
+            .iter()
+            .find(|(_, w)| w.heap == heap && w.cpu <= cpu && cpu + len <= w.cpu + w.len)
+        {
+            return (Some(key), false);
+        }
+        (
+            None,
+            wraps
+                .values()
+                .any(|w| w.cpu < cpu + len && cpu < w.cpu + w.len),
+        )
+    }
+
+    /// VIne's cases: small and large ranges, the heap, neighbours, spills,
+    /// references and removal.
+    #[test]
+    fn small_and_large_ranges_are_found_as_the_scan_found_them() {
+        let mut t = WrapTable::new();
+        t.insert(1, range_of(10, 0x1000_0000, 64 << 10, 100));
+        t.insert(2, range_of(10, 0x2000_0000, SMALL_WRAP + 4096, 200));
+        assert_eq!(t.covering(10, 0x1000_2000, 4096), (Some(1), false));
+        assert_eq!(t.covering(10, 0x2080_0000, 8192), (Some(2), false));
+        // The same pages of another heap only overlap.
+        assert_eq!(t.covering(11, 0x1000_2000, 4096), (None, true));
+        // Right after a range: neither.
+        assert_eq!(
+            t.covering(10, 0x1000_0000 + (64 << 10), 4096),
+            (None, false)
+        );
+        assert_eq!(
+            t.covering(10, 0x2000_0000 + SMALL_WRAP + 4096, 4096),
+            (None, false)
+        );
+        // Spilling past the end of one: an overlap.
+        assert_eq!(t.covering(10, 0x1000_f000, 8192), (None, true));
+        assert_eq!(
+            t.take(1, 0x1000_1000),
+            Some((1, 100 as Handle, 100 * 0x1000 + 0x1000, 0x1000))
+        );
+        assert!(t.give_back(1).is_none(), "one buffer left");
+        assert!(t.give_back(1).is_some());
+        assert!(t.give_back(2).is_some());
+        assert!(t.by_key.is_empty() && t.small.is_empty() && t.large.is_empty());
+    }
+
+    /// Two ranges of a heap that both cover the pages asked about: the one
+    /// with the lower number, as the scan found it, whatever starts nearer.
+    #[test]
+    fn of_two_covering_ranges_the_older_serves() {
+        let mut t = WrapTable::new();
+        t.insert(5, range_of(1, 0x4000_0000, 1 << 20, 5));
+        t.insert(9, range_of(1, 0x4008_0000, 1 << 20, 9));
+        assert_eq!(t.covering(1, 0x4009_0000, 4096), (Some(5), false));
+        t.insert(3, range_of(1, 0x3000_0000, 2 * SMALL_WRAP, 3));
+        assert_eq!(
+            t.covering(1, 0x4009_0000, 4096),
+            (Some(5), false),
+            "a large range elsewhere changes nothing"
+        );
+        t.insert(4, range_of(1, 0x3ff0_0000, 2 * SMALL_WRAP, 4));
+        assert_eq!(t.covering(1, 0x4009_0000, 4096), (Some(4), false));
+    }
+
+    /// Ranges made and given back at random, of a few heaps and sizes up to
+    /// twice SMALL_WRAP, overlapping: every question is answered as the
+    /// scan of every range answers it.
+    #[test]
+    fn the_table_answers_as_the_scan_of_every_range() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut t = WrapTable::new();
+        let mut all: BTreeMap<usize, Wrap> = BTreeMap::new();
+        const SPAN: u64 = 256 << 20;
+        let size = |r: u64| match r % 4 {
+            0 => 4096 * (1 + (r >> 8) % 16) as usize,
+            1 => (1 + (r >> 8) % 64) as usize * (64 << 10),
+            2 => SMALL_WRAP - 4096 + (r >> 8) as usize % 8192,
+            _ => SMALL_WRAP + (r >> 8) as usize % SMALL_WRAP,
+        };
+        for key in 1..3000usize {
+            let r = next();
+            if r % 3 == 0 && !all.is_empty() {
+                let gone = *all.keys().nth((r >> 4) as usize % all.len()).unwrap();
+                all.remove(&gone);
+                assert!(t.give_back(gone).is_some());
+            } else {
+                let (heap, cpu, len) = (
+                    (r >> 60) as usize % 3,
+                    (0x1_0000_0000 + ((r >> 2) % SPAN) as usize) & !4095,
+                    size(next()),
+                );
+                all.insert(key, range_of(heap, cpu, len, key as u64));
+                t.insert(key, range_of(heap, cpu, len, key as u64));
+            }
+            for _ in 0..8 {
+                let q = next();
+                let (heap, cpu, len) = (
+                    (q >> 60) as usize % 3,
+                    0x1_0000_0000 + ((q >> 2) % SPAN) as usize,
+                    1 + (q >> 40) as usize % (2 << 20),
+                );
+                assert_eq!(
+                    t.covering(heap, cpu, len),
+                    scan(&all, heap, cpu, len),
+                    "heap {heap} {cpu:#x}+{len:#x}"
+                );
+            }
+        }
     }
 }

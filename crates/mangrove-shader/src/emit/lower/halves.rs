@@ -107,6 +107,11 @@ impl Lower<'_> {
         } else {
             0
         };
+        if group > wave && self.s.lds_dwords + half_dwords < GROUP_SHARED_DWORDS {
+            // A group larger than one host wave with the room for the
+            // ticket: `MANGROVE_THREAD_TICKET` changes the thread ids.
+            super::super::features::note(super::super::Features::TICKET);
+        }
         let use_ticket = group > wave
             && super::super::thread_ticket()
             && self.s.lds_dwords + half_dwords < GROUP_SHARED_DWORDS;
@@ -383,6 +388,11 @@ impl Lower<'_> {
     /// the host's 32 KiB group-shared budget alongside the program's own LDS,
     /// any rendezvous area, and the optional wave ticket.
     fn half_scratch_fits(&self, group: u32, dwords: u32, arrays: u32) -> bool {
+        if group > HALF {
+            // The ticket's dwords count against the budget: the switch can
+            // make the exchange arrays not fit.
+            super::super::features::note(super::super::Features::TICKET);
+        }
         let ticket = u32::from(group > HALF && super::super::thread_ticket());
         let Some(exchange) = arrays
             .checked_add(self.meet_layout.stride)
@@ -556,15 +566,16 @@ impl Lower<'_> {
         let own = self.read_lane(x, lane);
         let group: u32 = self.s.threads.map_or(0, |t| t.iter().product());
         let dwords = group.div_ceil(2 * HALF) * 2;
-        let [[lo_val, lo_ballot], [hi_val, hi_ballot]] =
-            if let Some(ballots) = self.half_ballot_words(group, dwords) {
-                let (words, borrowed) = self.exchange_words(dwords)?;
-                self.exchange_half_payload([own, ballot], [zero, zero], [words, ballots], borrowed, c)
-            } else {
-                let (lo_val, hi_val) = self.exchange_halves(own, zero, c)?;
-                let (lo_ballot, hi_ballot) = self.exchange_halves(ballot, zero, c)?;
-                [[lo_val, lo_ballot], [hi_val, hi_ballot]]
-            };
+        let [[lo_val, lo_ballot], [hi_val, hi_ballot]] = if let Some(ballots) =
+            self.half_ballot_words(group, dwords)
+        {
+            let (words, borrowed) = self.exchange_words(dwords)?;
+            self.exchange_half_payload([own, ballot], [zero, zero], [words, ballots], borrowed, c)
+        } else {
+            let (lo_val, hi_val) = self.exchange_halves(own, zero, c)?;
+            let (lo_ballot, hi_ballot) = self.exchange_halves(ballot, zero, c)?;
+            [[lo_val, lo_ballot], [hi_val, hi_ballot]]
+        };
         let lo_empty = self.s.m.cmp(c, pred::EQ, lo_ballot, zero);
         let hi_any = self.s.m.cmp(c, pred::NE, hi_ballot, zero);
         let pick_hi = self.s.m.bin(c, Bin::And, lo_empty, hi_any);
@@ -686,8 +697,8 @@ impl Lower<'_> {
             let index = self.s.m.i32(hi % 32);
             let own_lane = self.read_lane(x, index);
             let zero = self.s.m.i32(0);
-            let [[lo_sum, lo_ballot, lo_lane], [hi_sum, hi_ballot, hi_lane]] =
-                self.exchange_half_payload(
+            let [[lo_sum, lo_ballot, lo_lane], [hi_sum, hi_ballot, hi_lane]] = self
+                .exchange_half_payload(
                     [sum_bits, own_ballot, own_lane],
                     [zero, zero, zero],
                     [words, ballots, lanes],
@@ -892,13 +903,12 @@ pub(super) fn needs_first_lane(
             _ => None,
         }
     };
-    let mut srcs = x
-        .p
-        .blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .filter_map(is_vec_first)
-        .peekable();
+    let mut srcs =
+        x.p.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter_map(is_vec_first)
+            .peekable();
     if srcs.peek().is_none() {
         return false;
     }
@@ -1278,7 +1288,9 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
                 && v.dpp.is_none()
                 && v.sdwa.is_none()
                 && let Some(&Operand::Vector { reg, .. }) = v.src.first()
-                && inst.read(Reg::V(reg)).is_some_and(|x| tid_aliases.contains(&x))
+                && inst
+                    .read(Reg::V(reg))
+                    .is_some_and(|x| tid_aliases.contains(&x))
             {
                 tid_aliases.extend(
                     inst.writes
@@ -1331,7 +1343,10 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
             _ => false,
         };
         let alike_bool = |same: &HashSet<Value>, same_s: &HashSet<Value>, b: Bool| {
-            st.bools.support(b).iter().all(|a| alike_atom(same, same_s, a))
+            st.bools
+                .support(b)
+                .iter()
+                .all(|a| alike_atom(same, same_s, a))
         };
         // The same, but proven from pure values only: a `buffer_load_*` or
         // `ds_read*` result in `same` can still differ between the console
@@ -1349,7 +1364,10 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
             _ => false,
         };
         let pure_bool = |pure: &HashSet<Value>, same_s: &HashSet<Value>, b: Bool| {
-            st.bools.support(b).iter().all(|a| pure_atom(pure, same_s, a))
+            st.bools
+                .support(b)
+                .iter()
+                .all(|a| pure_atom(pure, same_s, a))
         };
         // Blocks every lane of a console wave reaches together.
         let wave_all: Vec<bool> = match &regions {
@@ -1443,9 +1461,8 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
             let known = |next: &HashSet<Value>, v: &Value| next.contains(v) || same.contains(v);
             let known_s =
                 |next_s: &HashSet<Value>, v: &Value| next_s.contains(v) || same_s.contains(v);
-            let pure_known = |next_pure: &HashSet<Value>, v: &Value| {
-                next_pure.contains(v) || pure.contains(v)
-            };
+            let pure_known =
+                |next_pure: &HashSet<Value>, v: &Value| next_pure.contains(v) || pure.contains(v);
             // Whether every register `inst` reads is positively proven
             // uniform — a VGPR word in `same` (`next`), an SGPR word in
             // [`same_s`] (`next_s`), never a waterfall read or the carry —
@@ -1511,7 +1528,8 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
                             .iter()
                             .filter(|w| matches!(w.0, Reg::V(_)))
                             .all(|w| {
-                                inst.read(w.0).is_none_or(|old| pure_known(&next_pure, &old))
+                                inst.read(w.0)
+                                    .is_none_or(|old| pure_known(&next_pure, &old))
                             });
                 }
                 // Where the shader writes memory, a guarded write also needs
@@ -1737,9 +1755,7 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
                     _ => None,
                 };
                 if !tid_aliases.is_empty() {
-                    let is_tid = |op: &Operand| {
-                        matches!(*op, Operand::Vector { reg, .. } if inst.read(Reg::V(reg)).is_some_and(|x| tid_aliases.contains(&x)))
-                    };
+                    let is_tid = |op: &Operand| matches!(*op, Operand::Vector { reg, .. } if inst.read(Reg::V(reg)).is_some_and(|x| tid_aliases.contains(&x)));
                     let wave_derived = match (name, ops.as_slice()) {
                         ("v_lshrrev_b32", [shift, src, ..])
                             if is_tid(src) && inline_u32(shift).is_some_and(|s| (s & 31) >= 6) =>
@@ -1808,9 +1824,9 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
                 let src_regs: Vec<Reg> = ops
                     .iter()
                     .flat_map(|op| match *op {
-                        Operand::Vector { reg, dwords } => {
-                            (0..dwords).map(move |k| Reg::V(reg + k)).collect::<Vec<_>>()
-                        }
+                        Operand::Vector { reg, dwords } => (0..dwords)
+                            .map(move |k| Reg::V(reg + k))
+                            .collect::<Vec<_>>(),
                         _ => Vec::new(),
                     })
                     .collect();
@@ -1856,9 +1872,13 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
                 }) && mask_op.is_none_or(|op| {
                     // The mask's per-lane bit must be the same in every lane,
                     // which its scalar value being one value does not prove.
-                    mask_bit_alike(st, inst, op, |v| known(&next, v), |b| {
-                        alike_bool(&same, &same_s, b)
-                    })
+                    mask_bit_alike(
+                        st,
+                        inst,
+                        op,
+                        |v| known(&next, v),
+                        |b| alike_bool(&same, &same_s, b),
+                    )
                 }) && inst.reads.iter().all(|(r, v)| match *r {
                     // The old destination, read for inactive-lane preservation
                     // or consumed as an accumulator, must be alike too — except
@@ -1905,28 +1925,31 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
                 // mask the guard tests. IR records the old destination in
                 // `inst.reads` for inactive-lane preservation, so exempt it
                 // ONLY for the full-dword overwrites whitelisted above.
-                let pure_alike = mask_op.is_none_or(|op| {
-                    // The lane mask's per-lane bit must be proven from pure
-                    // values too, not merely from `same` ones.
-                    mask_bit_alike(st, inst, op, |v| pure_known(&next_pure, v), |b| {
-                        pure_bool(&pure, &same_s, b)
-                    })
-                }) && !ops
-                    .iter()
-                    .any(|op| matches!(op, Operand::Const(251..=254)))
-                    && inst.reads.iter().all(|(r, v)| match *r {
-                        Reg::V(_)
-                            if full_overwrite
-                                && inst.write(*r).is_some()
-                                && !src_regs.contains(r) =>
-                        {
-                            true
-                        }
-                        Reg::S(code) if code == EXEC || code == EXEC + 1 => true,
-                        Reg::V(_) => !per_lane(*v) && pure_known(&next_pure, v),
-                        Reg::S(_) => !per_lane(*v) && known_s(&next_s, v),
-                        Reg::Scc => false,
-                    });
+                let pure_alike =
+                    mask_op.is_none_or(|op| {
+                        // The lane mask's per-lane bit must be proven from pure
+                        // values too, not merely from `same` ones.
+                        mask_bit_alike(
+                            st,
+                            inst,
+                            op,
+                            |v| pure_known(&next_pure, v),
+                            |b| pure_bool(&pure, &same_s, b),
+                        )
+                    }) && !ops.iter().any(|op| matches!(op, Operand::Const(251..=254)))
+                        && inst.reads.iter().all(|(r, v)| match *r {
+                            Reg::V(_)
+                                if full_overwrite
+                                    && inst.write(*r).is_some()
+                                    && !src_regs.contains(r) =>
+                            {
+                                true
+                            }
+                            Reg::S(code) if code == EXEC || code == EXEC + 1 => true,
+                            Reg::V(_) => !per_lane(*v) && pure_known(&next_pure, v),
+                            Reg::S(_) => !per_lane(*v) && known_s(&next_s, v),
+                            Reg::Scc => false,
+                        });
                 if alike && pure_ok && pure_alike {
                     next_pure.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
                 }
@@ -2045,9 +2068,8 @@ fn mask_bit_alike(
 /// two host wave32 halves.
 fn lds_write_hazards(p: &Program, ds_writes: &impl Fn(&Inst) -> bool) -> Vec<Vec<bool>> {
     let n = p.blocks.len();
-    let is_lds_write = |inst: &Inst| {
-        matches!(&inst.fields, Fields::Ds { gds: false, .. }) && ds_writes(inst)
-    };
+    let is_lds_write =
+        |inst: &Inst| matches!(&inst.fields, Fields::Ds { gds: false, .. }) && ds_writes(inst);
 
     let mut before_in = vec![false; n];
     let mut before_out = vec![false; n];

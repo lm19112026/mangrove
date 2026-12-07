@@ -386,7 +386,12 @@ fn write_error(error: &mut [u8], why: &str) {
 unsafe fn open(device: u64, dir: &Path, budget: u64) -> Result<Archive, String> {
     // SAFETY: by the caller.
     let name = unsafe { device_name(device as Id) };
-    let folder = dir.join(format!("{name}-{}-v{FORMAT}", os_build()));
+    // A converter target (`MANGROVE_MSC_TARGET`) makes other libraries: a folder of its own.
+    let folder = dir.join(format!(
+        "{name}-{}-v{FORMAT}{}",
+        os_build(),
+        mangrove_shader::msc::target_tag()
+    ));
     std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let mut shards: Vec<(String, u64)> = Vec::new();
     let mut removed = 0;

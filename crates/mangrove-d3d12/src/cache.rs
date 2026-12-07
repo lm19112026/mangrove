@@ -99,6 +99,22 @@ fn unix_library() -> Option<PathBuf> {
 
 /// FNV-1a over `parts`, 128 bits, each part's length first.
 fn key(parts: &[&[u8]]) -> u128 {
+    key_with(parts, &|name| std::env::var(name).ok())
+}
+
+/// The converter switches that change what a conversion makes: read in its
+/// unix library from the same environment, so part of every key.
+/// `MANGROVE_MSC_TARGET` names the GPU family and macOS the converter
+/// compiles for (`mangrove_shader::msc::target_tag`): a library made for
+/// another target is another conversion.
+const CONVERTER_SWITCHES: [&str; 3] = [
+    "MANGROVE_IR_BOUNDS_CHECK",
+    "MANGROVE_IR_BOUNDS_CHECK_OFF",
+    "MANGROVE_MSC_TARGET",
+];
+
+/// [`key`] with the environment read through `env`.
+fn key_with(parts: &[&[u8]], env: &dyn Fn(&str) -> Option<String>) -> u128 {
     const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013B;
     let mut h: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
     let mut eat = |bytes: &[u8]| {
@@ -109,6 +125,16 @@ fn key(parts: &[&[u8]]) -> u128 {
     };
     eat(&FORMAT.to_le_bytes());
     eat(&converter().to_le_bytes());
+    // The converter's switches are read in its unix library, from the same
+    // environment: a conversion made with another setting is another one.
+    for name in CONVERTER_SWITCHES {
+        // Unset adds nothing: the conversions made before stay found.
+        if let Some(value) = env(name) {
+            eat(name.as_bytes());
+            eat(&(value.len() as u64).to_le_bytes());
+            eat(value.as_bytes());
+        }
+    }
     for p in parts {
         eat(&(p.len() as u64).to_le_bytes());
         eat(p);
@@ -219,4 +245,24 @@ pub(crate) fn layout_bytes(layout: &[mangrove_metal::LayoutElement]) -> Vec<u8> 
         }
     }
     out
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn the_msc_target_is_part_of_the_conversion_key() {
+        let parts: [&[u8]; 2] = [b"dxil", b"main"];
+        let none = key_with(&parts, &|_| None);
+        let a = key_with(&parts, &|n| {
+            (n == "MANGROVE_MSC_TARGET").then(|| "apple9".into())
+        });
+        let b = key_with(&parts, &|n| {
+            (n == "MANGROVE_MSC_TARGET").then(|| "apple7".into())
+        });
+        assert_ne!(none, a, "a target changes the key");
+        assert_ne!(a, b, "another target is another key");
+        assert_eq!(none, key_with(&parts, &|_| None), "unset stays as it was");
+    }
 }

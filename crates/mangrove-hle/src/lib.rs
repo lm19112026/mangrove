@@ -37,10 +37,10 @@ pub mod runtime;
 mod stream_watch;
 
 pub use host::HostPolicy;
-pub use registry::{HleExport, HleModule, registry};
 pub use mangrove_gpu::console;
 #[cfg(windows)]
 pub use mangrove_gpu::pipeline::known as known_pipelines;
+pub use registry::{HleExport, HleModule, registry};
 
 use mangrove_loader::{ImportResolver, Provenance, Resolution};
 use mangrove_pe::ImportSymbol;

@@ -778,7 +778,13 @@ fn run_cases(wide: bool, batches: usize, memory: bool) {
             }
             let roots = vec![
                 (0, Root::Constants(ud.clone())),
-                (1, Root::View { srv: true, data: page_table(1, 3) }),
+                (
+                    1,
+                    Root::View {
+                        srv: true,
+                        data: page_table(1, 3),
+                    },
+                ),
                 (2, Root::Uav(2 * 4096 / 32)),
             ];
             let views = [
@@ -1149,8 +1155,7 @@ fn wide_64bit_root_srv_pointers_honor_high_word_and_35bit_offset() {
         }
     }
 
-    let (table, bitmap_dwords) =
-        page_table_for(&[(TITLE, 1), (addr_4g, 5), (addr_32g, 7)], 3);
+    let (table, bitmap_dwords) = page_table_for(&[(TITLE, 1), (addr_4g, 5), (addr_32g, 7)], 3);
     let shader = build(true, false);
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
@@ -1368,7 +1373,14 @@ fn synthetic_multi_level_bvh_traversal_refit_and_malformed_nodes() {
         nan_box_w.extend(
             [
                 [f32::NAN, -1.0, -1.0, 1.0, 1.0, 1.0],
-                [f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY],
+                [
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                ],
                 [-1.0, -1.0, -1.0, f32::NAN, 1.0, 1.0],
                 EMPTY,
             ]
@@ -1392,8 +1404,16 @@ fn synthetic_multi_level_bvh_traversal_refit_and_malformed_nodes() {
         write_ray(&mut data, 1, ptr_root, 0, &ray_right);
         write_ray(&mut data, 2, ptr_root, 0, &ray_miss);
         let out = run(&host, &root_sig, &pso, &ud, &table, bitmap_dwords, &data);
-        assert_eq!(&out[0..4], [ptr_left_box, INVALID, INVALID, INVALID], "{label}: root->left");
-        assert_eq!(&out[4..8], [ptr_right_box, INVALID, INVALID, INVALID], "{label}: root->right");
+        assert_eq!(
+            &out[0..4],
+            [ptr_left_box, INVALID, INVALID, INVALID],
+            "{label}: root->left"
+        );
+        assert_eq!(
+            &out[4..8],
+            [ptr_right_box, INVALID, INVALID, INVALID],
+            "{label}: root->right"
+        );
         assert_eq!(&out[8..12], [INVALID; 4], "{label}: root->miss");
 
         // Pass 1: Step 2 (Box16 -> Tri0) using the child pointers returned by the GPU.
@@ -1402,8 +1422,16 @@ fn synthetic_multi_level_bvh_traversal_refit_and_malformed_nodes() {
         write_ray(&mut data, 0, child_l, 0, &ray_left);
         write_ray(&mut data, 1, child_r, 0, &ray_right);
         let out = run(&host, &root_sig, &pso, &ud, &table, bitmap_dwords, &data);
-        assert_eq!(&out[0..4], [ptr_left_tri, INVALID, INVALID, INVALID], "{label}: box16->left tri");
-        assert_eq!(&out[4..8], [ptr_right_tri, INVALID, INVALID, INVALID], "{label}: box16->right tri");
+        assert_eq!(
+            &out[0..4],
+            [ptr_left_tri, INVALID, INVALID, INVALID],
+            "{label}: box16->left tri"
+        );
+        assert_eq!(
+            &out[4..8],
+            [ptr_right_tri, INVALID, INVALID, INVALID],
+            "{label}: box16->right tri"
+        );
 
         let leaf_l = out[0];
         let leaf_r = out[4];
@@ -1412,8 +1440,14 @@ fn synthetic_multi_level_bvh_traversal_refit_and_malformed_nodes() {
         let out = run(&host, &root_sig, &pso, &ud, &table, bitmap_dwords, &data);
         let (tl, ul, vl, _) = ratio(out[0..4].try_into().unwrap());
         let (tr, ur, vr, _) = ratio(out[4..8].try_into().unwrap());
-        assert!((tl - 4.0).abs() < 1e-5 && (ul - 0.25).abs() < 1e-5 && (vl - 0.25).abs() < 1e-5, "{label}: left tri hit ({tl}, {ul}, {vl})");
-        assert!((tr - 8.0).abs() < 1e-5 && (ur - 0.25).abs() < 1e-5 && (vr - 0.25).abs() < 1e-5, "{label}: right tri hit ({tr}, {ur}, {vr})");
+        assert!(
+            (tl - 4.0).abs() < 1e-5 && (ul - 0.25).abs() < 1e-5 && (vl - 0.25).abs() < 1e-5,
+            "{label}: left tri hit ({tl}, {ul}, {vl})"
+        );
+        assert!(
+            (tr - 8.0).abs() < 1e-5 && (ur - 0.25).abs() < 1e-5 && (vr - 0.25).abs() < 1e-5,
+            "{label}: right tri hit ({tr}, {ur}, {vr})"
+        );
 
         // Pass 2: In-place refit — move left triangle to x in [5, 7], z = 12, update Box16 & root Box32.
         let moved_v = [[5.0, -1.0, 12.0], [7.0, -1.0, 12.0], [5.0, 1.0, 12.0]];
@@ -1438,10 +1472,21 @@ fn synthetic_multi_level_bvh_traversal_refit_and_malformed_nodes() {
         write_ray(&mut data, 1, ptr_root, 0, &ray_moved);
         write_ray(&mut data, 2, ptr_left_tri, 0, &ray_moved);
         let out = run(&host, &root_sig, &pso, &ud, &table, bitmap_dwords, &data);
-        assert_eq!(&out[0..4], [INVALID; 4], "{label}: old ray must miss after refit");
-        assert_eq!(&out[4..8], [ptr_left_box, INVALID, INVALID, INVALID], "{label}: moved ray must hit refit box");
+        assert_eq!(
+            &out[0..4],
+            [INVALID; 4],
+            "{label}: old ray must miss after refit"
+        );
+        assert_eq!(
+            &out[4..8],
+            [ptr_left_box, INVALID, INVALID, INVALID],
+            "{label}: moved ray must hit refit box"
+        );
         let (tm, um, vm, _) = ratio(out[8..12].try_into().unwrap());
-        assert!((tm - 12.0).abs() < 1e-5 && (um - 0.25).abs() < 1e-5 && (vm - 0.25).abs() < 1e-5, "{label}: moved tri hit ({tm}, {um}, {vm})");
+        assert!(
+            (tm - 12.0).abs() < 1e-5 && (um - 0.25).abs() < 1e-5 && (vm - 0.25).abs() < 1e-5,
+            "{label}: moved tri hit ({tm}, {um}, {vm})"
+        );
 
         // Pass 3: Malformed / corrupted nodes must miss cleanly on the GPU.
         let tri_miss = [f32::INFINITY.to_bits(), 1.0f32.to_bits(), 0, 0];
@@ -1452,11 +1497,19 @@ fn synthetic_multi_level_bvh_traversal_refit_and_malformed_nodes() {
         write_ray(&mut data, 4, ptr_degen_tri, 0, &ray_left);
         write_ray(&mut data, 5, ptr_left_tri, 0, &ray_zero_dir);
         let out = run(&host, &root_sig, &pso, &ud, &table, bitmap_dwords, &data);
-        assert_eq!(&out[0..4], [INVALID; 4], "{label}: zeroed box away from origin misses");
+        assert_eq!(
+            &out[0..4],
+            [INVALID; 4],
+            "{label}: zeroed box away from origin misses"
+        );
         assert_eq!(&out[4..8], tri_miss, "{label}: zeroed triangle misses");
         assert_eq!(&out[8..12], [INVALID; 4], "{label}: NaN/inf box misses");
         assert_eq!(&out[12..16], tri_miss, "{label}: NaN triangle misses");
-        assert_eq!(&out[16..20], tri_miss, "{label}: degenerate triangle misses");
+        assert_eq!(
+            &out[16..20],
+            tri_miss,
+            "{label}: degenerate triangle misses"
+        );
         assert_eq!(&out[20..24], tri_miss, "{label}: zero-direction ray misses");
 
         ran += 1;

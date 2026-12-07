@@ -296,7 +296,9 @@ pub(crate) fn ready_widths_for_test() -> (usize, u64, u64) {
 /// Called by `bindless::uploads` under `Host::submitted`.
 pub(crate) fn take_ready() -> ReadyDrain {
     if READY_COUNT.load(Relaxed) == 0 {
-        return ReadyDrain { batches: Vec::new() };
+        return ReadyDrain {
+            batches: Vec::new(),
+        };
     }
     let batches = {
         let mut ready = lock(&READY);
@@ -543,10 +545,8 @@ fn process_heap(heap: &Heap) {
     let frame_ms = now_ms
         .saturating_sub(LAST_PASS_MS.swap(now_ms, Relaxed))
         .max(100);
-    let max_wait = crate::descriptor::host::relook_frames(
-        frame_ms,
-        crate::descriptor::host::relook_ms(),
-    );
+    let max_wait =
+        crate::descriptor::host::relook_frames(frame_ms, crate::descriptor::host::relook_ms());
     let mut batch = Batch::new(heap);
     let mut handled_resources = std::collections::HashSet::new();
 
@@ -567,7 +567,8 @@ fn process_heap(heap: &Heap) {
         };
         let (resource, _held) = match &*view {
             View::Placed(false, ..) => {
-                let Some(View::Shader(r, _)) = crate::descriptor::host::placed_texture(&view) else {
+                let Some(View::Shader(r, _)) = crate::descriptor::host::placed_texture(&view)
+                else {
                     host.texture_slot_done(index, write);
                     continue;
                 };

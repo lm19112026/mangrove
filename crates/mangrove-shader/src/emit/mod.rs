@@ -96,7 +96,13 @@
 //!   (samplers [`HEAP_SAMPLERS`] − 1): the host's heaps have at least that
 //!   many slots, those past its own null, so an index past the heap (data
 //!   still wrong; the console would read whatever memory follows its heap)
-//!   reads nothing instead of faulting the device.
+//!   reads nothing instead of faulting the device. Under
+//!   `MANGROVE_HEAP_INDICES_IN_RANGE=1` (D2 step 3 (b) of the plan, added
+//!   2026-12-07; [`heap_indices_in_range`]) the clamp goes out of every
+//!   descriptor handle and of the stride guard: the host's heaps hold the
+//!   index, so the clamp's compare and select are the identity. An index
+//!   past the heap then faults the device instead of reading the last null
+//!   slot, where before it read nothing and the data was wrong either way.
 //! * **Buffer views at computed heap indices** (added 2026-11-24): a
 //!   buffer read through a descriptor the shader takes from the resource
 //!   heap itself first looks up the view-stride table (root SRV
@@ -260,10 +266,10 @@
 //!   console never exports them).
 
 mod bitcode;
-#[cfg(test)]
-mod census_tests;
 #[cfg(all(test, windows))]
 mod bvh_tests;
+#[cfg(test)]
+mod census_tests;
 mod container;
 #[cfg(all(test, windows))]
 mod crosslane_tests;
@@ -271,6 +277,7 @@ mod crosslane_tests;
 mod diff_tests;
 #[cfg(all(test, windows))]
 mod dual_source_tests;
+mod features;
 #[cfg(all(test, windows))]
 mod first_lane_bench;
 #[cfg(all(test, windows))]
@@ -279,6 +286,9 @@ mod flow_tests;
 mod halves_tests;
 pub mod heap_sources;
 pub use heap_sources::{BufferBinding, HeapIndexSource, ScalarSource};
+mod deltas;
+#[cfg(test)]
+mod descriptor_size_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 #[cfg(all(test, windows))]
@@ -289,34 +299,32 @@ mod mark_tests;
 #[cfg(test)]
 mod mesh_index_tests;
 mod mesh_size;
-mod deltas;
-#[cfg(test)]
-mod descriptor_size_tests;
-mod rect;
 pub mod records_abi;
-pub use records_abi::*;
+mod rect;
 pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
+pub use records_abi::*;
 pub use rect::{rectangle_gs, right_angle};
 #[cfg(all(test, windows))]
 mod memory_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod msc_tests;
 #[cfg(test)]
 mod records_tests;
 mod sampler;
 #[cfg(all(test, windows))]
 mod semantics_tests;
 mod shader;
+pub mod shader_opt;
 #[cfg(all(test, windows))]
 mod stride_tests;
 #[cfg(all(test, windows))]
 mod synthetic_tests;
-#[cfg(all(test, target_os = "macos"))]
-mod msc_tests;
 #[cfg(test)]
 mod typed_buffer_tests;
+pub mod typed_raw;
 #[cfg(all(test, windows))]
 mod typed_raw_tests;
-pub mod typed_raw;
 pub use typed_raw::{TypedRawView, typed_as_raw, typed_raw_format, typed_raw_view};
 #[cfg(windows)]
 pub mod validator;
@@ -330,6 +338,7 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use features::Features;
 pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
@@ -350,9 +359,7 @@ pub fn thread_ticket() -> bool {
         return enabled;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        thread_ticket_value(std::env::var_os("MANGROVE_THREAD_TICKET").as_deref())
-    })
+    *ON.get_or_init(|| thread_ticket_value(std::env::var_os("MANGROVE_THREAD_TICKET").as_deref()))
 }
 
 fn thread_ticket_value(value: Option<&std::ffi::OsStr>) -> bool {
@@ -387,7 +394,7 @@ std::thread_local! {
 }
 
 /// Runs `f` with [`fast_rcp`] as `enabled` on this thread.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn with_fast_rcp<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<bool>);
     impl Drop for Restore {
@@ -641,7 +648,9 @@ pub fn cap_barriers_refused() -> bool {
     #[cfg(not(test))]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| cap_barriers_from(std::env::var("MANGROVE_CAP_BARRIERS").ok().as_deref()))
+        *ON.get_or_init(|| {
+            cap_barriers_from(std::env::var("MANGROVE_CAP_BARRIERS").ok().as_deref())
+        })
     }
 }
 
@@ -649,6 +658,7 @@ pub fn cap_barriers_refused() -> bool {
 thread_local! {
     static CAP_BARRIERS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static ROOT_BOUNDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HEAP_INDICES_IN_RANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether accesses through the root views of a program that uses title
@@ -697,7 +707,7 @@ pub fn vmem_align4() -> bool {
 }
 
 /// Runs `f` with [`root_bounds`] answering `on` on this thread.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn with_root_bounds<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let was = ROOT_BOUNDS.replace(on);
     let r = f();
@@ -706,7 +716,7 @@ pub(crate) fn with_root_bounds<R>(on: bool, f: impl FnOnce() -> R) -> R {
 }
 
 /// Runs `f` with [`cap_barriers_refused`] answering `on` on this thread.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn with_cap_barriers<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let was = CAP_BARRIERS.replace(on);
     let r = f();
@@ -714,9 +724,54 @@ pub(crate) fn with_cap_barriers<R>(on: bool, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Runs `f` with [`heap_indices_in_range`] answering `on` on this thread.
+#[cfg(test)]
+pub(crate) fn with_heap_indices_in_range<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = HEAP_INDICES_IN_RANGE.replace(on);
+    let r = f();
+    HEAP_INDICES_IN_RANGE.set(was);
+    r
+}
+
 /// `MANGROVE_CAP_BARRIERS`'s value as a switch: only `1` turns the refusal on.
 #[cfg_attr(test, allow(dead_code))]
 fn cap_barriers_from(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Whether heap indices go to their heaps unclamped (D2 step 3 (b) of the
+/// plan): the host's heaps have at least [`HEAP_VIEWS`] slots (sampler
+/// heaps, [`HEAP_SAMPLERS`]), and the descriptor handles the title's tables
+/// hold stay below them, so the clamp's compare and select are the identity
+/// and the module is smaller without them. Off by default: past the heap
+/// the clamp reads the host's last null slot instead of faulting the device,
+/// and an index past it means data already wrong (module notes, "Heap
+/// indices"); on, such an index faults instead. Every descriptor handle's
+/// clamp (`Shader::heap_handle`) goes, a table view's too, and so does the
+/// stride guard's (`Lower::buffer_guard`). The shader cache keys on it.
+/// Tests run with it off unless they turn it on
+/// ([`with_heap_indices_in_range`]).
+pub fn heap_indices_in_range() -> bool {
+    #[cfg(test)]
+    {
+        HEAP_INDICES_IN_RANGE.get()
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            heap_indices_in_range_from(
+                std::env::var("MANGROVE_HEAP_INDICES_IN_RANGE")
+                    .ok()
+                    .as_deref(),
+            )
+        })
+    }
+}
+
+/// `MANGROVE_HEAP_INDICES_IN_RANGE`'s value as a switch: only `1` turns it on.
+#[cfg_attr(test, allow(dead_code))]
+fn heap_indices_in_range_from(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
@@ -736,6 +791,13 @@ pub enum WriteMarks {
     /// such a view reaches and takes the declaration's range as written
     /// (the host's `MANGROVE_DIRECT_WRITE_MARKS=heap-only`).
     HeapOnly,
+    /// No write marks at all (D2 step 3 of the plan): for a program whose
+    /// written views are all read in place — direct memory, zero copy —
+    /// the host copies nothing back, and the marks' atomics per store are
+    /// the whole of their cost. Read marks stay, as under [`HeapOnly`]
+    /// (mt503: dropping them left textures read only through the heap
+    /// unmade). The host's `MANGROVE_DIRECT_WRITE_MARKS=none`.
+    None,
 }
 
 /// How a translation is made.
@@ -1083,19 +1145,33 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 /// [`translate`] made as `options` say.
 pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
-    let prep = prepare(container)?;
-    emit_pruned(
-        &EmitInput {
-            c: &prep.c,
-            native: &prep.native,
-            p: &prep.p,
-            st: &prep.st,
-            io: &prep.io,
-            res: &prep.res,
-        },
-        options,
-        None,
-    )
+    translate_with_features(container, options).0
+}
+
+/// [`translate_with`], and which of the options the container's translation
+/// can depend on ([`Features`]): the bits noted while the program is lowered,
+/// at the sites where an option changes the translation, whatever the option
+/// says (`features`). `mangrove-gpu`'s shader cache keys its entries on them
+/// (`MANGROVE_SHADER_KEYS=per-shader`).
+pub fn translate_with_features(
+    container: &[u8],
+    options: Options,
+) -> (Result<HostShader, ShaderError>, Features) {
+    features::scoped(|| {
+        let prep = prepare(container)?;
+        emit_pruned(
+            &EmitInput {
+                c: &prep.c,
+                native: &prep.native,
+                p: &prep.p,
+                st: &prep.st,
+                io: &prep.io,
+                res: &prep.res,
+            },
+            options,
+            None,
+        )
+    })
 }
 
 /// Re-translates a mesh shader together with its paired pixel shader (or
@@ -1554,6 +1630,7 @@ mod tests {
         assert!(super::cap_barriers_from(Some("1")));
     }
 
+    #[cfg(windows)]
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
@@ -1569,6 +1646,7 @@ mod tests {
         }
     }
     use super::container::SigElement;
+    #[cfg(windows)]
     use super::shader::Shader;
     use super::*;
 
@@ -2258,6 +2336,7 @@ mod tests {
     /// [`triangle_mesh`] exporting one 16-bit `TEXCOORD` of four channels,
     /// one per dword's low half: the corner's x and y bits (0 or 1, 0 or 2)
     /// converted to f16 there, then f16 0.5 and 4.0.
+    #[cfg(windows)]
     fn half_output_mesh() -> Result<HostShader, ShaderError> {
         let words = [
             0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
@@ -2461,6 +2540,8 @@ mod tests {
             TRIANGLE | EDGE_FLAGS | CULL,
         ] {
             let ms = triangle_mesh(prim).unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
+            #[cfg(not(windows))]
+            let _ = ms;
             #[cfg(windows)]
             if let Some(v) = validator.as_mut() {
                 v.validate(&mut ms.dxil.clone())
@@ -3162,9 +3243,9 @@ mod tests {
             // VGPRs 0-1 hold the first enabled mode's I/J, 2-3 the second's.
             for [first, second] in [[0u32, 2], [2, 0]] {
                 let words = [
-                    0xC810_0000 | first,       // v_interp_p1_f32 v4, i, attr0.x
-                    0xC811_0000 | (first + 1), // v_interp_p2_f32 v4, j, attr0.x
-                    0xC814_0000 | second,      // v_interp_p1_f32 v5, i, attr0.x
+                    0xC810_0000 | first,        // v_interp_p1_f32 v4, i, attr0.x
+                    0xC811_0000 | (first + 1),  // v_interp_p2_f32 v4, j, attr0.x
+                    0xC814_0000 | second,       // v_interp_p1_f32 v5, i, attr0.x
                     0xC815_0000 | (second + 1), // v_interp_p2_f32 v5, j, attr0.x
                     0xF800_180F,
                     0x0504_0504, // exp mrt0, v4, v5, v4, v5 done vm
@@ -3382,7 +3463,8 @@ mod tests {
         // One file per call: tests that dump run on parallel threads.
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let file = std::env::temp_dir().join(format!("mangrove-interp-{}-{n}.dxil", std::process::id()));
+        let file =
+            std::env::temp_dir().join(format!("mangrove-interp-{}-{n}.dxil", std::process::id()));
         std::fs::write(&file, container).ok()?;
         let out = std::process::Command::new(dxc)
             .arg("-dumpbin")
@@ -4196,6 +4278,8 @@ mod tests {
         let (linked_ms, linked_ps) =
             link_prepared(&ms_in, Some(&ps_in), Options::default()).unwrap();
         let linked_ps = linked_ps.unwrap();
+        #[cfg(not(windows))]
+        let _ = linked_ps;
         let mo = mesh_outputs(&linked_ms.dxil).unwrap();
         assert_eq!(mo.vertex_components, 4 + 10 * 4 + 5);
         assert_eq!(mo.primitive_components, 4 + 1);

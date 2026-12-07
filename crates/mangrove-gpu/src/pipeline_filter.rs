@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Entry {
     reason: String,
+    #[cfg_attr(not(windows), allow(dead_code))]
     reported: AtomicBool,
 }
 
@@ -55,6 +56,7 @@ pub fn reason(hash: &[u8; 32]) -> Option<&'static str> {
 }
 
 /// Logs the first runtime match for each unique selected container.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn note_match(hash: &[u8; 32]) {
     let Some(entry) = FILTER.get().and_then(|filter| filter.get(hash)) else {
         return;

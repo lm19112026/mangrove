@@ -24,6 +24,8 @@ use crate::{HleExport, HleModule};
 
 #[path = "gameinput_filter.rs"]
 mod filter;
+#[path = "gameinput_overlay.rs"]
+mod overlay_input;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -459,7 +461,14 @@ impl Hub {
 
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(super::gameinput_script::wrap(source));
+        // The overlay wrapper, outermost, hides every input from the title
+        // while the in-game menu is open (`overlay_input`). The MP wrapper
+        // ticks the multiplayer client once per world frame and serves slot
+        // 0's pad from it (T10); without MANGROVE_MP it passes the source
+        // through unchanged.
+        let hub = Hub::new(overlay_input::wrap(super::mp::wrap(
+            super::gameinput_script::wrap(source),
+        )));
         hub.state().filter = filter::InputFilter::from_env();
         hub.poll();
         std::thread::spawn(move || {
@@ -2226,7 +2235,10 @@ mod tests {
     #[test]
     fn a_gamepad_reading_survives_255_changes_and_expires_on_the_next() {
         let (hub, host) = fake();
-        host.lock().unwrap().pads[1] = Some(PadState { left_x: -1.0, ..Default::default() });
+        host.lock().unwrap().pads[1] = Some(PadState {
+            left_x: -1.0,
+            ..Default::default()
+        });
         hub.poll();
         let first = current(hub, GAMEPAD_KIND, 1).unwrap();
 

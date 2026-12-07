@@ -199,7 +199,18 @@ fn a_list_only_reading_title_memory_writes_nothing_unknown() {
     };
     // Our view heap's page table is the memory tests' too.
     let _one = crate::memory::tests::gpu_test_lock();
+    // The arena of direct memory is up or not while this runs: a direct test
+    // on another thread would make the copy-backs known (direct memory's
+    // rule), and the unknown this test asserts would not be. The rule rides
+    // crate::direct::enabled() (the switch), not the arena's having mirrored:
+    // with direct memory on, the title-memory programs' copy-backs count as
+    // known writes and every case's landing is known, its marks going whole
+    // with the copies the page tables name -- so the test asserts both worlds.
+    let _serial = crate::host::direct_tests::SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let _mode = ModeGuard::with_prep_ranges();
+    let direct = crate::direct::enabled();
     for (on, stores) in [(false, false), (true, false), (true, true)] {
         let _known = KnownGuard::set(&[Known::MemoryReads][..usize::from(on)]);
         let a = host.new_list().expect("a list");
@@ -209,14 +220,23 @@ fn a_list_only_reading_title_memory_writes_nothing_unknown() {
         let reads_only = on && !stores;
         assert_eq!(a.marks_writes(), !reads_only, "on {on}, stores {stores}");
         let mut w = Writes::default();
-        match a.ahead_writes(&mut w) {
+        match a.ahead_writes(&mut w, false) {
             Ok(()) => {
-                assert!(reads_only, "on {on}, stores {stores}: known");
+                assert!(reads_only || direct, "on {on}, stores {stores}: known");
                 let w = w.behind();
-                assert!(w.tables && !w.marks && w.spans.is_empty() && w.written.is_empty());
+                assert!(w.tables, "the page tables go with it");
+                assert_eq!(w.marks, a.marks_writes());
+                if !direct {
+                    // Without direct memory only a reading list's landing
+                    // is known, and it writes nothing: the clean w is the
+                    // point. With direct memory a storing list's marks go
+                    // whole behind() (the copies the page tables name, the
+                    // marked extents of the process), so the w carries them.
+                    assert!(w.spans.is_empty() && w.written.is_empty());
+                }
             }
             Err(why) => {
-                assert!(!reads_only, "a reading list unknown");
+                assert!(!reads_only && !direct, "a reading list unknown");
                 assert_eq!(why, Unknown::MemoryStores);
             }
         }
@@ -228,10 +248,21 @@ fn a_list_only_reading_title_memory_writes_nothing_unknown() {
     let _map = crate::memory::bind(&a, crate::memory::OURS).expect("a page table");
     a.close();
     assert!(a.marks_writes());
-    assert_eq!(
-        a.ahead_writes(&mut Writes::default()),
-        Err(Unknown::MemoryStores)
-    );
+    let mut w = Writes::default();
+    match a.ahead_writes(&mut w, false) {
+        Ok(()) => {
+            // With direct memory the table's copy-backs count as known: the
+            // no-pipeline marks go with the copies the table names, and
+            // behind() carries the marked extents of the process.
+            assert!(direct, "a no-pipeline table known");
+            let w = w.behind();
+            assert!(w.tables && w.marks);
+        }
+        Err(why) => {
+            assert!(!direct, "a no-pipeline table unknown");
+            assert_eq!(why, Unknown::MemoryStores);
+        }
+    }
     a.reset();
 }
 
@@ -292,4 +323,92 @@ fn the_blocker_line_counts_each_flight_once() {
         blocked_counts().iter().all(|&n| n == 0),
         "taken by the line"
     );
+}
+
+/// With direct title memory (`crate::direct`), the title-memory programs'
+/// copy-backs count as known writes, not as after-work at unknown
+/// addresses: a list whose after-work is only the copy-backs of its
+/// page-table programs has known landing writes, and the copies the page
+/// tables name go whole; the next submission does not settle for them.
+/// Without direct memory, the storing list's copy-backs keep it unknown
+/// (`Unknown::MemoryStores`), as before.
+#[test]
+fn copy_backs_over_direct_memory_are_known_writes() {
+    let Some(host) = host() else {
+        return;
+    };
+    // Our view heap's page table is the memory tests' too, and the arena of
+    // direct memory is up or not while this runs (a direct test on another
+    // thread would make the copy-backs known).
+    let _one = crate::memory::tests::gpu_test_lock();
+    let _serial = crate::host::direct_tests::SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _mode = ModeGuard::with_prep_ranges();
+    let _known = KnownGuard::set(&[Known::MemoryReads]);
+    // Without direct memory: unknown, as before.
+    crate::direct::TEST_DIRECT.with(|c| c.set(Some(false)));
+    let a = host.new_list().expect("a list");
+    let _map = crate::memory::bind(&a, crate::memory::OURS).expect("a page table");
+    a.note_memory_program(true);
+    a.close();
+    assert_eq!(
+        a.ahead_writes(&mut Writes::default(), false),
+        Err(Unknown::MemoryStores),
+        "a storing list's copy-backs without direct memory"
+    );
+    a.reset();
+    // With direct memory on this thread and the arena live: known.
+    crate::direct::TEST_DIRECT.with(|c| c.set(Some(true)));
+    if !crate::direct::enabled() {
+        crate::direct::TEST_DIRECT.with(|c| c.set(None));
+        return;
+    }
+    // SAFETY: a fresh read-write allocation of ours, one page of title
+    // memory backed by GPU heaps so the arena is live.
+    let at = unsafe {
+        windows_sys::Win32::System::Memory::VirtualAlloc(
+            std::ptr::null(),
+            crate::watch::PAGE,
+            windows_sys::Win32::System::Memory::MEM_RESERVE
+                | windows_sys::Win32::System::Memory::MEM_COMMIT,
+            windows_sys::Win32::System::Memory::PAGE_READWRITE,
+        )
+    } as usize;
+    assert_ne!(at, 0, "memory");
+    assert!(
+        crate::direct::back(at, crate::watch::PAGE),
+        "backed by GPU heaps"
+    );
+    let a = host.new_list().expect("a list");
+    let _map = crate::memory::bind(&a, crate::memory::OURS).expect("a page table");
+    a.note_memory_program(true);
+    a.close();
+    let mut w = Writes::default();
+    a.ahead_writes(&mut w, false)
+        .expect("known with direct memory");
+    let w = w.behind();
+    assert!(w.tables, "the page tables go with it");
+    // The copies the page tables name go whole. The view heap's table of
+    // this process names none (its copies are the shadows live when it is
+    // first built, and the bare test leaves none of its own); where a table
+    // names copies, they are whole.
+    crate::memory::copies(crate::memory::OURS, |copy| {
+        assert!(
+            w.whole.contains(&(std::sync::Arc::as_ptr(copy) as usize)),
+            "the copy the page table names goes whole"
+        );
+    });
+    a.reset();
+    crate::direct::released(at, 0);
+    // SAFETY: ours.
+    unsafe {
+        windows_sys::Win32::System::Memory::VirtualFree(
+            at as *mut _,
+            0,
+            windows_sys::Win32::System::Memory::MEM_RELEASE,
+        )
+    };
+    crate::direct::TEST_DIRECT.with(|c| c.set(None));
+    crate::direct::reset_for_tests();
 }

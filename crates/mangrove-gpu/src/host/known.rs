@@ -68,16 +68,43 @@ impl HostList {
     /// bottom-of-pipe write into a host copy (`MANGROVE_BOTTOM_OF_PIPE_KNOWN`):
     /// writes of known bytes the landing makes on the CPU
     /// ([`Self::known_landing_write`]).
-    pub(crate) fn ahead_writes(&self, w: &mut flight::Writes) -> Result<(), flight::Unknown> {
+    ///
+    /// With direct title memory (`crate::direct`), the title-memory
+    /// programs' copy-backs count as known writes: the copies their page
+    /// tables name go whole, and after-work that is only copy-backs does
+    /// not keep the next preparation after the flight.
+    ///
+    /// With `spec` (`MANGROVE_SPEC_PREP=1`) none is: what is not known is
+    /// taken as writes at addresses known only at the landing
+    /// ([`flight::Writes::unknown_for`]), and the copies the page tables of
+    /// its storing title-memory programs name count whole (their shaders
+    /// write them; the copy-back after it puts them back).
+    pub(crate) fn ahead_writes(
+        &self,
+        w: &mut flight::Writes,
+        spec: bool,
+    ) -> Result<(), flight::Unknown> {
         use flight::{Known, NotQuiet as N, Unknown};
         let reasons = self.not_quiet_reasons();
         let marks = self.marks_writes();
         let mut d = self.deferred();
+        // What is not known: taken as unknown with `spec`, else the reason.
+        let unknown = |why: Unknown, w: &mut flight::Writes| {
+            if spec {
+                w.unknown_for(why);
+                Ok(())
+            } else {
+                Err(why)
+            }
+        };
         if reasons & (1 << N::ReadBack as u8) != 0 {
-            return Err(Unknown::TextureBacks);
+            unknown(Unknown::TextureBacks, w)?;
         }
         if reasons & (1 << N::After as u8) != 0 {
-            let copy_backs = if Self::memory_reads_only(&d) {
+            // With direct title memory (`crate::direct`) every copy-back
+            // counts as known (the copies of direct ranges have nothing to
+            // copy back), not only a read-only list's.
+            let copy_backs = if Self::memory_reads_only(&d) || crate::direct::enabled() {
                 d.after_copy_back
             } else {
                 0
@@ -88,13 +115,24 @@ impl HostList {
                 0
             };
             if copy_backs + backs < d.after.len() {
-                return Err(if copy_backs < d.after_copy_back {
-                    Unknown::MemoryStores
-                } else if backs < d.footprint_backs.len() {
-                    Unknown::ReadBack
-                } else {
-                    Unknown::After
-                });
+                let stores = copy_backs < d.after_copy_back;
+                unknown(
+                    if stores {
+                        Unknown::MemoryStores
+                    } else if backs < d.footprint_backs.len() {
+                        Unknown::ReadBack
+                    } else {
+                        Unknown::After
+                    },
+                    w,
+                )?;
+                if stores {
+                    for &key in &d.memory_keys {
+                        crate::memory::copies(key, |copy| {
+                            w.copy_whole(std::sync::Arc::as_ptr(copy) as usize);
+                        });
+                    }
+                }
             }
         }
         if marks {
@@ -102,6 +140,23 @@ impl HostList {
         }
         if !d.memory_keys.is_empty() {
             w.tables();
+        }
+        // With direct title memory (`crate::direct`), the copies its
+        // title-memory programs' page tables name go whole: the copy-backs
+        // after the list put the marked pages back into them at the landing,
+        // known bytes the next preparation keeps its refreshes off
+        // (`flight::conflicts_refresh`).
+        if crate::direct::enabled() && d.after_copy_back > 0 {
+            for &key in &d.memory_keys {
+                crate::memory::copies(key, |copy| {
+                    let (start, len) = copy.range();
+                    w.whole(
+                        std::sync::Arc::as_ptr(copy) as usize,
+                        start as usize,
+                        (start + len) as usize,
+                    );
+                });
+            }
         }
         let d = &mut *d;
         if !d.footprint_backs.is_empty() {
@@ -111,7 +166,7 @@ impl HostList {
                 .all(|&(from, to)| Self::known_landing_write(&mut d.landing_holds, from, to, w));
             d.footprint_backs = backs;
             if !known {
-                return Err(Unknown::ReadBack);
+                unknown(Unknown::ReadBack, w)?;
             }
         }
         let bottom_of_pipe = Known::BottomOfPipe.on();
@@ -119,12 +174,13 @@ impl HostList {
             let to = at.saturating_add(bytes);
             if bottom_of_pipe {
                 if !Self::known_landing_write(&mut d.landing_holds, at, to, w) {
-                    return Err(Unknown::BottomOfPipe);
+                    unknown(Unknown::BottomOfPipe, w)?;
+                    w.span(at, to);
                 }
                 continue;
             }
             if crate::shadow::find(at as u64, bytes as u64).is_some() {
-                return Err(Unknown::BottomOfPipe);
+                unknown(Unknown::BottomOfPipe, w)?;
             }
             w.span(at, to);
         }
@@ -238,8 +294,18 @@ impl HostList {
                 )
             }),
         );
-        set(N::Marks, marks);
-        set(N::After, !d.after.is_empty());
+        // With direct title memory (`crate::direct`): the copies of direct
+        // ranges have nothing to copy back, the rest are known: the
+        // title-memory programs' copy-backs count as known writes (the
+        // copies their page tables name go whole in [`Self::ahead_writes`]),
+        // not as after-work at unknown addresses; the next submission does
+        // not settle for them.
+        let copy_back = crate::direct::enabled() && d.after_copy_back > 0;
+        set(N::Marks, marks || copy_back);
+        set(
+            N::After,
+            d.after.len() > if copy_back { d.after_copy_back } else { 0 },
+        );
         set(N::BottomOfPipe, !d.writes.is_empty());
         set(
             N::ReadBack,

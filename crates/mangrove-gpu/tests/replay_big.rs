@@ -201,13 +201,7 @@ impl Big {
                 as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
             let textures: Vec<ID3D12Resource> = (0..textures)
-                .map(|_| {
-                    texture(
-                        512,
-                        D3D12_RESOURCE_FLAG_NONE,
-                        D3D12_RESOURCE_STATE_COMMON,
-                    )
-                })
+                .map(|_| texture(512, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON))
                 .collect();
             // A view of each texture, then the rest in runs of one view, as
             // a title's heap mostly holds null views.
@@ -427,7 +421,13 @@ fn a_frame_of_a_titles_size() {
         "{}",
         std::fs::read_to_string(folder.join("notes.txt")).unwrap()
     );
-    for name in ["frame.bin", "contents.bin", "deltas.bin", "present.bin", "shaders.bin"] {
+    for name in [
+        "frame.bin",
+        "contents.bin",
+        "deltas.bin",
+        "present.bin",
+        "shaders.bin",
+    ] {
         let mut size = 0u64;
         if let Ok(mut f) = std::fs::File::open(folder.join(name)) {
             size = std::io::Seek::seek(&mut f, std::io::SeekFrom::End(0)).unwrap_or(0);

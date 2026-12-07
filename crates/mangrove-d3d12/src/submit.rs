@@ -35,7 +35,10 @@
 //! entries it likely reached.
 //!
 //! Encoding and committing hold one lock ([`lock`]), so the fence's updates
-//! reach Metal in the order its waits were encoded.
+//! reach Metal in the order its waits were encoded. A submission cut into
+//! parts encoded on several threads (`parallel`) keeps that order by
+//! committing each part's command buffers only after every part before it
+//! has committed all of its own ([`Part`]).
 //!
 //! A hold (`MangroveExecuteHeld`, [`execute_held`]) keeps a submission's
 //! command buffers, the signals after it and everything submitted after it
@@ -140,7 +143,9 @@ pub(crate) fn indirect_on_gpu() -> bool {
 /// (`MANGROVE_D3D12_INDIRECT_ENCODERS=0`; every encoder costs the GPU time).
 pub(crate) fn indirect_own_encoder() -> bool {
     static OWN: OnceLock<bool> = OnceLock::new();
-    *OWN.get_or_init(|| std::env::var("MANGROVE_D3D12_INDIRECT_ENCODERS").map_or(true, |v| v != "0"))
+    *OWN.get_or_init(|| {
+        std::env::var("MANGROVE_D3D12_INDIRECT_ENCODERS").map_or(true, |v| v != "0")
+    })
 }
 
 /// Whether every copy has a blit encoder of its own
@@ -372,18 +377,59 @@ pub(crate) struct Batch {
     /// report.
     queue: usize,
     submission: u64,
-    _holding: Holding,
-    _lock: MutexGuard<'static, ()>,
+    /// Where the submission's lists are encoded on several threads
+    /// (`parallel`): this part's place among them, and its command buffers
+    /// held until the parts before it are committed.
+    part: Option<Part>,
+    /// The encoding's phase for the hang watch, and the encoder lock: the
+    /// submission's own batch holds them; a part after the first does not.
+    _holding: Option<Holding>,
+    _lock: Option<MutexGuard<'static, ()>>,
     /// The title queue type of the work being encoded (`queues`): its
     /// command buffers hold work of no other.
     pub tag: u8,
     /// The lane (`lanes`) whose Metal queue and fence chain it encodes into.
     pub lane: usize,
+    /// D6 (`MANGROVE_METAL4`): the batch's Metal 4 run, begun at its first
+    /// dispatch or copy while no render pass has been seen (`mtl4::Run`).
+    mtl4: Option<mtl4::Run>,
+    /// The Metal 4 run failed or was refused: the batch's work stays on
+    /// Metal 3 for good (`mtl4::failed`).
+    mtl4_off: bool,
+    /// A render pass has been opened in this batch: its compute and copy
+    /// work stays on Metal 3 too (`mtl4`, D6's rest).
+    saw_render: bool,
     /// The process-wide encoding scope it runs in
     /// (`mangrove_metal::encoding`): taken before anything else, left after
     /// its pool is popped and its locks let go, so the process ends with no
     /// submission half encoded (open-bugs H). Last, so dropped last.
     _encoding: mangrove_metal::encoding::Scope,
+}
+
+/// A part of a submission encoded beside the others (`parallel`).
+pub(crate) struct Part {
+    pub gate: Arc<parallel::Gate>,
+    pub index: usize,
+    /// The submission's last part: its last command buffer is the
+    /// submission's (for the GPU timeline).
+    pub last: bool,
+    /// The parts before it are committed, so its command buffers go to
+    /// Metal as they are made.
+    turn: bool,
+    /// Its command buffers made before then, in order.
+    held: Vec<Done>,
+}
+
+impl Part {
+    pub(crate) fn new(gate: Arc<parallel::Gate>, index: usize, last: bool) -> Part {
+        Part {
+            gate,
+            index,
+            last,
+            turn: index == 0,
+            held: Vec::new(),
+        }
+    }
 }
 
 impl Batch {
@@ -454,11 +500,128 @@ impl Batch {
             started: Instant::now(),
             queue,
             submission,
-            _holding: holding,
-            _lock: lock,
+            part: None,
+            _holding: Some(holding),
+            _lock: Some(lock),
             tag: 0,
             lane,
+            mtl4: None,
+            mtl4_off: false,
+            saw_render: false,
             _encoding: encoding,
+        }
+    }
+
+    /// A part after the first of the submission `submission` on `queue`'s
+    /// lane `lane`, with the submission's queue type `tag`, encoded on a
+    /// thread of `parallel` while the caller of `ExecuteCommandLists` holds
+    /// the encoder lock: its command buffers are committed in its turn, after
+    /// those of the parts before it.
+    pub(crate) fn part(
+        gpu: &'static Gpu,
+        (queue, submission, tag, lane): (usize, u64, u8, usize),
+        part: Part,
+    ) -> Batch {
+        // The worker thread's own encoding scope, as `on_lane`'s is for the
+        // caller's: nothing else enters one on these threads (`parallel`'s
+        // worker runs bare), so the batch takes it here, before anything
+        // else, and the field drops it last (open-bugs H).
+        let encoding = mangrove_metal::encoding::enter();
+        // SAFETY: as in `on_lane`, on this thread.
+        let pool = unsafe { (gpu.wm.NSAutoreleasePool_alloc_init)() };
+        Batch {
+            gpu,
+            pool,
+            cmdbuf: 0,
+            open: Open::None,
+            pending_clears: Vec::new(),
+            kernel_of_ours: false,
+            last_pass: None,
+            since_pass: 0,
+            pass_clean: false,
+            run_ok: 0,
+            pass_beside: false,
+            run_beside: 0,
+            discarded: Vec::new(),
+            cursor: actions::Cursor::default(),
+            named: Named::default(),
+            arena: draw::Arena::default(),
+            keep: Vec::new(),
+            work: 0,
+            committed: 0,
+            notes: Vec::new(),
+            what: None,
+            helper_wrote: false,
+            args: [None; 2],
+            indirect_params: [None; 3],
+            compute_bound: [None; 3],
+            compute_pending: cmds::Cmds::default(),
+            compute_scratch: cmds::Cmds::default(),
+            render_pending: cmds::Cmds::default(),
+            render_scratch: cmds::Cmds::default(),
+            blit_pending: cmds::Cmds::default(),
+            waits_scratch: Vec::new(),
+            bound_pool: None,
+            generation: 1,
+            update: 0,
+            timed: None,
+            detail: false,
+            failure: None,
+            started: Instant::now(),
+            queue,
+            submission,
+            part: Some(part),
+            _holding: None,
+            _lock: None,
+            tag,
+            lane,
+            mtl4: None,
+            mtl4_off: false,
+            saw_render: false,
+            _encoding: encoding,
+        }
+    }
+
+    /// What a part of this submission is encoded for ([`Batch::part`]): the
+    /// queue, the submission's number, its queue type and its lane.
+    pub(crate) fn part_of(&self) -> (usize, u64, u8, usize) {
+        (self.queue, self.submission, self.tag, self.lane)
+    }
+
+    /// Makes this batch the first part of a submission encoded on several
+    /// threads (`parallel`).
+    pub(crate) fn begin_parts(&mut self, gate: Arc<parallel::Gate>, last: bool) {
+        self.part = Some(Part::new(gate, 0, last));
+    }
+
+    /// Waits until the parts before this one are committed, then commits
+    /// what it held: from then on its command buffers go to Metal as they
+    /// are made. Before work that needs everything before it committed (a
+    /// wait for the GPU, recorded Metal work).
+    fn take_turn(&mut self) {
+        let Some(part) = self.part.as_mut() else {
+            return;
+        };
+        if part.turn {
+            return;
+        }
+        part.gate.wait_for(part.index);
+        part.turn = true;
+        for done in std::mem::take(&mut part.held) {
+            self.release(done);
+        }
+    }
+
+    /// Ends this part: commits what is left in its turn and lets the next
+    /// part commit.
+    pub(crate) fn finish_part(&mut self) {
+        if self.part.is_none() {
+            return;
+        }
+        self.commit_as(true);
+        self.take_turn();
+        if let Some(part) = self.part.take() {
+            part.gate.done(part.index);
         }
     }
 
@@ -475,6 +638,7 @@ impl Batch {
 
     fn cmdbuf(&mut self) -> Handle {
         if self.cmdbuf == 0 {
+            self.commit_run_first();
             let _t = prof::time(prof::P::CommandBuffer);
             let (wm, msc) = (self.gpu.wm, debug::msc(self.gpu));
             phase(Phase::CommandBuffer);
@@ -487,6 +651,7 @@ impl Batch {
                     .unwrap_or_else(|| (wm.MTLCommandQueue_commandBuffer)(queue));
                 (wm.NSObject_retain)(c);
                 self.cmdbuf = c;
+                mtl4::wait_for_runs(self.gpu, queue, c);
             }
             phase(Phase::Encoding);
             if let Some(m) = msc {
@@ -495,6 +660,21 @@ impl Batch {
             add(S::CommandBuffers, 1);
         }
         self.cmdbuf
+    }
+
+    /// D6: a Metal 3 command buffer is begun after the batch's Metal 4 run
+    /// took work: the run is committed first, in a commit of its own. A
+    /// commit that holds both would commit the Metal 3 command buffer first,
+    /// and the work in it that waits for the run's fence updates (a render
+    /// pass reading what a dispatch wrote) would not be behind them. With
+    /// an encoder open (a pass put off) the run was committed already.
+    fn commit_run_first(&mut self) {
+        if matches!(self.open, Open::None)
+            && self.cmdbuf == 0
+            && self.mtl4.as_ref().is_some_and(|run| run.has_work())
+        {
+            self.commit_as(false);
+        }
     }
 
     /// Monotonic per-batch generation for root arguments (no atomic traffic;
@@ -511,6 +691,56 @@ impl Batch {
     #[inline]
     pub(crate) fn batching_encoders(&self) -> bool {
         batched() && debug::msc(self.gpu).is_none()
+    }
+
+    /// Whether this batch's compute and copy work can fly on a Metal 4 run
+    /// (`mtl4`, D6): the switch is on, the converter has the Metal 4 call,
+    /// no render pass has been seen and no run failed.
+    pub(crate) fn mtl4_ok(&self) -> bool {
+        mtl4::enabled()
+            && !self.mtl4_off
+            && !self.saw_render
+            && self.gpu.msc.is_some_and(|m| m.has_mtl4())
+    }
+
+    /// Whether `encoder` is this batch's Metal 4 run's open encoder (D6):
+    /// its commands go to the run, not to a winemetal encoder.
+    pub(crate) fn mtl4_is(&self, encoder: Handle) -> bool {
+        self.mtl4
+            .as_ref()
+            .is_some_and(|run| run.encoder() != 0 && run.encoder() == encoder)
+    }
+
+    /// Gives the run's open encoder a chain of `space`'s kind (D6).
+    pub(crate) fn mtl4_encode(&mut self, gpu: &Gpu, space: u32, head: *const CmdBase) {
+        if let Some(run) = self.mtl4.as_mut() {
+            run.encode(gpu, space, head);
+        }
+    }
+
+    /// The run's open encoder for this batch's next compute or blit encoder
+    /// (D6), beginning a run or a commit segment as needed; the second is
+    /// whether the encoder was begun now. None where the run cannot serve
+    /// (the batch keeps its work on Metal 3, and [`Batch::mtl4_off`]).
+    fn mtl4_encoder(&mut self) -> Option<(Handle, bool)> {
+        let gpu = self.gpu;
+        // The run's work comes after the Metal 3 work before it: that is
+        // committed first, in a commit of its own (see
+        // [`Batch::commit_run_first`]).
+        if self.cmdbuf != 0 && self.mtl4.as_ref().is_none_or(|run| run.encoder() == 0) {
+            self.commit();
+        }
+        if self.mtl4.is_none() {
+            self.mtl4 = mtl4::Run::begin(gpu, crate::lanes::metal_queue(gpu, self.lane), self.lane);
+            if self.mtl4.is_none() {
+                self.mtl4_off = true;
+            }
+        }
+        let (encoder, fresh) = self.mtl4.as_mut()?.encoder_for(gpu)?;
+        if fresh {
+            add(S::Mtl4Runs, 1);
+        }
+        Some((encoder, fresh))
     }
 
     /// Encodes a helper compute dispatch (heap translation, view patch,
@@ -536,7 +766,18 @@ impl Batch {
             if let Some(head) = self.compute_scratch.link() {
                 // SAFETY: a winemetal call on our open compute encoder; the
                 // commands live until it returns.
-                unsafe { (self.gpu.wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head) };
+                unsafe {
+                    if let Some(run) = self.mtl4.as_mut() {
+                        if run.encoder() == encoder {
+                            // D6: the helper's dispatch flies on the run.
+                            run.encode(self.gpu, mtl4::space::COMPUTE, head);
+                        } else {
+                            (self.gpu.wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head);
+                        }
+                    } else {
+                        (self.gpu.wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head);
+                    }
+                }
             }
             self.compute_scratch.clear();
         }
@@ -549,6 +790,28 @@ impl Batch {
     pub(crate) fn compute_for_dispatch(&mut self) -> Handle {
         if let Open::Compute { encoder, .. } = self.open {
             return encoder;
+        }
+        // D6 (`MANGROVE_METAL4`): while no render pass has been seen and no
+        // clear is kept, the dispatches fly on the batch's Metal 4 run
+        // instead of a Metal 3 compute encoder of their own.
+        if self.mtl4_ok() && self.pending_clears.is_empty() {
+            match self.mtl4_encoder() {
+                Some((encoder, fresh)) => {
+                    self.begin(encoder, Kind::Compute, false, &[]);
+                    if fresh && let Some(m) = debug::msc(self.gpu) {
+                        let label = format!("metal 4 run {}", debug::next());
+                        m.label(encoder, &label);
+                        self.notes.push(label);
+                    }
+                    self.open = Open::Compute {
+                        encoder,
+                        dispatches: 0,
+                    };
+                    self.compute_bound = [None; 3];
+                    return encoder;
+                }
+                None => self.mtl4_off = true,
+            }
         }
         self.settle_clears();
         add(
@@ -600,6 +863,9 @@ impl Batch {
     /// keeps its pass in `open`.
     pub(crate) fn render(&mut self, info: &mut RenderPassInfo) -> Option<Handle> {
         self.end();
+        // D6: from here on the batch's compute and copy work stays on
+        // Metal 3 (`mtl4`, D6's rest).
+        self.saw_render = true;
         let _t = prof::time(prof::P::OpenRender);
         let cmdbuf = self.cmdbuf();
         // SAFETY: winemetal calls on our command buffer; `info` outlives
@@ -623,6 +889,9 @@ impl Batch {
     /// ([`Batch::batching_encoders`]), its fence waits first among them.
     pub(crate) fn render_later(&mut self, info: &RenderPassInfo) -> bool {
         self.end();
+        // D6: as [`Batch::render`], the batch stays on Metal 3.
+        self.saw_render = true;
+        self.commit_run_first();
         if !self.batching_encoders() {
             return false;
         }
@@ -859,17 +1128,34 @@ impl Batch {
                 self.end();
             }
             let _t = prof::time(prof::P::OpenBlit);
-            let cmdbuf = self.cmdbuf();
-            // SAFETY: a winemetal call on our command buffer; the encoder is
-            // held by the batch's pool until it is ended.
-            let encoder = unsafe { (wm.MTLCommandBuffer_blitCommandEncoder)(cmdbuf) };
+            // D6 (`MANGROVE_METAL4`): the copy flies on the batch's Metal 4
+            // run where one serves it; its encoder takes the blit commands.
+            let encoder = if self.mtl4_ok() && self.pending_clears.is_empty() {
+                match self.mtl4_encoder() {
+                    Some((encoder, _fresh)) => encoder,
+                    None => {
+                        self.mtl4_off = true;
+                        let cmdbuf = self.cmdbuf();
+                        // SAFETY: a winemetal call on our command buffer; the
+                        // encoder is held by the batch's pool until it ends.
+                        unsafe { (wm.MTLCommandBuffer_blitCommandEncoder)(cmdbuf) }
+                    }
+                }
+            } else {
+                let cmdbuf = self.cmdbuf();
+                // SAFETY: a winemetal call on our command buffer; the
+                // encoder is held by the batch's pool until it is ended.
+                unsafe { (wm.MTLCommandBuffer_blitCommandEncoder)(cmdbuf) }
+            };
             self.begin(encoder, Kind::Blit, false, &touches);
-            if let Some(m) = debug::msc(self.gpu) {
-                let label = format!("copies {}", debug::next());
-                m.label(encoder, &label);
-                self.notes.push(label);
+            if !self.mtl4_is(encoder) {
+                if let Some(m) = debug::msc(self.gpu) {
+                    let label = format!("copies {}", debug::next());
+                    m.label(encoder, &label);
+                    self.notes.push(label);
+                }
+                add(S::BlitEncoders, 1);
             }
-            add(S::BlitEncoders, 1);
             self.open = Open::Blit {
                 encoder,
                 reads: Vec::new(),
@@ -928,6 +1214,7 @@ impl Batch {
         // it all behind the one fence).
         self.join();
         self.commit();
+        self.take_turn();
         let cmdbuf = self.cmdbuf();
         if let (Some(m), Some(label)) = (debug::msc(self.gpu), label) {
             self.notes.push(format!("recorded Metal work: {label}"));
@@ -1166,7 +1453,18 @@ impl Batch {
             let _t = prof::time(prof::P::DispatchMetal);
             // SAFETY: a winemetal call on the open encoder; the commands and
             // what they point to live until it returns.
-            unsafe { (self.gpu.wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head) };
+            unsafe {
+                if let Some(run) = self.mtl4.as_mut() {
+                    if run.encoder() == encoder {
+                        // D6: the chain flies on the Metal 4 run.
+                        run.encode(self.gpu, mtl4::space::COMPUTE, head);
+                    } else {
+                        (self.gpu.wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head);
+                    }
+                } else {
+                    (self.gpu.wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head);
+                }
+            }
         }
         self.compute_pending.clear();
     }
@@ -1177,7 +1475,18 @@ impl Batch {
         if let Some(head) = self.blit_pending.link() {
             // SAFETY: a winemetal call on the open encoder; the commands live
             // until it returns.
-            unsafe { (self.gpu.wm.MTLBlitCommandEncoder_encodeCommands)(encoder, head) };
+            unsafe {
+                if let Some(run) = self.mtl4.as_mut() {
+                    if run.encoder() == encoder {
+                        // D6: the chain flies on the Metal 4 run.
+                        run.encode(self.gpu, mtl4::space::BLIT, head);
+                    } else {
+                        (self.gpu.wm.MTLBlitCommandEncoder_encodeCommands)(encoder, head);
+                    }
+                } else {
+                    (self.gpu.wm.MTLBlitCommandEncoder_encodeCommands)(encoder, head);
+                }
+            }
         }
         self.blit_pending.clear();
     }
@@ -1265,10 +1574,36 @@ impl Batch {
             // SAFETY: a winemetal call on the new encoder of that kind; the
             // commands live until it returns.
             unsafe {
-                match kind {
-                    Kind::Render => (wm.MTLRenderCommandEncoder_encodeCommands)(encoder, head),
-                    Kind::Compute => (wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head),
-                    Kind::Blit => (wm.MTLBlitCommandEncoder_encodeCommands)(encoder, head),
+                if let Some(run) = self.mtl4.as_mut() {
+                    if run.encoder() == encoder {
+                        // D6: the wait flies on the Metal 4 run.
+                        run.encode(
+                            self.gpu,
+                            match kind {
+                                Kind::Blit => mtl4::space::BLIT,
+                                _ => mtl4::space::COMPUTE,
+                            },
+                            head,
+                        );
+                    } else {
+                        match kind {
+                            Kind::Render => {
+                                (wm.MTLRenderCommandEncoder_encodeCommands)(encoder, head)
+                            }
+                            Kind::Compute => {
+                                (wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head)
+                            }
+                            Kind::Blit => (wm.MTLBlitCommandEncoder_encodeCommands)(encoder, head),
+                        }
+                    }
+                } else {
+                    match kind {
+                        Kind::Render => (wm.MTLRenderCommandEncoder_encodeCommands)(encoder, head),
+                        Kind::Compute => {
+                            (wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head)
+                        }
+                        Kind::Blit => (wm.MTLBlitCommandEncoder_encodeCommands)(encoder, head),
+                    }
                 }
             }
         }
@@ -1318,8 +1653,12 @@ impl Batch {
                     });
                 }
                 self.flush_compute(encoder);
-                // SAFETY: winemetal call on our open encoder.
-                unsafe { (wm.MTLCommandEncoder_endEncoding)(encoder) };
+                if !self.mtl4_is(encoder) {
+                    // SAFETY: winemetal call on our open encoder.
+                    unsafe { (wm.MTLCommandEncoder_endEncoding)(encoder) };
+                }
+                // D6: the run's encoder stays open for the next segment;
+                // its command buffer ends at the commit.
             }
             Open::Blit { encoder, .. } => {
                 if f != 0 {
@@ -1329,8 +1668,10 @@ impl Batch {
                     });
                 }
                 self.flush_blit(encoder);
-                // SAFETY: winemetal call on our open encoder.
-                unsafe { (wm.MTLCommandEncoder_endEncoding)(encoder) };
+                if !self.mtl4_is(encoder) {
+                    // SAFETY: winemetal call on our open encoder.
+                    unsafe { (wm.MTLCommandEncoder_endEncoding)(encoder) };
+                }
             }
             Open::Render(pass) => {
                 if f != 0 {
@@ -1370,8 +1711,9 @@ impl Batch {
     }
 
     fn after_encoder(&mut self) {
-        // The first one early, so the GPU starts while the rest is encoded.
-        let full = if self.committed == 0 {
+        // The first one early, so the GPU starts while the rest is encoded
+        // (not that of a later part, held until the parts before it are in).
+        let full = if self.committed == 0 && self.part.as_ref().is_none_or(|p| p.index == 0) {
             commit_first()
         } else {
             commit_every()
@@ -1412,12 +1754,20 @@ impl Batch {
             self.settle_clears();
         }
         self.end_encoder();
+        // D6: the batch's Metal 4 run commits with this command buffer
+        // (its encoder's fence updates are in its chains already).
+        let gpu = self.gpu;
+        let mtl4 = self
+            .mtl4
+            .as_mut()
+            .and_then(|run| mtl4::Committed::take(run, gpu));
         let holds = last && (!self.keep.is_empty() || self.arena.holds());
-        if self.cmdbuf == 0 && !holds {
+        if self.cmdbuf == 0 && mtl4.is_none() && !holds {
             return;
         }
-        let mut done = Done {
+        let done = Done {
             cmdbuf: std::mem::take(&mut self.cmdbuf),
+            mtl4,
             chunks: if last {
                 self.arena.take_chunks()
             } else {
@@ -1437,7 +1787,8 @@ impl Batch {
                 queue: self.queue,
                 committed_at: Instant::now(),
                 work: self.work,
-                last,
+                // Of a submission in parts, the last part's last.
+                last: last && self.part.as_ref().is_none_or(|p| p.last),
                 tag: self.tag,
                 lane: self.lane as u8,
             },
@@ -1448,23 +1799,52 @@ impl Batch {
         if !(sync() || self.chain() == 0) {
             let mut h = hold();
             if h.holding {
-                if done.cmdbuf != 0 {
+                if done.cmdbuf != 0 || done.mtl4.is_some() {
                     self.committed += 1;
                 }
                 h.items.push(Item::Done(done));
                 return;
             }
         }
-        if done.cmdbuf != 0 {
-            done.meta.seq = COMMAND_BUFFERS.fetch_add(1, Ordering::Relaxed) + 1;
+        if done.cmdbuf != 0 || done.mtl4.is_some() {
             self.committed += 1;
+        }
+        match self.part.as_mut() {
+            // Held until the parts before it are committed.
+            Some(part) if !part.turn => {
+                if !part.gate.reached(part.index) {
+                    part.held.push(done);
+                    return;
+                }
+                self.take_turn();
+                self.release(done);
+            }
+            _ => self.release(done),
+        }
+    }
+
+    /// Commits `done`'s command buffer (if any) and gives it to the
+    /// completion thread, or waits for it where [`sync`].
+    fn release(&mut self, mut done: Done) {
+        done.meta.committed_at = Instant::now();
+        // A run's commit is a command buffer's commit too: it gets its
+        // number and counts against the queue until it is done.
+        if done.cmdbuf != 0 || done.mtl4.is_some() {
+            done.meta.seq = COMMAND_BUFFERS.fetch_add(1, Ordering::Relaxed) + 1;
             LAST_COMMIT_US.store(since_start_us(), Ordering::Relaxed);
             ENCODING_COMMITTED.store(u64::from(self.committed), Ordering::Relaxed);
+        }
+        if done.cmdbuf != 0 {
             phase(Phase::Committing);
             let _t = prof::time(prof::P::Commit);
             // SAFETY: a winemetal call on our command buffer.
             unsafe { (self.gpu.wm.MTLCommandBuffer_commit)(done.cmdbuf) };
             phase(Phase::Encoding);
+        }
+        // D6: the Metal 4 run commits on its queue and signals its event
+        // behind its work, before anything waits for it.
+        if let Some(mtl4) = done.mtl4.as_ref() {
+            mtl4.commit(self.gpu);
         }
         if sync() || self.chain() == 0 {
             let waited = Instant::now();
@@ -1484,6 +1864,8 @@ impl Batch {
     pub(crate) fn drain(&mut self, why: Drain) {
         let started = Instant::now();
         self.commit();
+        // A part's drain waits for the parts before it to be committed.
+        self.take_turn();
         wait_for_release();
         phase(Phase::Draining);
         // Its own lane's work (`lanes`; all of it with one lane). The
@@ -1556,7 +1938,11 @@ fn join_scratch(gpu: &Gpu) -> Option<Handle> {
     static SCRATCH: OnceLock<Option<Handle>> = OnceLock::new();
     *SCRATCH.get_or_init(|| {
         gpu.wm
-            .new_buffer(gpu.device, 16, mangrove_metal::STORAGE_PRIVATE)
+            .new_buffer(
+                gpu.device,
+                16,
+                mangrove_metal::STORAGE_PRIVATE | crate::untracked(),
+            )
             .map(|(b, _, _)| b)
     })
 }
@@ -1625,6 +2011,7 @@ pub(crate) fn side_buffer(gpu: &'static Gpu, lane: usize, run: impl FnOnce(Handl
     add(S::CommandBuffers, 1);
     let mut done = Done {
         cmdbuf,
+        mtl4: None,
         chunks: Vec::new(),
         keep: Vec::new(),
         notes: Vec::new(),
@@ -1674,10 +2061,18 @@ impl Drop for Batch {
     fn drop(&mut self) {
         // Where encoders overlap, the submission ends behind the one fence.
         self.join();
-        self.commit_as(true);
+        let first = self._lock.is_some();
+        if self.part.is_some() {
+            self.finish_part();
+        } else {
+            self.commit_as(true);
+        }
         // SAFETY: the pool this batch pushed, popped once, on its thread.
         unsafe { (self.gpu.wm.NSObject_release)(self.pool) };
-        add(S::EncodeUs, self.started.elapsed().as_micros() as u64);
+        add(
+            if first { S::EncodeUs } else { S::PartUs },
+            self.started.elapsed().as_micros() as u64,
+        );
     }
 }
 
@@ -1686,6 +2081,10 @@ impl Drop for Batch {
 /// committed before, given back once they are done.
 struct Done {
     cmdbuf: Handle,
+    /// D6 (`MANGROVE_METAL4`): the batch's Metal 4 run's committed command
+    /// buffer, committed and signalled at the release; the finish waits for
+    /// its work and gives its objects back (`mtl4::Committed`).
+    mtl4: Option<mtl4::Committed>,
     chunks: Vec<draw::Chunk>,
     keep: Vec<Handle>,
     notes: Vec<String>,
@@ -2039,13 +2438,20 @@ fn release_where(gpu: &Gpu, which: impl FnOnce(&Hold) -> bool) -> bool {
         match item {
             Item::Done(mut done) => {
                 done.meta.committed_at = Instant::now();
-                if done.cmdbuf != 0 {
+                // A run's commit is a command buffer's commit too (D6).
+                if done.cmdbuf != 0 || done.mtl4.is_some() {
                     done.meta.seq = COMMAND_BUFFERS.fetch_add(1, Ordering::Relaxed) + 1;
                     LAST_COMMIT_US.store(since_start_us(), Ordering::Relaxed);
                     add(S::HeldBuffers, 1);
+                }
+                if done.cmdbuf != 0 {
                     // SAFETY: a winemetal call on a command buffer whose
                     // encoders were ended before it was held.
                     unsafe { (gpu.wm.MTLCommandBuffer_commit)(done.cmdbuf) };
+                }
+                // D6: as in [`Batch::release`], the run commits and signals.
+                if let Some(mtl4) = done.mtl4.as_ref() {
+                    mtl4.commit(gpu);
                 }
                 send(done);
             }
@@ -2117,11 +2523,16 @@ pub(crate) fn wait_idle_for(limit: Duration) -> u32 {
     for (lane, finished) in FINISHED.iter().enumerate().take(crate::lanes::count()) {
         let mut p = pending_of(lane);
         while p.in_flight > 0 {
-            let Some(rest) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+            let Some(rest) = until
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
             else {
                 break;
             };
-            p = finished.wait_timeout(p, rest).unwrap_or_else(|e| e.into_inner()).0;
+            p = finished
+                .wait_timeout(p, rest)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
         left = left.saturating_add(u32::try_from(p.in_flight).unwrap_or(u32::MAX));
     }
@@ -2174,7 +2585,8 @@ fn current_of(lane: usize) -> MutexGuard<'static, Option<Current>> {
 /// `THREAD_PRIORITY_HIGHEST` or above, so the GPU's completions reach the
 /// title's fences from the fastest cores.
 fn raise_with_host_qos() {
-    let on = std::env::var("MANGROVE_HOST_QOS").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
+    let on =
+        std::env::var("MANGROVE_HOST_QOS").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
     if !on {
         return;
     }
@@ -2263,6 +2675,17 @@ fn waiter(lane: usize) {
 /// failure, if any.
 fn finish(gpu: &Gpu, done: Done, report: bool) -> Option<(CommandBufferStatus, String)> {
     let wm = gpu.wm;
+    // D6: a run's command buffer is an MTL4 one: its work is done when its
+    // queue's event reaches the commit's value (`mtl4::Committed::wait`),
+    // and it has no Metal 3 status, times or error to ask; it and its
+    // allocator go back there too (`mtl4::Committed::release`). The
+    // bookkeeping below serves the batch's own command buffer, as it did.
+    let mtl4 = done.mtl4;
+    if let Some(m) = &mtl4 {
+        m.wait(gpu);
+        DONE_SEQ.fetch_max(done.meta.seq, Ordering::Release);
+        m.release(gpu);
+    }
     // SAFETY: winemetal calls on our retained command buffer, released once
     // here (after the stall report can no longer ask about it); the pool
     // holds what the report autoreleases.
@@ -2361,6 +2784,10 @@ fn finish(gpu: &Gpu, done: Done, report: bool) -> Option<(CommandBufferStatus, S
     }
     draw::recycle(gpu, done.chunks);
     for h in done.keep {
+        // An indirect command buffer goes back to the pool (`icb`).
+        if crate::icb::give_back(h) {
+            continue;
+        }
         // SAFETY: an object the command buffer held on to, released once.
         unsafe { (wm.NSObject_release)(h) };
     }
@@ -2597,6 +3024,9 @@ pub(crate) enum S {
     RenderEncoders,
     ComputeEncoders,
     BlitEncoders,
+    /// The Metal 4 runs' command buffers (`MANGROVE_METAL4`, D6): one per
+    /// run segment, each on one Metal 4 encoder.
+    Mtl4Runs,
     Draws,
     Dispatches,
     Copies,
@@ -2635,6 +3065,9 @@ pub(crate) enum S {
     /// encoder lock.
     PresentDrawableUs,
     PresentLockUs,
+    /// Presents not waited for (`MANGROVE_D3D12_PRESENT_NO_WAIT`) still
+    /// running at the next present: no cadence sample from them.
+    PresentsUnread,
     /// Presents paced from GPU completion (`MANGROVE_PRESENT_PACING=gpu`),
     /// and the least times their drawables were asked to wait.
     PacedPresents,
@@ -2671,6 +3104,10 @@ pub(crate) enum S {
     /// Kernel runs that worked out geometry pipelines' groups (each ends an
     /// open render pass).
     GeometryGroupRuns,
+    /// Resource barriers behind unordered writes (`Cmd::Barrier::after_writes`;
+    /// only those stand between two dispatches of one encoder with
+    /// `MANGROVE_D3D12_BARRIER_SCOPE`).
+    BarriersAfterWrites,
     /// Look aheads for them ended by a barrier naming textures or buffers
     /// (`MANGROVE_D3D12_GROUPS_AHEAD` passes it), and by an aliasing one or
     /// one of every unordered access (never passed).
@@ -2716,6 +3153,15 @@ pub(crate) enum S {
     Discards,
     DiscardsInPass,
     DiscardLoads,
+    /// Submissions encoded in parts on several threads (`parallel`), their
+    /// parts, and the microseconds the parts after the first took.
+    Parallel,
+    Parts,
+    PartUs,
+    /// `ExecuteIndirect` runs taken as an indirect command buffer
+    /// (`MANGROVE_D3D12_ICB=1`, D8), and their records.
+    IcbRuns,
+    IcbRecords,
     Errors,
 }
 
@@ -2909,10 +3355,15 @@ pub(crate) fn report() {
         (g(S::WaitUs) > 0).then(|| format!("synchronous work {:.1} ms", ms(S::WaitUs, 1e3))),
         (g(S::PresentUs) > 0).then(|| {
             format!(
-                "presents {:.1} ms (of them {:.1} asking for a drawable, {:.1} waiting for the encoder lock)",
+                "presents {:.1} ms (of them {:.1} asking for a drawable, {:.1} waiting for the encoder lock){}",
                 ms(S::PresentUs, 1e3),
                 ms(S::PresentDrawableUs, 1e3),
-                ms(S::PresentLockUs, 1e3)
+                ms(S::PresentLockUs, 1e3),
+                if g(S::PresentsUnread) > 0 {
+                    format!(", {} still running at the next present", g(S::PresentsUnread))
+                } else {
+                    String::new()
+                }
             )
         }),
     ]
@@ -2920,6 +3371,17 @@ pub(crate) fn report() {
     .flatten()
     .collect();
     // Heaps written in GPU order (`patches`, `MANGROVE_HEAP_PATCHES=1`).
+    // Submissions encoded in parts (`parallel`).
+    let parted = if g(S::Parallel) > 0 {
+        format!(
+            "; encoded on several threads: {:.1} submissions in {:.1} parts, {:.1} ms in the parts after the first",
+            n(S::Parallel),
+            n(S::Parts),
+            ms(S::PartUs, 1e3)
+        )
+    } else {
+        String::new()
+    };
     // Committed buffers made and taken again (`recycle`).
     let buffers = crate::recycle::report(per) + &crate::queues::report(per);
     let paced = if g(S::PacedPresents) > 0 {
@@ -2956,6 +3418,27 @@ pub(crate) fn report() {
     } else {
         String::new()
     };
+    // The Metal 4 runs (`MANGROVE_METAL4`, D6): one command buffer and one
+    // encoder per run segment, instead of the compute and blit encoders.
+    let mtl4 = if g(S::Mtl4Runs) > 0 {
+        format!(
+            "; Metal 4 runs {:.1} (D6: one encoder took the run's compute and copy work)",
+            n(S::Mtl4Runs)
+        )
+    } else {
+        String::new()
+    };
+    // The indirect command buffer runs (`MANGROVE_D3D12_ICB`, D8).
+    let icb = if g(S::IcbRuns) > 0 {
+        format!(
+            "; ExecuteIndirect runs as indirect command buffers {:.1} ({:.1} records, D8: one encode kernel and one \
+             execute for each)",
+            n(S::IcbRuns),
+            n(S::IcbRecords)
+        )
+    } else {
+        String::new()
+    };
     // Holds (`MangroveExecuteHeld`).
     let held = if g(S::Holds) > 0 || g(S::HoldWaits) > 0 || g(S::HoldsTimedOut) > 0 {
         format!(
@@ -2978,7 +3461,7 @@ pub(crate) fn report() {
          ms: in ExecuteCommandLists {:.1}, GPU busy {:.1} (command buffers end to end {:.1}); CPU waits \
          for the GPU: {}; pipelines made at a draw {:.1} ({:.1} ms), made {:.1} ({:.1} ms: conversions {:.1}, \
          Metal functions {:.1}, Metal pipeline states {:.1}), shaders converted \
-         {:.1} and read from the cache {:.1}; {} failed{paced}{held}{patched}{buffers}",
+         {:.1} and read from the cache {:.1}; {} failed{parted}{paced}{held}{patched}{buffers}{mtl4}{icb}",
         n(S::Submissions),
         n(S::Lists),
         n(S::CommandBuffers),
@@ -3037,7 +3520,11 @@ pub(crate) fn report() {
         tracing::info!("{line}");
         eprintln!("{line}");
     }
-    let encoders = g(S::RenderEncoders) + g(S::ComputeEncoders) + g(S::BlitEncoders);
+    // The Metal 4 runs (`MANGROVE_METAL4`, D6) are one real encoder each:
+    // they count here, not under compute or blit (their segments' opens
+    // skip those counters).
+    let encoders =
+        g(S::RenderEncoders) + g(S::ComputeEncoders) + g(S::BlitEncoders) + g(S::Mtl4Runs);
     let line = timeline::line(unit, per, secs, g(S::GpuBusyNs), encoders);
     tracing::info!("{line}");
     eprintln!("{line}");
@@ -3051,7 +3538,8 @@ pub(crate) fn report() {
          of ours {:.1}, a resource barrier {:.1}, a UAV clear {:.1}, an indirect dispatch's own {:.1}, a list's start \
          {:.1}, a barrier naming a buffer it binds {:.1}, every dispatch {:.1}; barriers of named buffers taken so \
          {:.1}, {:.1} of them with no dispatch before that bound one (MANGROVE_D3D12_NAMED_BARRIERS {}); barriers \
-         taken by their states {:.1}, {:.1} of them ending the open encoder (MANGROVE_D3D12_ENCODER_ORDER exact {})",
+         taken by their states {:.1}, {:.1} of them ending the open encoder (MANGROVE_D3D12_ENCODER_ORDER exact {}); \
+         resource barriers behind unordered writes {:.1} (MANGROVE_D3D12_BARRIER_SCOPE {})",
         order::mode(),
         n(S::Barriers),
         n(S::BlitsKept),
@@ -3079,6 +3567,8 @@ pub(crate) fn report() {
         n(S::ExactBarriers),
         n(S::ExactEnded),
         if order::exact() { "on" } else { "off" },
+        n(S::BarriersAfterWrites),
+        if crate::barrier_scope() { "on" } else { "off" },
     );
     tracing::info!("{line}");
     eprintln!("{line}");

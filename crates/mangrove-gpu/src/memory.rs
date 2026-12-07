@@ -109,8 +109,14 @@ fn pieces((start, len): (u64, u64)) -> impl Iterator<Item = (u64, u64, u64)> {
 #[test]
 fn long_copies_are_named_in_pieces() {
     const MIB: u64 = 1 << 20;
-    assert_eq!(pieces((0x1000, 4 * MIB)).collect::<Vec<_>>(), [(0x1000, 4 * MIB, 4 * MIB)]);
-    assert_eq!(pieces((0, 512 * MIB)).collect::<Vec<_>>(), [(0, 512 * MIB, 512 * MIB)]);
+    assert_eq!(
+        pieces((0x1000, 4 * MIB)).collect::<Vec<_>>(),
+        [(0x1000, 4 * MIB, 4 * MIB)]
+    );
+    assert_eq!(
+        pieces((0, 512 * MIB)).collect::<Vec<_>>(),
+        [(0, 512 * MIB, 512 * MIB)]
+    );
     assert_eq!(
         pieces((64 * MIB, 700 * MIB)).collect::<Vec<_>>(),
         [
@@ -193,7 +199,8 @@ impl PooledBitmap {
     }
 
     fn mark_dirty(&self) {
-        self.clean.store(false, std::sync::atomic::Ordering::Release);
+        self.clean
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     fn gpu(&self) -> u64 {
@@ -284,8 +291,7 @@ static SHARED: Mutex<Vec<(usize, Shared)>> = Mutex::new(Vec::new());
 /// `layout(key).blocks.len()`) guarantees `defer_missed` and `defer_after`
 /// never stop short of marks a shader wrote into higher blocks before a table
 /// shrank or its heap was released.
-static MAX_TABLE_BLOCKS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(1);
+static MAX_TABLE_BLOCKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
 fn shared() -> std::sync::MutexGuard<'static, Vec<(usize, Shared)>> {
     SHARED.lock().unwrap_or_else(|e| e.into_inner())
@@ -427,7 +433,10 @@ pub(crate) fn drop_withheld(address: usize, len: usize) {
     if SUBMISSION_MISSED.load(std::sync::atomic::Ordering::Relaxed) {
         crate::watch::retake(address, len);
     } else {
-        DROPPED.lock().unwrap_or_else(|e| e.into_inner()).push((address, len));
+        DROPPED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((address, len));
     }
 }
 
@@ -450,12 +459,18 @@ pub(crate) fn log_frame() {
     FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     retake_dropped();
     let s = stats(std::mem::take);
-    if s.uses.is_empty() && s.written + s.withheld + s.withheld_bytes + s.missed_pages + s.missed_regions == 0 {
+    if s.uses.is_empty()
+        && s.written + s.withheld + s.withheld_bytes + s.missed_pages + s.missed_regions == 0
+    {
         return;
     }
     let mut uses: Vec<(&String, &u64)> = s.uses.iter().collect();
     uses.sort_by(|a, b| b.1.cmp(a.1));
-    let uses: Vec<String> = uses.iter().take(32).map(|(p, n)| format!("{n} {p}")).collect();
+    let uses: Vec<String> = uses
+        .iter()
+        .take(32)
+        .map(|(p, n)| format!("{n} {p}"))
+        .collect();
     let missed: Vec<String> = s.first_missed.iter().map(|a| format!("{a:#x}")).collect();
     tracing::info!(
         "title memory this frame: {} draws/dispatches ({}), {} page tables, {} pages \
@@ -522,7 +537,10 @@ impl Shared {
             }
             keep
         });
-        let (mut named, mut slots) = (Vec::with_capacity(copies.len()), Vec::with_capacity(copies.len()));
+        let (mut named, mut slots) = (
+            Vec::with_capacity(copies.len()),
+            Vec::with_capacity(copies.len()),
+        );
         let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(copies.len());
         for c in copies {
             let key = Arc::as_ptr(&c) as usize;
@@ -539,7 +557,12 @@ impl Shared {
                             ONCE.call_once(|| tracing::warn!("no descriptor slots for a title memory copy's views: it reads as missing"));
                             continue;
                         };
-                        heap.raw_pair_at(slot, Some(&c.buffer), c.offset(start), viewed.next_multiple_of(4));
+                        heap.raw_pair_at(
+                            slot,
+                            Some(&c.buffer),
+                            c.offset(start),
+                            viewed.next_multiple_of(4),
+                        );
                         self.pairs.insert((key, n as u32), slot);
                         slot
                     }
@@ -571,14 +594,27 @@ impl Shared {
         // this holds); their buffers are kept between rewrites.
         let spent = std::mem::take(&mut self.layout);
         let mut out = match Arc::try_unwrap(spent) {
-            Ok(Layout { blocks, owner, .. }) => pagetable::Outputs { blocks, owners: owner },
+            Ok(Layout { blocks, owner, .. }) => pagetable::Outputs {
+                blocks,
+                owners: owner,
+            },
             Err(_) => pagetable::Outputs::default(),
         };
         let built = self.scratch.build(&ranges, &slots, self.null, &mut out);
         // SAFETY: the mapping has room for `CAPACITY` blocks, which the
         // builder keeps to; no submission runs.
-        unsafe { std::ptr::copy_nonoverlapping(built.dwords.as_ptr(), self.data as *mut u32, built.dwords.len()) };
-        tracing::debug!(copies = ranges.len(), blocks = built.blocks.len() - 1, "title memory page table");
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                built.dwords.as_ptr(),
+                self.data as *mut u32,
+                built.dwords.len(),
+            )
+        };
+        tracing::debug!(
+            copies = ranges.len(),
+            blocks = built.blocks.len() - 1,
+            "title memory page table"
+        );
         if built.full {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(CAPACITY, "title memory copies in more 256 MiB regions than a page table has room for: the rest read as missing"));
@@ -665,7 +701,9 @@ pub(crate) fn prepare(
     let layout = with_heap(key, |heap| {
         let mut shared = shared();
         let host = std::ptr::from_ref(heap) as usize;
-        let (_, s) = shared.iter_mut().find(|(k, s)| *k == key && s.host == host)?;
+        let (_, s) = shared
+            .iter_mut()
+            .find(|(k, s)| *k == key && s.host == host)?;
         let now = crate::shadow::generation();
         if s.generation != now {
             // The GPU reads it while that flight runs, and its landing
@@ -832,7 +870,11 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
             unsafe { std::slice::from_raw_parts(missed_bitmap.data() as *const u32, words) };
         let (missed, any_nonzero) = scan_missed(marks, &l);
         missed_state.store(
-            if any_nonzero { SCAN_HAS_MARKS } else { SCAN_ALL_ZERO },
+            if any_nonzero {
+                SCAN_HAS_MARKS
+            } else {
+                SCAN_ALL_ZERO
+            },
             std::sync::atomic::Ordering::Release,
         );
         missed
@@ -846,12 +888,16 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         }
         let l = layout(key);
         let words = active_words();
-        let Layout { copies, blocks, owner, .. } = &*l;
+        let Layout {
+            copies,
+            blocks,
+            owner,
+            ..
+        } = &*l;
         let precise = byte_for_byte.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the bitmap is mapped for `BITMAP_WORDS` dwords (`words <= BITMAP_WORDS`)
         // and the list's run is over.
-        let marks =
-            unsafe { std::slice::from_raw_parts_mut(pooled.data() as *mut u32, words) };
+        let marks = unsafe { std::slice::from_raw_parts_mut(pooled.data() as *mut u32, words) };
         let (mut pages, mut regions, mut missed, mut null) = (0, 0, Vec::new(), 0);
         let mut writes = Vec::new();
         debug_assert_eq!(words % 4, 0);
@@ -885,7 +931,10 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
                     };
                     let at = (l1 << 28 | page << 16) as u64;
                     match owner.get(entry) {
-                        Some(_) if precise.iter().any(|&(a, n)| a < at + (1 << 16) && at < a + n) => {}
+                        Some(_)
+                            if precise
+                                .iter()
+                                .any(|&(a, n)| a < at + (1 << 16) && at < a + n) => {}
                         Some(&Some(k)) => writes.push((k, at)),
                         _ if null_page(&l, entry) => null += 1,
                         _ => {
@@ -901,7 +950,11 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         // not the console's: it does not go into title memory, where it broke
         // the title's own data (garbage pointers in title threads, run c1),
         // nor while any list using title memory misses ([`withholding`]).
-        let withheld = if pages + regions > 0 || withholding() { writes.len() as u64 } else { 0 };
+        let withheld = if pages + regions > 0 || withholding() {
+            writes.len() as u64
+        } else {
+            0
+        };
         if withheld > 0 {
             for &(_, at) in &writes {
                 drop_withheld(at as usize, 1 << 16);
@@ -1000,8 +1053,14 @@ pub(crate) mod tests {
         assert_eq!(look_up(&dwords, 0x9000_0000).0, 100);
         assert_eq!(look_up(&dwords, 0x200_0000_0000).0, 100);
         // Entries map back to their copy and page.
-        let entry = |a: u64| blocks.iter().position(|&l| l == (a >> 28) as usize).unwrap() * BLOCK
-            + (a >> 16 & 0xFFF) as usize;
+        let entry = |a: u64| {
+            blocks
+                .iter()
+                .position(|&l| l == (a >> 28) as usize)
+                .unwrap()
+                * BLOCK
+                + (a >> 16 & 0xFFF) as usize
+        };
         assert_eq!(owner[entry(0x42_0000)], Some(1));
         assert_eq!(owner[entry(0xd_1234_0000)], Some(2));
         assert_eq!(blocks.len(), 3, "null, low 256 MiB, the high buffer's");
@@ -1012,12 +1071,17 @@ pub(crate) mod tests {
     /// first region keeps its block ([`pagetable::FIRST_REGION`]).
     #[test]
     fn a_full_table_names_the_largest_copies() {
-        let copies: Vec<(u64, u64)> = (0..CAPACITY as u64 + 2).map(|k| (k << 28, 0x1_0000 + k)).collect();
+        let copies: Vec<(u64, u64)> = (0..CAPACITY as u64 + 2)
+            .map(|k| (k << 28, 0x1_0000 + k))
+            .collect();
         let pairs: Vec<u32> = (0..copies.len() as u32).map(|k| 10 + 2 * k).collect();
         let (dwords, blocks, _) = table(&copies, &pairs, 4);
         assert_eq!(blocks.len(), CAPACITY + 1);
         assert_eq!(dwords.len(), LEVEL1 + (CAPACITY + 1) * BLOCK * 2);
-        assert_eq!(look_up(&dwords, (CAPACITY as u64 + 1) << 28).0, pairs[CAPACITY + 1]);
+        assert_eq!(
+            look_up(&dwords, (CAPACITY as u64 + 1) << 28).0,
+            pairs[CAPACITY + 1]
+        );
         assert_eq!(look_up(&dwords, 3 << 28).0, pairs[3]);
         assert_eq!(
             look_up(&dwords, 1 << 28).0,
@@ -1179,7 +1243,10 @@ pub(crate) mod tests {
         let reused = Bitmap::acquire().unwrap();
         // SAFETY: mapped for `BITMAP_WORDS` dwords.
         let words = unsafe { std::slice::from_raw_parts(reused.data as *const u32, BITMAP_WORDS) };
-        assert!(words.iter().all(|&w| w == 0), "bitmap remains zeroed after fast-path drop");
+        assert!(
+            words.iter().all(|&w| w == 0),
+            "bitmap remains zeroed after fast-path drop"
+        );
         drop(PooledBitmap::new(reused));
 
         // Also execute a real writing shader twice on the same list without resetting it.
@@ -1203,7 +1270,12 @@ pub(crate) mod tests {
             list.list.SetComputeRootDescriptorTable(0, views.gpu(0));
             list.list.SetComputeRootShaderResourceView(1, map.table);
             list.list.SetComputeRootUnorderedAccessView(2, map.dirty);
-            list.list.SetComputeRoot32BitConstants(3, constants.len() as u32, constants.as_ptr().cast(), 0);
+            list.list.SetComputeRoot32BitConstants(
+                3,
+                constants.len() as u32,
+                constants.as_ptr().cast(),
+                0,
+            );
             list.list.SetPipelineState(&writer);
             list.list.Dispatch(1, 1, 1);
         }
@@ -1255,7 +1327,10 @@ void main() {
                 Param::Uav { register: 0 },
                 Param::Uav { register: 1 },
                 Param::Uav { register: 2 },
-                Param::Srv { register: 0, space: 0 },
+                Param::Srv {
+                    register: 0,
+                    space: 0,
+                },
             ],
         )
         .unwrap();
@@ -1271,7 +1346,9 @@ void main() {
             ),
             S_OK
         );
-        crate::descriptor::heap(heap).host().expect("host view heap");
+        crate::descriptor::heap(heap)
+            .host()
+            .expect("host view heap");
         let list = host.new_list().unwrap();
         let first = bind(&list, OURS).unwrap();
         let second = bind(&list, heap as usize).unwrap();
@@ -1281,7 +1358,8 @@ void main() {
             list.list.SetComputeRootSignature(&root);
             list.list.SetComputeRootUnorderedAccessView(0, first.dirty);
             list.list.SetComputeRootUnorderedAccessView(1, second.dirty);
-            list.list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+            list.list
+                .SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
             list.list.SetComputeRootShaderResourceView(3, second.dirty);
             list.list.SetPipelineState(&writer);
             list.list.Dispatch(1, 1, 1);
@@ -1298,7 +1376,10 @@ void main() {
         list.reset();
         MISSED_IN.store(prev_missed, std::sync::atomic::Ordering::Relaxed);
         slot::<extern "system" fn(This) -> u32>(heap, 0x10)(heap);
-        assert_eq!(previous, [0; 3], "each submission must see a clean second bitmap");
+        assert_eq!(
+            previous, [0; 3],
+            "each submission must see a clean second bitmap"
+        );
     }
 
     /// Releasing a heap (shrinking `layout(key).blocks` to 0) after its table
@@ -1385,7 +1466,8 @@ void main() {
                 let words =
                     unsafe { std::slice::from_raw_parts(b.data as *const u32, BITMAP_WORDS) };
                 assert_eq!(
-                    words[BLOCK / 32], 0,
+                    words[BLOCK / 32],
+                    0,
                     "higher-block mark must be cleared before returning bitmap to pool"
                 );
                 assert!(
@@ -1520,15 +1602,24 @@ void main() {
         assert!(is_null_page(&l, BLOCK));
         assert!(!is_null_page(&l, BLOCK + 1), "the next page");
         assert!(!is_null_page(&l, 2 * BLOCK), "page 0 of another region");
-        assert!(!is_null_page(&l, 0), "block 0 stands for every region with none");
+        assert!(
+            !is_null_page(&l, 0),
+            "block 0 stands for every region with none"
+        );
         let mut marks = vec![0u32; BITMAP_WORDS];
         marks[BLOCK / 32] = 1 << (BLOCK % 32) | 1 << ((BLOCK + 5) % 32);
         assert!(!has_missed(&marks, &l), "the null page and an owned page");
         marks[(BLOCK + 1) / 32] |= 1 << ((BLOCK + 1) % 32);
-        assert!(has_missed(&marks, &l), "a page with no copy beside the null page");
+        assert!(
+            has_missed(&marks, &l),
+            "a page with no copy beside the null page"
+        );
         marks.fill(0);
         marks[2 * BLOCK / 32] = 1 << (2 * BLOCK % 32);
-        assert!(has_missed(&marks, &l), "page 0 of a region that is not the first");
+        assert!(
+            has_missed(&marks, &l),
+            "page 0 of a region that is not the first"
+        );
     }
 
     pub(crate) fn gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -1602,12 +1693,16 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// The pipeline, or none where the HLSL compiler cannot build its
     /// array of views: Wine's (vkd3d-shader) has no shader model 5.1
     /// resource arrays and answers `E_NOTIMPL`.
-    fn pipeline(source: &str) -> Option<(
+    fn pipeline(
+        source: &str,
+    ) -> Option<(
         windows::Win32::Graphics::Direct3D12::ID3D12RootSignature,
         windows::Win32::Graphics::Direct3D12::ID3D12PipelineState,
     )> {
         use windows::Win32::Foundation::E_NOTIMPL;
-        use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES, D3DCompile};
+        use windows::Win32::Graphics::Direct3D::Fxc::{
+            D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES, D3DCompile,
+        };
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::core::s;
@@ -1631,17 +1726,28 @@ void main(uint3 id : SV_DispatchThreadID) {
             if let Err(e) = &made
                 && e.code() == E_NOTIMPL
             {
-                eprintln!("skipped: the HLSL compiler lacks what the shader needs (Wine's has no shader model 5.1 resource arrays)");
+                eprintln!(
+                    "skipped: the HLSL compiler lacks what the shader needs (Wine's has no shader model 5.1 resource arrays)"
+                );
                 return None;
             }
-            let text = errors.map(|e| String::from_utf8_lossy(std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize())).into_owned());
+            let text = errors.map(|e| {
+                String::from_utf8_lossy(std::slice::from_raw_parts(
+                    e.GetBufferPointer().cast::<u8>(),
+                    e.GetBufferSize(),
+                ))
+                .into_owned()
+            });
             assert!(made.is_ok(), "{text:?}");
         }
         let code = code.unwrap();
         // SAFETY: the blob's own bytes; a compiled shader with its root
         // signature inside.
         unsafe {
-            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+            let bytes = std::slice::from_raw_parts(
+                code.GetBufferPointer().cast::<u8>(),
+                code.GetBufferSize(),
+            );
             let root: ID3D12RootSignature = host.device.CreateRootSignature(0, bytes).unwrap();
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
@@ -1672,8 +1778,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     pub(crate) fn pool(pages: usize) -> usize {
         use crate::watch::PAGE;
         use windows_sys::Win32::System::Memory::{
-            MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MemExtendedParameterAddressRequirements,
-            PAGE_READWRITE, VirtualAlloc2,
+            MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE,
+            MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc2,
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         // Placed by address requirements, as the runtime places title
@@ -1730,7 +1836,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         let lists = [host.new_list().unwrap(), host.new_list().unwrap()];
         // Each list reads 4 dwords at its address into its 16 bytes of `out`.
         let record = |reads: [usize; 2]| -> Vec<Map> {
-            let maps: Vec<Map> = lists.iter().map(|l| bind(l, OURS).expect("a page table")).collect();
+            let maps: Vec<Map> = lists
+                .iter()
+                .map(|l| bind(l, OURS).expect("a page table"))
+                .collect();
             for (k, (list, &address)) in lists.iter().zip(&reads).enumerate() {
                 let constants = [address as u32, (address >> 32) as u32, 16 * k as u32];
                 // SAFETY: an open list, live objects of ours.
@@ -1740,7 +1849,8 @@ void main(uint3 id : SV_DispatchThreadID) {
                     list.list.SetComputeRootDescriptorTable(0, views.gpu(0));
                     list.list.SetComputeRootShaderResourceView(1, maps[k].table);
                     list.list.SetComputeRootUnorderedAccessView(2, out_gpu);
-                    list.list.SetComputeRoot32BitConstants(3, 3, constants.as_ptr().cast(), 0);
+                    list.list
+                        .SetComputeRoot32BitConstants(3, 3, constants.as_ptr().cast(), 0);
                     list.list.SetPipelineState(&pso);
                     list.list.Dispatch(1, 1, 1);
                 }
@@ -1765,9 +1875,15 @@ void main(uint3 id : SV_DispatchThreadID) {
         fill(memory[0] + 16, 0x100);
         fill(memory[1] + PAGE, 0x200);
         host.execute(&[&lists[0], &lists[1]]);
-        assert_eq!(read(), [0x100, 0x101, 0x102, 0x103, 0x200, 0x201, 0x202, 0x203]);
+        assert_eq!(
+            read(),
+            [0x100, 0x101, 0x102, 0x103, 0x200, 0x201, 0x202, 0x203]
+        );
         let pairs = (pair_of(OURS, &a).unwrap(), pair_of(OURS, &b).unwrap());
-        assert!(pairs.0 >= 1 << 18 && pairs.1 >= 1 << 18, "past the dynamic slots");
+        assert!(
+            pairs.0 >= 1 << 18 && pairs.1 >= 1 << 18,
+            "past the dynamic slots"
+        );
         // A second submission, after a third copy came.
         let c = copy(memory[2], 1);
         for list in &lists {
@@ -1777,8 +1893,15 @@ void main(uint3 id : SV_DispatchThreadID) {
         fill(memory[2] + 32, 0x300);
         fill(memory[0] + 16, 0x400);
         host.execute(&[&lists[0], &lists[1]]);
-        assert_eq!(read(), [0x300, 0x301, 0x302, 0x303, 0x400, 0x401, 0x402, 0x403]);
-        assert_eq!((pair_of(OURS, &a).unwrap(), pair_of(OURS, &b).unwrap()), pairs, "views kept");
+        assert_eq!(
+            read(),
+            [0x300, 0x301, 0x302, 0x303, 0x400, 0x401, 0x402, 0x403]
+        );
+        assert_eq!(
+            (pair_of(OURS, &a).unwrap(), pair_of(OURS, &b).unwrap()),
+            pairs,
+            "views kept"
+        );
         assert!(pair_of(OURS, &c).is_some());
         for (&p, copy) in memory.iter().zip([a, b, c]) {
             crate::shadow::unregister(p, p as u64);
@@ -1829,11 +1952,15 @@ void main() {
     fn a_submission_that_missed_leaves_the_copies_at_once() {
         let _guard = gpu_test_lock();
         use crate::watch::PAGE;
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
         let (Some(host), Some(views)) = (crate::host::host(), heap()) else {
             return; // no host GPU here
         };
-        let (Some((write_root, writer)), Some((read_root, reader))) = (pipeline(WRITE), pipeline(SOURCE)) else {
+        let (Some((write_root, writer)), Some((read_root, reader))) =
+            (pipeline(WRITE), pipeline(SOURCE))
+        else {
             return; // no compiler for the shader here
         };
         let (out, out_cpu) = host.shared_buffer(256).unwrap();
@@ -1843,7 +1970,14 @@ void main() {
         let p = (0..256u64)
             .map(|k| 0x50_0000_0000 + (k << 28))
             // SAFETY: a fresh allocation where nothing is mapped, or none.
-            .map(|hint| unsafe { VirtualAlloc(hint as *const _, PAGE, MEM_RESERVE | MEM_COMMIT | crate::watch::tests::MEM_WRITE_WATCH, PAGE_READWRITE) } as usize)
+            .map(|hint| unsafe {
+                VirtualAlloc(
+                    hint as *const _,
+                    PAGE,
+                    MEM_RESERVE | MEM_COMMIT | crate::watch::tests::MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            } as usize)
             .find(|&p| p != 0)
             .expect("memory below 2^40");
         let at = p + 16;
@@ -1864,8 +1998,14 @@ void main() {
                 list.list.SetComputeRootSignature(root);
                 list.list.SetComputeRootDescriptorTable(0, views.gpu(0));
                 list.list.SetComputeRootShaderResourceView(1, map.table);
-                list.list.SetComputeRootUnorderedAccessView(2, uav.unwrap_or(map.dirty));
-                list.list.SetComputeRoot32BitConstants(3, constants.len() as u32, constants.as_ptr().cast(), 0);
+                list.list
+                    .SetComputeRootUnorderedAccessView(2, uav.unwrap_or(map.dirty));
+                list.list.SetComputeRoot32BitConstants(
+                    3,
+                    constants.len() as u32,
+                    constants.as_ptr().cast(),
+                    0,
+                );
                 list.list.SetPipelineState(pso);
                 list.list.Dispatch(1, 1, 1);
             }
@@ -1876,11 +2016,22 @@ void main() {
         let write = |value: u32, miss: bool| {
             // Memory no copy holds, in a 256 MiB region with no block.
             let missing: u64 = if miss { 0xff_f000_0000 } else { 0 };
-            let constants = [at as u32, (at >> 32) as u32, value, missing as u32, (missing >> 32) as u32];
+            let constants = [
+                at as u32,
+                (at >> 32) as u32,
+                value,
+                missing as u32,
+                (missing >> 32) as u32,
+            ];
             submit(&write_root, &writer, None, &constants);
         };
         let read = || -> u32 {
-            submit(&read_root, &reader, Some(out_gpu), &[at as u32, (at >> 32) as u32, 0]);
+            submit(
+                &read_root,
+                &reader,
+                Some(out_gpu),
+                &[at as u32, (at >> 32) as u32, 0],
+            );
             // SAFETY: the mapped output, the GPU done with it.
             unsafe { out_cpu.cast::<u32>().read_volatile() }
         };
@@ -1889,15 +2040,25 @@ void main() {
         write(0x33, true);
         // Another test's submission may have refreshed the copy already.
         let held = copy.read_host(at as u64, 1)[0];
-        assert!(!copy.clean() || held == 0x11, "the written page counts as changed at once");
+        assert!(
+            !copy.clean() || held == 0x11,
+            "the written page counts as changed at once"
+        );
         assert_eq!(title(), 0x11, "nothing went back");
-        assert_eq!(read(), 0x11, "the next submission reads title memory's bytes");
+        assert_eq!(
+            read(),
+            0x11,
+            "the next submission reads title memory's bytes"
+        );
         // Unless another test ends a frame meanwhile (its retake is right).
         let frame = FRAMES.load(std::sync::atomic::Ordering::Relaxed);
         write(0x44, false);
         let kept = read();
         if FRAMES.load(std::sync::atomic::Ordering::Relaxed) == frame {
-            assert_eq!(kept, 0x44, "a submission that missed nothing keeps its writes");
+            assert_eq!(
+                kept, 0x44,
+                "a submission that missed nothing keeps its writes"
+            );
         }
         crate::shadow::unregister(p, p as u64);
         drop(copy);
@@ -2067,7 +2228,8 @@ void main() {
                 list.list.SetComputeRootDescriptorTable(0, views.gpu(0));
                 list.list.SetComputeRootShaderResourceView(1, map.table);
                 list.list.SetComputeRootUnorderedAccessView(2, out_gpu);
-                list.list.SetComputeRoot32BitConstants(3, 3, constants.as_ptr().cast(), 0);
+                list.list
+                    .SetComputeRoot32BitConstants(3, 3, constants.as_ptr().cast(), 0);
                 list.list.SetPipelineState(&pso);
                 list.list.Dispatch(1, 1, 1);
             }
@@ -2096,10 +2258,25 @@ void main() {
         crate::shadow::unregister(memory[0], memory[0] as u64);
         let c = register(memory[2]);
         fill(memory[2] + 16, 0x300);
-        assert_eq!(read(memory[0] + 16), [0, 0, 0, 0], "memory the freed copy held reads as missing, not the new copy's bytes");
-        assert!(pair_of(OURS, &a).is_none(), "the freed copy's pair is not named");
-        assert_eq!(read(memory[1] + 16), [0x200, 0x201, 0x202, 0x203], "the live copy reads its own bytes");
-        assert_eq!(read(memory[2] + 16), [0x300, 0x301, 0x302, 0x303], "the new copy reads its own bytes");
+        assert_eq!(
+            read(memory[0] + 16),
+            [0, 0, 0, 0],
+            "memory the freed copy held reads as missing, not the new copy's bytes"
+        );
+        assert!(
+            pair_of(OURS, &a).is_none(),
+            "the freed copy's pair is not named"
+        );
+        assert_eq!(
+            read(memory[1] + 16),
+            [0x200, 0x201, 0x202, 0x203],
+            "the live copy reads its own bytes"
+        );
+        assert_eq!(
+            read(memory[2] + 16),
+            [0x300, 0x301, 0x302, 0x303],
+            "the new copy reads its own bytes"
+        );
         drop(a);
         crate::shadow::unregister(memory[1], memory[1] as u64);
         crate::shadow::unregister(memory[2], memory[2] as u64);

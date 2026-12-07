@@ -23,6 +23,7 @@
 //!   object our code keeps, not the clones of its buffer kept until a list
 //!   is reset or a submission retires.
 
+#![cfg_attr(not(windows), allow(dead_code))]
 use std::collections::HashMap;
 use std::panic::Location;
 use std::sync::Mutex;

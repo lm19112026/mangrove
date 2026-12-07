@@ -249,6 +249,7 @@ struct Ticket {
     /// The base of the host allocation holding `at` when the ticket was
     /// made: freeing that allocation whole ([`unmapping`] with no length)
     /// drops the readback without asking the host on each free.
+    #[cfg_attr(not(windows), allow(dead_code))]
     base: usize,
     valid: AtomicBool,
     landed: AtomicBool,
@@ -328,6 +329,7 @@ pub(crate) fn remapped(at: usize, len: usize) {
 /// they are made ([`remapped`]), and the address may be another
 /// allocation's at once after a free, so this has to be told before.
 #[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn unmapping(at: usize, len: usize) {
     if at == 0 || !TRACKING.load(Ordering::Acquire) {
         return;
@@ -509,10 +511,8 @@ impl Readback {
     /// a fresh 64 KiB-aligned readback buffer on a pool miss.
     fn acquire(host: &crate::host::Host, bytes: u64) -> Option<Self> {
         let aligned = align_readback_bytes(bytes)?;
-        if let Some((resource, capacity)) = IDLE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take(aligned)
+        if let Some((resource, capacity)) =
+            IDLE.lock().unwrap_or_else(|e| e.into_inner()).take(aligned)
         {
             return Some(Self {
                 resource,
@@ -738,7 +738,13 @@ pub(crate) fn land(back: &Back) {
     let mut data = std::ptr::null_mut();
     // SAFETY: our readback buffer written by the completed GPU submission.
     unsafe {
-        if back.buffer.resource().Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+        if back
+            .buffer
+            .resource()
+            .Map(0, None, Some(&mut data))
+            .is_err()
+            || data.is_null()
+        {
             return;
         }
     }
@@ -751,10 +757,14 @@ pub(crate) fn land(back: &Back) {
         let linear = unsafe {
             std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len)
         };
-        if let Err(e) = back
-            .layout
-            .tile(&mut tiled, mip, slice, linear, pitch, pitch * row_count as usize)
-        {
+        if let Err(e) = back.layout.tile(
+            &mut tiled,
+            mip,
+            slice,
+            linear,
+            pitch,
+            pitch * row_count as usize,
+        ) {
             // Counted, not said once (the xmem fork): a texture that never
             // lands is one the title's CPU keeps reading stale, every list
             // that writes it. The XOR modes (`_X`, `_T`) have no addressing
@@ -1109,7 +1119,11 @@ mod tests {
         assert!(fresh.valid.load(Ordering::Acquire));
         let pending_after = pending_ranges();
         assert!(pending_after.contains(&(0x10_1000, 0x10_2000)));
-        assert!(!pending_after.iter().any(|&(a, b)| a <= 0x10_8000 && 0x10_9000 <= b));
+        assert!(
+            !pending_after
+                .iter()
+                .any(|&(a, b)| a <= 0x10_8000 && 0x10_9000 <= b)
+        );
     }
 
     #[cfg(windows)]
@@ -1245,7 +1259,11 @@ mod tests {
 
         assert!(list.has_texture_backs());
         assert_eq!(list.texture_back_ranges(), vec![(at, at + size)]);
-        assert!(pending_ranges().iter().any(|&(a, b)| a <= at && at + size <= b));
+        assert!(
+            pending_ranges()
+                .iter()
+                .any(|&(a, b)| a <= at && at + size <= b)
+        );
 
         host.execute(&[&list]);
 
@@ -1374,7 +1392,14 @@ mod tests {
 
         let mut detiled = vec![0u8; 64 * 64 * 4];
         layout_live
-            .detile(&buf_live[..size_live], 0, 0, &mut detiled, 64 * 4, 64 * 64 * 4)
+            .detile(
+                &buf_live[..size_live],
+                0,
+                0,
+                &mut detiled,
+                64 * 4,
+                64 * 64 * 4,
+            )
             .expect("detile live texture");
         let got: Vec<f32> = detiled
             .as_chunks::<4>()
@@ -1553,7 +1578,10 @@ mod tests {
 
         let small = Readback::acquire(host, 64 << 10).expect("64 KiB readback");
         let small_ptr = windows::core::Interface::as_raw(small.resource()) as usize;
-        assert_ne!(small_ptr, big_ptr, "64 KiB request must not hijack 4 MiB buffer");
+        assert_ne!(
+            small_ptr, big_ptr,
+            "64 KiB request must not hijack 4 MiB buffer"
+        );
         assert_eq!(small.bytes, 64 << 10);
         assert_eq!(idle_stats(), (1, 4 << 20));
 
@@ -1757,7 +1785,10 @@ mod tests {
         assert_eq!(after[3], before[3], "counted as not tiled");
         let got = as_floats(&detiled(&tiles, &backing[..size], 256 * 4, 256));
         assert!(got == want, "title memory is not the GPU's texels");
-        assert!(backing[size..].iter().all(|&b| b == 0xCC), "the title's bytes past it changed");
+        assert!(
+            backing[size..].iter().all(|&b| b == 0xCC),
+            "the title's bytes past it changed"
+        );
         list.reset();
         release_resource(res);
     }

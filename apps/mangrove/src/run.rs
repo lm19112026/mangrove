@@ -1,6 +1,8 @@
 use std::path::Path;
 
-use anyhow::{Context, Result};
+#[cfg(windows)]
+use anyhow::Context;
+use anyhow::Result;
 
 use crate::{Console, Unimplemented};
 
@@ -43,9 +45,9 @@ pub fn run(
     execute: bool,
     console: Console,
 ) -> Result<u32> {
-    use std::sync::Arc;
     use mangrove_hle::{HleResolver, HostPolicy};
     use mangrove_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
+    use std::sync::Arc;
 
     if execute {
         check_cpu_features()?;
@@ -80,7 +82,10 @@ pub fn run(
     }
     // Rosetta cannot resume these when they fault partway (#14, #50).
     let masked = mangrove_loader::masked::masked_stores(&prepared.info, &original);
-    println!("masked stores  {}", mangrove_loader::masked::summary(&masked));
+    println!(
+        "masked stores  {}",
+        mangrove_loader::masked::summary(&masked)
+    );
     // Under Rosetta, tracking is off unless asked for, and the stores it
     // cannot resume are patched when it is on (`mangrove_gpu::fault_tracking`).
     println!(
@@ -105,7 +110,8 @@ pub fn run(
         && requested.is_none()
         && hash.as_str() == "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93"
     {
-        requested = Some("all,1e09b31,1e09b37,259509f,25950a5,1e759f0,1e759f7,1e759fe,1e75a05".into());
+        requested =
+            Some("all,1e09b31,1e09b37,259509f,25950a5,1e759f0,1e759f7,1e759fe,1e75a05".into());
     }
     let patching = mangrove_loader::masked::choice(requested, needs_patch);
     let original = patching.is_some().then_some(original);
@@ -118,6 +124,10 @@ pub fn run(
         mangrove_loader::wide::use_default_dir(cfg.cache_dir.join("wide"));
     }
     mangrove_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // The memory minute's rows, beside the rest of the cache
+    // (`MANGROVE_MEMORY_CSV` names another, `=0` writes none; unset, the
+    // minute does not run).
+    mangrove_gpu::use_memory_path(cfg.cache_dir.join("memory.csv"));
     let image = mangrove_loader::load(&prepared, &images)?;
     // Mapped: the patched bytes (the exe's size, 114 MB) are not needed.
     drop(prepared);
@@ -260,11 +270,12 @@ pub fn run(
         }
     }
     // A way out of a title lookup that can loop forever on a Mac
-    // (mangrove_loader::probe_guard); off unless asked for.
-    let guard_lookup = std::env::var("MANGROVE_GUARD_LOOKUP").as_deref() == Ok("1");
-    if guard_lookup {
-        match mangrove_loader::probe_guard::patch(image.base() as u64) {
-            Ok(()) => println!("lookup guard   on: the lookup at +0x50eb750 gives up when its key is absent"),
+    // (mangrove_loader::probe_guard): MANGROVE_GUARD_LOOKUP=1 gives up after
+    // 4M passes, =empty leaves at the first empty slot; off unless asked for.
+    let guard_lookup = mangrove_loader::probe_guard::Mode::asked();
+    if let Some(mode) = guard_lookup {
+        match mangrove_loader::probe_guard::patch(image.base() as u64, mode) {
+            Ok(()) => println!("lookup guard   on: {}", mode.what()),
             Err(why) => println!("lookup guard   not applied: {why}"),
         }
     }
@@ -314,9 +325,11 @@ pub fn run(
     }
     // The longest step the title's clamped timers take in a
     // frame, made longer (mangrove_loader::time_step); off unless asked for.
-    if let Some(seconds) =
-        mangrove_loader::time_step::wanted(std::env::var(mangrove_loader::time_step::SWITCH).ok().as_deref())
-    {
+    if let Some(seconds) = mangrove_loader::time_step::wanted(
+        std::env::var(mangrove_loader::time_step::SWITCH)
+            .ok()
+            .as_deref(),
+    ) {
         match mangrove_loader::time_step::patch(image.base() as u64, seconds) {
             Ok(step) => println!(
                 "time step      on: the title's clamped timers step up to {step} s a frame (the title's 1/15 s; asked for {seconds})"
@@ -324,10 +337,35 @@ pub fn run(
             Err(why) => println!("time step      not applied: {why}"),
         }
     }
+    // The title's own C routines (copy, fill, compare, string length) found
+    // by the byte signatures a file holds, counted, checked and, above a
+    // size, done natively (mangrove_loader::crt_routines); off unless asked.
+    if std::env::var_os(mangrove_loader::crt_routines::SWITCH).is_some() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the mapped title, before any of its threads runs.
+        let told = unsafe { mangrove_loader::crt_routines::install(image.base() as u64, size) };
+        for line in &told {
+            println!("title routines {line}");
+        }
+        std::thread::Builder::new()
+            .name("mangrove-crt-report".to_owned())
+            .spawn(|| {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    if let Some(line) = mangrove_loader::crt_routines::line(5.0, "second") {
+                        println!("{line}");
+                    }
+                }
+            })
+            .ok();
+    }
     // The title's time budget for placing map pieces, made
     // larger (mangrove_loader::map_budget); off unless asked for.
-    if let Some(k) = mangrove_loader::map_budget::wanted(std::env::var(mangrove_loader::map_budget::SWITCH).ok().as_deref())
-    {
+    if let Some(k) = mangrove_loader::map_budget::wanted(
+        std::env::var(mangrove_loader::map_budget::SWITCH)
+            .ok()
+            .as_deref(),
+    ) {
         match mangrove_loader::map_budget::patch(image.base() as u64, k) {
             Ok(()) => println!(
                 "map budget     on: {} to {} us a frame for placing map pieces (the title's limits times {k})",
@@ -435,13 +473,18 @@ pub fn run(
     // are closed and the process exits (run scripts end runs with it).
     #[cfg(windows)]
     mangrove_hle::modules::audio::quit::start();
+    // MANGROVE_MP: hand the API table the title's image base, then load
+    // mm_client.dll when the environment asks for it (T09). Without the
+    // variable nothing happens and nothing is logged.
+    mangrove_hle::modules::mp::set_image_base(u64::try_from(image.base()).unwrap_or(0));
+    mangrove_hle::modules::mp::init();
     // Upstream also writes the pipeline book from a title thread's shutdown
     // (`set_before_thread_shutdown`), which this loader has no hook for. The
     // book is written on a clean exit and on a host GPU failure instead, so a
     // run killed outright loses what it had recorded (MANGROVE_PIPELINE_BOOK).
     mangrove_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     mangrove_hle::runtime::use_console_timers();
-    if guard_lookup {
+    if guard_lookup.is_some() {
         mangrove_loader::probe_guard::watch();
     }
     #[cfg(feature = "diagnostics")]
@@ -450,7 +493,9 @@ pub fn run(
     // would otherwise save no picture and say nothing.
     #[cfg(not(feature = "diagnostics"))]
     if std::env::var_os("MANGROVE_CAPTURE").is_some() {
-        eprintln!("Mangrove: MANGROVE_CAPTURE is set, but this build has no diagnostics feature: nothing is captured");
+        eprintln!(
+            "Mangrove: MANGROVE_CAPTURE is set, but this build has no diagnostics feature: nothing is captured"
+        );
     }
     let late = LateDlls {
         host: resolver.host.clone(),

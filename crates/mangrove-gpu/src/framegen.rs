@@ -12,7 +12,9 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::Instant;
 
-use mangrove_metal::framegen::{self, Args as FgArgs, DEPTH_INVERTED, Kernels, Owned, Scratch, format};
+use mangrove_metal::framegen::{
+    self, Args as FgArgs, DEPTH_INVERTED, Kernels, Owned, Scratch, format,
+};
 use mangrove_metal::interpolator::{Client, Create, Encode};
 use mangrove_metal::{Handle, Winemetal, texture_usage};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -60,7 +62,7 @@ struct Pipeline {
 ///   never feed back into the interval estimate.
 /// - **Compile spikes**: a one- or two-frame pipeline compilation hitch does
 ///   not inflate the median or stall subsequent fast frames.
-struct FramePacer {
+pub(crate) struct FramePacer {
     recent_work: [f64; Self::WINDOW],
     len: usize,
     next: usize,
@@ -78,7 +80,7 @@ impl FramePacer {
     const MAX_PACE_SECS: f64 = 0.25;
     const DEFAULT_WORK_SECS: f64 = 1.0 / 30.0;
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             recent_work: [0.0; Self::WINDOW],
             len: 0,
@@ -89,14 +91,14 @@ impl FramePacer {
 
     /// Clears collected work-time samples across resize, menu/world
     /// transitions, or interpolation resets while keeping `last_present_end`.
-    fn reset_window(&mut self) {
+    pub(crate) fn reset_window(&mut self) {
         self.len = 0;
         self.next = 0;
     }
 
     /// Records the pure work time elapsed since the end of the previous
     /// real-frame `Present()`, before the current pair's `Present()` calls.
-    fn note_frame_ready(&mut self, now: Instant) {
+    pub(crate) fn note_frame_ready(&mut self, now: Instant) {
         if let Some(prev_end) = self.last_present_end {
             let dt = now.saturating_duration_since(prev_end).as_secs_f64();
             self.push_work_sample(dt);
@@ -105,7 +107,7 @@ impl FramePacer {
 
     /// Records when the real frame's `Present()` returned so the next frame's
     /// work time excludes all swap-chain / CoreAnimation wait time.
-    fn mark_present_finished(&mut self, now: Instant) {
+    pub(crate) fn mark_present_finished(&mut self, now: Instant) {
         self.last_present_end = Some(now);
     }
 
@@ -131,6 +133,17 @@ impl FramePacer {
         (self.median_work_secs() * Self::HALF_FRAME_RATIO)
             .clamp(Self::MIN_PACE_SECS, Self::MAX_PACE_SECS)
     }
+
+    /// The hold for each picture after the first generated one: the tuned
+    /// half-frame ratio for a generated/real pair, an even split of the
+    /// median work across the `count` pictures beyond the first for more
+    /// generated frames than one.
+    pub(crate) fn picture_pace_secs(&self, count: usize) -> f64 {
+        if count <= 1 {
+            return self.half_frame_pace_secs();
+        }
+        (self.median_work_secs() / count as f64).clamp(Self::MIN_PACE_SECS, Self::MAX_PACE_SECS)
+    }
 }
 
 /// The dimensions of the active picture and the presentation context it
@@ -144,19 +157,19 @@ pub(crate) struct Viewport {
 }
 
 impl Viewport {
-    fn active_size(self) -> [u32; 2] {
+    pub(crate) fn active_size(self) -> [u32; 2] {
         [self.picture.0, self.picture.1]
     }
 }
 
 #[derive(Default)]
-struct History {
-    viewport: Option<Viewport>,
-    valid: bool,
+pub(crate) struct History {
+    pub(crate) viewport: Option<Viewport>,
+    pub(crate) valid: bool,
 }
 
 impl History {
-    fn update(&mut self, viewport: Viewport) -> bool {
+    pub(crate) fn update(&mut self, viewport: Viewport) -> bool {
         if self.viewport.replace(viewport) == Some(viewport) {
             return false;
         }
@@ -322,15 +335,24 @@ impl FrameGenPresenter {
         });
         if need_rebuild {
             let Some(scratch) = Scratch::new(self.wm, self.device, render, out_size) else {
-                tracing::warn!(?render, ?out_size, "FrameGen: failed to allocate scratch textures");
+                tracing::warn!(
+                    ?render,
+                    ?out_size,
+                    "FrameGen: failed to allocate scratch textures"
+                );
                 return false;
             };
             let rw_rt = texture_usage::SHADER_READ
                 | texture_usage::SHADER_WRITE
                 | texture_usage::RENDER_TARGET;
-            let Some(made) = framegen::new_texture(self.wm, self.device, color_fmt, out_size, rw_rt)
+            let Some(made) =
+                framegen::new_texture(self.wm, self.device, color_fmt, out_size, rw_rt)
             else {
-                tracing::warn!(?out_size, color_fmt, "FrameGen: failed to allocate made texture");
+                tracing::warn!(
+                    ?out_size,
+                    color_fmt,
+                    "FrameGen: failed to allocate made texture"
+                );
                 return false;
             };
             let mut create = Create {
@@ -387,15 +409,12 @@ impl FrameGenPresenter {
         } else {
             self.pacer.median_work_secs().clamp(1.0 / 240.0, 0.5) as f32
         };
-        let (near, far) = if snap.near.is_finite()
-            && snap.far.is_finite()
-            && snap.near > 0.0
-            && snap.far > 0.0
-        {
-            (snap.near.min(snap.far), snap.near.max(snap.far))
-        } else {
-            (0.1, 1000.0)
-        };
+        let (near, far) =
+            if snap.near.is_finite() && snap.far.is_finite() && snap.near > 0.0 && snap.far > 0.0 {
+                (snap.near.min(snap.far), snap.near.max(snap.far))
+            } else {
+                (0.1, 1000.0)
+            };
         let fov_degrees = if snap.fov_radians.is_finite() && snap.fov_radians > 0.05 {
             snap.fov_radians.to_degrees().clamp(15.0, 150.0)
         } else {
@@ -403,7 +422,11 @@ impl FrameGenPresenter {
         };
 
         let mut args = FgArgs::new(render, out_size);
-        args.flags = if snap.depth_reversed { DEPTH_INVERTED } else { 0 };
+        args.flags = if snap.depth_reversed {
+            DEPTH_INVERTED
+        } else {
+            0
+        };
 
         let work_box = Box::new(FrameGenWork {
             wm: self.wm,
@@ -500,7 +523,10 @@ unsafe extern "system" fn run_framegen(ctx: *mut c_void, cmdbuf: Handle, fence: 
         if status != 0 {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
-                tracing::warn!(status = format_args!("{status:#x}"), "FrameGen: interpolator encode failed");
+                tracing::warn!(
+                    status = format_args!("{status:#x}"),
+                    "FrameGen: interpolator encode failed"
+                );
             });
             external::encode_blit_copy(w.wm, cmdbuf, fence, w.curr_mtl, w.out_mtl, w.args.out_size);
             return;
@@ -513,7 +539,7 @@ unsafe extern "system" fn run_framegen(ctx: *mut c_void, cmdbuf: Handle, fence: 
             w.curr_mtl,
             w.prev_mtl,
             w.snapshot.0,
-            &w.scratch,
+            w.scratch.mask.0,
             w.made.0,
             w.out_mtl,
             &w.args,
@@ -528,7 +554,7 @@ unsafe extern "system" fn release_framegen(ctx: *mut c_void) {
     }
 }
 
-fn create_texture(
+pub(crate) fn create_texture(
     device: &ID3D12Device,
     width: u32,
     height: u32,
@@ -587,12 +613,33 @@ mod tests {
         let mut history = History::default();
         for viewport in [
             initial,
-            Viewport { canvas: (835, 1011, SDR), ..initial },
-            Viewport { canvas: (1600, 720, SDR), ..initial },
-            Viewport { picture: (1920, 1080, SDR.0, SDR), ..initial },
-            Viewport { render: Some([960, 540]), ..initial },
-            Viewport { picture: (1280, 720, HDR.0, HDR), canvas: (1280, 720, HDR), ..initial },
-            Viewport { picture: (1280, 720, HDR.0, HDR), canvas: (1280, 720, HDR), sdr_alternate: Some(1), ..initial },
+            Viewport {
+                canvas: (835, 1011, SDR),
+                ..initial
+            },
+            Viewport {
+                canvas: (1600, 720, SDR),
+                ..initial
+            },
+            Viewport {
+                picture: (1920, 1080, SDR.0, SDR),
+                ..initial
+            },
+            Viewport {
+                render: Some([960, 540]),
+                ..initial
+            },
+            Viewport {
+                picture: (1280, 720, HDR.0, HDR),
+                canvas: (1280, 720, HDR),
+                ..initial
+            },
+            Viewport {
+                picture: (1280, 720, HDR.0, HDR),
+                canvas: (1280, 720, HDR),
+                sdr_alternate: Some(1),
+                ..initial
+            },
         ] {
             assert!(history.update(viewport));
             assert!(!history.valid);

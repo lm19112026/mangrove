@@ -3,8 +3,15 @@
 //! Under Wine on macOS, talks to Metal via `winemetal` (DXMT's builtin DLL),
 //! enabling zero-copy title buffers (`newBufferWithBytesNoCopy`) on Apple Silicon unified memory.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, OnceLock};
+use crate::backend::{
+    BackendKind, BufferState, ClearRect, DescriptorHeapKind, GraphicsPipelineDesc,
+    GraphicsPipelineStages, HostBackend, HostCommands, HostCompute, HostDescriptors, HostExecution,
+    HostGpu, HostGraphics, HostGraphicsBindings, HostMemory, HostPipelines, HostPresent, HostRect,
+    HostRenderTargets, HostTextures, IndexBufferView, InputElementDesc, SamplerDesc, SrvDesc,
+    SrvView, TextureBox, TextureCopyLocation, TextureFootprint, TextureState, TitleBuffer, UavDesc,
+    UavView, VertexBufferView, Viewport,
+};
+use crate::host::MeshSupport;
 use mangrove_metal::present::{LayerProps, Present, layer_format};
 use mangrove_metal::render::{
     self as rm, Chain, ColorAttachment, DepthAttachment, RenderPassInfo, StencilAttachment,
@@ -16,6 +23,8 @@ use mangrove_metal::{
     Origin, Purpose, STORAGE_PRIVATE, STORAGE_SHARED, SamplerInfo, Size, TextureInfo, USAGE_READ,
     USAGE_WRITE, Winemetal, bind, blit, compute, scope, texture_type, texture_usage,
 };
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D_ROOT_SIGNATURE_VERSION_1_1, D3D12_COMPARISON_FUNC, D3D12_DESCRIPTOR_RANGE_FLAGS,
     D3D12_DESCRIPTOR_RANGE_TYPE, D3D12_DESCRIPTOR_RANGE1, D3D12_FILTER, D3D12_ROOT_CONSTANTS,
@@ -26,15 +35,6 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_STATIC_BORDER_COLOR, D3D12_STATIC_SAMPLER_DESC, D3D12_TEXTURE_ADDRESS_MODE,
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC, D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0,
 };
-use crate::backend::{
-    BackendKind, BufferState, ClearRect, DescriptorHeapKind, GraphicsPipelineDesc,
-    GraphicsPipelineStages, HostBackend, HostCommands, HostCompute, HostDescriptors,
-    HostExecution, HostGpu, HostGraphics, HostGraphicsBindings, HostMemory, HostPipelines,
-    HostPresent, HostRect, HostRenderTargets, HostTextures, IndexBufferView, InputElementDesc,
-    SamplerDesc, SrvDesc, SrvView, TextureBox, TextureCopyLocation, TextureFootprint,
-    TextureState, TitleBuffer, UavDesc, UavView, VertexBufferView, Viewport,
-};
-use crate::host::MeshSupport;
 
 type BufferVaRegistry = Arc<Mutex<HashMap<Handle, (u64, u64)>>>;
 
@@ -697,51 +697,47 @@ fn parse_root_signature(blob: &[u8]) -> Result<MetalRootSignature, MetalPipeline
             .map(|chunk| u32::from_le_bytes(*chunk))
             .collect()
     } else {
-        decode_standard_root_signature(blob)
-            .ok_or(MetalPipelineError::InvalidRootSignature("unrecognized DXBC/RTS0 root signature"))?
+        decode_standard_root_signature(blob).ok_or(MetalPipelineError::InvalidRootSignature(
+            "unrecognized DXBC/RTS0 root signature",
+        ))?
     };
 
     let mut it = words.into_iter();
     if it.next() != Some(VRS1_MAGIC) {
-        return Err(MetalPipelineError::InvalidRootSignature("bad root signature magic"));
+        return Err(MetalPipelineError::InvalidRootSignature(
+            "bad root signature magic",
+        ));
     }
-    let flags = D3D12_ROOT_SIGNATURE_FLAGS(
-        it.next()
-            .ok_or(MetalPipelineError::InvalidRootSignature("truncated root flags"))? as i32,
-    );
-    let nparams = it
-        .next()
-        .ok_or(MetalPipelineError::InvalidRootSignature("truncated param count"))?;
-    let nsamplers = it
-        .next()
-        .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler count"))?;
+    let flags = D3D12_ROOT_SIGNATURE_FLAGS(it.next().ok_or(
+        MetalPipelineError::InvalidRootSignature("truncated root flags"),
+    )? as i32);
+    let nparams = it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+        "truncated param count",
+    ))?;
+    let nsamplers = it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+        "truncated sampler count",
+    ))?;
 
     let mut params = Vec::with_capacity(nparams as usize);
     let mut ranges: Vec<Box<[D3D12_DESCRIPTOR_RANGE1]>> = Vec::new();
     for _ in 0..nparams {
-        let kind = D3D12_ROOT_PARAMETER_TYPE(
-            it.next()
-                .ok_or(MetalPipelineError::InvalidRootSignature("truncated param type"))?
-                as i32,
-        );
-        let vis = D3D12_SHADER_VISIBILITY(
-            it.next()
-                .ok_or(MetalPipelineError::InvalidRootSignature("truncated visibility"))?
-                as i32,
-        );
+        let kind = D3D12_ROOT_PARAMETER_TYPE(it.next().ok_or(
+            MetalPipelineError::InvalidRootSignature("truncated param type"),
+        )? as i32);
+        let vis = D3D12_SHADER_VISIBILITY(it.next().ok_or(
+            MetalPipelineError::InvalidRootSignature("truncated visibility"),
+        )? as i32);
         let anon = match kind {
             D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
-                let count = it
-                    .next()
-                    .ok_or(MetalPipelineError::InvalidRootSignature("truncated table count"))?;
+                let count = it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+                    "truncated table count",
+                ))?;
                 let mut table = Vec::with_capacity(count as usize);
                 for _ in 0..count {
                     table.push(D3D12_DESCRIPTOR_RANGE1 {
-                        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE(
-                            it.next().ok_or(MetalPipelineError::InvalidRootSignature(
-                                "truncated range type",
-                            ))? as i32,
-                        ),
+                        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE(it.next().ok_or(
+                            MetalPipelineError::InvalidRootSignature("truncated range type"),
+                        )? as i32),
                         NumDescriptors: it.next().ok_or(
                             MetalPipelineError::InvalidRootSignature("truncated range count"),
                         )?,
@@ -751,11 +747,9 @@ fn parse_root_signature(blob: &[u8]) -> Result<MetalRootSignature, MetalPipeline
                         RegisterSpace: it.next().ok_or(
                             MetalPipelineError::InvalidRootSignature("truncated range space"),
                         )?,
-                        Flags: D3D12_DESCRIPTOR_RANGE_FLAGS(
-                            it.next().ok_or(MetalPipelineError::InvalidRootSignature(
-                                "truncated range flags",
-                            ))? as i32,
-                        ),
+                        Flags: D3D12_DESCRIPTOR_RANGE_FLAGS(it.next().ok_or(
+                            MetalPipelineError::InvalidRootSignature("truncated range flags"),
+                        )? as i32),
                         OffsetInDescriptorsFromTableStart: it.next().ok_or(
                             MetalPipelineError::InvalidRootSignature("truncated range offset"),
                         )?,
@@ -792,11 +786,9 @@ fn parse_root_signature(blob: &[u8]) -> Result<MetalRootSignature, MetalPipeline
                     RegisterSpace: it.next().ok_or(MetalPipelineError::InvalidRootSignature(
                         "truncated view space",
                     ))?,
-                    Flags: D3D12_ROOT_DESCRIPTOR_FLAGS(
-                        it.next().ok_or(MetalPipelineError::InvalidRootSignature(
-                            "truncated view flags",
-                        ))? as i32,
-                    ),
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAGS(it.next().ok_or(
+                        MetalPipelineError::InvalidRootSignature("truncated view flags"),
+                    )? as i32),
                 },
             },
         };
@@ -809,48 +801,45 @@ fn parse_root_signature(blob: &[u8]) -> Result<MetalRootSignature, MetalPipeline
 
     let mut samplers = Vec::with_capacity(nsamplers as usize);
     for _ in 0..nsamplers {
-        let filter = it
-            .next()
-            .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler filter"))?;
-        let address_u = it
-            .next()
-            .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler U"))?;
-        let address_v = it
-            .next()
-            .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler V"))?;
-        let address_w = it
-            .next()
-            .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler W"))?;
-        let mip_lod_bias = f32::from_bits(
-            it.next()
-                .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler bias"))?,
-        );
-        let max_anisotropy = it
-            .next()
-            .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler aniso"))?;
-        let comparison_func = it
-            .next()
-            .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler cmp"))?;
-        let border_color = it
-            .next()
-            .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler border"))?;
-        let min_lod = f32::from_bits(
-            it.next()
-                .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler min lod"))?,
-        );
-        let max_lod = f32::from_bits(
-            it.next()
-                .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler max lod"))?,
-        );
-        let shader_register = it
-            .next()
-            .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler reg"))?;
-        let register_space = it
-            .next()
-            .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler space"))?;
-        let shader_visibility = it
-            .next()
-            .ok_or(MetalPipelineError::InvalidRootSignature("truncated sampler vis"))?;
+        let filter = it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+            "truncated sampler filter",
+        ))?;
+        let address_u = it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+            "truncated sampler U",
+        ))?;
+        let address_v = it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+            "truncated sampler V",
+        ))?;
+        let address_w = it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+            "truncated sampler W",
+        ))?;
+        let mip_lod_bias = f32::from_bits(it.next().ok_or(
+            MetalPipelineError::InvalidRootSignature("truncated sampler bias"),
+        )?);
+        let max_anisotropy = it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+            "truncated sampler aniso",
+        ))?;
+        let comparison_func = it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+            "truncated sampler cmp",
+        ))?;
+        let border_color = it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+            "truncated sampler border",
+        ))?;
+        let min_lod = f32::from_bits(it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+            "truncated sampler min lod",
+        ))?);
+        let max_lod = f32::from_bits(it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+            "truncated sampler max lod",
+        ))?);
+        let shader_register = it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+            "truncated sampler reg",
+        ))?;
+        let register_space = it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+            "truncated sampler space",
+        ))?;
+        let shader_visibility = it.next().ok_or(MetalPipelineError::InvalidRootSignature(
+            "truncated sampler vis",
+        ))?;
         samplers.push(D3D12_STATIC_SAMPLER_DESC {
             Filter: D3D12_FILTER(filter as i32),
             AddressU: D3D12_TEXTURE_ADDRESS_MODE(address_u as i32),
@@ -962,17 +951,53 @@ fn metal_blend_factor(factor: i32, alpha: bool) -> u32 {
     match factor {
         1 => 0,
         2 => 1,
-        3 => if alpha { 4 } else { 2 },
-        4 => if alpha { 5 } else { 3 },
+        3 => {
+            if alpha {
+                4
+            } else {
+                2
+            }
+        }
+        4 => {
+            if alpha {
+                5
+            } else {
+                3
+            }
+        }
         5 => 4,
         6 => 5,
         7 => 8,
         8 => 9,
-        9 => if alpha { 8 } else { 6 },
-        10 => if alpha { 9 } else { 7 },
+        9 => {
+            if alpha {
+                8
+            } else {
+                6
+            }
+        }
+        10 => {
+            if alpha {
+                9
+            } else {
+                7
+            }
+        }
         11 => 10,
-        14 => if alpha { 13 } else { 11 },
-        15 => if alpha { 14 } else { 12 },
+        14 => {
+            if alpha {
+                13
+            } else {
+                11
+            }
+        }
+        15 => {
+            if alpha {
+                14
+            } else {
+                12
+            }
+        }
         16 => 15,
         17 => 16,
         18 => 17,
@@ -1413,7 +1438,8 @@ impl MetalHost {
 
     /// Finds the live buffer [`Handle`] containing `gpu_address`, if registered.
     fn lookup_buffer(&self, gpu_address: u64) -> Option<Handle> {
-        self.lookup_buffer_span(gpu_address).map(|(handle, _)| handle)
+        self.lookup_buffer_span(gpu_address)
+            .map(|(handle, _)| handle)
     }
 
     /// Allocates a host Metal buffer reusing [`Winemetal::new_buffer`].
@@ -1518,7 +1544,11 @@ impl MetalHost {
 
 impl Drop for MetalHost {
     fn drop(&mut self) {
-        if let Some(pres) = self.presenter.get_mut().unwrap_or_else(|e| e.into_inner()).take()
+        if let Some(pres) = self
+            .presenter
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
             && pres.view != 0
             && let Some(present_api) = Present::get()
         {
@@ -1557,7 +1587,10 @@ impl HostBackend for MetalHost {
 impl HostGpu for MetalHost {
     type List = MetalList;
     type Error = &'static str;
-    type Quiet<'a> = MetalQuiet<'a> where Self: 'a;
+    type Quiet<'a>
+        = MetalQuiet<'a>
+    where
+        Self: 'a;
 
     fn mesh_support(&self) -> MeshSupport {
         // Apple Silicon Metal 3 (Family 7+) supports mesh & object shaders
@@ -1723,21 +1756,27 @@ impl HostGpu for MetalHost {
                         }
                         MetalOp::RenderPassClear { mut info, .. } => {
                             flush_blit(&mut blit_chain);
-                            let enc =
-                                (self.wm.MTLCommandBuffer_renderCommandEncoder)(cmdbuf, info.as_mut());
+                            let enc = (self.wm.MTLCommandBuffer_renderCommandEncoder)(
+                                cmdbuf,
+                                info.as_mut(),
+                            );
                             if enc != 0 {
                                 (self.wm.MTLCommandEncoder_endEncoding)(enc);
                             }
                         }
                         MetalOp::MemoryBarrier { scope: mask } => {
                             flush_blit(&mut blit_chain);
-                            let enc = (self.wm.MTLCommandBuffer_computeCommandEncoder)(cmdbuf, false);
+                            let enc =
+                                (self.wm.MTLCommandBuffer_computeCommandEncoder)(cmdbuf, false);
                             if enc != 0 {
                                 let barrier = CmdMemoryBarrier {
                                     base: CmdBase::new(compute::MEMORY_BARRIER),
                                     scope: mask,
                                 };
-                                (self.wm.MTLComputeCommandEncoder_encodeCommands)(enc, &barrier.base);
+                                (self.wm.MTLComputeCommandEncoder_encodeCommands)(
+                                    enc,
+                                    &barrier.base,
+                                );
                                 (self.wm.MTLCommandEncoder_endEncoding)(enc);
                             }
                         }
@@ -1769,7 +1808,8 @@ impl HostGpu for MetalHost {
                                 |va| self.lookup_buffer(va),
                                 &mut used,
                             );
-                            let enc = (self.wm.MTLCommandBuffer_computeCommandEncoder)(cmdbuf, false);
+                            let enc =
+                                (self.wm.MTLCommandBuffer_computeCommandEncoder)(cmdbuf, false);
                             if enc != 0 {
                                 let mut chain = Chain::default();
                                 chain.push(CmdSetPso {
@@ -1877,7 +1917,13 @@ impl HostGpu for MetalHost {
                                     start_vertex,
                                     start_instance,
                                 } => (
-                                    [*vertex_count, *instance_count, *start_vertex, *start_instance, 0],
+                                    [
+                                        *vertex_count,
+                                        *instance_count,
+                                        *start_vertex,
+                                        *start_instance,
+                                        0,
+                                    ],
                                     0u16,
                                     None,
                                 ),
@@ -1888,9 +1934,7 @@ impl HostGpu for MetalHost {
                                     base_vertex,
                                     start_instance,
                                 } => {
-                                    let wide = draw
-                                        .index_buffer
-                                        .is_some_and(|ib| ib.format == 42); // R32_UINT
+                                    let wide = draw.index_buffer.is_some_and(|ib| ib.format == 42); // R32_UINT
                                     (
                                         [
                                             *index_count,
@@ -1905,13 +1949,15 @@ impl HostGpu for MetalHost {
                                 }
                                 MetalDrawKind::DrawMesh { .. } => ([0; 5], 0, None),
                                 MetalDrawKind::Indirect { buffer, offset, .. } => {
-                                    let wide = draw
-                                        .index_buffer
-                                        .is_some_and(|ib| ib.format == 42);
+                                    let wide = draw.index_buffer.is_some_and(|ib| ib.format == 42);
                                     ([0; 5], if wide { 2 } else { 1 }, Some((*buffer, *offset)))
                                 }
                             };
-                            std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), params_cpu, 20);
+                            std::ptr::copy_nonoverlapping(
+                                words.as_ptr().cast::<u8>(),
+                                params_cpu,
+                                20,
+                            );
                             params_cpu.add(256).cast::<u16>().write(index_type);
 
                             let mut pass_info = build_draw_render_pass_info(&draw);
@@ -2155,9 +2201,7 @@ impl HostGpu for MetalHost {
                                                 self.lookup_buffer_span(ib.gpu_address)
                                         {
                                             chain.push(rm::DrawIndexedIndirect {
-                                                base: CmdBase::new(
-                                                    rm::cmd::DRAW_INDEXED_INDIRECT,
-                                                ),
+                                                base: CmdBase::new(rm::cmd::DRAW_INDEXED_INDIRECT),
                                                 primitive_type,
                                                 index_type: u8::from(ib.format == 42),
                                                 index_buffer: ib_buf,
@@ -2256,7 +2300,8 @@ impl HostCommands for MetalList {
         transitions: &[(&Self::Buffer, BufferState, BufferState)],
         with_uav: bool,
     ) {
-        let needs_barrier = with_uav || transitions.iter().any(|(_, before, after)| before != after);
+        let needs_barrier =
+            with_uav || transitions.iter().any(|(_, before, after)| before != after);
         if !needs_barrier {
             return;
         }
@@ -2315,11 +2360,8 @@ impl HostMemory for MetalHost {
         // SAFETY: caller guarantees [address, address + len) is committed, page-aligned,
         // and owned by the caller.
         let (handle, gpu_address) = unsafe {
-            self.wm.buffer_over(
-                self.device,
-                address as *mut std::ffi::c_void,
-                len as u64,
-            )
+            self.wm
+                .buffer_over(self.device, address as *mut std::ffi::c_void, len as u64)
         }?;
         self.register_buffer(handle, gpu_address, len as u64);
 
@@ -2422,7 +2464,11 @@ fn metal_sampler_info(desc: &SamplerDesc) -> SamplerInfo {
     SamplerInfo {
         min_filter: u8::from(filter & 0x10 != 0 || anisotropic),
         mag_filter: u8::from(filter & 0x04 != 0 || anisotropic),
-        mip_filter: if filter & 0x01 != 0 || anisotropic { 2 } else { 1 },
+        mip_filter: if filter & 0x01 != 0 || anisotropic {
+            2
+        } else {
+            1
+        },
         r_address_mode: metal_address_mode(desc.address_w),
         s_address_mode: metal_address_mode(desc.address_u),
         t_address_mode: metal_address_mode(desc.address_v),
@@ -2476,7 +2522,10 @@ impl MetalHost {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(handle);
-        write_descriptor_entry(at, DescriptorEntry::sampler(info.gpu_resource_id, desc.mip_lod_bias));
+        write_descriptor_entry(
+            at,
+            DescriptorEntry::sampler(info.gpu_resource_id, desc.mip_lod_bias),
+        );
     }
 }
 
@@ -2539,11 +2588,7 @@ impl HostDescriptors for MetalHost {
         let bytes = count as usize * size_of::<DescriptorEntry>();
         // SAFETY: caller guarantees `count` contiguous valid slots at `src_start` and `dst_start`.
         unsafe {
-            std::ptr::copy(
-                src_start.ptr as *const u8,
-                dst_start.ptr as *mut u8,
-                bytes,
-            );
+            std::ptr::copy(src_start.ptr as *const u8, dst_start.ptr as *mut u8, bytes);
         }
     }
 
@@ -2650,22 +2695,22 @@ impl HostDescriptors for MetalHost {
 
 fn metal_pixel_format(dxgi_format: u32) -> Option<u32> {
     Some(match dxgi_format {
-        2 | 4 => 125,          // R32G32B32A32_FLOAT / TYPELESS
-        10..=15 => 115,        // R16G16B16A16_FLOAT / UNORM / UINT / SNORM / SINT
-        20 => 260,             // D32_FLOAT_S8X24_UINT
-        24 | 25 => 90,         // R10G10B10A2_UNORM
-        26 => 92,              // R11G11B10_FLOAT
-        27 | 28 => 70,         // R8G8B8A8_TYPELESS / UNORM
-        29 => 71,              // R8G8B8A8_UNORM_SRGB
-        39 | 41 => 55,         // R32_TYPELESS / R32_FLOAT
-        40 => 252,             // D32_FLOAT
-        45 => 255,             // D24_UNORM_S8_UINT
-        48 | 49 => 30,         // R8G8_TYPELESS / UNORM
-        53..=55 => 25,         // R16_FLOAT / TYPELESS / UNORM
-        60 | 61 => 10,         // R8_TYPELESS / UNORM
-        65 => 1,               // A8_UNORM
-        87 | 90 => 80,         // B8G8R8A8_UNORM / TYPELESS
-        91 => 81,              // B8G8R8A8_UNORM_SRGB
+        2 | 4 => 125,   // R32G32B32A32_FLOAT / TYPELESS
+        10..=15 => 115, // R16G16B16A16_FLOAT / UNORM / UINT / SNORM / SINT
+        20 => 260,      // D32_FLOAT_S8X24_UINT
+        24 | 25 => 90,  // R10G10B10A2_UNORM
+        26 => 92,       // R11G11B10_FLOAT
+        27 | 28 => 70,  // R8G8B8A8_TYPELESS / UNORM
+        29 => 71,       // R8G8B8A8_UNORM_SRGB
+        39 | 41 => 55,  // R32_TYPELESS / R32_FLOAT
+        40 => 252,      // D32_FLOAT
+        45 => 255,      // D24_UNORM_S8_UINT
+        48 | 49 => 30,  // R8G8_TYPELESS / UNORM
+        53..=55 => 25,  // R16_FLOAT / TYPELESS / UNORM
+        60 | 61 => 10,  // R8_TYPELESS / UNORM
+        65 => 1,        // A8_UNORM
+        87 | 90 => 80,  // B8G8R8A8_UNORM / TYPELESS
+        91 => 81,       // B8G8R8A8_UNORM_SRGB
         _ => return None,
     })
 }
@@ -2688,7 +2733,10 @@ fn box_origin_and_size(src_box: Option<&TextureBox>, default_size: Size) -> (Ori
     }
 }
 
-fn footprint_metrics(footprint: TextureFootprint, src_box: Option<&TextureBox>) -> (u64, u32, Size) {
+fn footprint_metrics(
+    footprint: TextureFootprint,
+    src_box: Option<&TextureBox>,
+) -> (u64, u32, Size) {
     let (elem_bytes, side) = crate::resource::element(footprint.format).unwrap_or((4, 1));
     let rows_in_plane = footprint.height.max(1).div_ceil(side as u32);
     let bytes_per_image = footprint.row_pitch.saturating_mul(rows_in_plane);
@@ -2753,16 +2801,18 @@ impl HostTextures for MetalList {
                     y: u64::from(y),
                     z: u64::from(z),
                 };
-                self.record_pair(src_buf.handle, dst_tex.handle, || MetalOp::CopyBufferToTexture {
-                    src: src_buf.handle,
-                    src_offset,
-                    bytes_per_row: footprint.row_pitch,
-                    bytes_per_image,
-                    size,
-                    dst: dst_tex.handle,
-                    slice,
-                    level,
-                    origin,
+                self.record_pair(src_buf.handle, dst_tex.handle, || {
+                    MetalOp::CopyBufferToTexture {
+                        src: src_buf.handle,
+                        src_offset,
+                        bytes_per_row: footprint.row_pitch,
+                        bytes_per_image,
+                        size,
+                        dst: dst_tex.handle,
+                        slice,
+                        level,
+                        origin,
+                    }
                 });
             }
             (
@@ -2786,16 +2836,18 @@ impl HostTextures for MetalList {
                         depth: u64::from(footprint.depth).max(1),
                     },
                 );
-                self.record_pair(src_tex.handle, dst_buf.handle, || MetalOp::CopyTextureToBuffer {
-                    src: src_tex.handle,
-                    slice,
-                    level,
-                    origin,
-                    size,
-                    dst: dst_buf.handle,
-                    offset: footprint.offset,
-                    bytes_per_row: footprint.row_pitch,
-                    bytes_per_image,
+                self.record_pair(src_tex.handle, dst_buf.handle, || {
+                    MetalOp::CopyTextureToBuffer {
+                        src: src_tex.handle,
+                        slice,
+                        level,
+                        origin,
+                        size,
+                        dst: dst_buf.handle,
+                        offset: footprint.offset,
+                        bytes_per_row: footprint.row_pitch,
+                        bytes_per_image,
+                    }
                 });
             }
             (
@@ -2810,22 +2862,25 @@ impl HostTextures for MetalList {
             ) => {
                 let (src_level, src_slice) = src_tex.subresource(*src_idx);
                 let (dst_level, dst_slice) = dst_tex.subresource(*dst_idx);
-                let (src_origin, src_size) = box_origin_and_size(src_box, src_tex.mip_size(src_level));
+                let (src_origin, src_size) =
+                    box_origin_and_size(src_box, src_tex.mip_size(src_level));
                 let dst_origin = Origin {
                     x: u64::from(x),
                     y: u64::from(y),
                     z: u64::from(z),
                 };
-                self.record_pair(src_tex.handle, dst_tex.handle, || MetalOp::CopyTextureToTexture {
-                    src: src_tex.handle,
-                    src_slice,
-                    src_level,
-                    src_origin,
-                    src_size,
-                    dst: dst_tex.handle,
-                    dst_slice,
-                    dst_level,
-                    dst_origin,
+                self.record_pair(src_tex.handle, dst_tex.handle, || {
+                    MetalOp::CopyTextureToTexture {
+                        src: src_tex.handle,
+                        src_slice,
+                        src_level,
+                        src_origin,
+                        src_size,
+                        dst: dst_tex.handle,
+                        dst_slice,
+                        dst_level,
+                        dst_origin,
+                    }
                 });
             }
             _ => {}
@@ -2986,7 +3041,11 @@ impl HostRenderTargets for MetalList {
         };
         info.depth = DepthAttachment {
             texture: dsv.texture,
-            load_action: if clear_depth { rm::LOAD_CLEAR } else { rm::LOAD },
+            load_action: if clear_depth {
+                rm::LOAD_CLEAR
+            } else {
+                rm::LOAD
+            },
             store_action: rm::STORE,
             level: dsv.level,
             slice: dsv.slice,
@@ -3131,7 +3190,11 @@ impl HostExecution for MetalList {
         let dst_size = dst.mip_size(dst_level);
         if let Some((w, h)) = clip_region {
             src_size.width = src_size.width.min(u64::from(w)).min(dst_size.width).max(1);
-            src_size.height = src_size.height.min(u64::from(h)).min(dst_size.height).max(1);
+            src_size.height = src_size
+                .height
+                .min(u64::from(h))
+                .min(dst_size.height)
+                .max(1);
         }
         self.record_pair(src.handle, dst.handle, || MetalOp::CopyTextureToTexture {
             src: src.handle,
@@ -3201,7 +3264,10 @@ impl HostPipelines for MetalHost {
     type PipelineState = MetalPipelineState;
     type PipelineError = MetalPipelineError;
 
-    fn create_root_signature(&self, blob: &[u8]) -> Result<Self::RootSignature, Self::PipelineError> {
+    fn create_root_signature(
+        &self,
+        blob: &[u8],
+    ) -> Result<Self::RootSignature, Self::PipelineError> {
         parse_root_signature(blob)
     }
 
@@ -3217,14 +3283,8 @@ impl HostPipelines for MetalHost {
         })?;
         let d3d_desc = root.as_d3d12_desc();
         // SAFETY: `d3d_desc` and the slices inside `root` outlive `msc.convert`.
-        let converted = unsafe {
-            msc.convert(
-                bytecode,
-                c"main",
-                (&raw const d3d_desc).cast(),
-            )
-        }
-        .map_err(MetalPipelineError::Compile)?;
+        let converted = unsafe { msc.convert(bytecode, c"main", (&raw const d3d_desc).cast()) }
+            .map_err(MetalPipelineError::Compile)?;
         let compute_pso = self
             .wm
             .compute_pipeline(self.device, &converted.metallib, c"main")
@@ -3286,7 +3346,11 @@ impl HostPipelines for MetalHost {
 
         let target_count = (desc.num_render_targets as usize).min(8);
         for (i, rt) in params.colors.iter_mut().take(target_count).enumerate() {
-            let blend_idx = if desc.blend.independent_blend_enable { i } else { 0 };
+            let blend_idx = if desc.blend.independent_blend_enable {
+                i
+            } else {
+                0
+            };
             let b = desc.blend.render_targets[blend_idx];
             rt.format = metal_pixel_format(desc.rtv_formats[i]).unwrap_or(0);
             rt.blend = u32::from(b.blend_enable);
@@ -3825,7 +3889,10 @@ impl MetalHost {
             return false;
         };
         let mut guard = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_some_and(|p| p.hwnd == hwnd && p.layer != 0) {
+        if guard
+            .as_ref()
+            .is_some_and(|p| p.hwnd == hwnd && p.layer != 0)
+        {
             return true;
         }
         if let Some(old) = guard.take()
@@ -4186,7 +4253,10 @@ mod tests {
             // SAFETY: dst_mem is valid for WORDS u32s after Metal completion.
             let direct = unsafe { dst_mem.add(i).read_volatile() };
             assert_eq!(rb, expected, "readback mismatch at word {i}");
-            assert_eq!(direct, expected, "zero-copy title dest mismatch at word {i}");
+            assert_eq!(
+                direct, expected,
+                "zero-copy title dest mismatch at word {i}"
+            );
         }
 
         drop(list);
@@ -4300,7 +4370,10 @@ mod tests {
         // Samplers: null default + explicit linear wrap sampler.
         metal.create_null_sampler(samp_heap.cpu_handle(0));
         let null_samp = samp_heap.read_slot(0).expect("null sampler slot");
-        assert_ne!(null_samp.gpu_va, 0, "Metal sampler should have gpuResourceID");
+        assert_ne!(
+            null_samp.gpu_va, 0,
+            "Metal sampler should have gpuResourceID"
+        );
 
         let custom_desc = SamplerDesc {
             filter: 0x15, // MIN_MAG_MIP_LINEAR
@@ -4316,7 +4389,10 @@ mod tests {
         };
         metal.create_sampler(&custom_desc, samp_heap.cpu_handle(1));
         let linear_samp = samp_heap.read_slot(1).expect("linear sampler slot");
-        assert_ne!(linear_samp.gpu_va, 0, "Metal sampler should have gpuResourceID");
+        assert_ne!(
+            linear_samp.gpu_va, 0,
+            "Metal sampler should have gpuResourceID"
+        );
         assert_eq!(linear_samp.metadata, u64::from(0.5_f32.to_bits()));
     }
 
@@ -4382,17 +4458,9 @@ mod tests {
             },
             None,
         );
-        list.texture_barriers(&[(
-            &tex_a,
-            TextureState::COPY_DEST,
-            TextureState::COPY_SOURCE,
-        )]);
+        list.texture_barriers(&[(&tex_a, TextureState::COPY_DEST, TextureState::COPY_SOURCE)]);
         list.copy_texture_resource(&tex_b, &tex_a);
-        list.texture_barriers(&[(
-            &tex_b,
-            TextureState::COPY_DEST,
-            TextureState::COPY_SOURCE,
-        )]);
+        list.texture_barriers(&[(&tex_b, TextureState::COPY_DEST, TextureState::COPY_SOURCE)]);
         list.copy_texture_region(
             &TextureCopyLocation::PlacedFootprint {
                 resource: &readback,
@@ -4451,9 +4519,7 @@ mod tests {
         let tex_rb_res: MetalResource = tex_rb_buf.into();
 
         let priv_uav: MetalResource = metal.default_buffer(4096).expect("UAV GPU buffer").into();
-        let (buf_rb, buf_rb_ptr) = metal
-            .readback_buffer(4096)
-            .expect("UAV buffer readback");
+        let (buf_rb, buf_rb_ptr) = metal.readback_buffer(4096).expect("UAV buffer readback");
         let buf_rb_res: MetalResource = buf_rb.into();
 
         let list = metal.new_list().expect("MetalList");
@@ -4467,11 +4533,7 @@ mod tests {
             [0xABAB_ABAB; 4],
             &[],
         );
-        list.texture_barriers(&[(
-            &rt_res,
-            TextureState::COPY_DEST,
-            TextureState::COPY_SOURCE,
-        )]);
+        list.texture_barriers(&[(&rt_res, TextureState::COPY_DEST, TextureState::COPY_SOURCE)]);
         list.copy_texture_region(
             &TextureCopyLocation::PlacedFootprint {
                 resource: &tex_rb_res,
@@ -4571,11 +4633,7 @@ mod tests {
         list.execute_indirect(&sig, 0, &indirect_buf, 0, None);
 
         let dst_res: MetalResource = dst_tex.into();
-        list.texture_barriers(&[(
-            &dst_res,
-            TextureState::COPY_DEST,
-            TextureState::COPY_SOURCE,
-        )]);
+        list.texture_barriers(&[(&dst_res, TextureState::COPY_DEST, TextureState::COPY_SOURCE)]);
         list.copy_texture_region(
             &TextureCopyLocation::PlacedFootprint {
                 resource: &rb_res,
@@ -4605,7 +4663,11 @@ mod tests {
                 let off = (y * ROW_PITCH + x * 4) as usize;
                 // SAFETY: `rb_ptr` spans readback allocation after Metal completion.
                 let px = unsafe { std::slice::from_raw_parts(rb_ptr.add(off), 4) };
-                assert_eq!(px, &[255, 128, 64, 255], "resolved pixel mismatch at ({x}, {y})");
+                assert_eq!(
+                    px,
+                    &[255, 128, 64, 255],
+                    "resolved pixel mismatch at ({x}, {y})"
+                );
             }
         }
     }
@@ -4730,16 +4792,10 @@ mod tests {
         assert_eq!(read_le_u32(packed, 0), Some(0x1122_3344));
         assert_eq!(read_le_u32(packed, 4), Some(0x5566_7788));
         assert_eq!(read_le_u32(packed, 8), Some(0)); // untouched table slot zeroed
-        assert_eq!(
-            packed[16..24],
-            cbv_buf.gpu_address.to_le_bytes()
-        );
+        assert_eq!(packed[16..24], cbv_buf.gpu_address.to_le_bytes());
         assert_eq!(read_le_u32(packed, 24), Some(0xAABB_CCDD));
         assert_eq!(read_le_u32(packed, 28), Some(0)); // alignment padding before slot 4
-        assert_eq!(
-            packed[32..40],
-            uav_buf.gpu_address.to_le_bytes()
-        );
+        assert_eq!(packed[32..40], uav_buf.gpu_address.to_le_bytes());
         assert!(used.iter().any(|&(h, _)| h == cbv_buf.handle));
         assert!(used.iter().any(|&(h, _)| h == uav_buf.handle));
 

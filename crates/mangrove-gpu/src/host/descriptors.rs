@@ -485,8 +485,11 @@ impl HostDescriptors for Host {
         let d3d = desc.map(d3d_srv);
         // SAFETY: `at` names a slot in a CBV/SRV/UAV heap; `resource` is live or `None` with `desc`.
         unsafe {
-            self.device
-                .CreateShaderResourceView(resource, d3d.as_ref().map(std::ptr::from_ref), at);
+            self.device.CreateShaderResourceView(
+                resource,
+                d3d.as_ref().map(std::ptr::from_ref),
+                at,
+            );
         }
     }
 
@@ -555,9 +558,10 @@ mod tests {
                 sampler_gpu.GetCPUDescriptorHandleForHeapStart(),
             )
         };
-        let slot = |base: D3D12_CPU_DESCRIPTOR_HANDLE, step: u32, i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: base.ptr + (step * i) as usize,
-        };
+        let slot =
+            |base: D3D12_CPU_DESCRIPTOR_HANDLE, step: u32, i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: base.ptr + (step * i) as usize,
+            };
 
         let buf = host.default_buffer(256).expect("default buffer");
         host.create_raw_buffer_view(Some(&buf), 0, 16, false, slot(st_start, res_step, 0));
@@ -580,7 +584,11 @@ mod tests {
                 max_lod: f32::MAX,
                 ..Default::default()
             },
-            slot(sc_start, host.descriptor_increment(DescriptorHeapKind::Sampler), 1),
+            slot(
+                sc_start,
+                host.descriptor_increment(DescriptorHeapKind::Sampler),
+                1,
+            ),
         );
         host.create_srv(
             None,

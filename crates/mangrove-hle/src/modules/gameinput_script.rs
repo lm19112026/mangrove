@@ -66,8 +66,7 @@ impl Script {
             if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
                 continue;
             }
-            let obj =
-                parse_json_object(line).map_err(|e| format!("line {}: {e}", line_no + 1))?;
+            let obj = parse_json_object(line).map_err(|e| format!("line {}: {e}", line_no + 1))?;
             if obj.contains_key("from") || obj.contains_key("to") {
                 let from = obj_u64(&obj, "from")?.unwrap_or(0);
                 let to = obj_u64(&obj, "to")?.unwrap_or(u64::MAX);
@@ -108,8 +107,8 @@ impl Script {
                 && !obj.contains_key("connected")
                 && !obj.contains_key("buttons")
             {
-                let keys = parse_keys_value(keys_val)
-                    .map_err(|e| format!("line {}: {e}", line_no + 1))?;
+                let keys =
+                    parse_keys_value(keys_val).map_err(|e| format!("line {}: {e}", line_no + 1))?;
                 script.key_traces.push(TraceKeysEntry { wframe, keys });
                 continue;
             }
@@ -297,9 +296,9 @@ impl Recorder {
                 format_f32(p.right_x),
                 format_f32(p.right_y),
             ),
-            None => format!(
-                "{{\"wframe\":{wframe},\"ms\":{ms},\"slot\":{slot},\"connected\":false}}\n"
-            ),
+            None => {
+                format!("{{\"wframe\":{wframe},\"ms\":{ms},\"slot\":{slot},\"connected\":false}}\n")
+            }
         };
         let _ = self.writer.write_all(line.as_bytes());
         let _ = self.writer.flush();

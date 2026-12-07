@@ -17,10 +17,12 @@ impl WriteHazard {
 impl HostList {
     /// The budget's buffer, for a group pass's barrier to name where the
     /// switch is on and no shader of the list wrote before it (`unwritten`).
-    pub(super) fn budget_named(&self, unwritten: bool) -> Option<&ID3D12Resource> {
+    /// A packed budget's buffer is the shared slab its slot comes from.
+    pub(super) fn budget_named(&self, unwritten: bool) -> Option<ID3D12Resource> {
         (crate::indirect::named_barriers() && unwritten)
-            .then(|| self.budget.get().and_then(Option::as_ref).map(|(b, _)| b))
+            .then(|| self.budget.get().and_then(Option::as_ref))
             .flatten()
+            .and_then(Budget::buffer)
     }
 
     /// Tests: a shader of the list writes `[start, start + len)` of a title

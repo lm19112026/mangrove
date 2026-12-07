@@ -28,6 +28,8 @@
 //! Only offsets and short byte patterns of the build are stored here
 //! (docs/asset-policy.md).
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 /// The switch.
 pub const SWITCH: &str = "MANGROVE_MAPDATA_BUDGET";
 
@@ -35,8 +37,8 @@ pub const SWITCH: &str = "MANGROVE_MAPDATA_BUDGET";
 /// cmovb ecx, eax; cmp ecx, 251; cmovae edi, ecx; mov [rsi + 0x50], edi`.
 const SITE: u32 = 0x0229_4814;
 const SITE_BYTES: [u8; 30] = [
-    0xb9, 0xe2, 0x04, 0x00, 0x00, 0x3d, 0xe2, 0x04, 0x00, 0x00, 0xbf, 0xfa, 0x00, 0x00, 0x00, 0x0f, 0x42, 0xc8,
-    0x81, 0xf9, 0xfb, 0x00, 0x00, 0x00, 0x0f, 0x43, 0xf9, 0x89, 0x7e, 0x50,
+    0xb9, 0xe2, 0x04, 0x00, 0x00, 0x3d, 0xe2, 0x04, 0x00, 0x00, 0xbf, 0xfa, 0x00, 0x00, 0x00, 0x0f,
+    0x42, 0xc8, 0x81, 0xf9, 0xfb, 0x00, 0x00, 0x00, 0x0f, 0x43, 0xf9, 0x89, 0x7e, 0x50,
 ];
 /// Where the four immediates are in the site: the upper limit twice, the
 /// lower limit, and the lower limit plus one.
@@ -81,7 +83,13 @@ pub fn patch(base: u64, k: u32) -> Result<(), &'static str> {
     // SAFETY: the site is the title's code, made writable for the write,
     // before any title thread runs; only four immediates change.
     unsafe {
-        if VirtualProtect(site as *const _, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+        if VirtualProtect(
+            site as *const _,
+            bytes.len(),
+            PAGE_EXECUTE_READWRITE,
+            &mut old,
+        ) == 0
+        {
             return Err("the title's code could not be made writable");
         }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), site, bytes.len());
@@ -100,7 +108,15 @@ mod tests {
         assert_eq!(wanted(Some("40")), Some(40));
         assert_eq!(wanted(Some(" 2 ")), Some(2));
         assert_eq!(wanted(Some("200")), Some(200));
-        for off in [None, Some(""), Some("0"), Some("1"), Some("201"), Some("-4"), Some("on")] {
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("1"),
+            Some("201"),
+            Some("-4"),
+            Some("on"),
+        ] {
             assert_eq!(wanted(off), None, "{off:?}");
         }
     }
@@ -109,10 +125,26 @@ mod tests {
     #[test]
     fn the_site_has_the_limits() {
         let dword = |at: usize| u32::from_le_bytes(SITE_BYTES[at..at + 4].try_into().unwrap());
-        assert_eq!((SITE_BYTES[0], dword(UPPER_AT[0])), (0xb9, UPPER), "mov ecx, 1250");
-        assert_eq!((SITE_BYTES[5], dword(UPPER_AT[1])), (0x3d, UPPER), "cmp eax, 1250");
-        assert_eq!((SITE_BYTES[10], dword(LOWER_AT)), (0xbf, LOWER), "mov edi, 250");
-        assert_eq!((&SITE_BYTES[18..20], dword(ABOVE_LOWER_AT)), (&[0x81, 0xf9][..], LOWER + 1), "cmp ecx, 251");
+        assert_eq!(
+            (SITE_BYTES[0], dword(UPPER_AT[0])),
+            (0xb9, UPPER),
+            "mov ecx, 1250"
+        );
+        assert_eq!(
+            (SITE_BYTES[5], dword(UPPER_AT[1])),
+            (0x3d, UPPER),
+            "cmp eax, 1250"
+        );
+        assert_eq!(
+            (SITE_BYTES[10], dword(LOWER_AT)),
+            (0xbf, LOWER),
+            "mov edi, 250"
+        );
+        assert_eq!(
+            (&SITE_BYTES[18..20], dword(ABOVE_LOWER_AT)),
+            (&[0x81, 0xf9][..], LOWER + 1),
+            "cmp ecx, 251"
+        );
     }
 
     #[test]
@@ -123,12 +155,19 @@ mod tests {
         assert_eq!(dword(UPPER_AT[1]), 50_000);
         assert_eq!(dword(LOWER_AT), 10_000);
         assert_eq!(dword(ABOVE_LOWER_AT), 10_001);
-        let changed: Vec<usize> = (0..bytes.len()).filter(|&i| bytes[i] != SITE_BYTES[i]).collect();
+        let changed: Vec<usize> = (0..bytes.len())
+            .filter(|&i| bytes[i] != SITE_BYTES[i])
+            .collect();
         assert!(changed.iter().all(|&i| {
-            [UPPER_AT[0], UPPER_AT[1], LOWER_AT, ABOVE_LOWER_AT].iter().any(|&at| (at..at + 4).contains(&i))
+            [UPPER_AT[0], UPPER_AT[1], LOWER_AT, ABOVE_LOWER_AT]
+                .iter()
+                .any(|&at| (at..at + 4).contains(&i))
         }));
         assert_eq!(scaled(1), SITE_BYTES);
         // The largest factor still fits the immediates.
-        assert_eq!(u32::from_le_bytes(scaled(200)[1..5].try_into().unwrap()), 250_000);
+        assert_eq!(
+            u32::from_le_bytes(scaled(200)[1..5].try_into().unwrap()),
+            250_000
+        );
     }
 }

@@ -187,9 +187,13 @@ fn kit() -> Option<Kit> {
     // SAFETY: plain D3D12 calls; descriptions and blobs outlive them.
     unsafe {
         let mut blob: Option<ID3DBlob> = None;
-        mangrove_d3d12::D3D12SerializeVersionedRootSignature(&desc, &mut blob, std::ptr::null_mut())
-            .ok()
-            .expect("a root signature");
+        mangrove_d3d12::D3D12SerializeVersionedRootSignature(
+            &desc,
+            &mut blob,
+            std::ptr::null_mut(),
+        )
+        .ok()
+        .expect("a root signature");
         let blob = blob.expect("a root signature");
         let root: ID3D12RootSignature = device
             .CreateRootSignature(
@@ -1055,6 +1059,121 @@ fn clears_of_several_textures_made_one_pass_keep_their_colours() {
                 px[0],
                 want[i]
             );
+        }
+    }
+}
+
+/// An unordered-access barrier of `r`.
+fn uav_barrier(r: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer the barrier does not release.
+                pResource: unsafe { std::mem::transmute_copy(r) },
+            }),
+        },
+    }
+}
+
+/// Draws into a texture; an unordered-access barrier of a buffer `x` no
+/// descriptor names; a dispatch writing another buffer `y` (a root view);
+/// more draws. `MANGROVE_D3D12_DISPATCHES_AHEAD=3` encodes the dispatch
+/// ahead of the pass, past that barrier: the texture holds the draws' colour
+/// and `y` what the dispatch's constants say, as without the switch. With
+/// `into_x` the dispatch writes `x` itself (the barrier's buffer): it stays
+/// where it stood, and `x` holds its words.
+#[test]
+fn a_dispatch_past_a_barrier_of_another_buffer_writes_what_its_state_says() {
+    let Some(k) = kit() else { return };
+    let level3 = std::env::var("MANGROVE_D3D12_DISPATCHES_AHEAD").is_ok_and(|v| v == "3");
+    for into_x in [false, true] {
+        let mut total = 0;
+        for round in 0..3 {
+            let t = k.texture(D3D12_RESOURCE_STATE_RENDER_TARGET);
+            let n = TEXELS * 16;
+            let (x, y) = (
+                k.buffer(
+                    n,
+                    0,
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ),
+                k.buffer(
+                    n,
+                    0,
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ),
+            );
+            let back = k.buffer(
+                64 * SIZE,
+                0,
+                D3D12_HEAP_TYPE_READBACK,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            let value = 0x5000_0000 + round;
+            let target = if into_x { &x } else { &y };
+            let scratch = k.buffer(
+                TEXELS * 16,
+                0,
+                D3D12_HEAP_TYPE_DEFAULT,
+                D3D12_RESOURCE_STATE_COMMON,
+            );
+            // The clear in a list of its own, and a dispatch first in this
+            // one: no pass is open where the draw opens the one the look
+            // ahead starts from.
+            // SAFETY: an open list; the texture's view.
+            k.run(&[k.list(|l| unsafe { l.ClearRenderTargetView(t.rtv, &BLUE, None) })]);
+            let before = mangrove_d3d12::test_dispatches_hoisted();
+            let list = k.list(|l| {
+                k.slow(l, &scratch);
+                k.draw(l, &t);
+                barrier(l, &[uav_barrier(&x)]);
+                // SAFETY: an open list; resources that outlive its run.
+                unsafe {
+                    l.SetPipelineState(&k.slow);
+                    l.SetComputeRootUnorderedAccessView(0, target.GetGPUVirtualAddress());
+                    l.SetComputeRoot32BitConstants(1, 4, [1000u32, 0, value, n].as_ptr().cast(), 0);
+                    l.Dispatch(n / 64, 1, 1);
+                }
+                k.draw(l, &t);
+                barrier(
+                    l,
+                    &[transition(
+                        &t.texture,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )],
+                );
+                k.copy_out(l, &t, &back);
+            });
+            k.run(&[list]);
+            let hoisted = mangrove_d3d12::test_dispatches_hoisted() - before;
+            // A pass left open by the round before is continued, not opened
+            // (the look ahead starts where a draw opens one): count over
+            // the rounds.
+            total += hoisted;
+            if level3 && into_x {
+                assert_eq!(hoisted, 0, "hoisted past a barrier of its own buffer");
+            }
+            let drawn = texels(&k, &back);
+            let blue = 0xffff_0000u32;
+            assert!(
+                drawn.iter().all(|&p| p == drawn[0] && p != blue),
+                "round {round}: the draws left {:#x}",
+                drawn[0]
+            );
+            let w = k.words(target, n);
+            let wrong = (0..n).filter(|&i| w[i as usize] != value + i).count();
+            assert_eq!(
+                wrong, 0,
+                "round {round} (into_x {into_x}): {wrong} of {n} words not the dispatch's"
+            );
+        }
+        if level3 && !into_x {
+            assert!(total > 0, "no dispatch was encoded ahead of its pass");
         }
     }
 }

@@ -40,7 +40,7 @@
 //! issue #240 set for any faster form.
 
 use std::hint::black_box;
-use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use std::time::Instant;
 
 /// A wave, as the title's pixel shaders run it.
@@ -286,7 +286,8 @@ fn umax(m: &Memory, lanes: &mut [Lane], count: &mut Count) {
         let mut hi = lanes[lead].value >> 32;
         let mut lo = lanes[lead].value & u32::MAX as u64;
         for member in lead + 1..lanes.len() {
-            if start[member] || (lanes[member].x, lanes[member].y) != (lanes[lead].x, lanes[lead].y) {
+            if start[member] || (lanes[member].x, lanes[member].y) != (lanes[lead].x, lanes[lead].y)
+            {
                 continue;
             }
             let v = lanes[member].value;
@@ -329,9 +330,8 @@ enum Shape {
 /// The shapes' programs: for each instruction of the wave's program,
 /// the texel every lane umaxes into.
 fn programs(shape: Shape) -> Vec<Vec<(u32, u32)>> {
-    let by_lane = |pick: fn(usize) -> (u32, u32)| -> Vec<(u32, u32)> {
-        (0..LANES).map(pick).collect()
-    };
+    let by_lane =
+        |pick: fn(usize) -> (u32, u32)| -> Vec<(u32, u32)> { (0..LANES).map(pick).collect() };
     match shape {
         Shape::One => vec![by_lane(|_| (0, 0))],
         Shape::Pool => vec![by_lane(|l| (l as u32 / 4, 0))],
@@ -388,8 +388,15 @@ fn checked(shape: Shape) {
         assert!(umax_m.freed(), "a lock left taken");
         assert!(turn_m.texels_eq(&round_m), "the texels differ");
         assert!(turn_m.texels_eq(&umax_m), "the texels differ");
-        assert!(turn_m.texels_eq(&plain), "the texels differ from a plain umax");
-        assert_eq!(olds(&turn_lanes), olds(&round_lanes), "an old value differs");
+        assert!(
+            turn_m.texels_eq(&plain),
+            "the texels differ from a plain umax"
+        );
+        assert_eq!(
+            olds(&turn_lanes),
+            olds(&round_lanes),
+            "an old value differs"
+        );
         assert_eq!(
             olds(&turn_lanes),
             olds(&plain_lanes),
@@ -438,10 +445,22 @@ fn main() {
                 let mut lanes = lanes(&coords, &mut lcg);
                 form(&m, &mut lanes, &mut count);
             }
-            println!("bench_atomic_locks_{name}_{shape_name}_barriers {}", count.barriers);
-            println!("bench_atomic_locks_{name}_{shape_name}_attempts {}", count.attempts);
-            println!("bench_atomic_locks_{name}_{shape_name}_rounds {}", count.rounds);
-            println!("bench_atomic_locks_{name}_{shape_name}_wave_ops {}", count.wave_ops);
+            println!(
+                "bench_atomic_locks_{name}_{shape_name}_barriers {}",
+                count.barriers
+            );
+            println!(
+                "bench_atomic_locks_{name}_{shape_name}_attempts {}",
+                count.attempts
+            );
+            println!(
+                "bench_atomic_locks_{name}_{shape_name}_rounds {}",
+                count.rounds
+            );
+            println!(
+                "bench_atomic_locks_{name}_{shape_name}_wave_ops {}",
+                count.wave_ops
+            );
         }
     }
 

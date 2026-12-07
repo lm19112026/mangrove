@@ -39,7 +39,9 @@ fn create() -> Option<Create> {
             })
             .flatten();
         if f.is_none() {
-            eprintln!("mangrove-dxgi: d3d12.dll is not Mangrove's (mangrove-d3d12): no DXGI factory");
+            eprintln!(
+                "mangrove-dxgi: d3d12.dll is not Mangrove's (mangrove-d3d12): no DXGI factory"
+            );
         }
         // SAFETY: that export has `Create`'s signature (mangrove_d3d12::dxgi).
         f.map(|f| unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, Create>(f) })

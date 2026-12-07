@@ -89,6 +89,8 @@
 //! their buffer's host copy with no snapshot, so a title copy between two
 //! passes reaches the earlier one there too.
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::ffi::OsStr;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

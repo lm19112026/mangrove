@@ -155,9 +155,13 @@ fn kit() -> Option<Kit> {
     // SAFETY: plain D3D12 calls; descriptions and blobs outlive them.
     unsafe {
         let mut blob: Option<ID3DBlob> = None;
-        mangrove_d3d12::D3D12SerializeVersionedRootSignature(&desc, &mut blob, std::ptr::null_mut())
-            .ok()
-            .expect("a root signature");
+        mangrove_d3d12::D3D12SerializeVersionedRootSignature(
+            &desc,
+            &mut blob,
+            std::ptr::null_mut(),
+        )
+        .ok()
+        .expect("a root signature");
         let blob = blob.expect("a root signature");
         let root: ID3D12RootSignature = device
             .CreateRootSignature(
@@ -808,4 +812,34 @@ fn a_pass_after_a_discard_keeps_what_it_draws_and_its_other_target() {
         columns(8, GREEN, RED),
         "the target not discarded"
     );
+}
+
+/// `MANGROVE_D3D12_MEMORYLESS=1`: a target nothing reads (no descriptor, no
+/// copy, no later pass of the lists) is left unstored where its pass ends;
+/// the target the test reads back holds what was drawn either way. Counted
+/// where the switch is on with the kept clears folded
+/// (`MANGROVE_D3D12_CLEARS_AHEAD=2`, as the play set has it: a separate clear
+/// pass would be one a later pass loads from), `MANGROVE_D3D12_LEAN=2` and
+/// `MANGROVE_D3D12_GPU_DEBUG=0`.
+#[test]
+fn a_target_nothing_reads_is_left_unstored_and_the_read_one_keeps_its_draw() {
+    let Some(k) = kit() else { return };
+    let back = k.back();
+    let before = mangrove_d3d12::test_memoryless();
+    let list = k.list(|l| {
+        k.clear_all(l);
+        k.paint(l, &[0, 2], RED, SIZE);
+        k.copy_out(l, 0, &back);
+    });
+    k.run(&[list]);
+    let after = mangrove_d3d12::test_memoryless();
+    assert_eq!(k.texels(&back), whole(RED), "the target a copy reads");
+    if env_is("MANGROVE_D3D12_MEMORYLESS", "1")
+        && env_is("MANGROVE_D3D12_CLEARS_AHEAD", "2")
+        && env_is("MANGROVE_D3D12_LEAN", "2")
+        && env_is("MANGROVE_D3D12_GPU_DEBUG", "0")
+    {
+        assert!(after.0 > before.0, "a candidate: {before:?} -> {after:?}");
+        assert!(after.1 > before.1, "left unstored: {before:?} -> {after:?}");
+    }
 }

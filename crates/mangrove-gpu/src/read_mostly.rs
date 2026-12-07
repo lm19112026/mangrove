@@ -58,6 +58,11 @@ thread_local! {
 
 static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
 
+static HANG_READERS: crate::hang::Label =
+    crate::hang::Label("a read-mostly table's write, for its readers to finish (VIEWS, slot keys)");
+static HANG_WRITER: crate::hang::Label =
+    crate::hang::Label("a read-mostly table's read, for its writer to finish (VIEWS, slot keys)");
+
 /// The calling thread's reader slot.
 fn slot() -> usize {
     SLOT.with(|s| {
@@ -90,6 +95,14 @@ impl<T> ReadMostly<T> {
         }
     }
 
+    /// Whether a writer holds the lock or waits to: a reader that finds it
+    /// raised knows a write is under way without waiting for it
+    /// (`SlotKeys::one_try` for `MANGROVE_MIRROR_DEFER`).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn writing(&self) -> bool {
+        self.writing.load(Relaxed)
+    }
+
     pub(crate) fn read(&self) -> Result<ReadGuard<'_, T>, Never<ReadGuard<'_, T>>> {
         let slot = slot();
         let count = &self.readers[slot].0;
@@ -103,6 +116,7 @@ impl<T> ReadMostly<T> {
             }
             count.fetch_sub(1, SeqCst);
             // Until the writer is done.
+            let _waits = crate::hang::waits(&HANG_WRITER);
             drop(self.writers.lock().unwrap_or_else(|e| e.into_inner()));
         }
     }
@@ -110,6 +124,11 @@ impl<T> ReadMostly<T> {
     pub(crate) fn write(&self) -> Result<WriteGuard<'_, T>, Never<WriteGuard<'_, T>>> {
         let writers = self.writers.lock().unwrap_or_else(|e| e.into_inner());
         self.writing.store(true, SeqCst);
+        // Marked once it yields: a reader that never ends its read (one
+        // that waits for something while it reads) shows here in the hang
+        // watchdog's dump (`MANGROVE_HANG_DUMP=1`), as the 7 Dec freezes
+        // did not.
+        let mut waits = None;
         for s in &self.readers {
             let mut spins = 0u32;
             while s.0.load(SeqCst) != 0 {
@@ -117,10 +136,12 @@ impl<T> ReadMostly<T> {
                 if spins < 64 {
                     std::hint::spin_loop();
                 } else {
+                    waits.get_or_insert_with(|| crate::hang::waits(&HANG_READERS));
                     std::thread::yield_now();
                 }
             }
         }
+        drop(waits);
         Ok(WriteGuard {
             lock: self,
             _writers: writers,

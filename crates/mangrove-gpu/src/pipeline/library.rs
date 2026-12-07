@@ -1741,7 +1741,8 @@ mod tests {
             // SAFETY: a live pipeline.
             unsafe { first.library.StorePipeline(&HSTRING::from(name(i)), &pso) }.unwrap();
         }
-        let opened = open(&device, Blob::Held(serialized(&first.library))).expect("the library again");
+        let opened =
+            open(&device, Blob::Held(serialized(&first.library))).expect("the library again");
         let shared = Shared::new(device.clone(), opened);
         let get = |i: usize, code: &[u8], made: bool| {
             let desc = desc(code);

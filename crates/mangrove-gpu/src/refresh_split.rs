@@ -28,6 +28,7 @@
 //! already and guarded anew, single-range splits, and of the neighbouring
 //! ranges in a batch those that belong to another copy.
 
+#![cfg_attr(not(windows), allow(dead_code))]
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -42,7 +43,9 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| {
         let on = crate::switch::on("MANGROVE_REFRESH_SPLIT");
         if on {
-            tracing::info!("splitting the refreshes of host copies by part (MANGROVE_REFRESH_SPLIT=1)");
+            tracing::info!(
+                "splitting the refreshes of host copies by part (MANGROVE_REFRESH_SPLIT=1)"
+            );
         }
         on
     })
@@ -222,7 +225,8 @@ impl Drop for Refreshing {
     fn drop(&mut self) {
         if let Some((at, was)) = self.0 {
             IN_REFRESH.with(|r| r.set(was));
-            COUNT[Count::CopyNs as usize].fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            COUNT[Count::CopyNs as usize]
+                .fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
             PAIRS.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -242,13 +246,18 @@ pub(crate) fn refreshing(ranges: usize) -> Refreshing {
 /// A refresh batch: its ranges (title addresses, all copies) with the
 /// index of the copy each belongs to, for the adjacency counts; returns its
 /// wall timer.
-pub(crate) fn batch(ranges: impl Iterator<Item = (usize, (usize, usize))>, parallel: bool) -> Batch {
+pub(crate) fn batch(
+    ranges: impl Iterator<Item = (usize, (usize, usize))>,
+    parallel: bool,
+) -> Batch {
     if !on() {
         return Batch(None);
     }
     const PAGE: usize = 4096;
-    let mut all: Vec<((usize, usize), usize)> =
-        ranges.filter(|(_, (a, b))| a < b).map(|(copy, r)| (r, copy)).collect();
+    let mut all: Vec<((usize, usize), usize)> = ranges
+        .filter(|(_, (a, b))| a < b)
+        .map(|(copy, r)| (r, copy))
+        .collect();
     all.sort_unstable();
     let (mut adjacent, mut same, mut adjacent_other, mut same_other) = (0, 0, 0, 0);
     for w in all.windows(2) {
@@ -278,7 +287,8 @@ pub(crate) struct Batch(Option<Instant>);
 impl Drop for Batch {
     fn drop(&mut self) {
         if let Some(at) = self.0 {
-            COUNT[Count::BatchNs as usize].fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            COUNT[Count::BatchNs as usize]
+                .fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
             PAIRS.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -305,13 +315,19 @@ pub(crate) fn log(frames: f64) {
     if !on() || frames <= 0.0 {
         return;
     }
-    let ns: [f64; PARTS] = std::array::from_fn(|i| NS[i].swap(0, Ordering::Relaxed) as f64 / frames / 1e6);
-    let c: [f64; COUNTS] = std::array::from_fn(|i| COUNT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let ns: [f64; PARTS] =
+        std::array::from_fn(|i| NS[i].swap(0, Ordering::Relaxed) as f64 / frames / 1e6);
+    let c: [f64; COUNTS] =
+        std::array::from_fn(|i| COUNT[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let own = PAIRS.swap(0, Ordering::Relaxed) as f64 * pair_ns() / frames / 1e6;
     let copies = c[Count::Copies as usize];
     // The first line keeps its eight parts; the guard pass's go on the second.
-    let parts: Vec<String> =
-        PART_NAMES.iter().zip(ns).take(8).map(|(n, v)| format!("{n} {v:.1}")).collect();
+    let parts: Vec<String> = PART_NAMES
+        .iter()
+        .zip(ns)
+        .take(8)
+        .map(|(n, v)| format!("{n} {v:.1}"))
+        .collect();
     tracing::info!(
         "refreshes per frame: {:.1} batches ({:.1} in parallel) taking {:.1} ms wall, the copies' own times summed {:.1} ms; \
          {:.0} copies ({:.0} clean), {:.0} ranges, {:.1} MB; {:.1} µs a copy (own times); parts summed over threads, ms: {}; \
@@ -325,7 +341,11 @@ pub(crate) fn log(frames: f64) {
         c[Count::Clean as usize],
         c[Count::Ranges as usize],
         c[Count::Bytes as usize] / 1e6,
-        if copies > 0.0 { c[Count::CopyNs as usize] / 1e3 / copies } else { 0.0 },
+        if copies > 0.0 {
+            c[Count::CopyNs as usize] / 1e3 / copies
+        } else {
+            0.0
+        },
         parts.join(", "),
         c[Count::ProtectCalls as usize],
         c[Count::ProtectPages as usize],
@@ -342,7 +362,11 @@ pub(crate) fn log(frames: f64) {
          not itemized {:.1} of split in all {:.1} (VirtualProtect {:.1} is inside the protect loop); pages found guarded \
          {:.0}, guarded anew {:.0}, reopened {:.0}; single-range splits {:.0} of {:.0} copies; neighbouring ranges of \
          another copy {:.0} of {:.0} ({:.0} of the {:.0} on the same page) (MANGROVE_REFRESH_SPLIT=1)",
-        INSIDE.iter().map(|&p| format!("{} {:.1}", PART_NAMES[p as usize], ns[p as usize])).collect::<Vec<_>>().join(", "),
+        INSIDE
+            .iter()
+            .map(|&p| format!("{} {:.1}", PART_NAMES[p as usize], ns[p as usize]))
+            .collect::<Vec<_>>()
+            .join(", "),
         ns[Part::GuardWait as usize],
         ns[Part::ProtectLock as usize],
         (split - inside).max(0.0),
@@ -375,18 +399,35 @@ mod tests {
     fn neighbours_in_a_batch_are_counted() {
         with_on(|| {
             let load = |c: Count| COUNT[c as usize].load(Ordering::Relaxed);
-            let counts = || [Count::Adjacent, Count::SamePage, Count::AdjacentOther, Count::SamePageOther].map(load);
+            let counts = || {
+                [
+                    Count::Adjacent,
+                    Count::SamePage,
+                    Count::AdjacentOther,
+                    Count::SamePageOther,
+                ]
+                .map(load)
+            };
             let before = counts();
             // Two on one page (copies 0 and 1), one a page later (copy 1),
             // one far away.
             drop(batch(
-                [(0, (0x1000, 0x1100)), (1, (0x1200, 0x1300)), (1, (0x2300, 0x2400)), (0, (0x9000, 0x9100))]
-                    .into_iter(),
+                [
+                    (0, (0x1000, 0x1100)),
+                    (1, (0x1200, 0x1300)),
+                    (1, (0x2300, 0x2400)),
+                    (0, (0x9000, 0x9100)),
+                ]
+                .into_iter(),
                 false,
             ));
             let after = counts();
             let d: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
-            assert_eq!(d, [2, 1, 1, 1], "neighbours, same page, of another copy, same page of another copy");
+            assert_eq!(
+                d,
+                [2, 1, 1, 1],
+                "neighbours, same page, of another copy, same page of another copy"
+            );
         });
     }
 
@@ -395,7 +436,11 @@ mod tests {
         with_on(|| {
             let before = NS[Part::Protect as usize].load(Ordering::Relaxed);
             drop(time_in_refresh(Part::Protect));
-            assert_eq!(NS[Part::Protect as usize].load(Ordering::Relaxed), before, "outside a refresh");
+            assert_eq!(
+                NS[Part::Protect as usize].load(Ordering::Relaxed),
+                before,
+                "outside a refresh"
+            );
             let r = refreshing(1);
             {
                 let _t = time_in_refresh(Part::Protect);

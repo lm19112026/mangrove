@@ -361,12 +361,7 @@ pub(crate) trait HostCommands {
     fn uav_barrier(&self);
 
     /// Moves a buffer from `before` to `after`.
-    fn buffer_barrier(
-        &self,
-        buffer: &Self::Buffer,
-        before: BufferState,
-        after: BufferState,
-    ) {
+    fn buffer_barrier(&self, buffer: &Self::Buffer, before: BufferState, after: BufferState) {
         self.buffer_barriers(&[(buffer, before, after)], false);
     }
 
@@ -1294,16 +1289,22 @@ pub(crate) trait HostDescriptors: Send + Sync {
 mod command_tests {
     use super::{
         BufferState, ClearRect, HostCommands, HostCompute, HostExecution, HostGraphics,
-        HostGraphicsBindings, HostRect,
-        HostRenderTargets, HostTextures, IndexBufferView, TextureBox, TextureCopyLocation,
-        TextureFootprint, TextureState, VertexBufferView, Viewport,
+        HostGraphicsBindings, HostRect, HostRenderTargets, HostTextures, IndexBufferView,
+        TextureBox, TextureCopyLocation, TextureFootprint, TextureState, VertexBufferView,
+        Viewport,
     };
     use std::cell::RefCell;
 
     #[derive(Debug, PartialEq, Eq)]
     enum RecordedLocation {
-        Subresource { resource: u32, index: u32 },
-        PlacedFootprint { resource: u32, footprint: TextureFootprint },
+        Subresource {
+            resource: u32,
+            index: u32,
+        },
+        PlacedFootprint {
+            resource: u32,
+            footprint: TextureFootprint,
+        },
     }
 
     impl From<&TextureCopyLocation<'_, u32>> for RecordedLocation {
@@ -1313,12 +1314,13 @@ mod command_tests {
                     resource: *resource,
                     index,
                 },
-                TextureCopyLocation::PlacedFootprint { resource, footprint } => {
-                    Self::PlacedFootprint {
-                        resource: *resource,
-                        footprint,
-                    }
-                }
+                TextureCopyLocation::PlacedFootprint {
+                    resource,
+                    footprint,
+                } => Self::PlacedFootprint {
+                    resource: *resource,
+                    footprint,
+                },
             }
         }
     }
@@ -1395,14 +1397,7 @@ mod command_tests {
     impl HostCommands for RecordingList {
         type Buffer = u32;
 
-        fn copy_buffer(
-            &self,
-            dst: &u32,
-            dst_offset: u64,
-            src: &u32,
-            src_offset: u64,
-            bytes: u64,
-        ) {
+        fn copy_buffer(&self, dst: &u32, dst_offset: u64, src: &u32, src_offset: u64, bytes: u64) {
             self.ops.borrow_mut().push(Op::CopyBuffer {
                 dst: *dst,
                 dst_offset,
@@ -1429,7 +1424,10 @@ mod command_tests {
             with_uav: bool,
         ) {
             self.ops.borrow_mut().push(Op::BufferBarriers {
-                transitions: transitions.iter().map(|&(b, from, to)| (*b, from, to)).collect(),
+                transitions: transitions
+                    .iter()
+                    .map(|&(b, from, to)| (*b, from, to))
+                    .collect(),
                 with_uav,
             });
         }
@@ -1478,15 +1476,21 @@ mod command_tests {
 
     impl HostGraphics for RecordingList {
         fn set_primitive_topology(&self, topology: u32) {
-            self.ops.borrow_mut().push(Op::SetPrimitiveTopology(topology));
+            self.ops
+                .borrow_mut()
+                .push(Op::SetPrimitiveTopology(topology));
         }
 
         fn set_viewports(&self, viewports: &[Viewport]) {
-            self.ops.borrow_mut().push(Op::SetViewports(viewports.to_vec()));
+            self.ops
+                .borrow_mut()
+                .push(Op::SetViewports(viewports.to_vec()));
         }
 
         fn set_scissor_rects(&self, rects: &[HostRect]) {
-            self.ops.borrow_mut().push(Op::SetScissorRects(rects.to_vec()));
+            self.ops
+                .borrow_mut()
+                .push(Op::SetScissorRects(rects.to_vec()));
         }
 
         fn set_blend_factor(&self, factor: Option<[f32; 4]>) {
@@ -1508,7 +1512,9 @@ mod command_tests {
         }
 
         fn set_index_buffer(&self, view: Option<&IndexBufferView>) {
-            self.ops.borrow_mut().push(Op::SetIndexBuffer(view.copied()));
+            self.ops
+                .borrow_mut()
+                .push(Op::SetIndexBuffer(view.copied()));
         }
 
         fn draw_instanced(
@@ -1576,9 +1582,13 @@ mod command_tests {
             stencil: u8,
             rects: &[ClearRect],
         ) {
-            self.ops
-                .borrow_mut()
-                .push(Op::ClearDsv(*dsv, clear_flags, depth, stencil, rects.to_vec()));
+            self.ops.borrow_mut().push(Op::ClearDsv(
+                *dsv,
+                clear_flags,
+                depth,
+                stencil,
+                rects.to_vec(),
+            ));
         }
 
         fn clear_unordered_access_view_float(
@@ -1918,10 +1928,23 @@ mod command_tests {
     enum ComputeOp {
         RootSig(u32),
         Pso(u32),
-        Constants { slot: u32, words: Vec<u32>, offset: u32 },
-        Cbv { slot: u32, gpu: u64 },
-        Srv { slot: u32, gpu: u64 },
-        Uav { slot: u32, gpu: u64 },
+        Constants {
+            slot: u32,
+            words: Vec<u32>,
+            offset: u32,
+        },
+        Cbv {
+            slot: u32,
+            gpu: u64,
+        },
+        Srv {
+            slot: u32,
+            gpu: u64,
+        },
+        Uav {
+            slot: u32,
+            gpu: u64,
+        },
         Dispatch(u32, u32, u32),
     }
 
@@ -2003,9 +2026,18 @@ mod command_tests {
                     words: vec![64],
                     offset: 2,
                 },
-                ComputeOp::Cbv { slot: 1, gpu: 0x1000 },
-                ComputeOp::Srv { slot: 2, gpu: 0x2000 },
-                ComputeOp::Uav { slot: 3, gpu: 0x3000 },
+                ComputeOp::Cbv {
+                    slot: 1,
+                    gpu: 0x1000
+                },
+                ComputeOp::Srv {
+                    slot: 2,
+                    gpu: 0x2000
+                },
+                ComputeOp::Uav {
+                    slot: 3,
+                    gpu: 0x3000
+                },
                 ComputeOp::Dispatch(4, 2, 1),
             ]
         );
@@ -2014,12 +2046,31 @@ mod command_tests {
     #[derive(Debug, PartialEq, Eq)]
     enum BindingOp {
         GfxRootSig(u32),
-        GfxConstants { slot: u32, words: Vec<u32>, offset: u32 },
-        GfxCbv { slot: u32, gpu: u64 },
-        GfxSrv { slot: u32, gpu: u64 },
-        GfxUav { slot: u32, gpu: u64 },
-        GfxTable { slot: u32, base: u64 },
-        ComputeTable { slot: u32, base: u64 },
+        GfxConstants {
+            slot: u32,
+            words: Vec<u32>,
+            offset: u32,
+        },
+        GfxCbv {
+            slot: u32,
+            gpu: u64,
+        },
+        GfxSrv {
+            slot: u32,
+            gpu: u64,
+        },
+        GfxUav {
+            slot: u32,
+            gpu: u64,
+        },
+        GfxTable {
+            slot: u32,
+            base: u64,
+        },
+        ComputeTable {
+            slot: u32,
+            base: u64,
+        },
     }
 
     #[derive(Default)]
@@ -2065,17 +2116,15 @@ mod command_tests {
         }
 
         fn set_graphics_descriptor_table(&self, slot: u32, base: &u64) {
-            self.ops.borrow_mut().push(BindingOp::GfxTable {
-                slot,
-                base: *base,
-            });
+            self.ops
+                .borrow_mut()
+                .push(BindingOp::GfxTable { slot, base: *base });
         }
 
         fn set_compute_descriptor_table(&self, slot: u32, base: &u64) {
-            self.ops.borrow_mut().push(BindingOp::ComputeTable {
-                slot,
-                base: *base,
-            });
+            self.ops
+                .borrow_mut()
+                .push(BindingOp::ComputeTable { slot, base: *base });
         }
     }
 
@@ -2105,11 +2154,26 @@ mod command_tests {
                     words: vec![30],
                     offset: 3,
                 },
-                BindingOp::GfxCbv { slot: 1, gpu: 0x4000 },
-                BindingOp::GfxSrv { slot: 2, gpu: 0x5000 },
-                BindingOp::GfxUav { slot: 3, gpu: 0x6000 },
-                BindingOp::GfxTable { slot: 4, base: 0x7000 },
-                BindingOp::ComputeTable { slot: 5, base: 0x8000 },
+                BindingOp::GfxCbv {
+                    slot: 1,
+                    gpu: 0x4000
+                },
+                BindingOp::GfxSrv {
+                    slot: 2,
+                    gpu: 0x5000
+                },
+                BindingOp::GfxUav {
+                    slot: 3,
+                    gpu: 0x6000
+                },
+                BindingOp::GfxTable {
+                    slot: 4,
+                    base: 0x7000
+                },
+                BindingOp::ComputeTable {
+                    slot: 5,
+                    base: 0x8000
+                },
             ]
         );
     }
@@ -2126,7 +2190,10 @@ mod pipeline_tests {
     #[derive(Debug, PartialEq, Eq)]
     enum Op {
         RootSignature(Vec<u8>),
-        ComputePipeline { root: usize, bytecode: Vec<u8> },
+        ComputePipeline {
+            root: usize,
+            bytecode: Vec<u8>,
+        },
         GraphicsPipeline {
             root: usize,
             mesh: bool,
@@ -2170,7 +2237,9 @@ mod pipeline_tests {
             desc: &GraphicsPipelineDesc<'_>,
         ) -> Result<usize, ()> {
             let (mesh, stage_len, inputs) = match desc.stages {
-                GraphicsPipelineStages::Vertex { vs, inputs, .. } => (false, vs.len(), inputs.len()),
+                GraphicsPipelineStages::Vertex { vs, inputs, .. } => {
+                    (false, vs.len(), inputs.len())
+                }
                 GraphicsPipelineStages::Mesh { ms } => (true, ms.len(), 0),
             };
             self.ops.lock().unwrap().push(Op::GraphicsPipeline {
@@ -2229,7 +2298,9 @@ mod pipeline_tests {
             .create_graphics_pipeline(
                 &root,
                 &GraphicsPipelineDesc {
-                    stages: GraphicsPipelineStages::Mesh { ms: &[20, 21, 22, 23] },
+                    stages: GraphicsPipelineStages::Mesh {
+                        ms: &[20, 21, 22, 23],
+                    },
                     ps: &[24],
                     blend: BlendDesc::default(),
                     sample_mask: u32::MAX,
@@ -2364,12 +2435,30 @@ mod backend_switch_tests {
     fn backend_kind_defaults_and_parses_env_values() {
         assert_eq!(BackendKind::default(), BackendKind::D3D12);
         assert_eq!(BackendKind::parse_os(None), BackendKind::D3D12);
-        assert_eq!(BackendKind::parse_os(Some(OsStr::new(""))), BackendKind::D3D12);
-        assert_eq!(BackendKind::parse_os(Some(OsStr::new("  d3d12  "))), BackendKind::D3D12);
-        assert_eq!(BackendKind::parse_os(Some(OsStr::new("D3D"))), BackendKind::D3D12);
-        assert_eq!(BackendKind::parse_os(Some(OsStr::new("metal"))), BackendKind::Metal);
-        assert_eq!(BackendKind::parse_os(Some(OsStr::new("  MTL "))), BackendKind::Metal);
-        assert_eq!(BackendKind::parse_os(Some(OsStr::new("vulkan"))), BackendKind::D3D12);
+        assert_eq!(
+            BackendKind::parse_os(Some(OsStr::new(""))),
+            BackendKind::D3D12
+        );
+        assert_eq!(
+            BackendKind::parse_os(Some(OsStr::new("  d3d12  "))),
+            BackendKind::D3D12
+        );
+        assert_eq!(
+            BackendKind::parse_os(Some(OsStr::new("D3D"))),
+            BackendKind::D3D12
+        );
+        assert_eq!(
+            BackendKind::parse_os(Some(OsStr::new("metal"))),
+            BackendKind::Metal
+        );
+        assert_eq!(
+            BackendKind::parse_os(Some(OsStr::new("  MTL "))),
+            BackendKind::Metal
+        );
+        assert_eq!(
+            BackendKind::parse_os(Some(OsStr::new("vulkan"))),
+            BackendKind::D3D12
+        );
 
         assert_eq!(DummyHost(BackendKind::D3D12).name(), "d3d12");
         assert_eq!(DummyHost(BackendKind::Metal).name(), "metal");

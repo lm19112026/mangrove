@@ -71,7 +71,11 @@ pub struct Signature {
 
 impl Default for Signature {
     fn default() -> Self {
-        Self { status: 0, answered: 0, path: [0; 1024] }
+        Self {
+            status: 0,
+            answered: 0,
+            path: [0; 1024],
+        }
     }
 }
 
@@ -264,7 +268,8 @@ impl Client {
         let status = unsafe { client.call(code::SUPPORTED, &mut probe) };
         if status == 0xC000_0135_u32 as i32 {
             return Err(
-                "mangrovefx.dll has no unix library (mangrovefx.so beside it, in x86_64-unix)".into(),
+                "mangrovefx.dll has no unix library (mangrovefx.so beside it, in x86_64-unix)"
+                    .into(),
             );
         }
         client.calls = probe.calls;
@@ -357,14 +362,19 @@ mod signature_tests {
                 return;
             }
         };
-        let signature = client.code_signature().expect("csops answers for our own process");
+        let signature = client
+            .code_signature()
+            .expect("csops answers for our own process");
         eprintln!(
             "the_signature_call_reads_the_loader: status {:#x} (CS_VALID {}), executable {}",
             signature.status,
             signature.status & CS_VALID != 0,
             signature.executable
         );
-        assert!(signature.executable.ends_with("/lib/wine/x86_64-unix/wine"), "{signature:?}");
+        assert!(
+            signature.executable.ends_with("/lib/wine/x86_64-unix/wine"),
+            "{signature:?}"
+        );
         assert!(client.calls >= CALLS);
     }
 }

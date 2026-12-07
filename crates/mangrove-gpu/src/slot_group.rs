@@ -48,7 +48,10 @@ pub(crate) fn mode() -> Mode {
             Ok(_) => Mode::On,
         };
         if mode != Mode::Off {
-            tracing::info!(?mode, "table slots looked up once per heap per list (MANGROVE_SLOT_GROUP)");
+            tracing::info!(
+                ?mode,
+                "table slots looked up once per heap per list (MANGROVE_SLOT_GROUP)"
+            );
         }
         mode
     })
@@ -84,7 +87,10 @@ pub(crate) enum Kind {
 /// Whether pending slot lookups must be done before a step of `kind`: it
 /// flushes the batch or changes slots, so it needs today's order.
 pub(crate) fn barrier(kind: Kind) -> bool {
-    matches!(kind, Kind::GpuWrite | Kind::Copy | Kind::Move | Kind::Host | Kind::Table)
+    matches!(
+        kind,
+        Kind::GpuWrite | Kind::Copy | Kind::Move | Kind::Host | Kind::Table
+    )
 }
 
 /// A list's pending lookups: per heap (keyed by `K`), its slot indices in
@@ -231,14 +237,24 @@ pub(crate) fn log(frames: f64) {
         .iter()
         .map(|&n| c[n as usize])
         .sum();
-    let per_mille = |n: N| if compared == 0 { 0.0 } else { 1000.0 * c[n as usize] as f64 / compared as f64 };
+    let per_mille = |n: N| {
+        if compared == 0 {
+            0.0
+        } else {
+            1000.0 * c[n as usize] as f64 / compared as f64
+        }
+    };
     tracing::info!(
         "slot groups per frame: takes {:.0} for {:.0} slots ({:.2} a take); checked {:.0} slots: same {:.0}, \
          rewritten in between by the title {:.0} ({:.2} per thousand), by the host {:.0} ({:.2} per thousand), \
          released {:.0} ({:.2} per thousand), errors {:.0} (MANGROVE_SLOT_GROUP={:?})",
         per(N::Takes),
         per(N::Slots),
-        if c[N::Takes as usize] == 0 { 0.0 } else { c[N::Slots as usize] as f64 / c[N::Takes as usize] as f64 },
+        if c[N::Takes as usize] == 0 {
+            0.0
+        } else {
+            c[N::Slots as usize] as f64 / c[N::Takes as usize] as f64
+        },
         compared as f64 / frames,
         per(N::Same),
         per(N::TitleRace),
@@ -258,7 +274,13 @@ mod tests {
 
     #[test]
     fn every_barrier_kind_needs_todays_order() {
-        for kind in [Kind::GpuWrite, Kind::Copy, Kind::Move, Kind::Host, Kind::Table] {
+        for kind in [
+            Kind::GpuWrite,
+            Kind::Copy,
+            Kind::Move,
+            Kind::Host,
+            Kind::Table,
+        ] {
             assert!(barrier(kind), "{kind:?} flushes the batch or changes slots");
         }
     }
@@ -276,7 +298,10 @@ mod tests {
             Kind::Heap,
             Kind::Memory,
         ] {
-            assert!(!barrier(kind), "{kind:?} only queues ranges or reads title memory");
+            assert!(
+                !barrier(kind),
+                "{kind:?} only queues ranges or reads title memory"
+            );
         }
     }
 
@@ -287,7 +312,11 @@ mod tests {
         groups.push('b', 7);
         groups.push('a', 2);
         let got: Vec<_> = groups.drain().collect();
-        assert_eq!(got, vec![('a', vec![1, 2]), ('b', vec![7])], "heaps in first-seen order");
+        assert_eq!(
+            got,
+            vec![('a', vec![1, 2]), ('b', vec![7])],
+            "heaps in first-seen order"
+        );
         assert!(groups.is_empty());
     }
 
@@ -297,7 +326,10 @@ mod tests {
         for index in [3, 3, 5, 3] {
             groups.push(0usize, index);
         }
-        assert_eq!(groups.drain().collect::<Vec<_>>(), vec![(0, vec![3, 3, 5, 3])]);
+        assert_eq!(
+            groups.drain().collect::<Vec<_>>(),
+            vec![(0, vec![3, 3, 5, 3])]
+        );
     }
 
     #[test]

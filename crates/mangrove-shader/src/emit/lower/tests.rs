@@ -82,8 +82,8 @@ fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
         mesh_stride: 0,
         atomic_locks: false,
         atomic_lock_rounds: false,
-            atomic_umax: false,
-            racy_minmax: false,
+        atomic_umax: false,
+        racy_minmax: false,
         bias_as_gradients: false,
         host_wave32: false,
         narrow_waves: false,
@@ -172,7 +172,16 @@ fn root(root: RootType, user_data: u8, slot: u8) -> RootParam {
 /// Lowers a one-thread compute program that copies four root constants
 /// (s0..s3) into v1..v4, runs `body`, and stores v0 to a raw buffer from a
 /// descriptor table, so the vector instructions in `body` have an effect.
-fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
+pub(crate) fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
+    lower_valu_with(body, false)
+}
+
+/// [`lower_valu`], the program declaring wave64.
+pub(crate) fn lower_valu_wave64(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
+    lower_valu_with(body, true)
+}
+
+fn lower_valu_with(body: &[u32], wave64: bool) -> Result<Lowered, crate::ShaderError> {
     let mut words = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
@@ -200,10 +209,11 @@ fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
         user_data: 4,
         slot: 1,
     };
-    lower_with(
+    lower_wave(
         &words,
         vec![constants, root(RootType::Table, 4, 1)],
         vec![buffer],
+        wave64,
     )
 }
 
@@ -218,16 +228,11 @@ fn vop3_conversion_modifiers_affect_the_lowering() {
         (0x0B, 1 << 8, 0, "abs"),
         (0x0B, 0, 1 << 29, "neg"),
     ] {
-        let vop1 = lower_valu(&[0x7E00_0000 | op << 9 | 0x101])
-            .unwrap()
-            .dxil;
+        let vop1 = lower_valu(&[0x7E00_0000 | op << 9 | 0x101]).unwrap().dxil;
         let vop3 = |first: u32, second: u32| {
-            lower_valu(&[
-                0xD400_0000 | (0x180 + op) << 16 | first,
-                0x101 | second,
-            ])
-            .unwrap()
-            .dxil
+            lower_valu(&[0xD400_0000 | (0x180 + op) << 16 | first, 0x101 | second])
+                .unwrap()
+                .dxil
         };
         assert_eq!(vop1, vop3(0, 0), "VOP1/VOP3 control for op {op:#x}");
         assert_ne!(
@@ -345,8 +350,14 @@ fn native_halves_change_only_half_multiply_adds_to_nearest_even() {
 fn buffer_cache_invalidations_lower_as_no_ops() {
     // MUBUF opcode 0x071/0x072 with no data operand: the title asks the
     // host to invalidate its cached view of a buffer.
-    assert!(lowers(&[0xE1C4_0000, 0, S_ENDPGM], 0).is_ok(), "buffer_gl0_inv");
-    assert!(lowers(&[0xE1C8_0000, 0, S_ENDPGM], 0).is_ok(), "buffer_gl1_inv");
+    assert!(
+        lowers(&[0xE1C4_0000, 0, S_ENDPGM], 0).is_ok(),
+        "buffer_gl0_inv"
+    );
+    assert!(
+        lowers(&[0xE1C8_0000, 0, S_ENDPGM], 0).is_ok(),
+        "buffer_gl1_inv"
+    );
 }
 
 /// A full typed store to element `s0` through the table at `s1`, with
@@ -448,11 +459,11 @@ fn v_cndmask_accepts_uniform_and_constant_masks() {
         0xBF06_8000u32, // s_cmp_eq_u32 s0, 0
         0x8500_80C1,    // s_cselect_b32 s0, -1, 0
         0xD501_0001,
-        0x0001_0080,    // v_cndmask_b32 v1, 0, 1, s0
+        0x0001_0080, // v_cndmask_b32 v1, 0, 1, s0
         0xD501_0002,
-        0x0201_02C1,    // v_cndmask_b32 v2, 1, v1, -1
+        0x0201_02C1, // v_cndmask_b32 v2, 1, v1, -1
         0xD834_0000,
-        0x0000_0200,    // ds_write_b32 v0, v2
+        0x0000_0200, // ds_write_b32 v0, v2
         S_ENDPGM,
     ];
     lowers(&words, 0x8001).unwrap();
@@ -1182,7 +1193,7 @@ fn guarded_or_modified_v_mov_b32_is_not_folded_as_constant() {
     // matching the compare after the join so s6 is live.
     let mut negated = [
         0xF490_0180,
-        0,           // s_memtime s[6:7]
+        0, // s_memtime s[6:7]
         0xD581_0001,
         0x2000_00F2, // v_mov_b32_e64 v1, -(1.0)
         0xBF06_8000, // s_cmp_eq_u32 s0, 0
@@ -1841,12 +1852,15 @@ fn a_literal_wave_branch_with_two_loop_back_edges_translates() {
         rpo[b] = n;
     }
     assert!(
-        p.blocks.iter().enumerate().any(|(b, block)| match block.exit {
-            ir::Exit::Branch { taken, not_taken } => {
-                taken != not_taken && rpo[taken] <= rpo[b] && rpo[not_taken] <= rpo[b]
-            }
-            _ => false,
-        }),
+        p.blocks
+            .iter()
+            .enumerate()
+            .any(|(b, block)| match block.exit {
+                ir::Exit::Branch { taken, not_taken } => {
+                    taken != not_taken && rpo[taken] <= rpo[b] && rpo[not_taken] <= rpo[b]
+                }
+                _ => false,
+            }),
         "{:#?}",
         p.blocks
     );
@@ -2144,7 +2158,10 @@ fn an_exchange_in_a_loop_whose_counter_a_divergent_back_edge_shares_is_refused()
         }
     }
     assert_eq!(unconditional, 1, "one capped unconditional back edge");
-    assert_eq!(conditional, 1, "one conditional back edge to the same header");
+    assert_eq!(
+        conditional, 1,
+        "one conditional back edge to the same header"
+    );
     assert_eq!(
         p.blocks
             .iter()
@@ -2225,7 +2242,7 @@ fn an_exchange_on_the_sibling_of_a_closed_capped_self_loop_is_refused() {
 fn closed_self_loop_next_to_an_s_barrier() -> Vec<u32> {
     vec![
         0x7D88_00FF,
-        40,          // v_cmp_gt_u32 vcc, 40, v0 (vcc = v0 < 40)
+        40, // v_cmp_gt_u32 vcc, 40, v0 (vcc = v0 < 40)
         0xD760_000C,
         0x0001_5100, // v_readlane_b32 s12, v0, 40 (unused; activates halves)
         0xBF87_0001, // s_cbranch_vccnz -> the self-loop (word 6)
@@ -2508,14 +2525,11 @@ fn an_s_barrier_after_a_uniform_capped_loop_translates() {
     // And as one wave64, where the barrier is the program's own.
     let whole = lowered(&w, 64, false);
     assert_eq!(whole.wave_size, Some(64));
-    assert!(
-        whole.barriers > 0,
-        "no dx.op.barrier written as one wave64"
-    );
+    assert!(whole.barriers > 0, "no dx.op.barrier written as one wave64");
     // The explicit s_barrier is one barrier beyond the same program without
     // it (the fixture itself, whose word 13 is the s_nop).
-    let without = lowered_halves(&capped_back_edge_in_a_uniform_loop(), 64)
-        .expect("translated in halves");
+    let without =
+        lowered_halves(&capped_back_edge_in_a_uniform_loop(), 64).expect("translated in halves");
     assert_eq!(
         l.barriers,
         without.barriers + 1,
@@ -2557,6 +2571,7 @@ fn ds_bpermute_wave64_preserves_32_lane_half() {
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native).unwrap();
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut lowered = lower(&Parts {
             halves_rendezvous: false,
             halves_first_meet: false,
@@ -2573,8 +2588,8 @@ fn ds_bpermute_wave64_preserves_32_lane_half() {
             mesh_stride: 0,
             atomic_locks: false,
             atomic_lock_rounds: false,
-        atomic_umax: false,
-        racy_minmax: false,
+            atomic_umax: false,
+            racy_minmax: false,
             bias_as_gradients: false,
             narrow_waves: false,
             uav_size_level0: false,
@@ -2942,7 +2957,10 @@ fn a_box32_nodes_tail_reuses_its_heads_lookup() {
     let head = table[1];
     assert!(head > 0 && table[2] == head, "{table:?}");
     let again = table[3];
-    assert!(again > head && table[4] == again && at(again) == 2, "{loads:?} {table:?}");
+    assert!(
+        again > head && table[4] == again && at(again) == 2,
+        "{loads:?} {table:?}"
+    );
     // Excluding the 2 page-table loads in `head`, the 4 head node loads and
     // 3 non-crossing tail node loads all reuse `head`'s lookup.
     let through_head = loads.iter().filter(|&&b| b >= head && b < again).count() - 2;
@@ -3068,7 +3086,11 @@ fn the_vcc_scratch_programs_are_what_their_comments_say() {
         assert!(n.contains(&want), "{want} missing from {n:?}");
     }
     let p = wave64(&vcc_hi_branch(&[0x87EA_047E]));
-    let and = p.blocks[0].insts.iter().find(|i| i.name() == "s_and_b64").unwrap();
+    let and = p.blocks[0]
+        .insts
+        .iter()
+        .find(|i| i.name() == "s_and_b64")
+        .unwrap();
     assert!(and.reads.iter().any(|r| r.0 == ir::Reg::S(ir::EXEC)));
     assert!(and.writes.iter().any(|w| w.0 == ir::Reg::S(ir::VCC + 1)));
 }
@@ -3236,6 +3258,32 @@ fn heap_constants(op: u32) -> Lowered {
     lower_with(&stored(2, &body, 32, 1 << (op - 8), false), layout, used).unwrap()
 }
 
+/// The heap index clamps go out where the host's heaps hold the index (D2
+/// step 3 (b) of the plan): every handle's clamp and the stride guard's
+/// clamp lose their compare and select; the loads the guard and the access
+/// need stay.
+#[test]
+fn the_heap_index_clamps_go_out_when_the_index_is_in_range() {
+    use super::super::with_heap_indices_in_range;
+    let clamped = heap_constants(12);
+    let unclamped = with_heap_indices_in_range(true, || heap_constants(12));
+    // Three clamps, two instructions (a compare and a select) each: the
+    // heap-direct load's handle and the stride guard's, and the store's
+    // handle (every descriptor handle clamps, a table view's too).
+    assert_eq!(
+        clamped.shape.instructions - unclamped.shape.instructions,
+        6,
+        "{:?} against {:?}",
+        clamped.shape,
+        unclamped.shape
+    );
+    // The stride guard's load and the access's own stay, as they were.
+    assert_eq!(unclamped.raw_load_args.len(), 5);
+    assert_eq!(wide_loads(&unclamped), wide_loads(&clamped));
+    // The two modules are not the same module.
+    assert_ne!(clamped.dxil, unclamped.dxil);
+}
+
 /// A buffer descriptor built around the root CBV at s[0:1], in s[8:11].
 const ROOT_CBV_DESCRIPTOR: [u32; 5] = [
     0xBE88_0300, // s_mov_b32 s8, s0
@@ -3395,13 +3443,27 @@ fn scalar_buffer_loads_read_four_dwords_a_load() {
     );
     let [blocks, table] = &memory.raw_loads;
     let (first, crossing) = (table[1], table[3]);
-    assert!(first == table[2] && crossing == table[4] && crossing != first, "{table:?}");
-    let run = blocks.iter().position(|&b| b != first && b != crossing).expect("the run's loads");
+    assert!(
+        first == table[2] && crossing == table[4] && crossing != first,
+        "{table:?}"
+    );
+    let run = blocks
+        .iter()
+        .position(|&b| b != first && b != crossing)
+        .expect("the run's loads");
     let wraps = *blocks.last().expect("loads");
     assert!(wraps != blocks[run], "{blocks:?}");
     // Four loads of four with four of one each, then sixteen pairs of one.
-    assert_eq!(blocks.iter().filter(|&&b| b == blocks[run]).count(), 4 * 5, "{blocks:?}");
-    assert_eq!(blocks.iter().filter(|&&b| b == wraps).count(), 16 * 2, "{blocks:?}");
+    assert_eq!(
+        blocks.iter().filter(|&&b| b == blocks[run]).count(),
+        4 * 5,
+        "{blocks:?}"
+    );
+    assert_eq!(
+        blocks.iter().filter(|&&b| b == wraps).count(),
+        16 * 2,
+        "{blocks:?}"
+    );
     let at_wraps = blocks.len() - 32;
     assert_eq!(memory.raw_load_args[at_wraps..], [(None, Some(1)); 32]);
 }
@@ -3803,8 +3865,9 @@ fn a_buffer_load_aliased_by_a_buffer_atomic_keeps_the_first_lane_refusal() {
     // lane-uniform and its first-lane read needs no cross-half exchange.
     let mut w = Vec::from(head);
     divergent_read(&mut w, 0x7E0C_0502, 0xBF07_8006); // v_readfirstlane_b32 s6, v2; s_cmp_lg_u32 s6, 0
-    let l = lower_halves_with(&w, vec![uav], vec![buffer])
-        .expect("a buffer load with a proven root descriptor and no aliasing atomic lowers in halves");
+    let l = lower_halves_with(&w, vec![uav], vec![buffer]).expect(
+        "a buffer load with a proven root descriptor and no aliasing atomic lowers in halves",
+    );
     assert_eq!(l.wave_size, Some(32), "the console wave ran as two halves");
     assert_eq!(
         l.shape.barriers, 0,
@@ -3873,8 +3936,9 @@ fn a_buffer_load_with_an_s_load_soffset_keeps_the_first_lane_refusal() {
         0x0400_0201, // buffer_load_dword v2, v1, s[0:3], s4 offen
     ]);
     divergent_read(&mut w, 0x7E0C_0502, 0xBF07_8006); // v_readfirstlane_b32 s6, v2; s_cmp_lg_u32 s6, 0
-    let l = lower_halves_with(&w, vec![srv, constants], vec![buffer])
-        .expect("a buffer load with a proven root descriptor and root-constant soffset lowers in halves");
+    let l = lower_halves_with(&w, vec![srv, constants], vec![buffer]).expect(
+        "a buffer load with a proven root descriptor and root-constant soffset lowers in halves",
+    );
     assert_eq!(l.wave_size, Some(32), "the console wave ran as two halves");
     assert_eq!(
         l.shape.barriers, 0,
@@ -4081,7 +4145,8 @@ fn a_global_load_from_the_code_table_stays_uniform_with_a_store_present() {
     w.extend(global_store(2, 1, 2, 0)); // global_store_dword v2, v1, s[2:3], 0
     w.extend(global(0x0C, 3, 1, 0, 0x40)); // global_load_dword v3, v1, s[0:1], 0x40 (the code table)
     divergent_read(&mut w, 0x7E0E_0503, 0xBF07_8007); // v_readfirstlane_b32 s7, v3; s_cmp_lg_u32 s7, 0
-    let l = lower_halves(&w).expect("a load from the code's table stays lane-uniform with a store present");
+    let l = lower_halves(&w)
+        .expect("a load from the code's table stays lane-uniform with a store present");
     assert_eq!(l.wave_size, Some(32));
     assert_eq!(
         l.shape.barriers, 0,
@@ -4479,8 +4544,8 @@ fn a_cndmask_with_a_per_lane_mask_bit_keeps_the_first_lane_refusal() {
     // An all-ones mask selects the same source in every lane: no refusal.
     let mut w = Vec::new();
     tail(&mut w, cndmask(193)); // inline constant -1
-    let l = lower_halves(&w)
-        .expect("an all-ones select mask stays lane-uniform with a store present");
+    let l =
+        lower_halves(&w).expect("an all-ones select mask stays lane-uniform with a store present");
     assert_eq!(l.wave_size, Some(32), "the console wave ran as two halves");
     assert_eq!(
         l.shape.barriers, 0,
@@ -4498,8 +4563,7 @@ fn a_cndmask_with_a_per_lane_mask_bit_keeps_the_first_lane_refusal() {
     ];
     w.extend(global(0x0C, 2, 3, 0, 0)); // global_load_dword v2, v3, s[0:1], 0
     divergent_read(&mut w, 0x7E0C_0502, 0xBF07_8006); // v_readfirstlane_b32 s6, v2; s_cmp_lg_u32 s6, 0
-    let l = lower_halves(&w)
-        .expect("a VOP2 cndmask on an alike compare's VCC stays lane-uniform");
+    let l = lower_halves(&w).expect("a VOP2 cndmask on an alike compare's VCC stays lane-uniform");
     assert_eq!(l.wave_size, Some(32), "the console wave ran as two halves");
     assert_eq!(
         l.shape.barriers, 0,
@@ -4549,8 +4613,7 @@ fn a_dot4c_with_a_lane_varying_accumulator_keeps_the_first_lane_refusal() {
     ];
     w.extend(global(0x0C, 5, 1, 0, 0)); // global_load_dword v5, v1, s[0:1], 0
     divergent_read(&mut w, 0x7E12_0505, 0xBF07_8009); // v_readfirstlane_b32 s9, v5; s_cmp_lg_u32 s9, 0
-    let l = lower_halves(&w)
-        .expect("a v_dot4c_i32_i8 over a uniform accumulator lowers in halves");
+    let l = lower_halves(&w).expect("a v_dot4c_i32_i8 over a uniform accumulator lowers in halves");
     assert_eq!(l.wave_size, Some(32), "the console wave ran as two halves");
     assert_eq!(
         l.shape.barriers, 0,
@@ -4569,12 +4632,15 @@ fn a_dot4c_with_a_lane_varying_accumulator_keeps_the_first_lane_refusal() {
 fn an_scc_from_an_aliasing_s_load_keeps_the_first_lane_refusal() {
     // s[0:3]: root constants (s[0:1] the s_load's and the store's base).
     let mut w = vec![
-        0xF400_0080, 0xFA00_0040, // s_load_dword s2, s[0:1], 0x40 (can alias the store)
-        0xBF8C_0000,              // s_waitcnt lgkmcnt(0)
-        0xBF06_8002,              // s_cmp_eq_u32 s2, 0 (writes SCC from the load)
-        0x7E02_02FD,              // v_mov_b32 v1, scc
-        0x7E04_02FF, 0x0000_0000, // v_mov_b32 v2, 0 (the store's address)
-        0x7E06_02FF, 0x0000_0777, // v_mov_b32 v3, 0x777 (the store's data)
+        0xF400_0080,
+        0xFA00_0040, // s_load_dword s2, s[0:1], 0x40 (can alias the store)
+        0xBF8C_0000, // s_waitcnt lgkmcnt(0)
+        0xBF06_8002, // s_cmp_eq_u32 s2, 0 (writes SCC from the load)
+        0x7E02_02FD, // v_mov_b32 v1, scc
+        0x7E04_02FF,
+        0x0000_0000, // v_mov_b32 v2, 0 (the store's address)
+        0x7E06_02FF,
+        0x0000_0777, // v_mov_b32 v3, 0x777 (the store's data)
     ];
     w.extend(global_store(3, 2, 0, 0x40)); // global_store_dword v3, v2, s[0:1], 0x40 (aliases the load)
     divergent_read(&mut w, 0x7E0C_0501, 0xBF07_8006); // v_readfirstlane_b32 s6, v1; s_cmp_lg_u32 s6, 0
@@ -4592,13 +4658,18 @@ fn an_scc_from_an_aliasing_s_load_keeps_the_first_lane_refusal() {
 #[test]
 fn a_cndmask_on_a_vcc_from_an_aliasing_s_load_keeps_the_first_lane_refusal() {
     let mut w = vec![
-        0xF400_0080, 0xFA00_0040, // s_load_dword s2, s[0:1], 0x40 (can alias the store)
-        0xBF8C_0000,              // s_waitcnt lgkmcnt(0)
-        0x7E04_02FF, 0x0000_0000, // v_mov_b32 v2, 0 (the store's address)
-        0x7E0A_02FF, 0x0000_0040, // v_mov_b32 v5, 0x40
-        0x7E0C_02FF, 0x0000_0000, // v_mov_b32 v6, 0
-        0x7D84_0C02,              // v_cmp_eq_u32 vcc, s2, v6 (the unproven scalar)
-        0xD501_0003, 128 | 192 << 9 | 106 << 18, // v_cndmask_b32 v3, 0, 0x40, vcc
+        0xF400_0080,
+        0xFA00_0040, // s_load_dword s2, s[0:1], 0x40 (can alias the store)
+        0xBF8C_0000, // s_waitcnt lgkmcnt(0)
+        0x7E04_02FF,
+        0x0000_0000, // v_mov_b32 v2, 0 (the store's address)
+        0x7E0A_02FF,
+        0x0000_0040, // v_mov_b32 v5, 0x40
+        0x7E0C_02FF,
+        0x0000_0000, // v_mov_b32 v6, 0
+        0x7D84_0C02, // v_cmp_eq_u32 vcc, s2, v6 (the unproven scalar)
+        0xD501_0003,
+        128 | 192 << 9 | 106 << 18, // v_cndmask_b32 v3, 0, 0x40, vcc
     ];
     w.extend(global_store(2, 2, 0, 0x40)); // global_store_dword v2, v2, s[0:1], 0x40 (aliases the load)
     divergent_read(&mut w, 0x7E0E_0503, 0xBF07_8007); // v_readfirstlane_b32 s7, v3; s_cmp_lg_u32 s7, 0
@@ -4936,4 +5007,221 @@ fn mask_meets(words: &[u32], threads: u32, rendezvous: bool) {
         }
         (_, r) => panic!("{threads} rendezvous={rendezvous}: {:?}", r.map(|_| ())),
     }
+}
+
+/// A pixel program (`v_mov_b32 v1, v0 quad_perm:ctrl` from a constant, then
+/// an export) lowered with `MANGROVE_SHADER_OPT` as `mask`.
+fn lower_pixel_quad(ctrl: u16, mask: u32) -> Lowered {
+    use crate::emit::container::SigElement;
+    // v_mov_b32 v1, 1.0; v_mov_b32 v2, 0.5; v_mov_b32_dpp v1, v1
+    // quad_perm; exp mrt0 v1, v2, v2, v1 done vm.
+    let dpp_word = (0xFu32 << 28) | (0xF << 24) | (1 << 19) | ((ctrl as u32 & 0x1FF) << 8) | 1;
+    let words = [
+        0x7E02_02FF,
+        0x3F80_0000,
+        0x7E04_02FF,
+        0x3F00_0000,
+        0x7E00_0000 | (1 << 17) | (0x01 << 9) | 0xFA,
+        dpp_word,
+        0xF800_180F,
+        0x0102_0201,
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code,
+    };
+    let p = ir::build(&native.patched_code(), false, 4).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    crate::emit::shader_opt::with_shader_opt(mask, || {
+        lower(&Parts {
+            halves_rendezvous: false,
+            halves_first_meet: false,
+            halves_reduce_meet: false,
+            halves_wide_meet: false,
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            }],
+            prims: vec![],
+            mesh_stride: 0,
+            atomic_locks: false,
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            racy_minmax: false,
+            bias_as_gradients: false,
+            host_wave32: false,
+            narrow_waves: false,
+            uav_size_level0: false,
+            view_marks: false,
+            write_marks: Default::default(),
+        })
+        .expect("lower")
+    })
+}
+
+/// `MANGROVE_SHADER_OPT=quad`: constant `quad_perm` patterns read once or
+/// through one quad operation; the default and the other patterns keep the
+/// four reads.
+#[test]
+fn quad_perm_is_one_read_with_the_switch() {
+    use crate::emit::shader_opt::QUAD;
+    for ctrl in [0xB1, 0x4E, 0x1B, 0x00, 0x55, 0xAA, 0xFF] {
+        let plain = lower_pixel_quad(ctrl, 0);
+        assert_eq!(
+            (plain.quad_reads, plain.quad_ops),
+            (4, 0),
+            "default {ctrl:#x}"
+        );
+        let one = lower_pixel_quad(ctrl, QUAD);
+        let swap = matches!(ctrl, 0xB1 | 0x4E | 0x1B);
+        assert_eq!(
+            (one.quad_reads, one.quad_ops),
+            if swap { (0, 1) } else { (1, 0) },
+            "quad {ctrl:#x}"
+        );
+    }
+    // A pattern that is neither keeps the four reads.
+    let other = lower_pixel_quad(0xE4, QUAD);
+    assert_eq!((other.quad_reads, other.quad_ops), (4, 0));
+    // The switch is noted for the shader cache's per-shader keys.
+    let (_, noted) = crate::emit::features::scoped(|| lower_pixel_quad(0xB1, 0));
+    assert!(noted.contains(crate::emit::Features::OPT));
+}
+
+/// `MANGROVE_SHADER_OPT=barriers`: an `s_barrier` keeps the device-memory
+/// fence only where a buffer write can reach it and an access can follow.
+#[cfg(target_os = "macos")]
+#[test]
+fn barrier_fences_follow_write_and_access_reachability() {
+    use crate::emit::shader_opt::{BARRIERS, with_shader_opt};
+    const S_BARRIER: u32 = 0xBF8A_0000;
+    let base = crate::emit::msc_tests::program();
+    // Where the program's loads and stores sit (the first dword of each).
+    let first_store = base.iter().position(|&w| w == 0xE078_1000).unwrap();
+    let load = base.iter().position(|&w| w == 0xE038_1000).unwrap();
+    let end = base.len() - 1;
+    let second_store = first_store + 2;
+    let with_barrier_at = |at: usize| {
+        let mut w = base.clone();
+        w.insert(at, S_BARRIER);
+        w
+    };
+    let fences = |words: &[u32], mask: u32| {
+        with_shader_opt(mask, || crate::emit::msc_tests::lowered(words).fences)
+    };
+    // (barrier before the loads, between two stores, after the last store)
+    let cases = [
+        ("before any write", load, 0),
+        ("between two stores", second_store, 1),
+        ("after the last access", end, 0),
+    ];
+    for (label, at, wanted) in cases {
+        let words = with_barrier_at(at);
+        assert_eq!(
+            fences(&words, 0),
+            1,
+            "default fences every barrier: {label}"
+        );
+        assert_eq!(fences(&words, BARRIERS), wanted, "{label}");
+    }
+    // Two barriers: the first sees no write, the second one does.
+    let mut two = base.clone();
+    two.insert(second_store, S_BARRIER);
+    two.insert(load, S_BARRIER);
+    assert_eq!(fences(&two, 0), 2);
+    assert_eq!(fences(&two, BARRIERS), 1);
+    // The group sync itself stays in all of them.
+    for (_, at, _) in cases {
+        let words = with_barrier_at(at);
+        let sync =
+            |mask| with_shader_opt(mask, || crate::emit::msc_tests::lowered(&words).barriers);
+        assert_eq!(sync(0), sync(BARRIERS));
+        assert!(sync(BARRIERS) >= 1);
+    }
+}
+
+/// `fence_plan` on programs with branches: a write in a loop reaches a
+/// barrier earlier in the loop body through the back edge; a barrier before a
+/// loop with no write before it keeps no fence.
+#[test]
+fn fence_plan_sees_writes_through_back_edges() {
+    use crate::emit::lower::barriers::fence_plan;
+    const S_BARRIER: u32 = 0xBF8A_0000;
+    const S_CBRANCH_VCCNZ_BACK_4: u32 = 0xBF87_FFFC;
+    let store = [0xE078_1000, 0x800A_0414];
+    let barrier_blocks = |words: &[u32]| {
+        let code: Vec<u8> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 32).unwrap();
+        let plan = fence_plan(&p).unwrap();
+        let at: Vec<_> = (0..p.blocks.len())
+            .flat_map(|b| {
+                p.blocks[b]
+                    .insts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, i)| i.name() == "s_barrier")
+                    .map(move |(i, _)| (b, i))
+            })
+            .collect();
+        at.into_iter()
+            .map(|k| plan.contains(&k))
+            .collect::<Vec<_>>()
+    };
+    // barrier; store; branch back to the barrier: the store reaches it.
+    let looped = [
+        0xBF80_0000,
+        S_BARRIER,
+        store[0],
+        store[1],
+        S_CBRANCH_VCCNZ_BACK_4,
+        S_ENDPGM,
+    ];
+    assert_eq!(barrier_blocks(&looped), vec![true]);
+    // The same barrier ahead of the loop, whose store it cannot see yet.
+    let before = [
+        0xBF80_0000,
+        S_BARRIER,
+        0xBF80_0000,
+        store[0],
+        store[1],
+        0xBF87_FFFD,
+        S_ENDPGM,
+    ];
+    // (the loop is the store and the branch only: the barrier's block is
+    // left once)
+    assert_eq!(barrier_blocks(&before), vec![false]);
+    // barrier after a store, then more memory use: fenced.
+    let after = [store[0], store[1], S_BARRIER, store[0], store[1], S_ENDPGM];
+    assert_eq!(barrier_blocks(&after), vec![true]);
+    // A barrier with only plain ALU after the last store: not fenced.
+    let tail = [store[0], store[1], S_BARRIER, 0xBF80_0000, S_ENDPGM];
+    assert_eq!(barrier_blocks(&tail), vec![false]);
 }

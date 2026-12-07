@@ -14,6 +14,7 @@
 //! again until none can move. Order within a queue never changes, only the
 //! interleaving across queues.
 
+#![cfg_attr(not(windows), allow(dead_code))]
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -32,11 +33,11 @@ pub(crate) struct ValueWait {
 /// D3D12 comparison functions (`D3D12_COMPARISON_FUNC`).
 const NEVER: u32 = 1;
 const LESS: u32 = 2;
-const EQUAL: u32 = 3;
+pub(crate) const EQUAL: u32 = 3;
 const LESS_EQUAL: u32 = 4;
 const GREATER: u32 = 5;
 const NOT_EQUAL: u32 = 6;
-const GREATER_EQUAL: u32 = 7;
+pub(crate) const GREATER_EQUAL: u32 = 7;
 const ALWAYS: u32 = 8;
 
 impl ValueWait {
@@ -71,6 +72,37 @@ impl ValueWait {
         self.holds_for(raw)
     }
 }
+
+/// A flight in the air whose bottom-of-pipe writes satisfy a held segment's
+/// wait (`MANGROVE_EARLY_PUMP=1`, D3 step 0): the host fence its queue
+/// signals (`is_async`: the async compute fence, else the main fence) at
+/// `queue_fence_value`. The segment may be taken before that flight lands;
+/// its piece waits on the fence value at its head, on the GPU, and the new
+/// flight's preparation keeps off what the flight writes. D7's second host
+/// queue reuses the same rule with the wait on the other queue's fence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InAir {
+    pub(crate) is_async: bool,
+    pub(crate) queue_fence_value: u64,
+}
+
+/// Notes `in_air` for a piece being taken: at most one wait per host queue,
+/// at the highest value asked of it (a flight signalling that value reaches
+/// every wait for a lower one of the same fence).
+fn note_in_air(waits: &mut Vec<InAir>, in_air: InAir) {
+    match waits.iter_mut().find(|w| w.is_async == in_air.is_async) {
+        Some(w) if w.queue_fence_value < in_air.queue_fence_value => {
+            w.queue_fence_value = in_air.queue_fence_value;
+        }
+        Some(_) => {}
+        None => waits.push(in_air),
+    }
+}
+
+/// `MANGROVE_EARLY_PUMP=1` (D3 step 0): asks the flights in the air, newest
+/// first, for a bottom-of-pipe write that satisfies `wait`, and which fence
+/// its queue signals at when that flight lands.
+pub(crate) type InAirAsk<'a> = &'a dyn Fn(&ValueWait) -> Option<InAir>;
 
 /// Summary of a segment's deferred CPU/GPU side effects used to avoid merging
 /// across submission-phase ordering hazards.
@@ -238,6 +270,10 @@ pub(crate) struct Pumped {
     /// Waits satisfied by an earlier segment's deferred bottom-of-pipe write
     /// in the same coalesced piece.
     pub(crate) coalesced_bop_waits: u32,
+    /// Waits satisfied by a bottom-of-pipe write of a flight in the air
+    /// (`MANGROVE_EARLY_PUMP=1`): the segment was taken before that flight
+    /// landed and its piece waits on the flight's fence value at its head.
+    pub(crate) coalesced_bop_waits_in_air: u32,
     /// Coalesced pieces flushed early because the next ready segment hit a
     /// submission-phase ordering hazard or the batch list cap.
     pub(crate) hazard_splits: u32,
@@ -261,6 +297,12 @@ pub(crate) enum Ready<S> {
         waited: Vec<(usize, Duration)>,
         unknown: u32,
         coalesced_bop_waits: u32,
+        /// `MANGROVE_EARLY_PUMP=1`: waits satisfied by a flight in the air,
+        /// as a fence wait for its value at the piece's head.
+        coalesced_bop_waits_in_air: u32,
+        /// The flights in the air the piece waits for, deduplicated: one wait
+        /// per host queue at the highest value asked of it.
+        in_air_waits: Vec<InAir>,
         hazard_splits: u32,
     },
     /// A fence signal ready at the head of a queue with no preceding segments.
@@ -344,14 +386,20 @@ pub(crate) struct World<'a, S> {
     pub(crate) fence: &'a dyn Fn(usize) -> u64,
     /// Whether a segment's deferred bottom-of-pipe writes satisfy `wait`.
     pub(crate) will_write: &'a dyn Fn(&S, &ValueWait) -> bool,
+    /// `MANGROVE_EARLY_PUMP=1`: whether a flight in the air (asked newest
+    /// first) writes a value that satisfies `wait`, and which fence its queue
+    /// signals at when it lands. `None` with the switch off.
+    pub(crate) in_air_will_write: Option<InAirAsk<'a>>,
     /// Whether `next` can join a non-empty coalesced `piece` without violating
     /// ordering hazards or batch limits.
     pub(crate) can_join: CanJoin<'a, S>,
     /// Whether cross-queue and bottom-of-pipe coalescing is active.
     pub(crate) coalesce: bool,
     /// Runs a piece of `(segment, barrier_before)` pairs in order to
-    /// completion, the bottom-of-pipe writes included.
-    pub(crate) run: &'a mut dyn FnMut(Vec<(S, bool)>),
+    /// completion, the bottom-of-pipe writes included, waiting on the flights
+    /// in the air the piece was taken for (`MANGROVE_EARLY_PUMP=1`) at its
+    /// head.
+    pub(crate) run: &'a mut dyn FnMut(Vec<(S, bool)>, Vec<InAir>),
     /// Signals a fence.
     pub(crate) signal: &'a mut dyn FnMut(usize, u64),
 }
@@ -363,7 +411,9 @@ impl<S> Held<S> {
         let now = Instant::now();
         match self.queues.iter_mut().find(|(q, _)| *q == queue) {
             Some((_, items)) => items.push_back((item, now, true)),
-            None => self.queues.push((queue, VecDeque::from([(item, now, true)]))),
+            None => self
+                .queues
+                .push((queue, VecDeque::from([(item, now, true)]))),
         }
     }
 
@@ -392,7 +442,7 @@ impl<S> Held<S> {
                             // waits are tested: their bottom-of-pipe writes
                             // can change what the waits read.
                             if !waits.is_empty() && !piece.is_empty() {
-                                (w.run)(std::mem::take(&mut piece));
+                                (w.run)(std::mem::take(&mut piece), Vec::new());
                                 done.pieces += 1;
                             }
                             let mut ok = true;
@@ -414,7 +464,7 @@ impl<S> Held<S> {
                         // it runs first.
                         Some((Item::Signal(..) | Item::Action(_), ..)) => {
                             if !piece.is_empty() {
-                                (w.run)(std::mem::take(&mut piece));
+                                (w.run)(std::mem::take(&mut piece), Vec::new());
                                 done.pieces += 1;
                             }
                             true
@@ -442,7 +492,7 @@ impl<S> Held<S> {
                     }
                 }
                 if !piece.is_empty() {
-                    (w.run)(piece);
+                    (w.run)(piece, Vec::new());
                     done.pieces += 1;
                 }
             }
@@ -475,12 +525,13 @@ impl<S> Held<S> {
         }
 
         let flush = |piece: &mut Vec<(S, bool)>,
+                     in_air_waits: &mut Vec<InAir>,
                      pending_signals: &mut Vec<(usize, u64)>,
                      last_queue: &mut Option<usize>,
                      w: &mut World<S>,
                      done: &mut Pumped| {
             if !piece.is_empty() {
-                (w.run)(std::mem::take(piece));
+                (w.run)(std::mem::take(piece), std::mem::take(in_air_waits));
                 done.pieces += 1;
             }
             *last_queue = None;
@@ -491,6 +542,9 @@ impl<S> Held<S> {
 
         let mut done = Pumped::default();
         let mut piece: Vec<(S, bool)> = Vec::new();
+        // `MANGROVE_EARLY_PUMP=1`: the flights in the air the piece waits
+        // for, deduplicated (one wait per host queue, [`note_in_air`]).
+        let mut in_air_waits: Vec<InAir> = Vec::new();
         let mut pending_signals: Vec<(usize, u64)> = Vec::new();
         let mut last_queue: Option<usize> = None;
         // The queues a Signal of which waits behind the piece: the per-queue
@@ -511,13 +565,27 @@ impl<S> Held<S> {
                         Some((Item::Segment(_, waits), since, fresh)) => {
                             let mut ok = true;
                             let mut via_bop = 0u32;
+                            let mut via_in_air = 0u32;
                             let mut unknown = 0u32;
                             for wait in waits.iter() {
                                 match wait.holds(w.read) {
                                     Some(true) => {}
                                     Some(false) => {
-                                        if piece.iter().rev().any(|(prev, _)| (w.will_write)(prev, wait)) {
+                                        if piece
+                                            .iter()
+                                            .rev()
+                                            .any(|(prev, _)| (w.will_write)(prev, wait))
+                                        {
                                             via_bop += 1;
+                                        } else if let Some(ask) = w.in_air_will_write
+                                            && let Some(in_air) = ask(wait)
+                                        {
+                                            // `MANGROVE_EARLY_PUMP=1`: a flight in the
+                                            // air writes the value at its landing; the
+                                            // piece waits on its fence at its head.
+                                            via_bop += 1;
+                                            via_in_air += 1;
+                                            note_in_air(&mut in_air_waits, in_air);
                                         } else {
                                             ok = false;
                                         }
@@ -561,6 +629,7 @@ impl<S> Held<S> {
                                         }
                                         done.unknown += unknown;
                                         done.coalesced_bop_waits += via_bop;
+                                        done.coalesced_bop_waits_in_air += via_in_air;
                                         let barrier = via_bop > 0
                                             || std::mem::take(&mut pending_fence_barrier);
                                         Decision::TakeSegment(barrier)
@@ -588,7 +657,14 @@ impl<S> Held<S> {
                         Decision::Blocked => break,
                         Decision::FlushFirst => {
                             done.hazard_splits += 1;
-                            flush(&mut piece, &mut pending_signals, &mut last_queue, w, &mut done);
+                            flush(
+                                &mut piece,
+                                &mut in_air_waits,
+                                &mut pending_signals,
+                                &mut last_queue,
+                                w,
+                                &mut done,
+                            );
                             signalled.clear();
                             pending_fence_barrier = false;
                             moved = true;
@@ -626,7 +702,14 @@ impl<S> Held<S> {
                             // What was taken before it runs first, its
                             // signals included; nothing joins across it.
                             moved = true;
-                            flush(&mut piece, &mut pending_signals, &mut last_queue, w, &mut done);
+                            flush(
+                                &mut piece,
+                                &mut in_air_waits,
+                                &mut pending_signals,
+                                &mut last_queue,
+                                w,
+                                &mut done,
+                            );
                             signalled.clear();
                             pending_fence_barrier = false;
                             if let Some((Item::Action(act), ..)) = items.pop_front() {
@@ -640,7 +723,14 @@ impl<S> Held<S> {
                 if piece.is_empty() && pending_signals.is_empty() {
                     break;
                 }
-                flush(&mut piece, &mut pending_signals, &mut last_queue, w, &mut done);
+                flush(
+                    &mut piece,
+                    &mut in_air_waits,
+                    &mut pending_signals,
+                    &mut last_queue,
+                    w,
+                    &mut done,
+                );
                 signalled.clear();
             }
         }
@@ -650,13 +740,20 @@ impl<S> Held<S> {
 
     /// The queues still holding work: (queue, items, how long the head
     /// waited, the head's waits that do not hold).
-    pub(crate) fn blocked(&self, read: &dyn Fn(u64, u8) -> Option<u64>) -> Vec<(usize, usize, Duration, Vec<ValueWait>)> {
+    pub(crate) fn blocked(
+        &self,
+        read: &dyn Fn(u64, u8) -> Option<u64>,
+    ) -> Vec<(usize, usize, Duration, Vec<ValueWait>)> {
         self.queues
             .iter()
             .filter_map(|(q, items)| {
                 let (head, since, _) = items.front()?;
                 let unmet = match head {
-                    Item::Segment(_, waits) => waits.iter().filter(|w| w.holds(read) == Some(false)).copied().collect(),
+                    Item::Segment(_, waits) => waits
+                        .iter()
+                        .filter(|w| w.holds(read) == Some(false))
+                        .copied()
+                        .collect(),
                     _ => Vec::new(),
                 };
                 Some((*q, items.len(), since.elapsed(), unmet))
@@ -673,7 +770,12 @@ impl<S> Held<S> {
     /// deferred Signal of the segment's own queue, by `can_join` asked of the
     /// whole run the per-queue pump kept together from there) and
     /// defers mid-batch `Item::Signal`s into `Ready::Segments::signals`.
-    /// After running [`Ready::Segments`] or [`Ready::Action`], the caller must
+    /// `in_air` (`MANGROVE_EARLY_PUMP=1`, D3 step 0): asks the flights in the
+    /// air (newest first) for a segment whose waits do not hold and that no
+    /// segment of the piece writes; one that will write a satisfying value
+    /// lets the segment be taken, with the piece waiting on that flight's
+    /// fence value at its head (`Ready::Segments::in_air_waits`). After
+    /// running [`Ready::Segments`] or [`Ready::Action`], the caller must
     /// clear the returned queues with [`Self::finish_running`].
     #[cfg(any(windows, test))]
     pub(crate) fn take_ready_with(
@@ -681,11 +783,12 @@ impl<S> Held<S> {
         read: &dyn Fn(u64, u8) -> Option<u64>,
         fence: &dyn Fn(usize) -> u64,
         will_write: &dyn Fn(&S, &ValueWait) -> bool,
+        in_air: Option<InAirAsk<'_>>,
         can_join: CanJoin<'_, S>,
         coalesce: bool,
     ) -> Option<Ready<S>> {
         if !coalesce {
-            return self.take_ready_per_queue(read, fence);
+            return self.take_ready_per_queue(read, fence, in_air);
         }
         let mut piece: Vec<(S, bool)> = Vec::new();
         let mut signals: Vec<(usize, u64)> = Vec::new();
@@ -693,6 +796,10 @@ impl<S> Held<S> {
         let mut waited: Vec<(usize, Duration)> = Vec::new();
         let mut unknown = 0u32;
         let mut coalesced_bop_waits = 0u32;
+        let mut coalesced_bop_waits_in_air = 0u32;
+        // `MANGROVE_EARLY_PUMP=1`: the flights in the air the piece waits
+        // for, deduplicated (one wait per host queue, [`note_in_air`]).
+        let mut in_air_waits: Vec<InAir> = Vec::new();
         let mut hazard_splits = 0u32;
         let mut last_queue: Option<usize> = None;
         let mut split_now = false;
@@ -722,8 +829,8 @@ impl<S> Held<S> {
                         None => break,
                         Some((Item::FenceWait(f, v), _, fresh)) => {
                             let mem_ok = fence(*f) >= *v;
-                            let pending_ok = !mem_ok
-                                && signals.iter().any(|&(sf, sv)| sf == *f && sv >= *v);
+                            let pending_ok =
+                                !mem_ok && signals.iter().any(|&(sf, sv)| sf == *f && sv >= *v);
                             if !mem_ok && !pending_ok {
                                 *fresh = false;
                                 break;
@@ -775,6 +882,7 @@ impl<S> Held<S> {
                         Some((Item::Segment(_, waits), since, fresh)) => {
                             let mut ok = true;
                             let mut via_bop = 0u32;
+                            let mut via_in_air = 0u32;
                             let mut seg_unknown = 0u32;
                             for wait in waits.iter() {
                                 match wait.holds(read) {
@@ -786,6 +894,16 @@ impl<S> Held<S> {
                                             .any(|(prev, _)| will_write(prev, wait))
                                         {
                                             via_bop += 1;
+                                        } else if let Some(ask) = in_air
+                                            && let Some(in_air_flight) = ask(wait)
+                                        {
+                                            // `MANGROVE_EARLY_PUMP=1`: a flight in
+                                            // the air writes the value at its
+                                            // landing; the piece waits on its
+                                            // fence at its head.
+                                            via_bop += 1;
+                                            via_in_air += 1;
+                                            note_in_air(&mut in_air_waits, in_air_flight);
                                         } else {
                                             ok = false;
                                         }
@@ -827,6 +945,7 @@ impl<S> Held<S> {
                             }
                             unknown += seg_unknown;
                             coalesced_bop_waits += via_bop;
+                            coalesced_bop_waits_in_air += via_in_air;
                             let barrier_before =
                                 via_bop > 0 || std::mem::take(&mut pending_fence_barrier);
                             popped_pending_waits.clear();
@@ -864,6 +983,8 @@ impl<S> Held<S> {
                 waited,
                 unknown,
                 coalesced_bop_waits,
+                coalesced_bop_waits_in_air,
+                in_air_waits,
                 hazard_splits,
             });
         }
@@ -875,6 +996,7 @@ impl<S> Held<S> {
         &mut self,
         read: &dyn Fn(u64, u8) -> Option<u64>,
         fence: &dyn Fn(usize) -> u64,
+        in_air: Option<InAirAsk<'_>>,
     ) -> Option<Ready<S>> {
         for (queue, items) in &mut self.queues {
             if self.running.contains(queue) {
@@ -883,6 +1005,11 @@ impl<S> Held<S> {
             let mut segments = Vec::new();
             let mut waited = Vec::new();
             let mut unknown = 0u32;
+            // `MANGROVE_EARLY_PUMP=1`: as in the coalesced take, a wait an
+            // in-air flight's bottom-of-pipe write satisfies lets its segment
+            // go, with the piece waiting on that flight's fence at its head.
+            let mut in_air_waits: Vec<InAir> = Vec::new();
+            let mut coalesced_bop_waits_in_air = 0u32;
             loop {
                 match items.front_mut() {
                     None => break,
@@ -918,10 +1045,20 @@ impl<S> Held<S> {
                     }
                     Some((Item::Segment(_, waits), since, fresh)) => {
                         let mut ok = true;
+                        let mut via_in_air = 0u32;
                         for wait in waits.iter() {
                             match wait.holds(read) {
                                 Some(true) => {}
-                                Some(false) => ok = false,
+                                Some(false) => {
+                                    if let Some(ask) = in_air
+                                        && let Some(in_air_flight) = ask(wait)
+                                    {
+                                        via_in_air += 1;
+                                        note_in_air(&mut in_air_waits, in_air_flight);
+                                    } else {
+                                        ok = false;
+                                    }
+                                }
                                 None => unknown += 1,
                             }
                         }
@@ -932,8 +1069,9 @@ impl<S> Held<S> {
                         if !*fresh {
                             waited.push((*queue, since.elapsed()));
                         }
+                        coalesced_bop_waits_in_air += via_in_air;
                         if let Some((Item::Segment(s, _), ..)) = items.pop_front() {
-                            segments.push((s, false));
+                            segments.push((s, via_in_air > 0));
                         }
                     }
                 }
@@ -948,6 +1086,8 @@ impl<S> Held<S> {
                     waited,
                     unknown,
                     coalesced_bop_waits: 0,
+                    coalesced_bop_waits_in_air,
+                    in_air_waits,
                     hazard_splits: 0,
                 });
             }
@@ -1010,7 +1150,10 @@ impl<S> Held<S> {
     /// Whether `queue` holds anything or is running work outside the lock.
     pub(crate) fn holds_work(&self, queue: usize) -> bool {
         self.running.contains(&queue)
-            || self.queues.iter().any(|(q, items)| *q == queue && !items.is_empty())
+            || self
+                .queues
+                .iter()
+                .any(|(q, items)| *q == queue && !items.is_empty())
     }
 
     /// Releases work held longer than `limit` at the heads of blocked
@@ -1047,10 +1190,29 @@ mod tests {
         writes: HashMap<&'static str, Vec<(u64, u64)>>,
         /// Per-segment hazard flags for `can_join_batch`.
         flags: HashMap<&'static str, BatchFlags>,
+        /// Flights in the air (`MANGROVE_EARLY_PUMP=1`), oldest first: their
+        /// bottom-of-pipe writes and the fence value their queue signals at
+        /// their landing. The pump asks them newest first.
+        flights: Vec<AirFlight>,
+    }
+
+    /// One flight in the air of a [`Fake`]: its bottom-of-pipe writes
+    /// (address, value) and the fence it signals at its landing.
+    #[derive(Default)]
+    struct AirFlight {
+        is_async: bool,
+        queue_fence_value: u64,
+        writes: Vec<(u64, u64)>,
     }
 
     fn ge(address: u64, reference: u64) -> ValueWait {
-        ValueWait { address, bytes: 8, comparison: GREATER_EQUAL, reference, mask: u64::MAX }
+        ValueWait {
+            address,
+            bytes: 8,
+            comparison: GREATER_EQUAL,
+            reference,
+            mask: u64::MAX,
+        }
     }
 
     fn pump_with(
@@ -1074,6 +1236,21 @@ mod tests {
                 })
                 .unwrap_or(false)
         };
+        // `MANGROVE_EARLY_PUMP=1`: the flights in the air, newest first.
+        let in_air_will_write = |wait: &ValueWait| -> Option<InAir> {
+            fake.borrow().flights.iter().rev().find_map(|flight| {
+                flight
+                    .writes
+                    .iter()
+                    .rev()
+                    .find(|&&(addr, _)| addr == wait.address)
+                    .filter(|&&(_, v)| wait.holds_for(v) == Some(true))
+                    .map(|_| InAir {
+                        is_async: flight.is_async,
+                        queue_fence_value: flight.queue_fence_value,
+                    })
+            })
+        };
         let can_join = |piece: &[(&'static str, bool)], next: &&'static str| {
             let f = fake.borrow();
             let existing = piece.iter().fold(BatchFlags::default(), |acc, (s, _)| {
@@ -1082,8 +1259,21 @@ mod tests {
             let next_flags = f.flags.get(next).copied().unwrap_or_default();
             can_join_batch(existing, next_flags, piece.len(), max_lists)
         };
-        let mut run = |segments: Vec<(&'static str, bool)>| {
+        let mut run = |segments: Vec<(&'static str, bool)>, in_air_waits: Vec<InAir>| {
             let mut f = fake.borrow_mut();
+            if !in_air_waits.is_empty() {
+                let waits: Vec<String> = in_air_waits
+                    .iter()
+                    .map(|w| {
+                        format!(
+                            "{}:{}",
+                            if w.is_async { "async" } else { "main" },
+                            w.queue_fence_value
+                        )
+                    })
+                    .collect();
+                f.log.push(format!("wait {}", waits.join(",")));
+            }
             let mut names = Vec::with_capacity(segments.len());
             for (s, barrier) in &segments {
                 for (a, v) in f.writes.get(s).cloned().unwrap_or_default() {
@@ -1106,6 +1296,7 @@ mod tests {
             read: &read,
             fence: &fence,
             will_write: &will_write,
+            in_air_will_write: Some(&in_air_will_write),
             can_join: &can_join,
             coalesce,
             run: &mut run,
@@ -1124,11 +1315,30 @@ mod tests {
     #[test]
     fn comparisons_test_the_masked_value() {
         let read = |_, _| Some(0x1_0000_0005);
-        let w = |comparison, reference| ValueWait { address: 8, bytes: 4, comparison, reference, mask: 0xffff_ffff };
-        let expect = [(NEVER, false), (LESS, false), (EQUAL, true), (LESS_EQUAL, true), (GREATER, false), (NOT_EQUAL, false), (GREATER_EQUAL, true), (ALWAYS, true)];
+        let w = |comparison, reference| ValueWait {
+            address: 8,
+            bytes: 4,
+            comparison,
+            reference,
+            mask: 0xffff_ffff,
+        };
+        let expect = [
+            (NEVER, false),
+            (LESS, false),
+            (EQUAL, true),
+            (LESS_EQUAL, true),
+            (GREATER, false),
+            (NOT_EQUAL, false),
+            (GREATER_EQUAL, true),
+            (ALWAYS, true),
+        ];
         for (cmp, holds) in expect {
             assert_eq!(w(cmp, 5).holds(&read), Some(holds), "comparison {cmp}");
-            assert_eq!(w(cmp, 5).holds_for(0x1_0000_0005), Some(holds), "holds_for {cmp}");
+            assert_eq!(
+                w(cmp, 5).holds_for(0x1_0000_0005),
+                Some(holds),
+                "holds_for {cmp}"
+            );
         }
         assert_eq!(w(LESS, 6).holds(&read), Some(true));
         assert_eq!(w(GREATER, 4).holds(&read), Some(true));
@@ -1145,12 +1355,22 @@ mod tests {
         let fake = RefCell::new(Fake::default());
         fake.borrow_mut().memory.insert(0x100, 1);
         fake.borrow_mut().writes.insert("reset", vec![(0x100, 0)]);
-        let eq = |reference| ValueWait { address: 0x100, bytes: 8, comparison: EQUAL, reference, mask: u64::MAX };
+        let eq = |reference| ValueWait {
+            address: 0x100,
+            bytes: 8,
+            comparison: EQUAL,
+            reference,
+            mask: u64::MAX,
+        };
         let mut held = Held::default();
         held.push(1, Item::Segment("reset", vec![]));
         held.push(1, Item::Segment("after", vec![eq(1)]));
         pump(&mut held, &fake);
-        assert_eq!(fake.borrow().log, ["run: reset"], "the wait reads the 0 the reset wrote");
+        assert_eq!(
+            fake.borrow().log,
+            ["run: reset"],
+            "the wait reads the 0 the reset wrote"
+        );
         assert!(held.holds_work(1));
         fake.borrow_mut().memory.insert(0x100, 1);
         pump(&mut held, &fake);
@@ -1166,7 +1386,11 @@ mod tests {
         let mut held = Held::default();
         held.push(2, Item::Segment("depth", vec![ge(0x100, 7)]));
         let p = pump(&mut held, &fake);
-        assert_eq!((p.pieces, p.segments), (0, 0), "held: the value is not there");
+        assert_eq!(
+            (p.pieces, p.segments),
+            (0, 0),
+            "held: the value is not there"
+        );
         assert!(held.holds_work(2));
         held.push(1, Item::Segment("draw", vec![]));
         let p = pump(&mut held, &fake);
@@ -1210,7 +1434,10 @@ mod tests {
         held.push(1, Item::Segment("g1", vec![ge(0x10, 1)]));
         held.push(1, Item::Segment("g2", vec![ge(0x30, 1)]));
         let p = pump(&mut held, &fake);
-        assert_eq!(fake.borrow().log, ["run: g0", "run: c1", "run: g1", "run: c2", "run: g2"]);
+        assert_eq!(
+            fake.borrow().log,
+            ["run: g0", "run: c1", "run: g1", "run: c2", "run: g2"]
+        );
         assert_eq!(p.pieces, 5, "legacy per-queue mode keeps 5 pieces");
         assert!(held.blocked(&|_, _| Some(0)).is_empty());
     }
@@ -1241,7 +1468,125 @@ mod tests {
         assert_eq!(p.segments, 5);
         assert_eq!(p.coalesced_bop_waits, 4);
         assert_eq!(p.hazard_splits, 0);
-        assert_eq!(p.waited.len(), 4, "c1, g1, c2, g2 each waited once before BoP unblocked them");
+        assert_eq!(
+            p.waited.len(),
+            4,
+            "c1, g1, c2, g2 each waited once before BoP unblocked them"
+        );
+        assert!(held.is_empty());
+    }
+
+    /// `MANGROVE_EARLY_PUMP=1` (D3 step 0): a wait a flight in the air's
+    /// bottom-of-pipe write satisfies lets its segment go before that flight
+    /// lands: the piece waits on the flight's fence value at its head, on
+    /// the GPU, and runs behind it (the segment's barrier marks the piece's
+    /// head wait).
+    #[test]
+    fn an_in_air_flight_satisfies_a_wait_and_the_piece_waits_on_its_fence() {
+        let fake = RefCell::new(Fake {
+            flights: vec![AirFlight {
+                is_async: false,
+                queue_fence_value: 9,
+                writes: vec![(0x1000, 7)],
+            }],
+            ..Default::default()
+        });
+        let mut held = Held::default();
+        held.push(1, Item::Segment("a", vec![ge(0x1000, 7)]));
+        let p = pump_coalesced(&mut held, &fake);
+        assert_eq!((p.pieces, p.segments), (1, 1));
+        assert_eq!(p.coalesced_bop_waits, 1);
+        assert_eq!(p.coalesced_bop_waits_in_air, 1);
+        assert_eq!(fake.borrow().log, ["wait main:9", "run: |a"]);
+        assert!(held.is_empty());
+    }
+
+    /// With no flight in the air, a wait memory and no piece segment
+    /// satisfies stays held, as before the switch.
+    #[test]
+    fn a_wait_no_flight_in_the_air_writes_stays_held() {
+        let fake = RefCell::new(Fake::default());
+        let mut held = Held::default();
+        held.push(1, Item::Segment("a", vec![ge(0x1000, 7)]));
+        let p = pump_coalesced(&mut held, &fake);
+        assert_eq!(
+            (p.pieces, p.segments, p.coalesced_bop_waits_in_air),
+            (0, 0, 0)
+        );
+        assert!(fake.borrow().log.is_empty());
+        assert!(held.holds_work(1));
+    }
+
+    /// A flight in the air that writes the address at a value the wait does
+    /// not satisfy leaves it held.
+    #[test]
+    fn an_in_air_flight_writing_an_unholding_value_stays_held() {
+        let fake = RefCell::new(Fake {
+            flights: vec![
+                // The last write at the address is the one asked: 6 < 7.
+                AirFlight {
+                    is_async: false,
+                    queue_fence_value: 9,
+                    writes: vec![(0x1000, 7), (0x1000, 6)],
+                },
+                // Another address does not satisfy it either.
+                AirFlight {
+                    is_async: false,
+                    queue_fence_value: 10,
+                    writes: vec![(0x2000, 7)],
+                },
+            ],
+            ..Default::default()
+        });
+        let mut held = Held::default();
+        held.push(1, Item::Segment("a", vec![ge(0x1000, 7)]));
+        let p = pump_coalesced(&mut held, &fake);
+        assert_eq!(
+            (p.pieces, p.segments, p.coalesced_bop_waits_in_air),
+            (0, 0, 0)
+        );
+        assert!(fake.borrow().log.is_empty());
+        assert!(held.holds_work(1));
+    }
+
+    /// The piece's waits deduplicate to one per host queue at the highest
+    /// value asked of it (a flight signalling that value reaches every wait
+    /// for a lower one of the same fence), the queues' segments keep their
+    /// order, and the async queue's wait stands apart from the main one's.
+    #[test]
+    fn in_air_waits_dedupe_one_per_host_queue_and_keep_the_order() {
+        let fake = RefCell::new(Fake {
+            flights: vec![
+                AirFlight {
+                    is_async: false,
+                    queue_fence_value: 5,
+                    writes: vec![(0x1000, 7)],
+                },
+                AirFlight {
+                    is_async: false,
+                    queue_fence_value: 8,
+                    writes: vec![(0x2000, 9)],
+                },
+                AirFlight {
+                    is_async: true,
+                    queue_fence_value: 4,
+                    writes: vec![(0x3000, 11)],
+                },
+            ],
+            ..Default::default()
+        });
+        let mut held = Held::default();
+        held.push(1, Item::Segment("a", vec![ge(0x1000, 7)]));
+        held.push(1, Item::Segment("c", vec![ge(0x2000, 9)]));
+        held.push(2, Item::Segment("b", vec![ge(0x3000, 11)]));
+        let p = pump_coalesced(&mut held, &fake);
+        assert_eq!((p.pieces, p.segments), (1, 3));
+        assert_eq!(p.coalesced_bop_waits, 3);
+        assert_eq!(p.coalesced_bop_waits_in_air, 3);
+        // `a` and `c` wait for the main fence at 5 and 8: one wait at 8.
+        // `b` waits for the async fence at 4: its own wait. The piece runs
+        // `a` then `c` (one queue, its order) then `b`.
+        assert_eq!(fake.borrow().log, ["wait main:8,async:4", "run: |a |c |b"]);
         assert!(held.is_empty());
     }
 
@@ -1254,10 +1599,34 @@ mod tests {
         {
             let mut f = fake.borrow_mut();
             f.writes.insert("gpu_prod", vec![(0x100, 1)]);
-            f.flags.insert("gpu_prod", BatchFlags { has_gpu_write: true, ..Default::default() });
-            f.flags.insert("cpu_reader", BatchFlags { has_cpu_read: true, ..Default::default() });
-            f.flags.insert("title_copier", BatchFlags { has_title_copy: true, ..Default::default() });
-            f.flags.insert("tex_user", BatchFlags { has_textures: true, ..Default::default() });
+            f.flags.insert(
+                "gpu_prod",
+                BatchFlags {
+                    has_gpu_write: true,
+                    ..Default::default()
+                },
+            );
+            f.flags.insert(
+                "cpu_reader",
+                BatchFlags {
+                    has_cpu_read: true,
+                    ..Default::default()
+                },
+            );
+            f.flags.insert(
+                "title_copier",
+                BatchFlags {
+                    has_title_copy: true,
+                    ..Default::default()
+                },
+            );
+            f.flags.insert(
+                "tex_user",
+                BatchFlags {
+                    has_textures: true,
+                    ..Default::default()
+                },
+            );
         }
         let mut held = Held::default();
         held.push(2, Item::Segment("cpu_reader", vec![ge(0x100, 1)]));
@@ -1310,11 +1679,37 @@ mod tests {
         let fake = RefCell::new(Fake::default());
         {
             let mut f = fake.borrow_mut();
-            f.flags.insert("g0", BatchFlags { has_gpu_write: true, ..Default::default() });
-            f.flags.insert("g1", BatchFlags { has_title_copy: true, has_cpu_read: true, ..Default::default() });
-            f.flags.insert("g2", BatchFlags { has_textures: true, has_gpu_write: true, ..Default::default() });
+            f.flags.insert(
+                "g0",
+                BatchFlags {
+                    has_gpu_write: true,
+                    ..Default::default()
+                },
+            );
+            f.flags.insert(
+                "g1",
+                BatchFlags {
+                    has_title_copy: true,
+                    has_cpu_read: true,
+                    ..Default::default()
+                },
+            );
+            f.flags.insert(
+                "g2",
+                BatchFlags {
+                    has_textures: true,
+                    has_gpu_write: true,
+                    ..Default::default()
+                },
+            );
             f.writes.insert("g2", vec![(0x200, 1)]);
-            f.flags.insert("c0", BatchFlags { has_gpu_write: true, ..Default::default() });
+            f.flags.insert(
+                "c0",
+                BatchFlags {
+                    has_gpu_write: true,
+                    ..Default::default()
+                },
+            );
         }
         let mut held = Held::default();
         held.push(2, Item::Segment("c0", vec![ge(0x200, 1)]));
@@ -1439,7 +1834,10 @@ mod tests {
         assert!(!held.is_empty());
         let blocked = held.blocked(&read);
         assert_eq!(blocked.len(), 1);
-        assert_eq!((blocked[0].0, blocked[0].1, blocked[0].3.clone()), (2, 2, vec![ge(0x100, 2)]));
+        assert_eq!(
+            (blocked[0].0, blocked[0].1, blocked[0].3.clone()),
+            (2, 2, vec![ge(0x100, 2)])
+        );
         fake.borrow_mut().memory.insert(0x100, 2);
         let p = pump(&mut held, &fake);
         assert_eq!(p.waited.len(), 1);
@@ -1451,7 +1849,13 @@ mod tests {
     fn unknown_comparisons_are_counted_and_do_not_hold_work() {
         let fake = RefCell::new(Fake::default());
         let mut held = Held::default();
-        let odd = ValueWait { address: 0x100, bytes: 4, comparison: 12, reference: 1, mask: 0xffff_ffff };
+        let odd = ValueWait {
+            address: 0x100,
+            bytes: 4,
+            comparison: 12,
+            reference: 1,
+            mask: 0xffff_ffff,
+        };
         held.push(2, Item::Segment("odd", vec![odd]));
         let p = pump(&mut held, &fake);
         assert_eq!((p.segments, p.unknown), (1, 1));
@@ -1472,19 +1876,53 @@ mod tests {
     #[test]
     fn batch_flags_and_can_join_enforce_phase_hazards_and_caps() {
         let clean = BatchFlags::default();
-        let gpu_write = BatchFlags { has_gpu_write: true, ..Default::default() };
-        let title_copy = BatchFlags { has_title_copy: true, has_cpu_read: true, ..Default::default() };
-        let cpu_read = BatchFlags { has_cpu_read: true, ..Default::default() };
-        let after = BatchFlags { has_after: true, ..Default::default() };
-        let tex = BatchFlags { has_textures: true, ..Default::default() };
+        let gpu_write = BatchFlags {
+            has_gpu_write: true,
+            ..Default::default()
+        };
+        let title_copy = BatchFlags {
+            has_title_copy: true,
+            has_cpu_read: true,
+            ..Default::default()
+        };
+        let cpu_read = BatchFlags {
+            has_cpu_read: true,
+            ..Default::default()
+        };
+        let after = BatchFlags {
+            has_after: true,
+            ..Default::default()
+        };
+        let tex = BatchFlags {
+            has_textures: true,
+            ..Default::default()
+        };
 
         assert!(can_join_batch(clean, clean, 1, 64));
-        assert!(can_join_batch(gpu_write, tex, 1, 64), "GPU write -> texture upload is safe");
-        assert!(can_join_batch(gpu_write, gpu_write, 1, 64), "GPU write -> GPU write is safe");
-        assert!(!can_join_batch(gpu_write, cpu_read, 1, 64), "GPU write -> CPU read splits");
-        assert!(!can_join_batch(after, cpu_read, 1, 64), "defer_after -> CPU read splits");
-        assert!(!can_join_batch(title_copy, tex, 1, 64), "title copy -> texture upload splits");
-        assert!(!can_join_batch(after, tex, 1, 64), "defer_after -> texture upload splits");
+        assert!(
+            can_join_batch(gpu_write, tex, 1, 64),
+            "GPU write -> texture upload is safe"
+        );
+        assert!(
+            can_join_batch(gpu_write, gpu_write, 1, 64),
+            "GPU write -> GPU write is safe"
+        );
+        assert!(
+            !can_join_batch(gpu_write, cpu_read, 1, 64),
+            "GPU write -> CPU read splits"
+        );
+        assert!(
+            !can_join_batch(after, cpu_read, 1, 64),
+            "defer_after -> CPU read splits"
+        );
+        assert!(
+            !can_join_batch(title_copy, tex, 1, 64),
+            "title copy -> texture upload splits"
+        );
+        assert!(
+            !can_join_batch(after, tex, 1, 64),
+            "defer_after -> texture upload splits"
+        );
         assert!(!can_join_batch(clean, clean, 64, 64), "cap reached splits");
     }
 
@@ -1508,8 +1946,9 @@ mod tests {
         let read = |_: u64, _| Some(0u64);
         let fence = |_: usize| 0u64;
         let no_write = |_: &&'static str, _: &ValueWait| false;
+        let no_in_air = |_: &ValueWait| None;
         let join = |_: &[(&'static str, bool)], _: &&'static str| true;
-        let mut run = |segments: Vec<(&'static str, bool)>| {
+        let mut run = |segments: Vec<(&'static str, bool)>, _in_air_waits: Vec<InAir>| {
             let names: Vec<&str> = segments.iter().map(|(s, _)| *s).collect();
             logged(&format!("run: {}", names.join(" ")));
         };
@@ -1518,6 +1957,7 @@ mod tests {
             read: &read,
             fence: &fence,
             will_write: &no_write,
+            in_air_will_write: Some(&no_in_air),
             can_join: &join,
             coalesce,
             run: &mut run,
@@ -1537,7 +1977,11 @@ mod tests {
             held.push(1, act("map"));
             held.push(1, Item::Segment("b", vec![]));
             let order = pump_ordered(&mut held, coalesce);
-            assert_eq!(order, ["run: a", "act map", "run: b"], "coalesce {coalesce}");
+            assert_eq!(
+                order,
+                ["run: a", "act map", "run: b"],
+                "coalesce {coalesce}"
+            );
             assert!(held.is_empty());
         }
         // A signal before the action is delivered before it.
@@ -1569,25 +2013,36 @@ mod tests {
             held.push(1, Item::Segment("b", vec![]));
             held.push(2, Item::Segment("c", vec![]));
             let take = |held: &mut Held<&'static str>| {
-                held.take_ready_with(&read, &fence, &no_write, &join, coalesce)
+                held.take_ready_with(&read, &fence, &no_write, None, &join, coalesce)
             };
 
-            let Some(Ready::Segments { queues, segments, .. }) = take(&mut held) else {
+            let Some(Ready::Segments {
+                queues, segments, ..
+            }) = take(&mut held)
+            else {
                 panic!("expected segments first (coalesce {coalesce})");
             };
-            let expected: &[(&str, bool)] = if coalesce { &[("a", false), ("c", false)] } else { &[("a", false)] };
+            let expected: &[(&str, bool)] = if coalesce {
+                &[("a", false), ("c", false)]
+            } else {
+                &[("a", false)]
+            };
             assert_eq!(segments, expected);
             assert!(held.holds_work(1), "running until finished");
             // While queue 1 is handed over, its action stays; per queue,
             // queue 2's work comes out on its own.
             match take(&mut held) {
                 None => assert!(coalesce),
-                Some(Ready::Segments { queues, segments, .. }) => {
+                Some(Ready::Segments {
+                    queues, segments, ..
+                }) => {
                     assert!(!coalesce);
                     assert_eq!(segments, [("c", false)]);
                     held.finish_running(&queues);
                 }
-                Some(_) => panic!("the action came out while its queue's work was being handed over"),
+                Some(_) => {
+                    panic!("the action came out while its queue's work was being handed over")
+                }
             }
             held.finish_running(&queues);
             let Some(Ready::Action { queue, run }) = take(&mut held) else {
@@ -1595,13 +2050,19 @@ mod tests {
             };
             assert_eq!(queue, 1);
             assert!(held.holds_work(queue), "running until the action returns");
-            assert!(take(&mut held).is_none(), "the next segment cannot pass the action");
+            assert!(
+                take(&mut held).is_none(),
+                "the next segment cannot pass the action"
+            );
             ORDER.with(|o| o.borrow_mut().clear());
             run();
             held.finish_running(&[queue]);
             assert_eq!(ORDER.with(|o| o.borrow().clone()), ["act map"]);
             let mut rest = Vec::new();
-            while let Some(Ready::Segments { queues, segments, .. }) = take(&mut held) {
+            while let Some(Ready::Segments {
+                queues, segments, ..
+            }) = take(&mut held)
+            {
                 rest.extend(segments.into_iter().map(|(s, _)| s));
                 held.finish_running(&queues);
             }
@@ -1621,7 +2082,7 @@ mod tests {
         let no_write = |_: &&str, _: &ValueWait| false;
         let no_join = |_: &[(&str, bool)], _: &&str| false;
 
-        match held.take_ready_with(&read, &fence, &no_write, &no_join, false) {
+        match held.take_ready_with(&read, &fence, &no_write, None, &no_join, false) {
             Some(Ready::Segments {
                 queues, segments, ..
             }) => {
@@ -1634,16 +2095,17 @@ mod tests {
         // must not pop its queued Signal before finish_running(&[1]).
         assert!(held.holds_work(1));
         assert!(!held.is_empty());
-        assert!(held
-            .take_ready_with(&read, &fence, &no_write, &no_join, false)
-            .is_none());
+        assert!(
+            held.take_ready_with(&read, &fence, &no_write, None, &no_join, false)
+                .is_none()
+        );
 
         held.finish_running(&[1]);
-        match held.take_ready_with(&read, &fence, &no_write, &no_join, false) {
+        match held.take_ready_with(&read, &fence, &no_write, None, &no_join, false) {
             Some(Ready::Signal { fence: f, value }) => assert_eq!((f, value), (9, 1)),
             _ => panic!("expected signal"),
         }
-        match held.take_ready_with(&read, &fence, &no_write, &no_join, false) {
+        match held.take_ready_with(&read, &fence, &no_write, None, &no_join, false) {
             Some(Ready::Segments {
                 queues, segments, ..
             }) => {
@@ -1678,7 +2140,7 @@ mod tests {
         // First coalesced batch picks up Queue 1 ("g1", deferred Signal(9,1), "g2")
         // AND Queue 2 ("c1" via BoP with barrier_before=true), then splits before
         // Queue 3 ("c2") because `can_join` rejects it at the join boundary.
-        match held.take_ready_with(&read, &fence, &will_write, &can_join, true) {
+        match held.take_ready_with(&read, &fence, &will_write, None, &can_join, true) {
             Some(Ready::Segments {
                 queues,
                 segments,
@@ -1701,13 +2163,14 @@ mod tests {
 
         // Queue 3's FenceWait(9, 1) was restored when "c2" split out, so "c2"
         // stays blocked until fence 9 actually reaches 1.
-        assert!(held
-            .take_ready_with(&read, &fence, &will_write, &can_join, true)
-            .is_none());
+        assert!(
+            held.take_ready_with(&read, &fence, &will_write, None, &can_join, true)
+                .is_none()
+        );
 
         // Once the first batch's signal (9, 1) has landed, Queue 3's "c2" runs.
         let fence_after = |f: usize| if f == 9 { 1 } else { 0 };
-        match held.take_ready_with(&read, &fence_after, &will_write, &can_join, true) {
+        match held.take_ready_with(&read, &fence_after, &will_write, None, &can_join, true) {
             Some(Ready::Segments {
                 queues, segments, ..
             }) => {
@@ -1873,7 +2336,9 @@ mod tests {
             can_join_batch(existing, f.flags[next], piece.len(), 64)
         };
         let mut batches = Vec::new();
-        while let Some(ready) = held.take_ready_with(&read, &fence, &no_write, &can_join, true) {
+        while let Some(ready) =
+            held.take_ready_with(&read, &fence, &no_write, None, &can_join, true)
+        {
             match ready {
                 Ready::Segments {
                     queues,
@@ -1975,7 +2440,8 @@ mod tests {
                     .fold(BatchFlags::default(), |acc, (s, _)| acc.merge(f.flags[s]));
                 can_join_batch(existing, f.flags[next], piece.len(), 64)
             };
-            while let Some(ready) = held.take_ready_with(&read, &fence, &no_write, &can_join, true)
+            while let Some(ready) =
+                held.take_ready_with(&read, &fence, &no_write, None, &can_join, true)
             {
                 if let Ready::Segments {
                     queues, segments, ..
@@ -2112,7 +2578,7 @@ mod tests {
                 can_join_batch(existing, flags(next), piece.len(), 64)
             };
             while let Some(ready) =
-                held.take_ready_with(&read, &fence, &will_write, &can_join, true)
+                held.take_ready_with(&read, &fence, &will_write, None, &can_join, true)
             {
                 if let Ready::Segments {
                     queues,
@@ -2334,7 +2800,7 @@ mod tests {
                     };
                     let Some(Ready::Segments {
                         queues, segments, ..
-                    }) = held.take_ready_with(&read, &fence, &will_write, &can_join, true)
+                    }) = held.take_ready_with(&read, &fence, &will_write, None, &can_join, true)
                     else {
                         break;
                     };

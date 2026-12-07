@@ -29,6 +29,7 @@ pub mod kernel;
 pub mod lifecycle;
 #[cfg(windows)]
 pub mod media;
+pub mod mp;
 #[cfg(windows)]
 pub mod net;
 pub mod read_stats;

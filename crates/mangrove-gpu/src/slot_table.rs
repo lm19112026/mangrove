@@ -61,6 +61,7 @@ impl<T> SlotTable<T> {
     /// Like [`SlotTable::get`], caching the last dense page slice across
     /// batched lookups to skip repeated page-directory indexing for slots
     /// sharing a 256-slot page.
+    #[cfg_attr(not(windows), allow(dead_code))]
     #[inline]
     pub(crate) fn get_cached<'a>(
         &'a self,

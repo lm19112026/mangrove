@@ -199,7 +199,20 @@ static ALLOC: mangrove_gpu::CountingAlloc = mangrove_gpu::CountingAlloc;
 static ALLOC: mangrove_alloc::Alloc = mangrove_alloc::Alloc;
 
 fn main() -> Result<()> {
+    // Switches the in-game menu saved in the config file (environment
+    // variables win); first, while the process has one thread, and before
+    // logging, whose console reads them.
+    let from_file = mangrove_core::settings::apply_to_env();
     mangrove_core::logging::init("info");
+    for (switch, value) in from_file {
+        tracing::info!(%switch, %value, "switch from the config file");
+    }
+    // The Rust heap's live bytes for the memory minute
+    // (`mangrove_core::heapcount`: striped, a cache line per thread).
+    // `MANGROVE_HEAP_COUNT=0`: not counted.
+    mangrove_core::heapcount::enable(
+        std::env::var_os("MANGROVE_HEAP_COUNT").is_none_or(|v| v != "0"),
+    );
     #[cfg(all(windows, feature = "mimalloc"))]
     tracing::info!(allocator = mangrove_alloc::name(), "global allocator");
     // The audio recorder `run` starts for `MANGROVE_AUDIO_CAPTURE`.
@@ -236,7 +249,12 @@ fn main() -> Result<()> {
         } => {
             #[cfg(windows)]
             {
-                translate::warm(paths, jobs.map(NonZeroUsize::get), pipelines, pipeline_selection)
+                translate::warm(
+                    paths,
+                    jobs.map(NonZeroUsize::get),
+                    pipelines,
+                    pipeline_selection,
+                )
             }
             #[cfg(not(windows))]
             {
@@ -256,7 +274,14 @@ fn main() -> Result<()> {
         } => {
             #[cfg(windows)]
             {
-                translate::run(paths, validate, pipelines, list, jobs.map(NonZeroUsize::get), wave32)
+                translate::run(
+                    paths,
+                    validate,
+                    pipelines,
+                    list,
+                    jobs.map(NonZeroUsize::get),
+                    wave32,
+                )
             }
             // Translation checks shaders with the Windows DXC host, which
             // other hosts do not have yet.
@@ -284,7 +309,13 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Replay(options) => replay::run(*options),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm {
+            jobs,
+            limit,
+            again,
+            used,
+            these,
+        } => warm::run(jobs, limit, again, used, these),
         Command::Config => show_config(),
         Command::GpuCheck => gpu_check(),
     }

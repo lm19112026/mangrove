@@ -512,7 +512,9 @@ impl Layout {
             && d.samples.is_power_of_two()
             && d.samples <= 8
             && (d.samples == 1
-                || (d.dimension == Dimension::Tex2d && d.mips == 1 && d.swizzle != Swizzle::LINEAR))
+                || (d.dimension == Dimension::Tex2d
+                    && d.mips == 1
+                    && d.swizzle != Swizzle::LINEAR))
             && (d.dimension != Dimension::Tex1d || d.height == 1)
             && (d.dimension != Dimension::Tex3d
                 || matches!(d.swizzle.0, 0 | 5 | 9 | 17 | 21 | 24..=27));
@@ -889,7 +891,12 @@ impl Layout {
             .iter()
             .map(|m| match m.tail {
                 Some(_) => self.alignment,
-                None => m.offset + u64::from(m.pitch) * u64::from(m.rows) * u64::from(self.desc.element_bytes),
+                None => {
+                    m.offset
+                        + u64::from(m.pitch)
+                            * u64::from(m.rows)
+                            * u64::from(self.desc.element_bytes)
+                }
             })
             .max()
             .unwrap_or(self.size)
@@ -1245,7 +1252,11 @@ impl Layout {
             #[cfg(test)]
             Buffers::Visit { tiled, linear, .. } => (*tiled, *linear),
         };
-        let tiled_need = if matches!(copy, Buffers::Detile { .. }) { self.bytes_from(mip) } else { self.size };
+        let tiled_need = if matches!(copy, Buffers::Detile { .. }) {
+            self.bytes_from(mip)
+        } else {
+            self.size
+        };
         if tiled_len < tiled_need as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
         }
@@ -1516,7 +1527,12 @@ pub fn changed_runs(at: usize, kept: &mut [u8], fresh: &[u8], runs: &mut Vec<(us
         let end = (start + BLOCK).min(fresh.len());
         if kept[start..end] == fresh[start..end] {
             if let Some(first) = dirty.take() {
-                walk_changed(at + first, &mut kept[first..start], &fresh[first..start], runs);
+                walk_changed(
+                    at + first,
+                    &mut kept[first..start],
+                    &fresh[first..start],
+                    runs,
+                );
             }
         } else {
             dirty.get_or_insert(start);
@@ -2196,7 +2212,8 @@ mod tests {
                             l.detile(&b, mip, slice, &mut lb, row, plane).unwrap();
                             let (rows, span) = l.touched_rows(mip, slice, &ranges).unwrap();
                             assert!(span.end <= size, "{d:?} mip {mip}");
-                            partial += usize::from(!rows.is_empty() && rows.len() < m.height as usize);
+                            partial +=
+                                usize::from(!rows.is_empty() && rows.len() < m.height as usize);
                             // Only the bytes of the span are read: the rest garbage.
                             let mut tiled = vec![0xcc; size];
                             tiled[span.clone()].copy_from_slice(&b[span.clone()]);
@@ -2228,8 +2245,16 @@ mod tests {
                             if m.height >= 4 && slice == 0 && mip == 0 {
                                 let odd = 1..m.height - 1;
                                 let mut odd_out = vec![0xcc; len];
-                                l.detile_rows(&b, mip, slice, &mut odd_out, row, plane, odd.clone())
-                                    .unwrap();
+                                l.detile_rows(
+                                    &b,
+                                    mip,
+                                    slice,
+                                    &mut odd_out,
+                                    row,
+                                    plane,
+                                    odd.clone(),
+                                )
+                                .unwrap();
                                 for z in 0..m.depth as usize {
                                     for y in 0..m.height {
                                         let at = z * plane + y as usize * row;
@@ -2247,8 +2272,15 @@ mod tests {
                                 }
                                 if d.dimension == Dimension::Tex2d {
                                     let mut packed = vec![0; row * odd.len()];
-                                    l.detile_packed_rows(&b, mip, slice, &mut packed, row, odd.clone())
-                                        .unwrap();
+                                    l.detile_packed_rows(
+                                        &b,
+                                        mip,
+                                        slice,
+                                        &mut packed,
+                                        row,
+                                        odd.clone(),
+                                    )
+                                    .unwrap();
                                     let expected = odd.start as usize * row..odd.end as usize * row;
                                     assert_eq!(packed, lb[expected], "packed {d:?}");
                                 }
@@ -2284,9 +2316,8 @@ mod tests {
                     let rows: Vec<_> = (0..m.depth)
                         .flat_map(|z| (0..m.height).map(move |y| (z, y)))
                         .map(|(z, y)| {
-                            let offsets = (0..m.width).map(|x| {
-                                l.offset(mip as u32, x, y, slice + z).unwrap() as usize
-                            });
+                            let offsets = (0..m.width)
+                                .map(|x| l.offset(mip as u32, x, y, slice + z).unwrap() as usize);
                             let lo = offsets.clone().min().unwrap();
                             let hi = offsets.max().unwrap() + element_bytes as usize;
                             (y, lo, hi)
@@ -2701,7 +2732,11 @@ mod tests {
     #[test]
     fn smaller_mips_need_only_the_start_of_the_texture() {
         for swizzle in [Swizzle::SW_4KB_S, Swizzle(9)] {
-            let l = Layout::new(&Desc { block: 4, ..desc(1024, 1024, 9, 8, swizzle) }).unwrap();
+            let l = Layout::new(&Desc {
+                block: 4,
+                ..desc(1024, 1024, 9, 8, swizzle)
+            })
+            .unwrap();
             assert_eq!(l.bytes_from(0), l.size);
             let needs: Vec<u64> = (0..9).map(|mip| l.bytes_from(mip)).collect();
             assert!(needs.windows(2).all(|w| w[0] >= w[1]), "{needs:?}");
@@ -2712,7 +2747,8 @@ mod tests {
                 let pitch = m.width as usize * 8;
                 let read = |tiled: &[u8]| {
                     let mut linear = vec![0; pitch * m.height as usize];
-                    l.detile(tiled, mip, 0, &mut linear, pitch, pitch * m.height as usize).map(|()| linear)
+                    l.detile(tiled, mip, 0, &mut linear, pitch, pitch * m.height as usize)
+                        .map(|()| linear)
                 };
                 let len = l.bytes_from(mip) as usize;
                 assert_eq!(read(&tiled[..len]), read(&tiled));
@@ -2720,7 +2756,12 @@ mod tests {
             }
         }
         // Slices each hold their chain: the whole texture.
-        let l = Layout::new(&Desc { depth: 2, block: 4, ..desc(1024, 1024, 9, 8, Swizzle::SW_4KB_S) }).unwrap();
+        let l = Layout::new(&Desc {
+            depth: 2,
+            block: 4,
+            ..desc(1024, 1024, 9, 8, Swizzle::SW_4KB_S)
+        })
+        .unwrap();
         assert_eq!(l.bytes_from(4), l.size);
     }
 

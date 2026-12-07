@@ -293,19 +293,28 @@ fn make_with_tiles(
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
-        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         ..Default::default()
     };
     let mut buffer: Option<ID3D12Resource> = None;
     let reserved = if RESERVED_UNSUPPORTED.load(std::sync::atomic::Ordering::Relaxed) {
-        Err(windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL))
+        Err(windows::core::Error::from(
+            windows::Win32::Foundation::E_NOTIMPL,
+        ))
     } else {
         // SAFETY: plain creation with an output slot on this stack.
         unsafe {
-            host.device
-                .CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+            host.device.CreateReservedResource(
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
         }
     };
     if let Err(error) = reserved {
@@ -381,11 +390,20 @@ fn make_with_tiles(
     }
     let buffer = buffer?;
     map(&host.queue(), &buffer, 0, &tiles);
-    crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x} on physical pages"));
+    crate::host::name(&buffer, || {
+        format!("title buffer {start:#x}+{len:#x} on physical pages")
+    });
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let base = start - (first * PAGE) as u64;
-    let copy = Shadow::new_aliased(buffer.clone(), start as *mut u8, gpu + base, start, len, base);
+    let copy = Shadow::new_aliased(
+        buffer.clone(),
+        start as *mut u8,
+        gpu + base,
+        start,
+        len,
+        base,
+    );
     // A reserved buffer: on our D3D12 a Metal sparse buffer, of which Metal
     // makes no texture buffer, so typed views of it read copies of their
     // own (`shadow::for_view_of`).
@@ -403,7 +421,13 @@ fn make_with_tiles(
     }
     MADE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static FIRST: std::sync::Once = std::sync::Once::new();
-    FIRST.call_once(|| tracing::info!(start = format_args!("{start:#x}"), len, "first title buffer read on its physical pages in place"));
+    FIRST.call_once(|| {
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            len,
+            "first title buffer read on its physical pages in place"
+        )
+    });
     Some(copy)
 }
 
@@ -447,7 +471,10 @@ pub fn physical_retiled(at: usize, len: usize, tiles: &[Option<Tile>]) {
         for page in a..b {
             t.tiles[page - t.first] = tiles.get(page - from).cloned().flatten();
         }
-        if t.tiles[a - t.first..b - t.first].iter().any(Option::is_none) {
+        if t.tiles[a - t.first..b - t.first]
+            .iter()
+            .any(Option::is_none)
+        {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
                 tracing::warn!(
@@ -457,7 +484,12 @@ pub fn physical_retiled(at: usize, len: usize, tiles: &[Option<Tile>]) {
                 );
             });
         }
-        map(&queue, &t.buffer, (a - t.first) as u32, &t.tiles[a - t.first..b - t.first]);
+        map(
+            &queue,
+            &t.buffer,
+            (a - t.first) as u32,
+            &t.tiles[a - t.first..b - t.first],
+        );
     }
     drop(list);
     for copy in moved {

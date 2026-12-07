@@ -69,8 +69,13 @@ fn err(e: windows::core::Error) -> String {
 pub fn under_wine() -> bool {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     // SAFETY: ntdll is always loaded; both names end with a NUL.
-    unsafe { GetProcAddress(GetModuleHandleA(c"ntdll.dll".as_ptr().cast()), c"wine_get_version".as_ptr().cast()) }
-        .is_some()
+    unsafe {
+        GetProcAddress(
+            GetModuleHandleA(c"ntdll.dll".as_ptr().cast()),
+            c"wine_get_version".as_ptr().cast(),
+        )
+    }
+    .is_some()
 }
 
 impl Host {
@@ -80,8 +85,14 @@ impl Host {
     /// under Wine; WARP is still queried normally.
     #[cfg(test)]
     pub fn typed_buffer_access(&self, format: DXGI_FORMAT, warp: bool) -> bool {
-        if !warp && under_wine()
-            && matches!(format, DXGI_FORMAT_R32G32B32_FLOAT | DXGI_FORMAT_R32G32B32_UINT | DXGI_FORMAT_R32G32B32_SINT)
+        if !warp
+            && under_wine()
+            && matches!(
+                format,
+                DXGI_FORMAT_R32G32B32_FLOAT
+                    | DXGI_FORMAT_R32G32B32_UINT
+                    | DXGI_FORMAT_R32G32B32_SINT
+            )
         {
             return false;
         }
@@ -99,7 +110,9 @@ impl Host {
                 )
                 .is_ok()
         };
-        ok && support.Support1.contains(D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW)
+        ok && support
+            .Support1
+            .contains(D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW)
             && support.Support2.contains(
                 D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE,
             )
@@ -114,11 +127,19 @@ impl Host {
         // SAFETY: each query writes its own structure of the given size.
         let ok = unsafe {
             self.device
-                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9, (&raw mut typed).cast(), size_of_val(&typed) as u32)
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS9,
+                    (&raw mut typed).cast(),
+                    size_of_val(&typed) as u32,
+                )
                 .is_ok()
                 && self
                     .device
-                    .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS11, (&raw mut heap).cast(), size_of_val(&heap) as u32)
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS11,
+                        (&raw mut heap).cast(),
+                        size_of_val(&heap) as u32,
+                    )
                     .is_ok()
         };
         ok && typed.AtomicInt64OnTypedResourceSupported.as_bool()
@@ -578,7 +599,11 @@ impl Host {
                 BytecodeLength: ps.len(),
             },
             GS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: if gs.is_empty() { std::ptr::null() } else { gs.as_ptr().cast() },
+                pShaderBytecode: if gs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    gs.as_ptr().cast()
+                },
                 BytecodeLength: gs.len(),
             },
             SampleMask: u32::MAX,
@@ -1631,14 +1656,27 @@ pub enum View<'a> {
 #[cfg(test)]
 pub fn view_strides(views: &[View]) -> Vec<u32> {
     let kind = |f: DXGI_FORMAT| match f {
-        DXGI_FORMAT_R32G32B32A32_UINT | DXGI_FORMAT_R32G32B32_UINT | DXGI_FORMAT_R16G16B16A16_UINT
-        | DXGI_FORMAT_R32G32_UINT | DXGI_FORMAT_R10G10B10A2_UINT | DXGI_FORMAT_R8G8B8A8_UINT
+        DXGI_FORMAT_R32G32B32A32_UINT
+        | DXGI_FORMAT_R32G32B32_UINT
+        | DXGI_FORMAT_R16G16B16A16_UINT
+        | DXGI_FORMAT_R32G32_UINT
+        | DXGI_FORMAT_R10G10B10A2_UINT
+        | DXGI_FORMAT_R8G8B8A8_UINT
         | DXGI_FORMAT_R16G16_UINT
-        | DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R8G8_UINT | DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R8_UINT => super::VIEW_INTEGER,
-        DXGI_FORMAT_R32G32B32A32_SINT | DXGI_FORMAT_R32G32B32_SINT | DXGI_FORMAT_R16G16B16A16_SINT
-        | DXGI_FORMAT_R32G32_SINT | DXGI_FORMAT_R8G8B8A8_SINT | DXGI_FORMAT_R16G16_SINT
+        | DXGI_FORMAT_R32_UINT
+        | DXGI_FORMAT_R8G8_UINT
+        | DXGI_FORMAT_R16_UINT
+        | DXGI_FORMAT_R8_UINT => super::VIEW_INTEGER,
+        DXGI_FORMAT_R32G32B32A32_SINT
+        | DXGI_FORMAT_R32G32B32_SINT
+        | DXGI_FORMAT_R16G16B16A16_SINT
+        | DXGI_FORMAT_R32G32_SINT
+        | DXGI_FORMAT_R8G8B8A8_SINT
+        | DXGI_FORMAT_R16G16_SINT
         | DXGI_FORMAT_R32_SINT
-        | DXGI_FORMAT_R8G8_SINT | DXGI_FORMAT_R16_SINT | DXGI_FORMAT_R8_SINT => super::VIEW_INTEGER | super::VIEW_SIGNED,
+        | DXGI_FORMAT_R8G8_SINT
+        | DXGI_FORMAT_R16_SINT
+        | DXGI_FORMAT_R8_SINT => super::VIEW_INTEGER | super::VIEW_SIGNED,
         _ => 0,
     };
     views
@@ -1726,7 +1764,8 @@ impl Host {
         pso: &ID3D12PipelineState,
         d: &Dispatch,
     ) -> Result<Vec<Vec<u32>>, String> {
-        self.dispatch_with_timing(root, pso, d, false).map(|(out, _)| out)
+        self.dispatch_with_timing(root, pso, d, false)
+            .map(|(out, _)| out)
     }
 
     /// Measures command-list submission through fence completion. The list
@@ -2028,7 +2067,10 @@ impl Host {
                         dev.CreateShaderResourceView(&tex, None, at);
                         keep.push(tex);
                     }
-                    View::RawUav(_) | View::HalfUav(_) | View::HalfUintUav(_) | View::TypedUav(..) => {
+                    View::RawUav(_)
+                    | View::HalfUav(_)
+                    | View::HalfUintUav(_)
+                    | View::TypedUav(..) => {
                         // (dwords, format, elements, flags)
                         let (n, format, elements, flags) = match *v {
                             View::HalfUav(e) => (
@@ -2043,9 +2085,12 @@ impl Host {
                                 e,
                                 D3D12_BUFFER_UAV_FLAG_NONE,
                             ),
-                            View::TypedUav(format, e, bytes) => {
-                                ((e * bytes).div_ceil(4), format, e, D3D12_BUFFER_UAV_FLAG_NONE)
-                            }
+                            View::TypedUav(format, e, bytes) => (
+                                (e * bytes).div_ceil(4),
+                                format,
+                                e,
+                                D3D12_BUFFER_UAV_FLAG_NONE,
+                            ),
                             View::RawUav(n) => {
                                 (n, DXGI_FORMAT_R32_TYPELESS, n, D3D12_BUFFER_UAV_FLAG_RAW)
                             }

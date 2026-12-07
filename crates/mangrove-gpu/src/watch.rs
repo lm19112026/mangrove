@@ -38,7 +38,7 @@
 //! the stores Rosetta cannot resume rewritten at load time: see
 //! [`fault_tracking`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
 
@@ -221,7 +221,11 @@ impl Drop for Changed {
     fn drop(&mut self) {
         if let Some(bit) = self.2 {
             set_dirty(Some(bit), false);
-            FREE_BITS.lock().unwrap_or_else(|e| e.into_inner()).0.push(bit);
+            FREE_BITS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+                .push(bit);
         }
     }
 }
@@ -377,6 +381,16 @@ struct Guards {
     /// with no question to the runtime (whose lock its page mappings hold
     /// for long).
     alias_of: BTreeMap<usize, Vec<usize>>,
+    /// Hot pages ([`hot_heap_pages`]): written again so soon after they
+    /// were guarded that they are left open, changed in every tracker
+    /// holding them, so every heap sync checks their slots; by the frame
+    /// they went hot, and cooled [`hot_cool`] frames after
+    /// ([`frame_end`]).
+    hot: BTreeMap<usize, u32>,
+    /// The frame ([`frame_end`]) each guarded page was last opened by a
+    /// write ([`hot_heap_pages`]): a second within a frame or in two frames
+    /// running makes it hot.
+    opened_in: BTreeMap<usize, u32>,
     /// The frame ([`frame_end`]) each guarded page was last opened by the
     /// title's stores, with [`gpu_writes_guarded`]: shaders' writes open
     /// such a page as before ([`notify_written`]).
@@ -396,6 +410,8 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     holders: BTreeMap::new(),
     busy: Vec::new(),
     alias_of: BTreeMap::new(),
+    hot: BTreeMap::new(),
+    opened_in: BTreeMap::new(),
     stored_in: BTreeMap::new(),
     #[cfg(feature = "diagnostics")]
     written: BTreeSet::new(),
@@ -515,7 +531,10 @@ static OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 // (counted); a bigger table if that shows up.
 fn note_opened_under_lock(page: usize) {
     use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
-    if OPENED_UNDER_LOCK.iter().any(|s| s.compare_exchange(0, page, AcqRel, Relaxed).is_ok()) {
+    if OPENED_UNDER_LOCK
+        .iter()
+        .any(|s| s.compare_exchange(0, page, AcqRel, Relaxed).is_ok())
+    {
         OPENED.store(true, Release);
     } else {
         static LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -576,8 +595,39 @@ fn unready(g: &Guards, pages: impl IntoIterator<Item = usize>) {
 /// guarded, not being guarded, opened or written by the kernel, and every
 /// page showing the same memory guarded and quiet too (under the guard lock).
 fn ready_now(g: &Guards, page: usize) -> bool {
-    let quiet = |p: usize| g.protected.contains(&p) && !g.guarding.contains_key(&p) && !is_opening(g, p) && !is_busy(g, p);
-    quiet(page) && g.alias_of.get(&page).is_none_or(|links| links.iter().all(|&a| quiet(a)))
+    let quiet = |p: usize| {
+        g.protected.contains(&p)
+            && !g.guarding.contains_key(&p)
+            && !is_opening(g, p)
+            && !is_busy(g, p)
+    };
+    quiet(page)
+        && g.alias_of
+            .get(&page)
+            .is_none_or(|links| links.iter().all(|&a| quiet(a)))
+}
+
+/// Tests: forgets the guard bookkeeping of pages `[first, last)` that an
+/// earlier test left when it freed the memory without the guards knowing
+/// (Windows gives a freed range to the next allocation at once): a stale
+/// `protected` page is skipped by `protect`, so the new allocation would
+/// stay writable and its writes go unseen (#31).
+#[cfg(test)]
+pub(crate) fn forget_stale_pages_for_test(first: usize, last: usize) {
+    let mut g = guards();
+    for page in first..last {
+        g.protected.remove(&page);
+        g.hot.remove(&page);
+        g.opened_in.remove(&page);
+        g.stored_in.remove(&page);
+        if let Some(others) = g.alias_of.remove(&page) {
+            for other in others {
+                if let Some(back) = g.alias_of.get_mut(&other) {
+                    back.retain(|&x| x != page);
+                }
+            }
+        }
+    }
 }
 
 #[track_caller]
@@ -602,10 +652,10 @@ impl Held {
             use std::sync::atomic::Ordering::Relaxed;
             let us = self.since.elapsed().as_micros() as u64;
             let line = u64::from(self.line);
-            if let Some(slot) = HELD
-                .iter()
-                .find(|s| s[0].load(Relaxed) == line || s[0].compare_exchange(0, line, Relaxed, Relaxed).is_ok())
-            {
+            if let Some(slot) = HELD.iter().find(|s| {
+                s[0].load(Relaxed) == line
+                    || s[0].compare_exchange(0, line, Relaxed, Relaxed).is_ok()
+            }) {
                 slot[1].fetch_add(us, Relaxed);
                 slot[2].fetch_max(us, Relaxed);
             }
@@ -638,6 +688,9 @@ impl Held {
                     for alias in others {
                         mark_changed(self, alias, alias + 1, false);
                     }
+                    // A re-entrant fault is a write opening the page: it
+                    // counts toward going hot ([`note_opened`]).
+                    note_opened(self, &[page]);
                 }
             }
         }
@@ -725,7 +778,13 @@ pub(crate) fn held_times() -> Vec<(u64, f64, f64)> {
     let mut out: Vec<(u64, f64, f64)> = HELD
         .iter()
         .filter(|s| s[0].load(Relaxed) != 0)
-        .map(|s| (s[0].load(Relaxed), s[1].swap(0, Relaxed) as f64 / 1e3, s[2].swap(0, Relaxed) as f64 / 1e3))
+        .map(|s| {
+            (
+                s[0].load(Relaxed),
+                s[1].swap(0, Relaxed) as f64 / 1e3,
+                s[2].swap(0, Relaxed) as f64 / 1e3,
+            )
+        })
         .collect();
     out.sort_by(|a, b| b.1.total_cmp(&a.1));
     out
@@ -769,7 +828,13 @@ fn cancel_guarding_aliases(g: &mut Guards, others: &[usize]) {
 fn aliases(g: &Guards, pages: &[usize]) -> Vec<(usize, usize)> {
     pages
         .iter()
-        .flat_map(|&p| g.alias_of.get(&p).into_iter().flatten().map(move |&a| (p, a)))
+        .flat_map(|&p| {
+            g.alias_of
+                .get(&p)
+                .into_iter()
+                .flatten()
+                .map(move |&a| (p, a))
+        })
         .collect()
 }
 
@@ -882,14 +947,21 @@ fn track_as(
     let mut untracked: Vec<(usize, usize)> = Vec::new();
     let mut at = start;
     for &page in pages.iter().chain([&usize::MAX]) {
-        let (a, b) = ((page.saturating_mul(PAGE)).max(start).min(end), (page.saturating_add(1).saturating_mul(PAGE)).min(end));
+        let (a, b) = (
+            (page.saturating_mul(PAGE)).max(start).min(end),
+            (page.saturating_add(1).saturating_mul(PAGE)).min(end),
+        );
         if at < a {
             untracked.push((at, a));
         }
         at = at.max(b);
     }
     // A tracker with untracked parts is never clean: no bit.
-    let bit = if untracked.is_empty() { dirty_bit() } else { None };
+    let bit = if untracked.is_empty() {
+        dirty_bit()
+    } else {
+        None
+    };
     set_dirty(bit, true);
     let changed = Arc::new(Changed(
         Mutex::new(pages.iter().copied().collect()),
@@ -904,6 +976,14 @@ fn track_as(
     let mut g = guards();
     for &page in &pages {
         g.holders.entry(page).or_default().push(changed.clone());
+    }
+    // A texture over a hot page would be uploaded at each use; a heap's
+    // takes over one re-check its slots at each sync, which
+    // `MANGROVE_HOT_HEAP_PAGES=1` accepts.
+    if !copy && !(heap && heap_hot_allowed(pages[0])) && !g.hot.is_empty() {
+        for &page in &pages {
+            cool(&mut g, page, page + 1);
+        }
     }
     drop(g);
     Some(Tracked {
@@ -965,7 +1045,10 @@ fn runtime_pages(start: usize, end: usize, views: bool, in_place: bool) -> Vec<u
     {
         return (first..last).collect();
     }
-    let (mut runtime, mut other) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    let (mut runtime, mut other) = (
+        std::collections::BTreeSet::new(),
+        std::collections::BTreeSet::new(),
+    );
     let mut at = start & !(4096 - 1);
     while at < end {
         // SAFETY: plain data filled in by the query.
@@ -974,11 +1057,15 @@ fn runtime_pages(start: usize, end: usize, views: bool, in_place: bool) -> Vec<u
         if unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } == 0 {
             break;
         }
-        let next = (info.BaseAddress as usize + info.RegionSize).max(at + 1).min(end);
+        let next = (info.BaseAddress as usize + info.RegionSize)
+            .max(at + 1)
+            .min(end);
         let (p, q) = (at / PAGE, next.div_ceil(PAGE));
         let ours = write_watched_range(at, next - at)
             || in_place && guards_in_place(p, q - p)
-            || views && info.Type != MEM_IMAGE && !(info.State == MEM_COMMIT && info.Type == MEM_PRIVATE);
+            || views
+                && info.Type != MEM_IMAGE
+                && !(info.State == MEM_COMMIT && info.Type == MEM_PRIVATE);
         (if ours { &mut runtime } else { &mut other }).extend(p..q);
         at = next;
     }
@@ -1012,6 +1099,8 @@ impl Drop for Tracked {
                 .get(&page)
                 .is_some_and(|o| o.iter().any(|p| g.holders.contains_key(p)));
             if !watched_elsewhere {
+                g.hot.remove(&page);
+                g.opened_in.remove(&page);
                 g.stored_in.remove(&page);
                 if g.protected.remove(&page) {
                     to_open.push(page);
@@ -1030,7 +1119,11 @@ impl Drop for Tracked {
         while wait_guarding.iter().any(|p| g.guarding.contains_key(p)) {
             g.wait(&GUARDING_CV);
         }
-        while wait_guarding.iter().chain(&wait_opening).any(|&p| is_opening(&g, p)) {
+        while wait_guarding
+            .iter()
+            .chain(&wait_opening)
+            .any(|&p| is_opening(&g, p))
+        {
             g.wait(&OPENING_CV);
         }
     }
@@ -1069,20 +1162,29 @@ fn open_sorted_pages(g: &mut Held, pages: &[usize]) {
             let mut old = 0;
             if last - first == 1 {
                 // SAFETY: a block we made read-only (fails harmlessly if gone).
-                unsafe { VirtualProtect((first * PAGE) as *const _, PAGE, PAGE_READWRITE, &mut old) };
+                unsafe {
+                    VirtualProtect((first * PAGE) as *const _, PAGE, PAGE_READWRITE, &mut old)
+                };
                 count += 1;
                 continue;
             }
             // SAFETY: blocks we made read-only.
             if unsafe {
-                VirtualProtect((first * PAGE) as *const _, (last - first) * PAGE, PAGE_READWRITE, &mut old)
+                VirtualProtect(
+                    (first * PAGE) as *const _,
+                    (last - first) * PAGE,
+                    PAGE_READWRITE,
+                    &mut old,
+                )
             } != 0
             {
                 count += (last - first) as u64;
             } else {
                 for page in first..last {
                     // SAFETY: as above.
-                    unsafe { VirtualProtect((page * PAGE) as *const _, PAGE, PAGE_READWRITE, &mut old) };
+                    unsafe {
+                        VirtualProtect((page * PAGE) as *const _, PAGE, PAGE_READWRITE, &mut old)
+                    };
                     count += 1;
                 }
             }
@@ -1141,7 +1243,10 @@ impl Tracked {
             return Vec::new();
         }
         let mut retaken = self.changed.5.lock().unwrap_or_else(|e| e.into_inner());
-        let pages: Vec<usize> = retaken.range(from / PAGE..to.div_ceil(PAGE)).copied().collect();
+        let pages: Vec<usize> = retaken
+            .range(from / PAGE..to.div_ceil(PAGE))
+            .copied()
+            .collect();
         for &p in &pages {
             retaken.remove(&p);
         }
@@ -1187,7 +1292,10 @@ impl Tracked {
                     if from >= to {
                         return Vec::new();
                     }
-                    changed.range(from / PAGE..to.div_ceil(PAGE)).copied().collect()
+                    changed
+                        .range(from / PAGE..to.div_ceil(PAGE))
+                        .copied()
+                        .collect()
                 })
                 .collect()
         };
@@ -1207,10 +1315,9 @@ impl Tracked {
             .collect();
         drop(pages_t);
         let mut unmapped = Vec::new();
-        let mut taken: BTreeSet<usize> = BTreeSet::new();
         let mut out: Vec<(Runs, Runs)> = Vec::with_capacity(ranges.len());
         // Pages already guarded, committed without the guard lock (MANGROVE_GUARD_FAST).
-        let (fast, whole) = if crate::guard_fast::on() {
+        let (mut committed, whole) = if crate::guard_fast::on() {
             self.commit_ready(&whole)
         } else {
             (Vec::new(), whole)
@@ -1232,13 +1339,15 @@ impl Tracked {
         };
         #[cfg(feature = "diagnostics")]
         drop(waited);
-        let mut committed: BTreeSet<usize> = fast.into_iter().collect();
+        // A sorted list, not a set: one allocation instead of a node a page
+        // (VIne 665f4ead5c).
+        committed.reserve(whole.len());
         protect_with_aliases(&mut g, &whole, &[], true, Some(&mut unmapped), |pages| {
             let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Commit);
             let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
             for &page in pages {
                 changed.remove(&page);
-                committed.insert(page);
+                committed.push(page);
             }
             set_dirty(self.changed.2, !changed.is_empty());
             drop(changed);
@@ -1251,22 +1360,37 @@ impl Tracked {
         let _runs = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Runs);
         unmapped.sort_unstable();
         unmapped.dedup();
+        committed.sort_unstable();
+        committed.dedup();
+        // Pages a range took whole, which later ranges leave out: nothing
+        // is allocated until a range takes one, and the last range takes
+        // none for nobody after it (VIne 665f4ead5c).
+        let mut taken: HashSet<usize> = HashSet::new();
+        let last = clipped.len().saturating_sub(1);
         for (i, &(from, to)) in clipped.iter().enumerate() {
-            let range_pages: Vec<usize> = pages[i]
-                .iter()
-                .copied()
-                .filter(|p| !taken.contains(p))
-                .collect();
+            let left: Vec<usize>;
+            let range_pages: &[usize] = if taken.is_empty() {
+                &pages[i]
+            } else {
+                left = pages[i]
+                    .iter()
+                    .copied()
+                    .filter(|p| !taken.contains(p))
+                    .collect();
+                &left
+            };
             // Partial pages are copied but stay dirty for a later request.
-            for &p in &range_pages {
-                if (p * PAGE).max(self.start) >= from
-                    && ((p + 1) * PAGE).min(self.end) <= to
-                    && committed.contains(&p)
-                {
-                    taken.insert(p);
+            if i < last && !committed.is_empty() {
+                for &p in range_pages {
+                    if (p * PAGE).max(self.start) >= from
+                        && ((p + 1) * PAGE).min(self.end) <= to
+                        && committed.binary_search(&p).is_ok()
+                    {
+                        taken.insert(p);
+                    }
                 }
             }
-            out.push(split_runs(&range_pages, from, to, &unmapped));
+            out.push(split_runs(range_pages, from, to, &unmapped));
         }
         out
     }
@@ -1287,7 +1411,10 @@ impl Tracked {
             let changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(feature = "diagnostics")]
             drop(waited);
-            changed.range(from / PAGE..to.div_ceil(PAGE)).copied().collect()
+            changed
+                .range(from / PAGE..to.div_ceil(PAGE))
+                .copied()
+                .collect()
         };
         // The sorted dirty pages can only be partial at either edge.
         let first_whole = if from == self.start {
@@ -1317,7 +1444,8 @@ impl Tracked {
             #[cfg(feature = "diagnostics")]
             let waited = Timed(std::time::Instant::now(), crate::copystat::C::GuardWaitUs);
             let mut g = {
-                let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::GuardWait);
+                let _t =
+                    crate::refresh_split::time_in_refresh(crate::refresh_split::Part::GuardWait);
                 guards()
             };
             #[cfg(feature = "diagnostics")]
@@ -1498,7 +1626,11 @@ impl Tracked {
     pub(crate) fn arm(&self, from: usize, to: usize) {
         let (from, to) = (from.max(self.start), to.min(self.end));
         if from < to {
-            self.changed.1.lock().unwrap_or_else(|e| e.into_inner()).arm(from / PAGE, to.div_ceil(PAGE));
+            self.changed
+                .1
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .arm(from / PAGE, to.div_ceil(PAGE));
         }
     }
 
@@ -1523,7 +1655,12 @@ impl Tracked {
     /// since it was taken, if it was armed then (and so changed), with what
     /// the copy took of it since: the copy's bytes before the submission.
     pub(crate) fn saved(&self, page: usize) -> Option<Box<[u8]>> {
-        self.changed.1.lock().unwrap_or_else(|e| e.into_inner()).bytes.remove(&page)
+        self.changed
+            .1
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bytes
+            .remove(&page)
     }
 
     /// The copy took `bytes` at title address `from`: any saved bytes of pages
@@ -1594,6 +1731,11 @@ fn protect_with_aliases(
 
     for &p in &prim {
         if is_busy(g, p) || is_opening(g, p) || g.guarding.contains_key(&p) {
+            continue;
+        }
+        // Hot, or shown hot elsewhere: left open and changed
+        // ([`hot_heap_pages`]).
+        if hot_blocked(g, p) {
             continue;
         }
         let mut alias_blocked = false;
@@ -1707,10 +1849,20 @@ fn protect_with_aliases(
             tests::PROTECTS.with(|n| n.set(n.get() + 1));
             let mut old = 0;
             crate::refresh_split::count_in_refresh(crate::refresh_split::Count::ProtectCalls, 1);
-            crate::refresh_split::count_in_refresh(crate::refresh_split::Count::ProtectPages, (to - from) as u64);
+            crate::refresh_split::count_in_refresh(
+                crate::refresh_split::Count::ProtectPages,
+                (to - from) as u64,
+            );
             let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Protect);
             // SAFETY: title memory; only its protection changes.
-            let ok = unsafe { VirtualProtect((from * PAGE) as *const _, (to - from) * PAGE, PAGE_READONLY, &mut old) != 0 };
+            let ok = unsafe {
+                VirtualProtect(
+                    (from * PAGE) as *const _,
+                    (to - from) * PAGE,
+                    PAGE_READONLY,
+                    &mut old,
+                ) != 0
+            };
             causes::protected(ok.then_some(to - from));
             ok
         };
@@ -1718,7 +1870,8 @@ fn protect_with_aliases(
             // SAFETY: plain data filled in by the query.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
             // SAFETY: a valid out pointer of the right size.
-            let n = unsafe { VirtualQuery((page * PAGE) as *const _, &mut info, size_of_val(&info)) };
+            let n =
+                unsafe { VirtualQuery((page * PAGE) as *const _, &mut info, size_of_val(&info)) };
             if n == 0 {
                 return Some(page + 1);
             }
@@ -1920,7 +2073,10 @@ fn query_runtime_region(page: usize) -> Option<(usize, usize, bool)> {
     let (base, size) = (info.BaseAddress as usize, info.RegionSize);
     // In our pages, rounded inward so the region never claims a page it
     // only shares.
-    let (a, b) = (base.div_ceil(PAGE).min(page), ((base + size) / PAGE).max(page + 1));
+    let (a, b) = (
+        base.div_ceil(PAGE).min(page),
+        ((base + size) / PAGE).max(page + 1),
+    );
     Some((a, b, yes))
 }
 
@@ -2045,7 +2201,11 @@ fn changed(g: &mut Held, first: usize, last: usize, save: bool, why: Open) -> bo
             g.stored_in.insert(page, now);
         }
     }
-    let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
+    let others: Vec<usize> = g
+        .alias_of
+        .range(first..last)
+        .flat_map(|(_, o)| o.iter().copied())
+        .collect();
     unready(g, to_open.iter().copied().chain(others.iter().copied()));
     cancel_guarding_aliases(g, &others);
     #[cfg(feature = "diagnostics")]
@@ -2063,6 +2223,13 @@ fn changed(g: &mut Held, first: usize, last: usize, save: bool, why: Open) -> bo
     // changes in #50's world).
     for page in others {
         mark_changed(g, page, page + 1, save);
+    }
+    // A mapping is no write: only writes can make a page hot. Nor do the
+    // shaders' writes going back into title memory: they land in place
+    // whatever the guards (GTA run 86: pages shaders wrote every frame went
+    // hot and were copied by every submission asking for them).
+    if !to_open.is_empty() && !matches!(why, Open::Remap | Open::Own(Own::CopyBack)) {
+        note_opened(g, &to_open);
     }
     open_sorted_pages(g, &to_open);
     guarded
@@ -2129,7 +2296,13 @@ impl Drop for Writing {
         if let Some(i) = g.busy.iter().position(|&r| r == (self.first, self.last)) {
             g.busy.swap_remove(i);
         }
-        changed(&mut g, self.first, self.last, false, Open::Own(causes::own()));
+        changed(
+            &mut g,
+            self.first,
+            self.last,
+            false,
+            Open::Own(causes::own()),
+        );
     }
 }
 
@@ -2332,16 +2505,11 @@ pub(crate) fn notify_written_runs(runs: &[(usize, usize)]) {
             // the next take, and a fault would cost its thread more than the
             // opening costs here.
             if !g.protected.is_empty() && !g.stored_in.is_empty() {
-                to_open.extend(
-                    g.protected
-                        .range(first..last)
-                        .copied()
-                        .filter(|p| {
-                            g.stored_in
-                                .get(p)
-                                .is_some_and(|f| f.saturating_add(1) >= now)
-                        }),
-                );
+                to_open.extend(g.protected.range(first..last).copied().filter(|p| {
+                    g.stored_in
+                        .get(p)
+                        .is_some_and(|f| f.saturating_add(1) >= now)
+                }));
                 for &page in &to_open[open_start..] {
                     g.protected.remove(&page);
                 }
@@ -2485,14 +2653,143 @@ fn gpu_writes_guarded_at(page: usize) -> bool {
 static FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
 /// After each presented frame: counts it, and every eighth frame forgets
-/// the title's stores older than the frame before ([`Guards::stored_in`]).
+/// the title's stores older than the frame before ([`Guards::stored_in`])
+/// and cools the pages hot for [`hot_cool`] frames ([`hot_heap_pages`]).
 pub(crate) fn frame_end() {
     let now = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
-    if !(gpu_writes_guarded() || cfg!(test)) || !now.is_multiple_of(8) {
+    if !(gpu_writes_guarded() || hot_heap_pages() || cfg!(test)) || !now.is_multiple_of(8) {
         return;
     }
+    let cool = hot_cool();
     let mut g = guards();
     g.stored_in.retain(|_, f| f.saturating_add(1) >= now);
+    g.hot.retain(|_, since| since.saturating_add(cool) > now);
+    g.opened_in.retain(|_, f| f.saturating_add(1) >= now);
+}
+
+/// Frames after which a hot page is guarded again.
+fn hot_cool() -> u32 {
+    static COOL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *COOL.get_or_init(|| {
+        std::env::var("MANGROVE_HOT_PAGES_COOL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n: &u32| n > 0)
+            .unwrap_or(30)
+    })
+}
+
+/// Whether pages written again soon after they were guarded go hot where a
+/// shader-visible descriptor heap's tracker holds them, with host buffer
+/// copies or alone (`MANGROVE_HOT_HEAP_PAGES=1`, off by default; textures'
+/// staging still keeps a page guarded). Grand Theft Auto VI's title
+/// threads write its descriptor tables into 64 KiB chunks of the heap every
+/// frame (run mt98: a footer node at the end of each chunk, +0x18849c and
+/// +0x2474afc, and the tables' own stores and copies): each first write of a
+/// frame faulted. A hot heap page stays open and changed, so every heap
+/// sync checks its slots (about 5 us a page) instead of the title thread
+/// taking a fault (25-90 us).
+pub(crate) fn hot_heap_pages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = fault_tracking() && crate::switch::on("MANGROVE_HOT_HEAP_PAGES");
+        if on {
+            tracing::info!(
+                cool = hot_cool(),
+                "descriptor heap pages written again soon after they were guarded are left open and checked at \
+                 each heap sync (MANGROVE_HOT_HEAP_PAGES=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Page ranges `[first, last)` where tests let heap pages go hot.
+#[cfg(test)]
+pub(crate) static HOT_HEAP_TEST_PAGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// [`hot_heap_pages`] for page `page`.
+fn heap_hot_allowed(page: usize) -> bool {
+    #[cfg(test)]
+    {
+        HOT_HEAP_TEST_PAGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|&(a, b)| (a..b).contains(&page))
+    }
+    #[cfg(not(test))]
+    {
+        let _ = page;
+        hot_heap_pages()
+    }
+}
+
+/// Whether a take must leave page `page` changed for [`hot_heap_pages`]: it,
+/// or a page showing its memory elsewhere, is hot (a write there would go
+/// unseen here).
+fn hot_blocked(g: &Guards, page: usize) -> bool {
+    !g.hot.is_empty()
+        && (g.hot.contains_key(&page)
+            || g.alias_of
+                .get(&page)
+                .is_some_and(|o| o.iter().any(|a| g.hot.contains_key(a))))
+}
+
+/// Whether only host buffer copies hold page `page` and the pages showing
+/// its memory elsewhere.
+fn only_copies(g: &Guards, page: usize) -> bool {
+    let copies = |p: &usize| g.holders.get(p).is_none_or(|h| h.iter().all(|c| c.3));
+    copies(&page) && g.alias_of.get(&page).is_none_or(|o| o.iter().all(copies))
+}
+
+/// Whether page `page` may go hot by who holds it and the pages showing its
+/// memory elsewhere: host buffer copies and descriptor heaps, with a heap
+/// among them ([`hot_heap_pages`]).
+fn hot_holders(g: &Guards, page: usize) -> bool {
+    if !heap_hot_allowed(page) {
+        return false;
+    }
+    let pages =
+        || std::iter::once(page).chain(g.alias_of.get(&page).into_iter().flatten().copied());
+    let holders = || pages().flat_map(|p| g.holders.get(&p).into_iter().flatten());
+    holders().all(|c| c.3 || c.7) && holders().any(|c| c.7)
+}
+
+/// Guarded pages `pages` are being opened by a write: a page opened twice
+/// within a frame or in two frames running goes hot ([`hot_heap_pages`]).
+fn note_opened(g: &mut Guards, pages: &[usize]) {
+    let now = FRAME.load(Ordering::Relaxed);
+    for &page in pages {
+        if !heap_hot_allowed(page) {
+            continue;
+        }
+        let again = g
+            .opened_in
+            .insert(page, now)
+            .is_some_and(|f| f.saturating_add(1) >= now);
+        if again && !g.hot.contains_key(&page) && hot_holders(g, page) {
+            g.hot.insert(page, now);
+        }
+    }
+}
+
+/// Pages `[first, last)` and those showing their memory elsewhere are no
+/// longer hot: a tracker other than a host copy's holds one, or they show
+/// other memory now.
+fn cool(g: &mut Guards, first: usize, last: usize) {
+    if g.hot.is_empty() {
+        return;
+    }
+    let mut pages: Vec<usize> = g.hot.range(first..last).map(|(&p, _)| p).collect();
+    pages.extend(
+        g.alias_of
+            .range(first..last)
+            .flat_map(|(_, o)| o.iter().copied()),
+    );
+    for page in pages {
+        g.hot.remove(&page);
+    }
 }
 
 /// What shaders wrote into host copies of `[at, at + len)` is dropped:
@@ -2509,7 +2806,11 @@ pub(crate) fn retake(at: usize, len: usize) {
     for (_, op) in g.guarding.range_mut(first..last) {
         op.skip_commit = true;
     }
-    let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
+    let others: Vec<usize> = g
+        .alias_of
+        .range(first..last)
+        .flat_map(|(_, o)| o.iter().copied())
+        .collect();
     cancel_guarding_aliases(&mut g, &others);
     mark_copies(&g, first, last);
     for &page in &others {
@@ -2574,6 +2875,10 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
             }
         }
         ALIAS_COUNT.store(mirror.map.len(), Ordering::Release);
+    }
+    // Hot pages stay hot only while host buffer copies alone hold them.
+    if !g.hot.is_empty() && !only_copies(&g, page) {
+        cool(&mut g, page, page + 1);
     }
     // If the new mapping cannot be guarded (a write the guards do not see is
     // under way through it), the page is changed; its bytes now may hold that
@@ -2890,6 +3195,9 @@ impl Drop for Timed {
 mod gpu_mark_tests;
 
 #[cfg(test)]
+mod hot_heap_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
@@ -2898,11 +3206,22 @@ pub(crate) mod tests {
         use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
         install();
         // SAFETY: a fresh block of our own.
-        let block = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        let block = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        }
+        .cast::<u8>();
         assert!(!block.is_null());
         let mut old = 0;
-        // SAFETY: as above.
-        assert_ne!(unsafe { VirtualProtect(block.cast(), PAGE, PAGE_READONLY, &mut old) }, 0);
+        assert_ne!(
+            // SAFETY: as above.
+            unsafe { VirtualProtect(block.cast(), PAGE, PAGE_READONLY, &mut old) },
+            0
+        );
         {
             let _g = guards();
             // SAFETY: inside the block; the handler gives write access back.
@@ -2912,7 +3231,11 @@ pub(crate) mod tests {
         assert_eq!(unsafe { block.add(100).read_volatile() }, 7);
         assert!(writable(block as usize));
         drop(guards());
-        assert!(OPENED_UNDER_LOCK.iter().all(|s| s.load(std::sync::atomic::Ordering::Relaxed) != block as usize / PAGE));
+        assert!(
+            OPENED_UNDER_LOCK
+                .iter()
+                .all(|s| s.load(std::sync::atomic::Ordering::Relaxed) != block as usize / PAGE)
+        );
         // SAFETY: allocated above.
         assert_ne!(unsafe { VirtualFree(block.cast(), 0, MEM_RELEASE) }, 0);
     }
@@ -2959,6 +3282,9 @@ pub(crate) mod tests {
             )
         } as usize;
         assert!(p != 0 && p.is_multiple_of(PAGE));
+        // An earlier test's copies over this reused address are not ours.
+        crate::shadow::drop_copies_over_for_test(p, p + pages * PAGE);
+        super::forget_stale_pages_for_test(p / PAGE, (p + pages * PAGE).div_ceil(PAGE));
         p
     }
 
@@ -3017,15 +3343,26 @@ pub(crate) mod tests {
     #[test]
     fn plain_committed_memory_is_never_guarded() {
         use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualAlloc,
-            VirtualFree, VirtualQuery,
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree, VirtualQuery,
         };
         // SAFETY: plain reservation and commit of our own memory.
-        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) }
+            as usize;
         assert_ne!(base, 0);
         // The last two blocks committed as plain private memory.
-        // SAFETY: inside our reservation.
-        assert!(!unsafe { VirtualAlloc((base + 2 * PAGE) as *const _, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        assert!(
+            // SAFETY: inside our reservation.
+            !unsafe {
+                VirtualAlloc(
+                    (base + 2 * PAGE) as *const _,
+                    2 * PAGE,
+                    MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            }
+            .is_null()
+        );
         let t = track(base, 4 * PAGE, true).expect("reserved memory counts as runtime memory");
         assert!(!t.is_untracked(base / PAGE) && !t.is_untracked(base / PAGE + 1));
         assert!(t.is_untracked(base / PAGE + 2) && t.is_untracked(base / PAGE + 3));
@@ -3035,8 +3372,15 @@ pub(crate) mod tests {
         // SAFETY: a valid out pointer of the right size.
         unsafe { VirtualQuery((base + 2 * PAGE) as *const _, &mut info, size_of_val(&info)) };
         assert_eq!(info.Protect, PAGE_READWRITE, "still writable");
-        assert!(!t.changed(base / PAGE + 2) && !t.changed(base / PAGE + 3), "not tracked");
-        assert_eq!(t.untracked(base, base + 4 * PAGE), [(base + 2 * PAGE, base + 4 * PAGE)], "copied whole");
+        assert!(
+            !t.changed(base / PAGE + 2) && !t.changed(base / PAGE + 3),
+            "not tracked"
+        );
+        assert_eq!(
+            t.untracked(base, base + 4 * PAGE),
+            [(base + 2 * PAGE, base + 4 * PAGE)],
+            "copied whole"
+        );
         assert!(!t.clean(), "never clean");
         // SAFETY: writable, so no fault.
         unsafe { ((base + 2 * PAGE + 8) as *mut u8).write_volatile(1) };
@@ -3085,7 +3429,9 @@ pub(crate) mod tests {
     /// and leaves the other allocation alone: taking guards the pool only.
     #[test]
     fn a_range_over_foreign_memory_guards_only_the_runtimes() {
-        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery};
+        use windows_sys::Win32::System::Memory::{
+            MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery,
+        };
         // This test tracks a mostly free address range. In the parallel suite,
         // other tests can map their views in its holes even after both of our
         // allocations succeed. Keep those views out of this address space.
@@ -3114,25 +3460,42 @@ pub(crate) mod tests {
                 // SAFETY: a fresh reservation, released at once; then
                 // allocations in the window it left free, freed below.
                 unsafe {
-                    let p = VirtualAlloc(std::ptr::null(), 2 * WINDOW, MEM_RESERVE, PAGE_READWRITE) as usize;
+                    let p = VirtualAlloc(std::ptr::null(), 2 * WINDOW, MEM_RESERVE, PAGE_READWRITE)
+                        as usize;
                     VirtualFree(p as *mut _, 0, MEM_RELEASE);
                     let base = p.next_multiple_of(WINDOW);
                     let at = |offset: usize, kind: u32| {
-                        VirtualAlloc((base + offset) as *const _, PAGE, MEM_RESERVE | MEM_COMMIT | kind, PAGE_READWRITE) as usize
+                        VirtualAlloc(
+                            (base + offset) as *const _,
+                            PAGE,
+                            MEM_RESERVE | MEM_COMMIT | kind,
+                            PAGE_READWRITE,
+                        ) as usize
                     };
                     let (foreign, pool) = (at(1 << 20, 0), at(2 << 20, MEM_WRITE_WATCH));
                     if p != 0 && foreign == base + (1 << 20) && pool == base + (2 << 20) {
                         return Some((base, foreign, pool));
                     }
-                    [foreign, pool].into_iter().filter(|&q| q != 0).for_each(free);
+                    [foreign, pool]
+                        .into_iter()
+                        .filter(|&q| q != 0)
+                        .for_each(free);
                     None
                 }
             })
             .expect("a free window");
         let t = track(base, WINDOW, true).expect("the pool is tracked");
         let taken = t.take(base, base + WINDOW);
-        assert!(taken.iter().any(|&(a, b)| a <= pool && pool + PAGE <= b), "{taken:x?}");
-        assert!(!taken.iter().any(|&(a, b)| a < foreign + PAGE && foreign < b), "{taken:x?}");
+        assert!(
+            taken.iter().any(|&(a, b)| a <= pool && pool + PAGE <= b),
+            "{taken:x?}"
+        );
+        assert!(
+            !taken
+                .iter()
+                .any(|&(a, b)| a < foreign + PAGE && foreign < b),
+            "{taken:x?}"
+        );
         let protection = |p: usize| {
             // SAFETY: plain data filled in by the query.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -3141,7 +3504,11 @@ pub(crate) mod tests {
             info.Protect
         };
         assert_eq!(protection(pool), PAGE_READONLY, "the pool is guarded");
-        assert_eq!(protection(foreign), PAGE_READWRITE, "the other allocation is not");
+        assert_eq!(
+            protection(foreign),
+            PAGE_READWRITE,
+            "the other allocation is not"
+        );
         drop(t);
         free(foreign);
         free(pool);
@@ -3194,13 +3561,24 @@ pub(crate) mod tests {
         // SAFETY: a fresh write-watched reservation of two pages, the first
         // committed; freed below.
         let p = unsafe {
-            let p = VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) as usize;
+            let p = VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            ) as usize;
             assert_ne!(p, 0);
-            assert_ne!(VirtualAlloc(p as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) as usize, 0);
+            assert_ne!(
+                VirtualAlloc(p as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) as usize,
+                0
+            );
             p
         };
         let t = track(p, 2 * PAGE, true).expect("tracked");
-        assert_eq!(t.take_split(p, p + 2 * PAGE), (vec![(p, p + PAGE)], vec![(p + PAGE, p + 2 * PAGE)]));
+        assert_eq!(
+            t.take_split(p, p + 2 * PAGE),
+            (vec![(p, p + PAGE)], vec![(p + PAGE, p + 2 * PAGE)])
+        );
         assert!(t.take(p, p + 2 * PAGE).is_empty(), "both taken");
         drop(t);
         free(p);
@@ -3233,11 +3611,17 @@ pub(crate) mod tests {
             (p, p + 3 * PAGE),
         ];
         let sequential = track(p, 3 * PAGE, true).expect("tracked");
-        let expected: Vec<_> = ranges.iter().map(|&(a, b)| sequential.take_split(a, b)).collect();
+        let expected: Vec<_> = ranges
+            .iter()
+            .map(|&(a, b)| sequential.take_split(a, b))
+            .collect();
         drop(sequential);
         let batched = track(p, 3 * PAGE, true).expect("tracked");
         assert_eq!(batched.take_split_many(&ranges), expected);
-        assert!(batched.clean(), "the final range takes the remaining partial page");
+        assert!(
+            batched.clean(),
+            "the final range takes the remaining partial page"
+        );
         drop(batched);
         free(p);
     }
@@ -3248,7 +3632,11 @@ pub(crate) mod tests {
 
         let (a, b) = twin_views(2);
         let tracked = track(a, 2 * PAGE, true).expect("views are tracked");
-        let ranges = [(a + PAGE / 2, a + PAGE), (a + PAGE, a + 2 * PAGE), (a, a + PAGE)];
+        let ranges = [
+            (a + PAGE / 2, a + PAGE),
+            (a + PAGE, a + 2 * PAGE),
+            (a, a + PAGE),
+        ];
         assert_eq!(
             tracked.take_split_many(&ranges),
             ranges.map(|range| (vec![range], vec![])),
@@ -3261,8 +3649,11 @@ pub(crate) mod tests {
         for view in [a, b] {
             let unmapping = title_memory_unmapping(view, 2 * PAGE);
             // SAFETY: these views belong to the fixture and the tracker is gone.
-            let unmapped =
-                unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+            let unmapped = unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: view as *mut _,
+                })
+            };
             assert_ne!(unmapped, 0);
             drop(unmapping);
         }
@@ -3286,20 +3677,38 @@ pub(crate) mod tests {
         PASSES.with(|n| n.set(0));
         assert_eq!(a.take_split(p, p + half), (vec![(p, p + half)], Vec::new()));
         assert_eq!(passes(), 1, "the first copy guards the page");
-        assert_eq!(b.take_split(p + half, p + PAGE), (vec![(p + half, p + PAGE)], Vec::new()));
+        assert_eq!(
+            b.take_split(p + half, p + PAGE),
+            (vec![(p + half, p + PAGE)], Vec::new())
+        );
         assert_eq!(passes(), 1, "the second commits it without a pass");
         assert_eq!(counted(Count::Fast), fast + 1);
         assert!(a.clean() && b.clean());
         // SAFETY: a byte of our pool (the guarded page faults into the handler).
         unsafe { ((p + 8) as *mut u8).write_volatile(1) };
         assert!(!a.clean() && !b.clean());
-        assert_eq!(crate::guard_fast::word(p / PAGE) & crate::guard_fast::READY, 0, "the fault cleared READY");
-        assert_eq!(b.take_split(p + half, p + PAGE), (vec![(p + half, p + PAGE)], Vec::new()));
-        assert_eq!(passes(), 2, "not READY: the locked way, which guards it again");
+        assert_eq!(
+            crate::guard_fast::word(p / PAGE) & crate::guard_fast::READY,
+            0,
+            "the fault cleared READY"
+        );
+        assert_eq!(
+            b.take_split(p + half, p + PAGE),
+            (vec![(p + half, p + PAGE)], Vec::new())
+        );
+        assert_eq!(
+            passes(),
+            2,
+            "not READY: the locked way, which guards it again"
+        );
         assert_eq!(a.take_split(p, p + half), (vec![(p, p + half)], Vec::new()));
         assert_eq!(passes(), 2, "READY again: fast");
         assert_eq!(counted(Count::Fast), fast + 2);
-        assert_eq!(counted(Count::Disagreed), disagreed, "the locked pass agrees each time");
+        assert_eq!(
+            counted(Count::Disagreed),
+            disagreed,
+            "the locked pass agrees each time"
+        );
         drop((a, b));
         free(p);
         crate::guard_fast::set_for_test(None);
@@ -3330,13 +3739,20 @@ pub(crate) mod tests {
         PASSES.with(|n| n.set(0));
         assert_eq!(a.take_split(p, p + half), (vec![(p, p + half)], Vec::new()));
         assert_eq!(passes(), 1, "the first copy guards the page");
-        assert!(a.clean() && !b.clean(), "the second copy has not taken its half yet");
+        assert!(
+            a.clean() && !b.clean(),
+            "the second copy has not taken its half yet"
+        );
         assert_ne!(word(p / PAGE) & READY, 0, "guarded and quiet: READY");
 
         let g = guards();
         // SAFETY: a byte of the second copy's half; the holder faults on it.
         unsafe { ((p + half + 8) as *mut u8).write_volatile(1) };
-        assert_ne!(word(p / PAGE) & READY, 0, "the window: open, and READY until the drain");
+        assert_ne!(
+            word(p / PAGE) & READY,
+            0,
+            "the window: open, and READY until the drain"
+        );
         let (tx, rx) = std::sync::mpsc::channel();
         let b_ref = &b;
         let (runs, in_window, passes_there, clean_there) = std::thread::scope(|s| {
@@ -3361,23 +3777,56 @@ pub(crate) mod tests {
             let (runs, passes_there, clean_there) = second.join().expect("the second copy's take");
             (runs, in_window, passes_there, clean_there)
         });
-        let shadow_b = in_window.expect("the second copy committed inside the window without the guard lock");
+        let shadow_b =
+            in_window.expect("the second copy committed inside the window without the guard lock");
         assert_eq!(runs, (vec![(p + half, p + PAGE)], Vec::new()));
-        assert_eq!(passes_there, 0, "committed fast: no pass on the second copy's thread");
-        assert!(clean_there, "the fast commit cleared the second copy's change");
-        assert_ne!(shadow_b, read(p + half, half), "its copy misses the holder's second write");
+        assert_eq!(
+            passes_there, 0,
+            "committed fast: no pass on the second copy's thread"
+        );
+        assert!(
+            clean_there,
+            "the fast commit cleared the second copy's change"
+        );
+        assert_ne!(
+            shadow_b,
+            read(p + half, half),
+            "its copy misses the holder's second write"
+        );
 
         assert_eq!(word(p / PAGE) & READY, 0, "the drain cleared READY");
-        assert!(!a.clean() && !b.clean(), "the drain marked the page changed in both copies after the fast commit");
-        assert_eq!(b.take_split(p + half, p + PAGE), (vec![(p + half, p + PAGE)], Vec::new()));
-        assert_eq!(passes(), 2, "not READY: the commit after the drain goes the locked way");
+        assert!(
+            !a.clean() && !b.clean(),
+            "the drain marked the page changed in both copies after the fast commit"
+        );
+        assert_eq!(
+            b.take_split(p + half, p + PAGE),
+            (vec![(p + half, p + PAGE)], Vec::new())
+        );
+        assert_eq!(
+            passes(),
+            2,
+            "not READY: the commit after the drain goes the locked way"
+        );
         let shadow_b = read(p + half, half);
         assert_eq!(a.take_split(p, p + half), (vec![(p, p + half)], Vec::new()));
-        assert_eq!(passes(), 2, "guarded again by that pass: the first copy commits fast");
+        assert_eq!(
+            passes(),
+            2,
+            "guarded again by that pass: the first copy commits fast"
+        );
         let shadow_a = read(p, half);
         assert!(a.clean() && b.clean());
-        assert_eq!((shadow_a, shadow_b), (read(p, half), read(p + half, half)), "both copies equal memory");
-        assert_eq!(read(p + half + 8, 9), [1, 0, 0, 0, 0, 0, 0, 0, 2], "with both of the holder's writes");
+        assert_eq!(
+            (shadow_a, shadow_b),
+            (read(p, half), read(p + half, half)),
+            "both copies equal memory"
+        );
+        assert_eq!(
+            read(p + half + 8, 9),
+            [1, 0, 0, 0, 0, 0, 0, 0, 2],
+            "with both of the holder's writes"
+        );
         drop((a, b));
         free(p);
         crate::guard_fast::set_for_test(None);
@@ -3387,9 +3836,8 @@ pub(crate) mod tests {
     fn take_split_many_batches_contiguous_ranges_into_one_protect() {
         let p = pool(8);
         let tracked = track(p, 8 * PAGE, true).expect("pool memory is tracked");
-        let ranges: Vec<(usize, usize)> = (0..8)
-            .map(|i| (p + i * PAGE, p + (i + 1) * PAGE))
-            .collect();
+        let ranges: Vec<(usize, usize)> =
+            (0..8).map(|i| (p + i * PAGE, p + (i + 1) * PAGE)).collect();
         PROTECTS.with(|n| n.set(0));
         let got = tracked.take_split_many(&ranges);
         assert_eq!(
@@ -3416,7 +3864,9 @@ pub(crate) mod tests {
         let all = || t.take(p, p + 4 * PAGE);
         // SAFETY: (every write below) a byte of our pool; a guarded page
         // faults into the handler, which saves it first where it is armed.
-        let write = |page: usize, value: u8| unsafe { ((p + page * PAGE + 8) as *mut u8).write_volatile(value) };
+        let write = |page: usize, value: u8| unsafe {
+            ((p + page * PAGE + 8) as *mut u8).write_volatile(value)
+        };
         let saved = |page: usize| t.saved(p / PAGE + page).map(|bytes| bytes[8]);
         all();
         write(0, 1);
@@ -3430,7 +3880,10 @@ pub(crate) mod tests {
         for page in 0..4 {
             write(page, 2);
         }
-        assert_eq!([saved(0), saved(1), saved(2), saved(3)], [Some(1), None, Some(0), None]);
+        assert_eq!(
+            [saved(0), saved(1), saved(2), saved(3)],
+            [Some(1), None, Some(0), None]
+        );
         assert_eq!(saved(0), None, "handed out once");
         all();
         // Armed again by a range holding it.
@@ -3501,7 +3954,8 @@ pub(crate) mod tests {
         let plain = vec![0u8; 2 * PAGE];
         assert!(track(plain.as_ptr() as usize, plain.len(), true).is_none());
         // SAFETY: a reservation of ours, freed below.
-        let r = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        let r = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_READWRITE) }
+            as usize;
         assert_ne!(r, 0);
         let t = track(r, 2 * PAGE, true).expect("reserved memory is tracked");
         assert_eq!(t.take(r, r + 2 * PAGE).len(), 1, "copied once (as zeros)");
@@ -3535,7 +3989,10 @@ pub(crate) mod tests {
             MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * PAGE).Value as usize
         };
         assert_ne!(view, 0);
-        assert!(track(view, 2 * PAGE, false).is_none(), "views only where asked");
+        assert!(
+            track(view, 2 * PAGE, false).is_none(),
+            "views only where asked"
+        );
         let t = track(view, 2 * PAGE, true).expect("views are tracked");
         assert_eq!(t.take(view, view + 2 * PAGE), [(view, view + 2 * PAGE)]); // now read-only
         let mut file = tempfile::tempfile().unwrap();
@@ -3547,14 +4004,20 @@ pub(crate) mod tests {
             let into = unsafe { std::slice::from_raw_parts_mut((view + 100) as *mut u8, 13) };
             file.read(into).is_ok_and(|n| n == 13)
         };
-        assert!(!read(&mut file), "the kernel does not fault into our handler");
+        assert!(
+            !read(&mut file),
+            "the kernel does not fault into our handler"
+        );
         let write = writing(view + 100, 13);
         // A tracker taking the page meanwhile leaves it open.
         assert_eq!(t.take(view, view + 2 * PAGE), [(view, view + PAGE)]);
         assert!(read(&mut file));
         drop(write);
-        // SAFETY: the bytes just read.
-        assert_eq!(unsafe { std::slice::from_raw_parts((view + 100) as *const u8, 13) }, b"from the disk");
+        assert_eq!(
+            // SAFETY: the bytes just read.
+            unsafe { std::slice::from_raw_parts((view + 100) as *const u8, 13) },
+            b"from the disk"
+        );
         assert_eq!(t.take(view, view + 2 * PAGE), [(view, view + PAGE)]);
         drop(t);
         // As the runtime does before it unmaps: the guards let go of the
@@ -3564,14 +4027,22 @@ pub(crate) mod tests {
         // there counted as guarded already, so its writes went unseen (#31).
         title_memory_remapped(view, 2 * PAGE);
         // SAFETY: our view.
-        unsafe { UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+        unsafe {
+            UnmapViewOfFile(
+                windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: view as *mut _,
+                },
+            )
+        };
     }
 
     /// `pages` pages of a fresh pagefile section mapped twice (as the
     /// title's pool view and tiled heap show the same physical pages),
     /// reported as the runtime does when it maps them.
     pub(crate) fn twin_views(pages: usize) -> (usize, usize) {
-        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile,
+        };
         let len = pages * PAGE;
         // SAFETY: a pagefile section mapped read-write twice; the test
         // keeps both views.
@@ -3637,7 +4108,11 @@ pub(crate) mod tests {
             ) as usize;
             assert_ne!(base, 0);
             let map = |at: usize, offset: usize, n: usize| {
-                VirtualFree(at as *mut _, n * PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+                VirtualFree(
+                    at as *mut _,
+                    n * PAGE,
+                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+                );
                 let view = MapViewOfFile3(
                     section,
                     GetCurrentProcess(),
@@ -3701,7 +4176,10 @@ pub(crate) mod tests {
         assert_eq!(t.take(a, a + 2 * PAGE), [(a, a + 2 * PAGE)]);
         // SAFETY: the second view of the pages, guarded by the take.
         unsafe { ((b + PAGE + 4) as *mut u32).write_volatile(7) };
-        assert!(read_only(a + PAGE), "marked, still guarded: no call to guard it again");
+        assert!(
+            read_only(a + PAGE),
+            "marked, still guarded: no call to guard it again"
+        );
         assert_eq!(t.take(a, a + 2 * PAGE), [(a + PAGE, a + 2 * PAGE)]);
         // SAFETY: the tracked view, which shows the write.
         assert_eq!(unsafe { ((a + PAGE + 4) as *const u32).read_volatile() }, 7);
@@ -3758,7 +4236,9 @@ pub(crate) mod tests {
     /// take it again, and leaves it guarded: a later write still counts.
     #[test]
     fn a_retake_marks_the_copies_and_keeps_the_guard() {
-        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery};
+        use windows_sys::Win32::System::Memory::{
+            MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery,
+        };
         let protection = |at: usize| {
             // SAFETY: plain data filled in by the query.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -3807,11 +4287,17 @@ pub(crate) mod tests {
         assert_eq!(texture.take(p, p + 2 * PAGE), [(p, p + 2 * PAGE)]);
         retake(p + PAGE, 16);
         assert!(copy.changed(p / PAGE + 1), "the copy takes it again");
-        assert!(!texture.changed(p / PAGE + 1) && texture.clean(), "the texture's tracker is left alone");
+        assert!(
+            !texture.changed(p / PAGE + 1) && texture.clean(),
+            "the texture's tracker is left alone"
+        );
         assert_eq!(copy.take(p, p + 2 * PAGE), [(p + PAGE, p + 2 * PAGE)]);
         // SAFETY: a page of our pool, guarded: the handler opens it.
         unsafe { ((p + PAGE + 8) as *mut u8).write_volatile(1) };
-        assert!(copy.changed(p / PAGE + 1) && texture.changed(p / PAGE + 1), "a title write marks both");
+        assert!(
+            copy.changed(p / PAGE + 1) && texture.changed(p / PAGE + 1),
+            "a title write marks both"
+        );
     }
 
     /// A write under way on another mapping of a page keeps the page open
@@ -3917,14 +4403,25 @@ pub(crate) mod tests {
     #[test]
     fn taken_never_guards_untracked_pages() {
         use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualAlloc,
-            VirtualFree, VirtualQuery,
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree, VirtualQuery,
         };
         // SAFETY: plain reservation and commit of our own memory.
-        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) }
+            as usize;
         assert_ne!(base, 0);
-        // SAFETY: inside our reservation.
-        assert!(!unsafe { VirtualAlloc((base + 2 * PAGE) as *const _, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        assert!(
+            // SAFETY: inside our reservation.
+            !unsafe {
+                VirtualAlloc(
+                    (base + 2 * PAGE) as *const _,
+                    2 * PAGE,
+                    MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            }
+            .is_null()
+        );
         let t = track(base, 4 * PAGE, true).expect("reserved memory counts as runtime memory");
         assert!(!t.is_untracked(base / PAGE) && !t.is_untracked(base / PAGE + 1));
         assert!(t.is_untracked(base / PAGE + 2) && t.is_untracked(base / PAGE + 3));
@@ -3934,7 +4431,10 @@ pub(crate) mod tests {
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
         unsafe { VirtualQuery((base + 2 * PAGE) as *const _, &mut info, size_of_val(&info)) };
-        assert_eq!(info.Protect, PAGE_READWRITE, "untracked plain memory must stay writable");
+        assert_eq!(
+            info.Protect, PAGE_READWRITE,
+            "untracked plain memory must stay writable"
+        );
         drop(t);
         // SAFETY: our reservation.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
@@ -3989,7 +4489,10 @@ pub(crate) mod tests {
                 }
             },
         );
-        assert!(watch_calls <= 32, "expected O(log n) probes, got {watch_calls}");
+        assert!(
+            watch_calls <= 32,
+            "expected O(log n) probes, got {watch_calls}"
+        );
         assert_eq!(query_calls, 2, "one query per non-pool region");
         let expected: Vec<usize> = (0..1000).chain(1500..2000).collect();
         assert_eq!(kept, expected);
@@ -4027,7 +4530,10 @@ pub(crate) mod tests {
 
         // 1 bulk call + 10 committed per-page calls + 1 failing call at 110 = 12.
         assert_eq!(protect_calls, 12);
-        assert_eq!(query_calls, 1, "one VirtualQuery for the whole uncommitted tail");
+        assert_eq!(
+            query_calls, 1,
+            "one VirtualQuery for the whole uncommitted tail"
+        );
         assert_eq!(taken, run);
         assert_eq!(protected, (100..110).collect::<BTreeSet<_>>());
         assert_eq!(unmapped_pages, (110..164).collect::<Vec<_>>());
@@ -4093,8 +4599,11 @@ pub(crate) mod tests {
             let _g = guards();
             assert!(!handle_write_fault(unmapped + 16));
         }
-        // SAFETY: reservation allocated above.
-        assert_ne!(unsafe { VirtualFree(unmapped as *mut _, 0, MEM_RELEASE) }, 0);
+        assert_ne!(
+            // SAFETY: reservation allocated above.
+            unsafe { VirtualFree(unmapped as *mut _, 0, MEM_RELEASE) },
+            0
+        );
 
         // Protection-flag matrix on a private scratch page.
         // SAFETY: fresh private page owned by this test, freed below.
@@ -4308,14 +4817,19 @@ pub(crate) mod tests {
             ((p + 16) as *mut u32).write_volatile(0xDEAD_BEEF);
             ((p + PAGE + 16) as *mut u32).write_volatile(0xCAFE_BABE);
         }
-        let saved0 = t.saved(p / PAGE).expect("armed page must save pre-write bytes");
+        let saved0 = t
+            .saved(p / PAGE)
+            .expect("armed page must save pre-write bytes");
         assert_eq!(
             u32::from_le_bytes(saved0[16..20].try_into().unwrap()),
             0xAAAA_1111,
             "saved baseline must capture pre-write bytes before PAGE_READWRITE"
         );
         assert!(t.changed(p / PAGE));
-        assert!(t.saved(p / PAGE + 1).is_none(), "unarmed page saves nothing");
+        assert!(
+            t.saved(p / PAGE + 1).is_none(),
+            "unarmed page saves nothing"
+        );
         assert!(
             t.changed(p / PAGE + 1),
             "unarmed page written by CPU must stay changed so copy-back keeps CPU bytes"
@@ -4393,7 +4907,9 @@ pub(crate) mod tests {
                 let page_idx = iter % 2;
                 let off = (iter * 16) % (PAGE - 8);
                 // SAFETY: write through alias view `b`; backed by same section as `a`.
-                unsafe { ((b + page_idx * PAGE + off) as *mut u64).write_volatile(iter as u64 + 1) };
+                unsafe {
+                    ((b + page_idx * PAGE + off) as *mut u64).write_volatile(iter as u64 + 1)
+                };
             }
             done.store(true, Ordering::Release);
         });
@@ -4430,7 +4946,10 @@ pub(crate) mod tests {
         assert_eq!(m.chunks.get(&(c2_p0 >> ALIAS_CHUNK_SHIFT)), Some(&2));
         assert!(m.overlaps_chunks(c0_p0, c0_p0 + 1));
         assert!(m.overlaps_chunks(c0_p0 + 1, c0_p2 + 1));
-        assert!(!m.overlaps_chunks(2usize << ALIAS_CHUNK_SHIFT, (2usize << ALIAS_CHUNK_SHIFT) + 4));
+        assert!(!m.overlaps_chunks(
+            2usize << ALIAS_CHUNK_SHIFT,
+            (2usize << ALIAS_CHUNK_SHIFT) + 4
+        ));
 
         m.remove_page(c0_p0);
         assert_eq!(m.chunks.get(&(c0_p0 >> ALIAS_CHUNK_SHIFT)), Some(&1));
@@ -4506,7 +5025,11 @@ pub(crate) fn own_write(own: Own) -> causes::OwnWrite {
 /// copy-back).
 pub(crate) fn own_write_untold(own: Own) -> causes::OwnWrite {
     let told = causes::own();
-    causes::OwnWrite::new(if matches!(told, Own::Kernel) { own } else { told })
+    causes::OwnWrite::new(if matches!(told, Own::Kernel) {
+        own
+    } else {
+        told
+    })
 }
 
 /// Guard opens by cause, real protections against pages only counted, and
@@ -4634,7 +5157,11 @@ pub(crate) mod causes {
         let [fault, remap, kernel, back, read, mapped] = t.opens;
         let [kernel_mb, back_mb, read_mb, mapped_mb] = t.own_mb;
         let [already, changing, calls, pages, failed] = t.protect;
-        let per_flight = if t.flights > 0.0 { pages / t.flights } else { 0.0 };
+        let per_flight = if t.flights > 0.0 {
+            pages / t.flights
+        } else {
+            0.0
+        };
         format!(
             "guard opens per frame (calls, pages): title write faults {:.0}, {:.0}; our copy-back {:.0}, {:.0} \
              ({back_mb:.1} MB written); read-backs {:.0}, {:.0} ({read_mb:.1} MB); CPU copies into title memory \
@@ -4642,8 +5169,20 @@ pub(crate) mod causes {
              remaps {:.0}, {:.0}; guarding: {already:.0} pages already guarded, {changing:.0} to guard, \
              VirtualProtect {calls:.0} calls for {pages:.0} pages ({failed:.0} failed), {per_flight:.1} pages \
              a flight over {:.1} flights; {:.0} pages shaders wrote left guarded (MANGROVE_GPU_WRITES_GUARDED)",
-            fault[0], fault[1], back[0], back[1], read[0], read[1], mapped[0], mapped[1], kernel[0], kernel[1],
-            remap[0], remap[1], t.flights, t.kept,
+            fault[0],
+            fault[1],
+            back[0],
+            back[1],
+            read[0],
+            read[1],
+            mapped[0],
+            mapped[1],
+            kernel[0],
+            kernel[1],
+            remap[0],
+            remap[1],
+            t.flights,
+            t.kept,
         )
     }
 
@@ -4673,9 +5212,22 @@ pub(crate) mod causes {
                 kept: 120.0,
             };
             let l = line(&t);
-            assert!(l.contains("title write faults 1230, 1230; our copy-back 40, 300 (18.5 MB written)"), "{l}");
-            assert!(l.contains("3600 pages already guarded, 1500 to guard"), "{l}");
-            assert!(l.contains("VirtualProtect 900 calls for 1500 pages (0 failed), 50.0 pages a flight"), "{l}");
+            assert!(
+                l.contains(
+                    "title write faults 1230, 1230; our copy-back 40, 300 (18.5 MB written)"
+                ),
+                "{l}"
+            );
+            assert!(
+                l.contains("3600 pages already guarded, 1500 to guard"),
+                "{l}"
+            );
+            assert!(
+                l.contains(
+                    "VirtualProtect 900 calls for 1500 pages (0 failed), 50.0 pages a flight"
+                ),
+                "{l}"
+            );
             assert!(l.contains("120 pages shaders wrote left guarded"), "{l}");
         }
 

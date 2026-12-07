@@ -345,7 +345,14 @@ impl Shader {
                 return result;
             }
         }
-        let result = self.op(block, "legacyF16ToF32", Attr::ReadNone, self.t.f32, 131, &[h]);
+        let result = self.op(
+            block,
+            "legacyF16ToF32",
+            Attr::ReadNone,
+            self.t.f32,
+            131,
+            &[h],
+        );
         // Earlier instructions in this block dominate later uses. Once the
         // cache fills, other half operands still go through normal emission.
         if reusable && self.half_widenings.len() < MAX_WIDENINGS {
@@ -627,9 +634,17 @@ impl Shader {
         self.nonuniform_handles += u32::from(nonuniform);
         // An index past the host's heap faults the device (a console shader
         // reads whatever memory follows its heap): the last slot instead.
-        let last = self.m.i32(if sampler { HEAP_SAMPLERS } else { HEAP_VIEWS } - 1);
-        let over = self.m.cmp(block, pred::IUGT, index, last);
-        let index = self.m.select(block, over, last, index);
+        // In range, the clamp is the identity and goes out
+        // (`super::heap_indices_in_range`).
+        let index = if !super::heap_indices_in_range() {
+            let last = self
+                .m
+                .i32(if sampler { HEAP_SAMPLERS } else { HEAP_VIEWS } - 1);
+            let over = self.m.cmp(block, pred::IUGT, index, last);
+            self.m.select(block, over, last, index)
+        } else {
+            index
+        };
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,
@@ -673,7 +688,11 @@ impl Shader {
             (flags::LOW_PRECISION, uses.native16),
             (flags::NATIVE_LOW_PRECISION, uses.native16),
         ] {
-            self.flags = if used { self.flags | flag } else { self.flags & !flag };
+            self.flags = if used {
+                self.flags | flag
+            } else {
+                self.flags & !flag
+            };
         }
         // UAVs outside pixel and compute programs (the write and read marks
         // of vertex, geometry and mesh programs), as DXC counts them: UAV
@@ -1211,7 +1230,14 @@ mod half_widening_tests {
                 let f = if reuse {
                     s.widen_half(block, half)
                 } else {
-                    s.op(block, "legacyF16ToF32", Attr::ReadNone, s.t.f32, 131, &[half])
+                    s.op(
+                        block,
+                        "legacyF16ToF32",
+                        Attr::ReadNone,
+                        s.t.f32,
+                        131,
+                        &[half],
+                    )
                 };
                 s.m.cast(block, Cast::Bitcast, f, s.t.i32)
             };
@@ -1227,7 +1253,9 @@ mod half_widening_tests {
                 Attr::NoUnwind,
                 s.t.void,
                 140,
-                &[output, offset, undef, left, right, undef, undef, mask, align],
+                &[
+                    output, offset, undef, left, right, undef, undef, mask, align,
+                ],
             );
             s.m.terminate(block, Term::Ret);
             let pso = host.compute_pipeline_with(&root, &s.finish()).unwrap();
@@ -1272,7 +1300,14 @@ mod tests {
         let (or, zero, one) = (s.m.i32(2), s.m.i32(0), s.m.i32(1));
         let iu = s.m.undef(s.t.i32);
         let i32t = s.t.i32;
-        s.op(b, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, or, zero, iu, iu, one]);
+        s.op(
+            b,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            78,
+            &[h, or, zero, iu, iu, one],
+        );
         s.m.terminate(b, Term::Ret);
         s.finish()
     }

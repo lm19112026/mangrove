@@ -99,7 +99,10 @@ fn watch(base: usize, every: std::time::Duration) {
     }
     let disp = i32::from_le_bytes([getter[3], getter[4], getter[5], getter[6]]);
     let global = (base + GETTER_RVA + 7).wrapping_add_signed(disp as isize);
-    tracing::info!(every_s = every.as_secs(), "MANGROVE_STREAM_WATCH: watching the title's streaming requests");
+    tracing::info!(
+        every_s = every.as_secs(),
+        "MANGROVE_STREAM_WATCH: watching the title's streaming requests"
+    );
     let mut stats = vec![0u8; STATS_LEN];
     let mut last = None;
     loop {

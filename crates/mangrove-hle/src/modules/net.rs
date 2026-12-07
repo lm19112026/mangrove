@@ -522,7 +522,14 @@ fn dual_stack(s: Socket) -> bool {
     const IPV6_V6ONLY: i32 = 27;
     let get = host!("ws2_32.dll", "getsockopt": extern "system" fn(Socket, i32, i32, *mut u8, *mut i32) -> i32);
     let (mut only, mut size) = (1u32, 4i32);
-    get(s, IPPROTO_IPV6, IPV6_V6ONLY, (&raw mut only).cast(), &mut size) == 0 && only == 0
+    get(
+        s,
+        IPPROTO_IPV6,
+        IPV6_V6ONLY,
+        (&raw mut only).cast(),
+        &mut size,
+    ) == 0
+        && only == 0
 }
 
 /// All interfaces become loopback, the only one an unplugged console has;
@@ -544,7 +551,8 @@ pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
                 SocketAddr::V4(_) => local[4..8].copy_from_slice(&[127, 0, 0, 1]),
                 // `sockaddr_in6`: the address is bytes 8 to 24.
                 SocketAddr::V6(_) if dual_stack(s) => {
-                    local[8..24].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1]);
+                    local[8..24]
+                        .copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1]);
                 }
                 SocketAddr::V6(_) => local[23] = 1,
             }
@@ -1002,13 +1010,23 @@ mod tests {
             (s, a)
         };
         let (s, a) = bound(false);
-        assert_eq!(&a[8..24], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], "[::1]");
+        assert_eq!(
+            &a[8..24],
+            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            "[::1]"
+        );
         close(s);
         let (s, a) = bound(true);
-        assert_eq!(&a[8..24], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1]);
+        assert_eq!(
+            &a[8..24],
+            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1]
+        );
         assert_eq!(listen(s, 1), 0);
         let port = u16::from_be_bytes([a[2], a[3]]);
-        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(), "IPv4 loopback reaches it");
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(),
+            "IPv4 loopback reaches it"
+        );
         close(s);
     }
 

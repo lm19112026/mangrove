@@ -16,6 +16,8 @@
 //! at 128 bits and the high half with `vextractf128 [m+16], ymm, 1`. Every
 //! store piece is checked against the image's bytes before it is patched.
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 /// A store piece decoded: VEX fields and its memory operand.
 #[derive(Debug, Clone, Copy)]
 struct Wide {

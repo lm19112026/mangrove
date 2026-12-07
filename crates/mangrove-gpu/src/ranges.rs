@@ -35,9 +35,7 @@ pub(crate) fn disjoint_spans_value(value: Option<&std::ffi::OsStr>) -> bool {
 #[cfg(windows)]
 pub(crate) fn disjoint_spans_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        disjoint_spans_value(std::env::var_os("MANGROVE_DISJOINT_SPANS").as_deref())
-    })
+    *ON.get_or_init(|| disjoint_spans_value(std::env::var_os("MANGROVE_DISJOINT_SPANS").as_deref()))
 }
 
 /// Coalesces an ascending sequence of half-open `[from, to)` intervals whose

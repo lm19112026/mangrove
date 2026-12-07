@@ -43,7 +43,9 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// One direct-memory test at a time; the known-writes tests take it too,
+/// while the arena of direct memory is up or not.
+pub(crate) static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Direct title memory on for this thread, submissions synchronous, one
 /// test at a time; `None` where the host cannot do it.
@@ -295,8 +297,11 @@ impl Pass {
         Pass { root, pso }
     }
 
-    /// `dst = src + 1` over `WORDS` words of direct title memory.
+    /// `dst = src + 1` over `WORDS` words of direct title memory, as a
+    /// dispatch is recorded (`draw.rs`'s bind flushes the copies' writes
+    /// first).
     fn run(&self, list: &super::HostList, src: usize, dst: usize) {
+        list.flush_direct_backs();
         let gpu = |at: usize| arena(at).gpu(at as u64);
         // SAFETY: an open list; live objects of ours.
         unsafe {
@@ -859,4 +864,73 @@ fn a_decommit_keeps_direct_pages_zeroed() {
         crate::direct::decommitting(other, PAGE),
         vec![(other, PAGE)]
     );
+}
+
+/// Indirect records in direct memory are clamped where today's in-place
+/// records are: hoisted into the list's prelude unless the list itself
+/// writes them before (`HostList::clamp_blocker`), which a write declared
+/// over them makes it do.
+#[test]
+fn indirect_records_in_direct_memory_follow_their_lists_writes() {
+    let Some(_on) = On::new() else { return };
+    let host = crate::host::host().unwrap();
+    let m = Backed::new(1);
+    assert!(
+        !crate::indirect::clamped_in_place(m.at as u64, 64, None),
+        "not held back for being direct"
+    );
+    let list = host.new_list().unwrap();
+    assert!(
+        list.clamp_blocker(m.at as u64, 64, None).is_none(),
+        "nothing written before: hoisted"
+    );
+    arena(m.at).gpu_writes(&list, m.at as u64, 64, false);
+    assert!(
+        list.clamp_blocker(m.at as u64, 64, None).is_some(),
+        "written by the list before: not hoisted"
+    );
+    HostCommands::close(&list);
+}
+
+/// A typed view's host copy over direct memory written by a shader is
+/// copied into the span on the GPU before the list's next command: a
+/// direct reader after it (a draw of vertices a typed compute pass wrote,
+/// mt283's faces) reads what it wrote, in the same list.
+#[test]
+fn what_a_copy_over_direct_memory_is_written_reaches_direct_readers_after_it() {
+    let Some(_on) = On::new() else { return };
+    crate::direct::TEST_COPY_SYNC.with(|c| c.set(Some(true)));
+    let host = crate::host::host().unwrap();
+    let pass = Pass::new();
+    let m = Backed::new(2);
+    let (src, mid, out) = (m.page(0), m.page(0) + 0x1000, m.page(1));
+    write(src, |k| 0x4000 + k as u32);
+    // A host copy of its own over `mid` (as a typed view gets one).
+    let (copy, own) =
+        crate::shadow::for_view(mid as u64 + 4, BYTES as u64, 16).expect("a copy of its own");
+    assert!(own && !copy.is_aliased());
+    let list = host.new_list().unwrap();
+    // `copy[mid..] = src + 1`, written through the copy.
+    // SAFETY: an open list; live objects of ours.
+    unsafe {
+        list.list.SetComputeRootSignature(&pass.root);
+        list.list.SetPipelineState(&pass.pso);
+        list.list
+            .SetComputeRootShaderResourceView(0, arena(src).gpu(src as u64));
+        list.list
+            .SetComputeRootUnorderedAccessView(1, copy.gpu(mid as u64 + 4));
+        list.list.Dispatch(1, 1, 1);
+    }
+    copy.gpu_writes(&list, mid as u64 + 4, BYTES as u64, false);
+    // A direct reader after it in the same list: `out = mid + 1`.
+    pass.run(&list, mid + 4, out);
+    HostCommands::close(&list);
+    host.execute(&[&list]);
+    assert_eq!(
+        read(out),
+        plus(0x4002),
+        "the direct reader saw the copy's write"
+    );
+    crate::direct::TEST_COPY_SYNC.with(|c| c.set(None));
+    drop(copy);
 }

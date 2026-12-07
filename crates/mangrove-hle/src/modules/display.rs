@@ -4,8 +4,10 @@
 
 use std::ffi::{c_char, c_void};
 
+#[cfg(windows)]
+use super::xgameruntime::put;
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, add_ref, missing, put, text,
+    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, add_ref, missing, text,
 };
 
 /// HDR mode; asked for with this interface id since 2020.
@@ -239,6 +241,10 @@ mod hdr {
         assert_eq!(info.min_tone_map_luminance, 0.0);
         assert_eq!(info.max_tone_map_luminance, 100.0);
         assert_eq!(info.max_full_frame_tone_map_luminance, 100.0);
-        assert_eq!(try_enable_hdr(&HDR_OBJECT, 1, std::ptr::null_mut()), 2, "no info asked for");
+        assert_eq!(
+            try_enable_hdr(&HDR_OBJECT, 1, std::ptr::null_mut()),
+            2,
+            "no info asked for"
+        );
     }
 }

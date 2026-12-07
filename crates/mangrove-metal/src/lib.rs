@@ -27,6 +27,8 @@ pub mod external;
 pub mod framegen;
 pub mod fx;
 pub mod interpolator;
+#[cfg(windows)]
+pub mod mvfg;
 pub mod present;
 pub mod render;
 
@@ -52,6 +54,12 @@ pub struct ConstMemoryPointer {
 pub const STORAGE_SHARED: u64 = 0;
 /// `WMTResourceOptions`: only the GPU reaches the memory.
 pub const STORAGE_PRIVATE: u64 = 32;
+/// `WMTResourceOptions`: the memory is the render pass's tiles. A
+/// memoryless texture has no device memory of its own: it is an attachment
+/// of a render pass and nothing else (no sampler, no copy, no later pass
+/// reads it), its contents living and dying with the pass (D4 step 2,
+/// memoryless intermediates).
+pub const STORAGE_MEMORYLESS: u64 = 48;
 /// `WMTResourceOptions`: hazards not tracked by Metal (we place barriers).
 pub const HAZARD_UNTRACKED: u64 = 256;
 
@@ -621,9 +629,25 @@ impl Winemetal {
         ptr: *mut c_void,
         len: u64,
     ) -> Option<(Handle, u64)> {
+        // SAFETY: by the caller.
+        unsafe { self.buffer_over_with(device, ptr, len, STORAGE_SHARED) }
+    }
+
+    /// [`Winemetal::buffer_over`] with Metal resource `options` (its hazard
+    /// tracking mode, [`HAZARD_UNTRACKED`]).
+    ///
+    /// # Safety
+    /// As [`Winemetal::buffer_over`].
+    pub unsafe fn buffer_over_with(
+        &self,
+        device: Handle,
+        ptr: *mut c_void,
+        len: u64,
+        options: u64,
+    ) -> Option<(Handle, u64)> {
         let mut info = BufferInfo {
             length: len,
-            options: STORAGE_SHARED,
+            options,
             memory: MemoryPointer { ptr },
             gpu_address: 0,
         };
@@ -1111,6 +1135,12 @@ pub struct Msc {
     /// Placement heaps, sparse buffers and their mappings: `None` from an
     /// older mangrovemsc.
     tiles: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+    /// Metal 4 command encoding for the title's compute and copy work:
+    /// `None` from an older mangrovemsc.
+    mtl4: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+    /// Indirect command buffers for `ExecuteIndirect`'s dispatches: `None`
+    /// from an older mangrovemsc.
+    icb: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
 }
 
 /// A request about the pipeline archive (`crates/mangrovemsc-unix`'s
@@ -1430,6 +1460,176 @@ pub mod tiles_op {
     pub const WAIT_KICKED: u32 = 11;
 }
 
+/// A request to mangrovemsc's Metal 4 encoding call (`crates/mangrovemsc-unix`'s
+/// `mtl4::Mtl4Params`, field for field): see [`Msc::mtl4`].
+#[repr(C)]
+pub struct Mtl4Params {
+    pub op: u32,
+    pub device: u64,
+    pub queue: u64,
+    pub mtl4: u64,
+    pub event: u64,
+    pub allocator: u64,
+    pub residency: u64,
+    /// A second `id<MTLResidencySet>` of the queue (0: none): the tiles'
+    /// set, whose placement heaps the run's kernels write into.
+    pub residency_b: u64,
+    pub cmdbuf: u64,
+    pub encoder: u64,
+    /// 0 the chain is the compute encoder's commands, 1 the blit encoder's
+    /// (the two kind spaces share their numbers).
+    pub space: u32,
+    pub cmds: *const c_void,
+    pub encoded: u64,
+    pub skipped: u64,
+    pub value: u64,
+    pub release: u64,
+    /// `WAIT`: how long to wait for the event, in milliseconds.
+    pub timeout_ms: u64,
+    pub error: [u8; 256],
+}
+
+const _: () = assert!(size_of::<Mtl4Params>() == 392);
+
+impl Mtl4Params {
+    /// A request for `op` with nothing else filled in.
+    pub fn new(op: u32) -> Mtl4Params {
+        Mtl4Params {
+            op,
+            device: 0,
+            queue: 0,
+            mtl4: 0,
+            event: 0,
+            allocator: 0,
+            residency: 0,
+            residency_b: 0,
+            cmdbuf: 0,
+            encoder: 0,
+            space: 0,
+            cmds: std::ptr::null(),
+            encoded: 0,
+            skipped: 0,
+            value: 0,
+            release: 0,
+            timeout_ms: 0,
+            error: [0; 256],
+        }
+    }
+}
+
+/// A request to mangrovemsc's indirect command buffer call
+/// (`crates/mangrovemsc-unix`'s `icb::IcbParams`, field for field): see
+/// [`Msc::icb`] and [`icb_op`].
+#[repr(C)]
+pub struct IcbParams {
+    pub op: u32,
+    /// `ENCODE`, `EXECUTE`: the records.
+    pub count: u32,
+    pub device: u64,
+    /// `ENCODE`, `EXECUTE`: the open compute encoder.
+    pub encoder: u64,
+    /// Out of `NEW_KERNEL`, in to `ENCODE`: the encode kernel's pipeline.
+    pub kernel: u64,
+    /// Out of `NEW_BUFFER`, in to `ENCODE` and `EXECUTE`: the ICB.
+    pub icb: u64,
+    /// `ENCODE`: the records' buffer and byte offset.
+    pub records: u64,
+    pub records_offset: u64,
+    /// `ENCODE`: the buffer holding the encode kernel's parameters, at the
+    /// byte offset.
+    pub params: u64,
+    pub params_offset: u64,
+    /// `ENCODE`: the buffer the kernel finds the ICB in, at the byte offset
+    /// (`NEW_BUFFER` writes the ICB's resource ID at its start when it is
+    /// not 0).
+    pub container: u64,
+    pub container_offset: u64,
+    /// `ICB_PIPELINE`: the function in, the pipeline out.
+    pub function: u64,
+    /// `NEW_BUFFER`: the most commands.
+    pub max_commands: u64,
+    /// Out of `NEW_BUFFER`: the ICB's resource ID.
+    pub resource_id: u64,
+    pub error: [u8; 256],
+}
+
+const _: () = assert!(size_of::<IcbParams>() == 8 + 13 * 8 + 256);
+
+impl IcbParams {
+    /// A request for `op` with nothing else filled in.
+    pub fn new(op: u32) -> IcbParams {
+        IcbParams {
+            op,
+            count: 0,
+            device: 0,
+            encoder: 0,
+            kernel: 0,
+            icb: 0,
+            records: 0,
+            records_offset: 0,
+            params: 0,
+            params_offset: 0,
+            container: 0,
+            container_offset: 0,
+            function: 0,
+            max_commands: 0,
+            resource_id: 0,
+            error: [0; 256],
+        }
+    }
+}
+
+/// The indirect command buffer call's operations ([`IcbParams::op`]).
+pub mod icb_op {
+    /// The encode kernel's pipeline.
+    pub const NEW_KERNEL: u32 = 0;
+    /// An ICB of dispatch commands.
+    pub const NEW_BUFFER: u32 = 1;
+    /// A pipeline of a function that an ICB's commands may run.
+    pub const ICB_PIPELINE: u32 = 2;
+    /// The encode kernel's dispatch on the encoder.
+    pub const ENCODE: u32 = 3;
+    /// The ICB's first commands on the encoder.
+    pub const EXECUTE: u32 = 4;
+}
+
+/// The bytes of the encode kernel's parameters
+/// (`crates/mangrovemsc-unix`'s `icb::EncodeParams`).
+pub const ICB_PARAMS_SIZE: usize = 32;
+
+/// The bytes of the buffer the encode kernel finds the ICB in.
+pub const ICB_CONTAINER_SIZE: usize = 8;
+
+/// The Metal 4 encoding call's operations ([`Mtl4Params::op`]).
+pub mod mtl4_op {
+    /// A queue's `MTL4CommandQueue` and event, made on first use.
+    pub const QUEUE: u32 = 0;
+    /// A new `MTL4CommandAllocator`.
+    pub const ALLOC: u32 = 1;
+    /// The allocator's command buffers are done with.
+    pub const ALLOC_RESET: u32 = 2;
+    /// A command buffer over the allocator and its compute encoder.
+    pub const BEGIN: u32 = 3;
+    /// winemetal's commands into the open encoder.
+    pub const ENCODE: u32 = 4;
+    /// The encoder and the command buffer are ended.
+    pub const END: u32 = 5;
+    /// The command buffer on the MTL4 queue.
+    pub const COMMIT: u32 = 6;
+    /// The queue's event at the value the commit reaches.
+    pub const SIGNAL: u32 = 7;
+    /// One object let go.
+    pub const RELEASE: u32 = 8;
+    /// Waits (up to `timeout_ms`) for the queue's event to reach `value`.
+    pub const WAIT: u32 = 9;
+    /// The run's MTL4 queue waits for the tile mappings' event of Metal
+    /// queue `queue` to reach `value` (before the next commit).
+    pub const WAIT_TILES: u32 = 10;
+    /// The tile mappings' MTL4 queue of Metal queue `queue` waits for
+    /// `event` to reach `value` (before the mapping asked for next).
+    pub const TILES_WAIT: u32 = 11;
+}
+
 /// A placement heap of shared memory ([`Msc::tiles_heap_create`]): an
 /// `MTLHeap` of type placement, shared storage, untracked, and one buffer
 /// placed over all of it at offset 0, through which the CPU and the GPU
@@ -1554,7 +1754,8 @@ impl Msc {
                     }
                     let convert = GetProcAddress(module, c"mangrove_msc_convert".as_ptr().cast())?;
                     let release = GetProcAddress(module, c"mangrove_msc_release".as_ptr().cast())?;
-                    let pipeline = GetProcAddress(module, c"mangrove_msc_pipeline".as_ptr().cast())?;
+                    let pipeline =
+                        GetProcAddress(module, c"mangrove_msc_pipeline".as_ptr().cast())?;
                     let residency =
                         GetProcAddress(module, c"mangrove_msc_residency".as_ptr().cast())?;
                     let debug = GetProcAddress(module, c"mangrove_msc_debug".as_ptr().cast());
@@ -1577,6 +1778,8 @@ impl Msc {
                         archived_pipeline: optional(c"mangrove_msc_archived_pipeline"),
                         library_from_source: optional(c"mangrove_msc_library_from_source"),
                         tiles: optional(c"mangrove_msc_tiles"),
+                        mtl4: optional(c"mangrove_msc_mtl4"),
+                        icb: optional(c"mangrove_msc_icb"),
                     })
                 }
             })
@@ -1998,6 +2201,60 @@ impl Msc {
     pub unsafe fn tiles(&self, p: &mut TilesParams) -> Result<(), String> {
         let Some(f) = self.tiles else {
             return Err("this mangrovemsc has no tiles call".into());
+        };
+        // SAFETY: by the caller; the block outlives the call.
+        if unsafe { f((&raw mut *p).cast()) } != 0 {
+            let end = p
+                .error
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(p.error.len());
+            return Err(String::from_utf8_lossy(&p.error[..end]).into_owned());
+        }
+        Ok(())
+    }
+
+    /// Whether this mangrovemsc has the Metal 4 encoding call
+    /// ([`Msc::mtl4`], D6).
+    pub fn has_mtl4(&self) -> bool {
+        self.mtl4.is_some()
+    }
+
+    /// Whether this mangrovemsc has the indirect command buffer call
+    /// ([`Msc::icb`], D8).
+    pub fn has_icb(&self) -> bool {
+        self.icb.is_some()
+    }
+
+    /// Runs the indirect command buffer request `p`.
+    ///
+    /// # Safety
+    /// `p`'s Metal objects are live and of the kinds its op takes.
+    pub unsafe fn icb(&self, p: &mut IcbParams) -> Result<(), String> {
+        let Some(f) = self.icb else {
+            return Err("this mangrovemsc has no indirect command buffer call".into());
+        };
+        // SAFETY: by the caller; the block outlives the call.
+        if unsafe { f((&raw mut *p).cast()) } != 0 {
+            let end = p
+                .error
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(p.error.len());
+            return Err(String::from_utf8_lossy(&p.error[..end]).into_owned());
+        }
+        Ok(())
+    }
+
+    /// Runs the Metal 4 encoding request `p`.
+    ///
+    /// # Safety
+    /// `p`'s Metal objects are live and of the kinds its op takes, and its
+    /// `cmds` chain (when its op reads one) holds as many commands as the
+    /// encoder takes.
+    pub unsafe fn mtl4(&self, p: &mut Mtl4Params) -> Result<(), String> {
+        let Some(f) = self.mtl4 else {
+            return Err("this mangrovemsc has no Metal 4 call".into());
         };
         // SAFETY: by the caller; the block outlives the call.
         if unsafe { f((&raw mut *p).cast()) } != 0 {

@@ -19,7 +19,11 @@ pub(crate) fn share(value: Option<&str>) -> Option<f32> {
         return Some(1.0);
     }
     let share = rest.strip_prefix(':')?.trim().parse().ok();
-    Some(share.filter(|s: &f32| s.is_finite() && *s > 0.0).unwrap_or(1.0))
+    Some(
+        share
+            .filter(|s: &f32| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0),
+    )
 }
 
 /// `MANGROVE_AMBIENT_LEFT=<multiple>`: how much of what the title's resolve
@@ -60,7 +64,12 @@ pub(crate) const MIX: [f32; 4] = [0.2, 1.2, 0.2, 2.5];
 pub(crate) fn mix(value: Option<&str>) -> [f32; 4] {
     let mut mix = MIX;
     for (to, v) in mix.iter_mut().zip(value.unwrap_or_default().split(',')) {
-        if let Some(v) = v.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v >= 0.0) {
+        if let Some(v) = v
+            .trim()
+            .parse()
+            .ok()
+            .filter(|v: &f32| v.is_finite() && *v >= 0.0)
+        {
             *to = v;
         }
     }
@@ -79,11 +88,20 @@ pub(crate) const NO_KEEP: u8 = 8;
 pub(crate) const NO_RAISE: u8 = 16;
 pub(crate) const PROBE: [(u8, &str); 7] = [
     (0, "nothing"),
-    (NO_GATHER, "the gather (the cells' places and the points' light: the points stay as they were)"),
+    (
+        NO_GATHER,
+        "the gather (the cells' places and the points' light: the points stay as they were)",
+    ),
     (NO_SHADE, "the creases' shade"),
     (NO_HOLD, "the reflections' hold"),
-    (NO_KEEP, "the keeping (the cells and the slow mean stay as they were)"),
-    (NO_RAISE, "the raising with its gather (the title's own light image stays)"),
+    (
+        NO_KEEP,
+        "the keeping (the cells and the slow mean stay as they were)",
+    ),
+    (
+        NO_RAISE,
+        "the raising with its gather (the title's own light image stays)",
+    ),
     (NO_GATHER | NO_HOLD | NO_KEEP | NO_RAISE, "every pass"),
 ];
 
@@ -251,10 +269,24 @@ const SETTLE_UNSET: &str = "250,3";
 /// the slow mean goes [`FOLLOW`] of the way a frame whatever the frame
 /// rate.
 pub(crate) fn settle(value: Option<&str>) -> Option<Settle> {
-    let mut parts = value.unwrap_or(SETTLE_UNSET).split(',').map(|p| p.trim().parse::<f32>().ok());
-    let ms = parts.next().flatten().filter(|v| v.is_finite() && *v > 0.0)?;
-    let jump = parts.next().flatten().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(3.0);
-    let fresh = parts.next().flatten().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+    let mut parts = value
+        .unwrap_or(SETTLE_UNSET)
+        .split(',')
+        .map(|p| p.trim().parse::<f32>().ok());
+    let ms = parts
+        .next()
+        .flatten()
+        .filter(|v| v.is_finite() && *v > 0.0)?;
+    let jump = parts
+        .next()
+        .flatten()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(3.0);
+    let fresh = parts
+        .next()
+        .flatten()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
     Some(Settle { ms, jump, fresh })
 }
 
@@ -650,7 +682,13 @@ pub(crate) fn constants(p: &Pass) -> [u32; CONSTANTS] {
     for (to, f) in out.iter_mut().zip(floats) {
         *to = f.to_bits();
     }
-    out[7..12].copy_from_slice(&[p.size[0], p.size[1], u32::from(p.flat), p.air.to_bits(), p.slices]);
+    out[7..12].copy_from_slice(&[
+        p.size[0],
+        p.size[1],
+        u32::from(p.flat),
+        p.air.to_bits(),
+        p.slices,
+    ]);
     out[12..16].copy_from_slice(&[p.jump, p.fresh, p.dt, p.held].map(f32::to_bits));
     out[16..20].copy_from_slice(&p.mix.map(f32::to_bits));
     out[20..23].copy_from_slice(&p.sky.map(f32::to_bits));
@@ -679,7 +717,11 @@ pub(crate) fn start_line(
     } else {
         "no floor under it".to_owned()
     };
-    let shaded = if shade[0] > 0.0 { "shaded from depth" } else { "not shaded" };
+    let shaded = if shade[0] > 0.0 {
+        "shaded from depth"
+    } else {
+        "not shaded"
+    };
     let left = if most > 0.0 {
         format!("what the title's resolve left counts up to {most} times it")
     } else {
@@ -736,7 +778,11 @@ pub(crate) struct Seen {
 /// mean, the least and the most luminance of the points, the mean
 /// luminance written and the part of the points under the floor. Points
 /// that are not a number are left out.
-pub(crate) fn over_the_picture(points: impl Iterator<Item = [f32; 3]>, share: f32, floor: f32) -> ([f32; 3], f32, f32) {
+pub(crate) fn over_the_picture(
+    points: impl Iterator<Item = [f32; 3]>,
+    share: f32,
+    floor: f32,
+) -> ([f32; 3], f32, f32) {
     let (mut sum, mut least, mut most, mut n) = (0.0f64, f32::INFINITY, 0.0f32, 0u32);
     let (mut written, mut under) = (0.0f64, 0u32);
     for l in points.map(luminance).filter(|l| l.is_finite()) {
@@ -774,7 +820,13 @@ pub(crate) fn frame_line(
         None => String::new(),
     };
     let what = match seen {
-        Some(Seen { mean: [r, g, b], floor: least_light, points: [mean, least, most], written, under }) => format!(
+        Some(Seen {
+            mean: [r, g, b],
+            floor: least_light,
+            points: [mean, least, most],
+            written,
+            under,
+        }) => format!(
             "the light around (slow mean) is {r:.4} {g:.4} {b:.4}, luminance {:.4}; the picture's \
              {PX}x{PY} points hold a luminance of {mean:.4} on average (least {least:.4}, most \
              {most:.4}); the floor (MANGROVE_AMBIENT_FLOOR={floor}) is {:.4}, and {:.0}% of the points \
@@ -817,7 +869,11 @@ pub(crate) mod reference {
     }
 
     fn cross(a: V3, b: V3) -> V3 {
-        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
     }
 
     /// [`Scene::gather`] at the point `p`.
@@ -844,7 +900,9 @@ pub(crate) mod reference {
         let all = all.map(|v| v / whole);
         let toward = toward.map(|v| v / whole);
         let one = |colour: usize| {
-            let d: Vec<f32> = (0..3).map(|k| by[colour][k] / whole - all[colour] * toward[k]).collect();
+            let d: Vec<f32> = (0..3)
+                .map(|k| by[colour][k] / whole - all[colour] * toward[k])
+                .collect();
             [d[0], d[1], d[2], all[colour]]
         };
         [one(0), one(1), one(2)]
@@ -868,7 +926,10 @@ pub(crate) mod reference {
             let d = (self.depth)(at[0] as u32, at[1] as u32);
             let z = (self.near / d.max(1e-7)).min(1000.0);
             let (w, h) = (w as f32, h as f32);
-            let ndc = [(p[0] as f32 + 0.5) / w * 2.0 - 1.0, (p[1] as f32 + 0.5) / h * 2.0 - 1.0];
+            let ndc = [
+                (p[0] as f32 + 0.5) / w * 2.0 - 1.0,
+                (p[1] as f32 + 0.5) / h * 2.0 - 1.0,
+            ];
             [ndc[0] * self.tan_y * w / h * z, -ndc[1] * self.tan_y * z, z]
         }
 
@@ -898,7 +959,9 @@ pub(crate) mod reference {
         /// build (#631). Each point's arithmetic is unchanged, so the result
         /// is the same to the bit.
         pub(crate) fn gather(&self, light: &[V3], places: &[V4]) -> Vec<[V4; 3]> {
-            let seen: Vec<V3> = (0..PX * PY).map(|i| self.seen(self.middle(i % PX, i / PX, PX, PY))).collect();
+            let seen: Vec<V3> = (0..PX * PY)
+                .map(|i| self.seen(self.middle(i % PX, i / PX, PX, PY)))
+                .collect();
             let mut points = vec![[[0.0f32; 4]; 3]; seen.len()];
             let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
             let part = seen.len().div_ceil(threads);
@@ -920,8 +983,16 @@ pub(crate) mod reference {
             let c = self.seen(p);
             let at = |dx: i32, dy: i32| self.seen([p[0] + dx, p[1] + dy]);
             let (l, r, u, d) = (at(-1, 0), at(1, 0), at(0, -1), at(0, 1));
-            let dx = if (l[2] - c[2]).abs() < (r[2] - c[2]).abs() { sub(c, l) } else { sub(r, c) };
-            let dy = if (u[2] - c[2]).abs() < (d[2] - c[2]).abs() { sub(c, u) } else { sub(d, c) };
+            let dx = if (l[2] - c[2]).abs() < (r[2] - c[2]).abs() {
+                sub(c, l)
+            } else {
+                sub(r, c)
+            };
+            let dy = if (u[2] - c[2]).abs() < (d[2] - c[2]).abs() {
+                sub(c, u)
+            } else {
+                sub(d, c)
+            };
             let mut n = cross(dy, dx);
             n[2] -= 1e-9;
             let len = dot(n, n).sqrt();
@@ -939,11 +1010,15 @@ pub(crate) mod reference {
                     let a = i as f32 * 2.399963 + noise * std::f32::consts::TAU;
                     let far = ((i as f32 + 0.5) / N as f32).sqrt() * px;
                     // (`round` of the shader rounds halves to even.)
-                    let o = [(a.cos() * far).round_ties_even() as i32, (a.sin() * far).round_ties_even() as i32];
+                    let o = [
+                        (a.cos() * far).round_ties_even() as i32,
+                        (a.sin() * far).round_ties_even() as i32,
+                    ];
                     let v = sub(self.seen([p[0] + o[0], p[1] + o[1]]), c);
                     let vv = dot(v, v);
                     let over = dot(v, n) - 0.004 * c[2] - 0.005;
-                    shut += over.max(0.0) / (vv + 1e-6).sqrt() * (1.0 - vv / (radius * radius)).clamp(0.0, 1.0);
+                    shut += over.max(0.0) / (vv + 1e-6).sqrt()
+                        * (1.0 - vv / (radius * radius)).clamp(0.0, 1.0);
                 }
                 open = (1.0 - strength * 2.0 * shut / N as f32).clamp(0.0, 1.0);
             }
@@ -952,7 +1027,14 @@ pub(crate) mod reference {
 
         /// The `RAISE` pass at texel `p`: the light written there, before
         /// it is packed. `was` is what the title's resolve left.
-        pub(crate) fn raise(&self, p: [i32; 2], points: &[[V4; 3]], around: V4, set: &super::Pass, was: V3) -> V3 {
+        pub(crate) fn raise(
+            &self,
+            p: [i32; 2],
+            points: &[[V4; 3]],
+            around: V4,
+            set: &super::Pass,
+            was: V3,
+        ) -> V3 {
             self.raise_over(p, points, around, set, was, [0.0; 3])
         }
 
@@ -978,7 +1060,8 @@ pub(crate) mod reference {
                 (n, open) = self.surface(p, set.shade[0], set.shade[1]);
                 let noise = noise(p);
                 let g = [0, 1].map(|k| {
-                    (p[k] as f32 + 0.5) / self.size[k] as f32 * [PX, PY][k] as f32 - 0.5 + (noise - 0.5) * 0.5
+                    (p[k] as f32 + 0.5) / self.size[k] as f32 * [PX, PY][k] as f32 - 0.5
+                        + (noise - 0.5) * 0.5
                 });
                 let g0 = g.map(f32::floor);
                 let f = [g[0] - g0[0], g[1] - g0[1]];
@@ -1039,9 +1122,13 @@ pub(crate) mod reference {
                 let mut sum = [0.0f32; 3];
                 for s in 0..25u32 {
                     let at = |cell: u32, sample: u32, size: u32, cells: u32| {
-                        ((cell as f32 + (sample as f32 + 0.5) / 5.0) * size as f32 / cells as f32) as u32
+                        ((cell as f32 + (sample as f32 + 0.5) / 5.0) * size as f32 / cells as f32)
+                            as u32
                     };
-                    let mut c = radiance(at(i % CX, s % 5, size[0], CX), at(i / CX, s / 5, size[1], CY));
+                    let mut c = radiance(
+                        at(i % CX, s % 5, size[0], CX),
+                        at(i / CX, s / 5, size[1], CY),
+                    );
                     if !c.iter().all(|&v| (0.0..65100.0).contains(&v)) {
                         c = [0.0; 3];
                     }
@@ -1067,7 +1154,10 @@ pub(crate) mod reference {
             }
         }
         let now = now.map(|v| v / cells.len() as f32);
-        let (a, b) = (luma(now).max(1e-5), luma([was[0], was[1], was[2]]).max(1e-5));
+        let (a, b) = (
+            luma(now).max(1e-5),
+            luma([was[0], was[1], was[2]]).max(1e-5),
+        );
         let jumped = jump > 0.0 && (a / b).max(b / a) > jump;
         if was[3] > 0.0 && !jumped {
             let m = [0, 1, 2].map(|k| was[k] + (now[k] - was[k]) * follow);
@@ -1087,11 +1177,22 @@ pub(crate) mod reference {
 
     /// [`bound_air`] with the floor's light `least` counted as light
     /// around.
-    pub(crate) fn bound_air_over(c: V3, air: f32, around: V3, seen_there: V3, away: f32, least: V3) -> V3 {
+    pub(crate) fn bound_air_over(
+        c: V3,
+        air: f32,
+        around: V3,
+        seen_there: V3,
+        away: f32,
+        least: V3,
+    ) -> V3 {
         let (near, far) = (luma(around), luma(seen_there));
         let cap = air * (near + (far - near) * away).max(luma(least));
         let has = luma(c);
-        if has > cap { c.map(|v| v * (cap / has)) } else { c }
+        if has > cap {
+            c.map(|v| v * (cap / has))
+        } else {
+            c
+        }
     }
 
     /// The `HOLD` pass: a reflection `there`, held to the part `held` of
@@ -1102,11 +1203,21 @@ pub(crate) mod reference {
     }
 
     /// [`hold`] with the floor's light `least` counted as light around.
-    pub(crate) fn hold_over(there: V3, set: &super::Pass, around: V3, seen_there: V3, least: V3) -> V3 {
+    pub(crate) fn hold_over(
+        there: V3,
+        set: &super::Pass,
+        around: V3,
+        seen_there: V3,
+        least: V3,
+    ) -> V3 {
         let light = [0, 1, 2].map(|k| seen_there[k] + (around[k] - seen_there[k]) * set.mix[0]);
         let cap = (luma(light) * set.level).max(luma(least)) * set.held;
         let has = luma(there);
-        if has > cap { there.map(|v| v * (cap / has)) } else { there }
+        if has > cap {
+            there.map(|v| v * (cap / has))
+        } else {
+            there
+        }
     }
 
     /// The light that follows the sky dome, as the `MEAN` pass (and
@@ -1127,7 +1238,11 @@ pub(crate) mod reference {
     /// The floor's light a pass with `set` writes: its constant light, or
     /// with a sky part the light that follows a dome of mean `dome`.
     pub(crate) fn floor_light(set: &super::Pass, dome: V3) -> V3 {
-        if set.sky[0] > 0.0 { sky_light(dome, set.sky) } else { set.floor }
+        if set.sky[0] > 0.0 {
+            sky_light(dome, set.sky)
+        } else {
+            set.floor
+        }
     }
 
     /// R9G9B9E5 as the shader packs it.
@@ -1159,7 +1274,16 @@ mod tests {
     /// else is left to the constant stand-in.
     #[test]
     fn the_estimate_is_asked_for_by_name() {
-        for other in [None, Some(""), Some("0"), Some("off"), Some("1"), Some("0.6"), Some("on"), Some("constant:0.3")] {
+        for other in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("off"),
+            Some("1"),
+            Some("0.6"),
+            Some("on"),
+            Some("constant:0.3"),
+        ] {
             assert_eq!(share(other), None, "{other:?}");
         }
         assert_eq!(share(Some("estimate")), Some(1.0));
@@ -1167,7 +1291,14 @@ mod tests {
         assert_eq!(share(Some("estimate:0.8")), Some(0.8));
         assert_eq!(share(Some("estimate: 2")), Some(2.0));
         // A share that is no number above 0 counts as 1.
-        for odd in ["estimate:", "estimate:x", "estimate:0", "estimate:-1", "estimate:nan", "estimate:inf"] {
+        for odd in [
+            "estimate:",
+            "estimate:x",
+            "estimate:0",
+            "estimate:-1",
+            "estimate:nan",
+            "estimate:inf",
+        ] {
             assert_eq!(share(Some(odd)), Some(1.0), "{odd}");
         }
         // Not the estimate: another word that starts the same.
@@ -1184,7 +1315,14 @@ mod tests {
     /// mean near the eye, what is seen in its direction far away.
     #[test]
     fn the_air_is_bounded_by_the_light_around() {
-        for unset in [None, Some(""), Some("0"), Some("-2"), Some("x"), Some("inf")] {
+        for unset in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("-2"),
+            Some("x"),
+            Some("inf"),
+        ] {
             assert_eq!(air(unset), 0.0, "{unset:?}");
         }
         assert_eq!(air(Some(" 3 ")), 3.0);
@@ -1192,9 +1330,15 @@ mod tests {
         let (around, window) = ([0.1f32; 3], [2.0f32; 3]);
         // Near the eye: three times the room's light, its colour kept.
         let veil = bound_air([3.0, 2.0, 1.0], 3.0, around, window, 0.0);
-        assert!(near(luma(veil), 0.3, 1e-4) && near(veil[0] / veil[2], 3.0, 1e-4), "{veil:?}");
+        assert!(
+            near(luma(veil), 0.3, 1e-4) && near(veil[0] / veil[2], 3.0, 1e-4),
+            "{veil:?}"
+        );
         // Toward the window, far away: three times the window's.
-        assert_eq!(bound_air([3.0, 2.0, 1.0], 3.0, around, window, 1.0), [3.0, 2.0, 1.0]);
+        assert_eq!(
+            bound_air([3.0, 2.0, 1.0], 3.0, around, window, 1.0),
+            [3.0, 2.0, 1.0]
+        );
         let half = bound_air([9.0; 3], 3.0, around, window, 0.5);
         assert!(near(half[0], 3.0 * 1.05, 1e-4), "{half:?}");
         // Darker air is not raised.
@@ -1209,14 +1353,37 @@ mod tests {
         let (around, there) = ([0.2f32; 3], [1.0f32, 1.0, 1.0]);
         // The light around the point: 0.8 of its own, 0.2 of the slow mean.
         let glaze = hold([6.0, 4.0, 2.0], &SET, around, there);
-        assert!(near(luma(glaze), 0.5 * 0.84, 1e-4) && near(glaze[0] / glaze[2], 3.0, 1e-4), "{glaze:?}");
+        assert!(
+            near(luma(glaze), 0.5 * 0.84, 1e-4) && near(glaze[0] / glaze[2], 3.0, 1e-4),
+            "{glaze:?}"
+        );
         assert_eq!(hold([0.1; 3], &SET, around, there), [0.1; 3]);
         // With the estimate's share.
-        assert!(near(hold([9.0; 3], &Pass { level: 0.5, ..SET }, around, there)[0], 0.21, 1e-4));
+        assert!(near(
+            hold([9.0; 3], &Pass { level: 0.5, ..SET }, around, there)[0],
+            0.21,
+            1e-4
+        ));
         // In a dark room, the sky's reflection goes with the room.
-        assert!(near(hold([9.0; 3], &SET, [0.02; 3], [0.01; 3])[0], 0.5 * 0.012, 1e-4));
+        assert!(near(
+            hold([9.0; 3], &SET, [0.02; 3], [0.01; 3])[0],
+            0.5 * 0.012,
+            1e-4
+        ));
         // With all of it the slow mean.
-        assert!(near(hold([9.0; 3], &Pass { mix: [1.0, 1.2, 0.2, 2.5], ..SET }, around, there)[0], 0.1, 1e-4));
+        assert!(near(
+            hold(
+                [9.0; 3],
+                &Pass {
+                    mix: [1.0, 1.2, 0.2, 2.5],
+                    ..SET
+                },
+                around,
+                there
+            )[0],
+            0.1,
+            1e-4
+        ));
     }
 
     #[test]
@@ -1234,7 +1401,14 @@ mod tests {
     /// lines as it is told, and starts with nothing left out.
     #[test]
     fn the_probe_leaves_parts_out_in_turn() {
-        for off in [None, Some(""), Some("0"), Some("x"), Some("-2"), Some("1.5")] {
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("x"),
+            Some("-2"),
+            Some("1.5"),
+        ] {
             assert_eq!(probe(off), None, "{off:?}");
         }
         assert_eq!(probe(Some(" 2 ")), Some(2));
@@ -1245,9 +1419,16 @@ mod tests {
         // Each part is left out alone once, and the last step leaves out
         // every pass that is recorded.
         for part in [NO_GATHER, NO_SHADE, NO_HOLD, NO_KEEP, NO_RAISE] {
-            assert_eq!(PROBE.iter().filter(|(out, _)| *out == part).count(), 1, "{part}");
+            assert_eq!(
+                PROBE.iter().filter(|(out, _)| *out == part).count(),
+                1,
+                "{part}"
+            );
         }
-        assert_eq!(PROBE[6].0 & (NO_KEEP | NO_RAISE | NO_HOLD), NO_KEEP | NO_RAISE | NO_HOLD);
+        assert_eq!(
+            PROBE[6].0 & (NO_KEEP | NO_RAISE | NO_HOLD),
+            NO_KEEP | NO_RAISE | NO_HOLD
+        );
     }
 
     /// The floor: a share of the constant stand-in's light, by default 0.3,
@@ -1261,29 +1442,57 @@ mod tests {
         assert_eq!(floor(Some("1")), 1.0);
         let (tint, follow) = ([1.0, 0.98, 0.94], Some([0.36, 0.05, 0.4]));
         // Following the dome: the gain cut, the least and the power kept.
-        assert_eq!(floor_of(0.5, 0.6, tint, follow, true), ([0.18, 0.05, 0.4], [0.0; 3]));
+        assert_eq!(
+            floor_of(0.5, 0.6, tint, follow, true),
+            ([0.18, 0.05, 0.4], [0.0; 3])
+        );
         // Until the dome is drawn, and with the sky not followed: the
         // constant level and colour.
         let constant = ([0.0, 0.0, 1.0], [0.3, 0.6 * 0.98 * 0.5, 0.6 * 0.94 * 0.5]);
         assert_eq!(floor_of(0.5, 0.6, tint, follow, false), constant);
         assert_eq!(floor_of(0.5, 0.6, tint, None, true), constant);
         // No floor: nothing, whatever the sky.
-        assert_eq!(floor_of(0.0, 0.6, tint, follow, true), ([0.0, 0.0, 1.0], [0.0; 3]));
+        assert_eq!(
+            floor_of(0.0, 0.6, tint, follow, true),
+            ([0.0, 0.0, 1.0], [0.0; 3])
+        );
         use super::reference::{floor_light, sky_light};
         // At night the sky's part is next to nothing and the least level
         // stays: 0.05 and a little, bluish.
         let night = sky_light([0.001; 3], [0.36 * 0.3, 0.05, 0.4]);
-        assert!(luma(night) > 0.04 && luma(night) < 0.06 && night[2] > night[0], "{night:?}");
+        assert!(
+            luma(night) > 0.04 && luma(night) < 0.06 && night[2] > night[0],
+            "{night:?}"
+        );
         // The constant stand-in's own night light: a level of 0.07, bluish.
-        assert!(near(luma(sky_light([0.001; 3], [0.36, 0.05, 0.4])), 0.054, 0.03));
+        assert!(near(
+            luma(sky_light([0.001; 3], [0.36, 0.05, 0.4])),
+            0.054,
+            0.03
+        ));
         // By day: the share of the sky's part plus the least, in the sky's
         // colour half washed out.
         let day = sky_light([4.0, 5.0, 8.0], [0.36 * 0.3, 0.05, 0.4]);
         let m = luma([4.0, 5.0, 8.0]);
-        assert!(near(luma(day), 0.108 * m.powf(0.4) + 0.05, 1e-4) && day[2] > day[1] && day[1] > day[0], "{day:?}");
-        let set = Pass { sky: [0.36 * 0.3, 0.05, 0.4], ..SET };
+        assert!(
+            near(luma(day), 0.108 * m.powf(0.4) + 0.05, 1e-4) && day[2] > day[1] && day[1] > day[0],
+            "{day:?}"
+        );
+        let set = Pass {
+            sky: [0.36 * 0.3, 0.05, 0.4],
+            ..SET
+        };
         assert_eq!(floor_light(&set, [4.0, 5.0, 8.0]), day);
-        assert_eq!(floor_light(&Pass { floor: [0.2, 0.1, 0.05], ..SET }, [4.0, 5.0, 8.0]), [0.2, 0.1, 0.05]);
+        assert_eq!(
+            floor_light(
+                &Pass {
+                    floor: [0.2, 0.1, 0.05],
+                    ..SET
+                },
+                [4.0, 5.0, 8.0]
+            ),
+            [0.2, 0.1, 0.05]
+        );
     }
 
     /// With a floor no texel gets less than it: a room with nothing lit on
@@ -1292,45 +1501,123 @@ mod tests {
     #[test]
     fn no_texel_gets_less_than_the_floor() {
         let depth = wall(4.0);
-        let scene = Scene { depth: &depth, size: [640, 360], near: 0.1, tan_y: 0.45 };
+        let scene = Scene {
+            depth: &depth,
+            size: [640, 360],
+            near: 0.1,
+            tan_y: 0.45,
+        };
         let least = [0.25f32, 0.25, 0.3];
         // The apartment of the opening: nearly nothing on screen.
         let dark = vec![[0.002f32; 3]; CELLS as usize];
         let dark_points = scene.gather(&dark, &scene.place());
-        let got = scene.raise_over([320, 180], &dark_points, [0.002, 0.002, 0.002, 1.0], &SET, [0.0; 3], least);
+        let got = scene.raise_over(
+            [320, 180],
+            &dark_points,
+            [0.002, 0.002, 0.002, 1.0],
+            &SET,
+            [0.0; 3],
+            least,
+        );
         assert_eq!(got, least);
-        assert!(scene.raise([320, 180], &dark_points, [0.002, 0.002, 0.002, 1.0], &SET, [0.0; 3])[0] < 0.003);
+        assert!(
+            scene.raise(
+                [320, 180],
+                &dark_points,
+                [0.002, 0.002, 0.002, 1.0],
+                &SET,
+                [0.0; 3]
+            )[0] < 0.003
+        );
         // The same without depth.
         let flat = Pass { flat: true, ..SET };
-        assert_eq!(scene.raise_over([320, 180], &dark_points, [0.002, 0.002, 0.002, 1.0], &flat, [0.0; 3], least), least);
+        assert_eq!(
+            scene.raise_over(
+                [320, 180],
+                &dark_points,
+                [0.002, 0.002, 0.002, 1.0],
+                &flat,
+                [0.0; 3],
+                least
+            ),
+            least
+        );
         // A lit room keeps its own light, each colour by itself.
         let lit = vec![[1.0f32, 0.5, 0.1]; CELLS as usize];
         let points = scene.gather(&lit, &scene.place());
-        let got = scene.raise_over([320, 180], &points, [1.0, 0.5, 0.1, 1.0], &SET, [0.0; 3], least);
-        assert!(near(got[0], 1.0, 1e-3) && near(got[1], 0.5, 1e-3) && near(got[2], 0.3, 1e-6), "{got:?}");
+        let got = scene.raise_over(
+            [320, 180],
+            &points,
+            [1.0, 0.5, 0.1, 1.0],
+            &SET,
+            [0.0; 3],
+            least,
+        );
+        assert!(
+            near(got[0], 1.0, 1e-3) && near(got[1], 0.5, 1e-3) && near(got[2], 0.3, 1e-6),
+            "{got:?}"
+        );
         // What the resolve left counts against the floored light.
         let left = Pass { most: 4.0, ..SET };
-        let got = scene.raise_over([320, 180], &dark_points, [0.002, 0.002, 0.002, 1.0], &left, [9.0; 3], [0.25; 3]);
+        let got = scene.raise_over(
+            [320, 180],
+            &dark_points,
+            [0.002, 0.002, 0.002, 1.0],
+            &left,
+            [9.0; 3],
+            [0.25; 3],
+        );
         assert!(near(got[0], 1.0, 1e-3), "{got:?}");
         // The floor is shaded in a crease as the estimate is.
         let size = [640u32, 360];
         let corner = move |_: u32, y: u32| {
             let down = ((y as f32 + 0.5) / size[1] as f32 * 2.0 - 1.0) * 0.45;
-            0.1 / if down > 0.0 { (0.6 / down).min(3.0) } else { 3.0 }
+            0.1 / if down > 0.0 {
+                (0.6 / down).min(3.0)
+            } else {
+                3.0
+            }
         };
-        let scene = Scene { depth: &corner, size, near: 0.1, tan_y: 0.45 };
+        let scene = Scene {
+            depth: &corner,
+            size,
+            near: 0.1,
+            tan_y: 0.45,
+        };
         let points = scene.gather(&dark, &scene.place());
         let crease = ((0.2 / 0.45 + 1.0) / 2.0 * 360.0) as i32 + 3;
         let (_, open) = scene.surface([320, crease], 1.0, 0.6);
-        let got = scene.raise_over([320, crease], &points, [0.002, 0.002, 0.002, 1.0], &SET, [0.0; 3], [0.25; 3]);
-        assert!(open < 0.9 && near(got[0], 0.25 * open, 1e-5), "{open} {got:?}");
+        let got = scene.raise_over(
+            [320, crease],
+            &points,
+            [0.002, 0.002, 0.002, 1.0],
+            &SET,
+            [0.0; 3],
+            [0.25; 3],
+        );
+        assert!(
+            open < 0.9 && near(got[0], 0.25 * open, 1e-5),
+            "{open} {got:?}"
+        );
         // Reflections: held to a part of the floor where the room is dark.
         use super::reference::{bound_air_over, hold, hold_over};
         assert!(hold([9.0; 3], &SET, [0.002; 3], [0.002; 3])[0] < 0.002);
-        assert!(near(hold_over([9.0; 3], &SET, [0.002; 3], [0.002; 3], [0.25; 3])[0], 0.125, 1e-4));
-        assert!(near(hold_over([9.0; 3], &SET, [2.0; 3], [2.0; 3], [0.25; 3])[0], 1.0, 1e-4));
+        assert!(near(
+            hold_over([9.0; 3], &SET, [0.002; 3], [0.002; 3], [0.25; 3])[0],
+            0.125,
+            1e-4
+        ));
+        assert!(near(
+            hold_over([9.0; 3], &SET, [2.0; 3], [2.0; 3], [0.25; 3])[0],
+            1.0,
+            1e-4
+        ));
         // The air: bounded by a multiple of the floor at least.
-        assert!(near(bound_air_over([9.0; 3], 3.0, [0.002; 3], [0.002; 3], 0.5, [0.25; 3])[0], 0.75, 1e-4));
+        assert!(near(
+            bound_air_over([9.0; 3], 3.0, [0.002; 3], [0.002; 3], 0.5, [0.25; 3])[0],
+            0.75,
+            1e-4
+        ));
     }
 
     #[test]
@@ -1345,22 +1632,40 @@ mod tests {
     /// constant stand-in's programs is taken for one of them.
     #[test]
     fn programs_are_known_by_name() {
-        assert_eq!(role_of(b"..tiled_lighting:CS_CacheScreenSpaceRadiance_eed2fc35_Wrapped.."), KEEPS);
+        assert_eq!(
+            role_of(b"..tiled_lighting:CS_CacheScreenSpaceRadiance_eed2fc35_Wrapped.."),
+            KEEPS
+        );
         assert_eq!(role_of(b"CS_CacheScreenSpaceRadianc"), 0);
         assert_eq!(role_of(b"scattering_transmittance_system:CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), LIGHTS_AIR);
-        assert_eq!(role_of(b"CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped"), 0);
+        assert_eq!(
+            role_of(b"CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped"),
+            0
+        );
         assert_eq!(role_of(b""), 0);
         use crate::ambient_set as constant;
-        assert_eq!(constant::role_of(RADIANCE_PROGRAM) | constant::role_of(AIR_PROGRAM), 0);
-        assert_eq!((KEEPS | LIGHTS_AIR) & (constant::RESOLVES | constant::ENDS_REFLECTIONS | constant::DRAWS_SKY), 0);
+        assert_eq!(
+            constant::role_of(RADIANCE_PROGRAM) | constant::role_of(AIR_PROGRAM),
+            0
+        );
+        assert_eq!(
+            (KEEPS | LIGHTS_AIR)
+                & (constant::RESOLVES | constant::ENDS_REFLECTIONS | constant::DRAWS_SKY),
+            0
+        );
         assert_eq!(KEEPS & LIGHTS_AIR, 0);
-        assert_eq!(role_of(constant::PROGRAM) | role_of(constant::REFLECTED) | role_of(constant::SKY), 0);
+        assert_eq!(
+            role_of(constant::PROGRAM) | role_of(constant::REFLECTED) | role_of(constant::SKY),
+            0
+        );
     }
 
     /// The names a shader source's constant buffer declares, in order.
     fn declared(source: &str) -> Vec<String> {
         let buffer = source.split_once("cbuffer").map_or("", |(_, rest)| rest);
-        let body = buffer.split_once('{').and_then(|(_, rest)| rest.split_once('}'));
+        let body = buffer
+            .split_once('{')
+            .and_then(|(_, rest)| rest.split_once('}'));
         body.map_or("", |(body, _)| body)
             .split(';')
             .filter_map(|decl| decl.split_whitespace().nth(1).map(str::to_owned))
@@ -1393,18 +1698,53 @@ mod tests {
         assert_eq!(floats, [0.8, 1.0, 0.6, 0.1, 0.45, 0.04, 4.0]);
         assert_eq!(c[7..12], [2560, 1440, 1, 3.0f32.to_bits(), 64]);
         assert_eq!(
-            c[12..20].iter().map(|&w| f32::from_bits(w)).collect::<Vec<_>>(),
+            c[12..20]
+                .iter()
+                .map(|&w| f32::from_bits(w))
+                .collect::<Vec<_>>(),
             [3.0, 1.5, 0.3, 0.5, 0.25, 1.0, 0.5, 2.0]
         );
         assert_eq!(
-            c[20..26].iter().map(|&w| f32::from_bits(w)).collect::<Vec<_>>(),
+            c[20..26]
+                .iter()
+                .map(|&w| f32::from_bits(w))
+                .collect::<Vec<_>>(),
             [0.108, 0.05, 0.4, 0.18, 0.17, 0.16]
         );
         assert_eq!(c[26..], [128, 64]);
         let declared = declared(SOURCE);
         assert_eq!(
             declared,
-            ["level", "strength", "radius", "near_z", "tan_y", "follow", "most", "width", "height", "flat", "air", "slices", "jump", "fresh", "dt", "held", "mean_part", "turn", "least_part", "most_part", "sky_gain", "sky_least", "sky_power", "floor_r", "floor_g", "floor_b", "sky_width", "sky_height"]
+            [
+                "level",
+                "strength",
+                "radius",
+                "near_z",
+                "tan_y",
+                "follow",
+                "most",
+                "width",
+                "height",
+                "flat",
+                "air",
+                "slices",
+                "jump",
+                "fresh",
+                "dt",
+                "held",
+                "mean_part",
+                "turn",
+                "least_part",
+                "most_part",
+                "sky_gain",
+                "sky_least",
+                "sky_power",
+                "floor_r",
+                "floor_g",
+                "floor_b",
+                "sky_width",
+                "sky_height"
+            ]
         );
         assert_eq!(declared.len(), CONSTANTS);
     }
@@ -1431,7 +1771,10 @@ mod tests {
             let line = line.trim_start();
             for buffer in ["cells[", "points["] {
                 if let Some(rest) = line.strip_prefix(buffer) {
-                    let after = rest.split_once(']').map_or("", |(_, after)| after).trim_start();
+                    let after = rest
+                        .split_once(']')
+                        .map_or("", |(_, after)| after)
+                        .trim_start();
                     assert!(!after.starts_with('=') || after.starts_with("=="), "{line}");
                 }
             }
@@ -1443,11 +1786,28 @@ mod tests {
             assert!(source.starts_with(&format!("#define {pass}\n")), "{pass}");
             assert!(SOURCE.contains(&format!("#ifdef {pass}\n")), "{pass}");
             // The helpers a pass calls are defined for it.
-            let body = SOURCE.split_once(&format!("#ifdef {pass}\n")).unwrap().1.split_once("#endif").unwrap().0;
-            assert_eq!(body.contains("seen("), source.contains("#define SEES\n"), "{pass}");
-            assert_eq!(body.contains("pack("), source.contains("#define PACKS\n"), "{pass}");
+            let body = SOURCE
+                .split_once(&format!("#ifdef {pass}\n"))
+                .unwrap()
+                .1
+                .split_once("#endif")
+                .unwrap()
+                .0;
+            assert_eq!(
+                body.contains("seen("),
+                source.contains("#define SEES\n"),
+                "{pass}"
+            );
+            assert_eq!(
+                body.contains("pack("),
+                source.contains("#define PACKS\n"),
+                "{pass}"
+            );
         }
-        assert_eq!((CELLS, CELL_BYTES, POINT_BYTES, FLOOR_AT), (2304, 73_760, 691_200, 4609));
+        assert_eq!(
+            (CELLS, CELL_BYTES, POINT_BYTES, FLOOR_AT),
+            (2304, 73_760, 691_200, 4609)
+        );
         assert!(SOURCE.contains("#define FLOOR_AT (2 * CELLS + 1)\n"));
         assert!(SOURCE.contains("#define CELLS 2304\n") && SOURCE.contains("#define PX 160\n"));
     }
@@ -1459,25 +1819,62 @@ mod tests {
         assert!(line.starts_with("MANGROVE_AMBIENT=estimate: "), "{line}");
         assert!(line.contains("(1 of it; 64x36 cells, 160x90 points; a texel is 0.2 the slow mean, turned 1.2 by its normal, between 0.2 and 2.5 times the mean around it), shaded from depth"), "{line}");
         assert!(line.contains("what the title's resolve left is replaced; reflections held to 0.5 of the light around; what the air scatters is left alone; "), "{line}");
-        assert!(line.ends_with("the mean of the light around goes 0.04 of the way a frame"), "{line}");
-        let line = start_line(0.5, [0.0, 0.6, 0.1, 0.45], 4.0, 3.0, settle(Some("250,3")), 0.0, MIX, 0.0);
+        assert!(
+            line.ends_with("the mean of the light around goes 0.04 of the way a frame"),
+            "{line}"
+        );
+        let line = start_line(
+            0.5,
+            [0.0, 0.6, 0.1, 0.45],
+            4.0,
+            3.0,
+            settle(Some("250,3")),
+            0.0,
+            MIX,
+            0.0,
+        );
         assert!(line.contains("not shaded; no floor under it; "), "{line}");
-        assert!(line.contains("(0.5 of it;") && line.contains("not shaded"), "{line}");
-        assert!(line.contains("counts up to 4 times it; reflections left alone; "), "{line}");
-        assert!(line.contains("the air scatters no more than 3 times the light around (MANGROVE_AMBIENT_AIR); "), "{line}");
+        assert!(
+            line.contains("(0.5 of it;") && line.contains("not shaded"),
+            "{line}"
+        );
+        assert!(
+            line.contains("counts up to 4 times it; reflections left alone; "),
+            "{line}"
+        );
+        assert!(
+            line.contains(
+                "the air scatters no more than 3 times the light around (MANGROVE_AMBIENT_AIR); "
+            ),
+            "{line}"
+        );
         assert!(line.ends_with("settles by the clock (MANGROVE_AMBIENT_SETTLE: 250 ms, a change by more than 3 times at once, 0 s fresh)"), "{line}");
     }
 
     #[test]
     fn the_frame_line_says_what_the_estimate_is() {
-        let seen = Seen { mean: [0.2, 0.1, 0.05], floor: [0.25; 3], points: [0.3, 0.01, 2.0], written: 0.31, under: 0.6 };
+        let seen = Seen {
+            mean: [0.2, 0.1, 0.05],
+            floor: [0.25; 3],
+            points: [0.3, 0.01, 2.0],
+            written: 0.31,
+            under: 0.6,
+        };
         let line = frame_line(0.5, 0.3, Some(seen), [1.0, 2.0, 0.0, 1.0], None);
         assert!(line.starts_with("ambient estimate (MANGROVE_AMBIENT=estimate): the light around (slow mean) is 0.2000 0.1000 0.0500, luminance 0.1177;"), "{line}");
-        assert!(line.contains("160x90 points hold a luminance of 0.3000 on average (least 0.0100, most 2.0000)"), "{line}");
+        assert!(
+            line.contains(
+                "160x90 points hold a luminance of 0.3000 on average (least 0.0100, most 2.0000)"
+            ),
+            "{line}"
+        );
         assert!(line.contains("the floor (MANGROVE_AMBIENT_FLOOR=0.3) is 0.2500, and 60% of the points are under it; texels are written about 0.3100 (the share 0.5 of the estimate, or the floor;"), "{line}");
         assert!(line.ends_with("; 1.0 keepings, 2.0 raisings, 1.0 holds of reflections and 0.0 bounds of the air/frame"), "{line}");
         let line = frame_line(1.0, 0.3, None, [0.0; 4], None);
-        assert!(line.contains("nothing kept yet: no dispatch of CS_CacheScreenSpaceRadiance seen"), "{line}");
+        assert!(
+            line.contains("nothing kept yet: no dispatch of CS_CacheScreenSpaceRadiance seen"),
+            "{line}"
+        );
         // With the probe, the line says what the frames above it lacked.
         let line = frame_line(0.5, 0.3, Some(seen), [1.0, 0.0, 0.0, 1.0], Some(5));
         assert!(line.ends_with("bounds of the air/frame; probe (MANGROVE_AMBIENT_PROBE) step 5 of 7: these frames were recorded without the raising with its gather (the title's own light image stays)"), "{line}");
@@ -1486,8 +1883,14 @@ mod tests {
         let points = [[1.0f32; 3], [3.0; 3], [f32::NAN, 0.0, 0.0], [2.0; 3]];
         let ([mean, least, most], written, under) = over_the_picture(points.into_iter(), 0.5, 0.75);
         assert!(near(mean, 2.0, 1e-5) && near(least, 1.0, 1e-5) && near(most, 3.0, 1e-5));
-        assert!(near(written, (0.75 + 1.5 + 1.0) / 3.0, 1e-5) && near(under, 1.0 / 3.0, 1e-5), "{written} {under}");
-        assert_eq!(over_the_picture(std::iter::empty(), 1.0, 0.0), ([0.0; 3], 0.0, 0.0));
+        assert!(
+            near(written, (0.75 + 1.5 + 1.0) / 3.0, 1e-5) && near(under, 1.0 / 3.0, 1e-5),
+            "{written} {under}"
+        );
+        assert_eq!(
+            over_the_picture(std::iter::empty(), 1.0, 0.0),
+            ([0.0; 3], 0.0, 0.0)
+        );
     }
 
     fn near(a: f32, b: f32, part: f32) -> bool {
@@ -1502,13 +1905,29 @@ mod tests {
         let size = [1280, 720];
         let grey = keep(&|_, _| [0.5, 0.25, 0.125], size);
         assert_eq!(grey.len(), CELLS as usize);
-        assert!(grey.iter().all(|c| near(c[0], 0.5, 1e-5) && near(c[1], 0.25, 1e-5) && near(c[2], 0.125, 1e-5)));
+        assert!(
+            grey.iter().all(|c| near(c[0], 0.5, 1e-5)
+                && near(c[1], 0.25, 1e-5)
+                && near(c[2], 0.125, 1e-5))
+        );
         // The left half lit: cells keep to their own texels.
         let halves = keep(&|x, _| if x < 640 { [1.0; 3] } else { [0.0; 3] }, size);
         assert!(near(halves[0][0], 1.0, 1e-5) && halves[(CX - 1) as usize][0] == 0.0);
-        assert!(near(halves[(CX / 2 - 1) as usize][0], 1.0, 1e-5) && halves[(CX / 2) as usize][0] == 0.0);
+        assert!(
+            near(halves[(CX / 2 - 1) as usize][0], 1.0, 1e-5)
+                && halves[(CX / 2) as usize][0] == 0.0
+        );
         // The sun's disc in one texel of a cell's 25.
-        let glint = keep(&|x, y| if (x, y) == (2, 2) { [60_000.0; 3] } else { [0.0; 3] }, size);
+        let glint = keep(
+            &|x, y| {
+                if (x, y) == (2, 2) {
+                    [60_000.0; 3]
+                } else {
+                    [0.0; 3]
+                }
+            },
+            size,
+        );
         assert!(near(glint[0][0], 20.0 / 25.0, 1e-3), "{}", glint[0][0]);
         for bad in [f32::NAN, f32::INFINITY, -1.0] {
             let cells = keep(&|_, _| [bad, 1.0, 1.0], size);
@@ -1516,7 +1935,13 @@ mod tests {
         }
         // Every texel sampled is inside the image, whatever its size.
         for size in [[1280, 720], [64, 36], [1, 1], [1921, 1081]] {
-            keep(&|x, y| { assert!(x < size[0] && y < size[1], "{x} {y}"); [0.0; 3] }, size);
+            keep(
+                &|x, y| {
+                    assert!(x < size[0] && y < size[1], "{x} {y}");
+                    [0.0; 3]
+                },
+                size,
+            );
         }
     }
 
@@ -1543,21 +1968,62 @@ mod tests {
     /// the seconds since the last jump counted.
     #[test]
     fn the_slow_mean_settles_by_the_clock() {
-        assert_eq!(settle(None), Some(Settle { ms: 250.0, jump: 3.0, fresh: 0.0 }));
+        assert_eq!(
+            settle(None),
+            Some(Settle {
+                ms: 250.0,
+                jump: 3.0,
+                fresh: 0.0
+            })
+        );
         assert_eq!(settle(Some("0")), None);
         assert_eq!(settle(Some("")), None);
         assert_eq!(settle(Some("x,3")), None);
-        assert_eq!(settle(Some("250")), Some(Settle { ms: 250.0, jump: 3.0, fresh: 0.0 }));
-        assert_eq!(settle(Some(" 500 , 0 , 1.5 ")), Some(Settle { ms: 500.0, jump: 0.0, fresh: 1.5 }));
-        assert_eq!(settle(Some("250,-1,x")), Some(Settle { ms: 250.0, jump: 3.0, fresh: 0.0 }));
+        assert_eq!(
+            settle(Some("250")),
+            Some(Settle {
+                ms: 250.0,
+                jump: 3.0,
+                fresh: 0.0
+            })
+        );
+        assert_eq!(
+            settle(Some(" 500 , 0 , 1.5 ")),
+            Some(Settle {
+                ms: 500.0,
+                jump: 0.0,
+                fresh: 1.5
+            })
+        );
+        assert_eq!(
+            settle(Some("250,-1,x")),
+            Some(Settle {
+                ms: 250.0,
+                jump: 3.0,
+                fresh: 0.0
+            })
+        );
         // A keeping's time: the first and after a pause as a frame of 33 ms.
-        assert_eq!([frame_ms(None), frame_ms(Some(0)), frame_ms(Some(300)), frame_ms(Some(1000)), frame_ms(Some(1001))], [33.0, 1.0, 300.0, 1000.0, 33.0]);
+        assert_eq!(
+            [
+                frame_ms(None),
+                frame_ms(Some(0)),
+                frame_ms(Some(300)),
+                frame_ms(Some(1000)),
+                frame_ms(Some(1001))
+            ],
+            [33.0, 1.0, 300.0, 1000.0, 33.0]
+        );
         // Not by the clock: 0.04 whatever the time.
         assert_eq!(follow(None, 300.0), FOLLOW);
         // By the clock, three frames of 100 ms go as far as one of 300 ms.
         let by = settle(Some("250"));
         let (short, long) = (follow(by, 100.0), follow(by, 300.0));
-        assert!(near(1.0 - (1.0 - short).powi(3), long, 1e-5) && near(long, 1.0 - (-1.2f32).exp(), 1e-6), "{short} {long}");
+        assert!(
+            near(1.0 - (1.0 - short).powi(3), long, 1e-5)
+                && near(long, 1.0 - (-1.2f32).exp(), 1e-6),
+            "{short} {long}"
+        );
         // At this line's 3 frames a second, 0.04 a frame takes 25 frames
         // (8 s) for what 250 ms does in one.
         assert!(long > 0.69);
@@ -1568,14 +2034,24 @@ mod tests {
         assert!(near(first[0], 1.0, 1e-5) && near(first[3], 0.001, 1e-5));
         // Half the light: followed, and the time since the jump runs.
         let next = mean(&dim, first, long, 3.0, 0.3);
-        assert!(near(next[0], 1.0 - 0.5 * long, 1e-5) && near(next[3], 0.301, 1e-4), "{next:?}");
+        assert!(
+            near(next[0], 1.0 - 0.5 * long, 1e-5) && near(next[3], 0.301, 1e-4),
+            "{next:?}"
+        );
         // A tenth of it (more than 3 times less): taken at once.
         let jumped = mean(&dark, next, long, 3.0, 0.3);
-        assert!(near(jumped[0], 0.1, 1e-3) && near(jumped[3], 0.001, 1e-5), "{jumped:?}");
+        assert!(
+            near(jumped[0], 0.1, 1e-3) && near(jumped[3], 0.001, 1e-5),
+            "{jumped:?}"
+        );
         // And as much more.
         assert!(near(mean(&lit, jumped, long, 3.0, 0.3)[0], 1.0, 1e-5));
         // No jump factor: followed.
-        assert!(near(mean(&dark, next, long, 0.0, 0.3)[0], next[0] + (0.1 - next[0]) * long, 1e-3));
+        assert!(near(
+            mean(&dark, next, long, 0.0, 0.3)[0],
+            next[0] + (0.1 - next[0]) * long,
+            1e-3
+        ));
     }
 
     /// A wall straight ahead at `metres`.
@@ -1607,19 +2083,47 @@ mod tests {
     #[test]
     fn texels_are_placed_by_depth() {
         let depth = wall(4.0);
-        let scene = Scene { depth: &depth, size: [640, 360], near: 0.1, tan_y: 0.45 };
+        let scene = Scene {
+            depth: &depth,
+            size: [640, 360],
+            near: 0.1,
+            tan_y: 0.45,
+        };
         let top_left = scene.seen([0, 0]);
         assert!(near(top_left[2], 4.0, 1e-5));
-        assert!(near(top_left[0], -(1.0 - 1.0 / 640.0) * 0.45 * 640.0 / 360.0 * 4.0, 1e-4), "{top_left:?}");
-        assert!(near(top_left[1], (1.0 - 1.0 / 360.0) * 0.45 * 4.0, 1e-4), "{top_left:?}");
+        assert!(
+            near(
+                top_left[0],
+                -(1.0 - 1.0 / 640.0) * 0.45 * 640.0 / 360.0 * 4.0,
+                1e-4
+            ),
+            "{top_left:?}"
+        );
+        assert!(
+            near(top_left[1], (1.0 - 1.0 / 360.0) * 0.45 * 4.0, 1e-4),
+            "{top_left:?}"
+        );
         // Outside the picture: the depth of the nearest texel.
         assert!(near(scene.seen([-5, 400])[2], 4.0, 1e-5));
         // The sky (depth 0) is far, not infinitely.
         let sky = |_: u32, _: u32| 0.0;
-        assert_eq!(Scene { depth: &sky, size: [640, 360], near: 0.1, tan_y: 0.45 }.seen([320, 180])[2], 1000.0);
+        assert_eq!(
+            Scene {
+                depth: &sky,
+                size: [640, 360],
+                near: 0.1,
+                tan_y: 0.45
+            }
+            .seen([320, 180])[2],
+            1000.0
+        );
         let places = scene.place();
         assert_eq!(places.len(), CELLS as usize);
-        assert!(places.iter().all(|c| near(c[2], 4.0, 1e-5) && near(c[3], 16.0, 1e-5)));
+        assert!(
+            places
+                .iter()
+                .all(|c| near(c[2], 4.0, 1e-5) && near(c[3], 16.0, 1e-5))
+        );
         assert!(places[0][0] < 0.0 && places[0][1] > 0.0 && places[(CELLS - 1) as usize][0] > 0.0);
     }
 
@@ -1629,23 +2133,42 @@ mod tests {
     #[test]
     fn even_light_stays_even() {
         let depth = wall(4.0);
-        let scene = Scene { depth: &depth, size: [640, 360], near: 0.1, tan_y: 0.45 };
+        let scene = Scene {
+            depth: &depth,
+            size: [640, 360],
+            near: 0.1,
+            tan_y: 0.45,
+        };
         let light = vec![[0.5f32, 0.25, 0.125]; CELLS as usize];
         let points = scene.gather(&light, &scene.place());
         assert_eq!(points.len(), (PX * PY) as usize);
         for p in &points {
             for (colour, want) in [0.5, 0.25, 0.125].into_iter().enumerate() {
                 assert!(near(p[colour][3], want, 1e-4), "{p:?}");
-                assert!(p[colour][..3].iter().all(|d| d.abs() < 1e-4 * want.max(1.0)), "{p:?}");
+                assert!(
+                    p[colour][..3]
+                        .iter()
+                        .all(|d| d.abs() < 1e-4 * want.max(1.0)),
+                    "{p:?}"
+                );
             }
         }
         for p in [[0, 0], [320, 180], [639, 359], [17, 301]] {
             let (n, open) = scene.surface(p, 1.0, 0.6);
             assert!(n[2] < -0.999 && open == 1.0, "{n:?} {open}");
             let written = scene.raise(p, &points, [0.5, 0.25, 0.125, 1.0], &SET, [0.0; 3]);
-            assert!(near(written[0], 0.5, 1e-3) && near(written[2], 0.125, 1e-3), "{written:?}");
+            assert!(
+                near(written[0], 0.5, 1e-3) && near(written[2], 0.125, 1e-3),
+                "{written:?}"
+            );
             // A share of it.
-            let half = scene.raise(p, &points, [0.5, 0.25, 0.125, 1.0], &Pass { level: 0.5, ..SET }, [0.0; 3]);
+            let half = scene.raise(
+                p,
+                &points,
+                [0.5, 0.25, 0.125, 1.0],
+                &Pass { level: 0.5, ..SET },
+                [0.0; 3],
+            );
             assert!(near(half[0], 0.25, 1e-3), "{half:?}");
         }
     }
@@ -1655,15 +2178,36 @@ mod tests {
     #[test]
     fn light_comes_from_where_it_is() {
         let depth = wall(4.0);
-        let scene = Scene { depth: &depth, size: [640, 360], near: 0.1, tan_y: 0.45 };
-        let light: Vec<V3> = (0..CELLS).map(|i| if i % CX < CX / 2 { [1.0, 0.0, 0.0] } else { [0.0; 3] }).collect();
+        let scene = Scene {
+            depth: &depth,
+            size: [640, 360],
+            near: 0.1,
+            tan_y: 0.45,
+        };
+        let light: Vec<V3> = (0..CELLS)
+            .map(|i| {
+                if i % CX < CX / 2 {
+                    [1.0, 0.0, 0.0]
+                } else {
+                    [0.0; 3]
+                }
+            })
+            .collect();
         let points = scene.gather(&light, &scene.place());
         let at = |x: u32, y: u32| points[(y * PX + x) as usize];
         let (left, right) = (at(10, 45), at(150, 45));
-        assert!(left[0][3] > 0.85 && right[0][3] < 0.15, "{} {}", left[0][3], right[0][3]);
+        assert!(
+            left[0][3] > 0.85 && right[0][3] < 0.15,
+            "{} {}",
+            left[0][3],
+            right[0][3]
+        );
         // Between them: half, and from the left (x right, so less than 0).
         let middle = at(80, 45);
-        assert!(middle[0][3] > 0.3 && middle[0][3] < 0.7 && middle[0][0] < -0.01, "{middle:?}");
+        assert!(
+            middle[0][3] > 0.3 && middle[0][3] < 0.7 && middle[0][0] < -0.01,
+            "{middle:?}"
+        );
         // No green or blue anywhere.
         assert!(points.iter().all(|p| p[1] == [0.0; 4] && p[2] == [0.0; 4]));
         // Texels in between are given what lies between their points, and
@@ -1671,15 +2215,31 @@ mod tests {
         let around = [0.5, 0.0, 0.0, 1.0];
         let dark = scene.raise([600, 180], &points, around, &SET, [0.0; 3])[0];
         let lit = scene.raise([40, 180], &points, around, &SET, [0.0; 3])[0];
-        assert!((0.75..1.0).contains(&lit) && (0.1 - 1e-4..0.25).contains(&dark), "{lit} {dark}");
+        assert!(
+            (0.75..1.0).contains(&lit) && (0.1 - 1e-4..0.25).contains(&dark),
+            "{lit} {dark}"
+        );
         // The mix: all of it the slow mean; no turn and no bounds; and the
         // bounds alone.
-        let mixed = |mix: [f32; 4], p: [i32; 2]| scene.raise(p, &points, around, &Pass { mix, ..SET }, [0.0; 3])[0];
+        let mixed = |mix: [f32; 4], p: [i32; 2]| {
+            scene.raise(p, &points, around, &Pass { mix, ..SET }, [0.0; 3])[0]
+        };
         assert!(near(mixed([1.0, 1.2, 0.2, 2.5], [600, 180]), 0.5, 1e-4));
         let plain = mixed([0.0, 0.0, 0.0, 9.0], [600, 180]);
-        assert!(plain < dark && plain > 0.0 && near(mixed([0.0, 0.0, 2.0, 9.0], [600, 180]), 2.0 * plain, 1e-3), "{plain}");
+        assert!(
+            plain < dark
+                && plain > 0.0
+                && near(mixed([0.0, 0.0, 2.0, 9.0], [600, 180]), 2.0 * plain, 1e-3),
+            "{plain}"
+        );
         // Without a depth image: the slow mean alone.
-        let flat = scene.raise([40, 180], &points, around, &Pass { flat: true, ..SET }, [0.0; 3]);
+        let flat = scene.raise(
+            [40, 180],
+            &points,
+            around,
+            &Pass { flat: true, ..SET },
+            [0.0; 3],
+        );
         assert_eq!(flat, [0.5, 0.0, 0.0]);
     }
 
@@ -1690,15 +2250,27 @@ mod tests {
         let size = [640u32, 360];
         let depth = move |_: u32, y: u32| {
             let down = ((y as f32 + 0.5) / size[1] as f32 * 2.0 - 1.0) * 0.45;
-            let z = if down > 0.0 { (0.6 / down).min(3.0) } else { 3.0 };
+            let z = if down > 0.0 {
+                (0.6 / down).min(3.0)
+            } else {
+                3.0
+            };
             0.1 / z
         };
-        let scene = Scene { depth: &depth, size, near: 0.1, tan_y: 0.45 };
+        let scene = Scene {
+            depth: &depth,
+            size,
+            near: 0.1,
+            tan_y: 0.45,
+        };
         // The row where the floor meets the wall: down * 3 = 0.6.
         let crease = ((0.2 / 0.45 + 1.0) / 2.0 * 360.0) as i32;
         let (_, at_crease) = scene.surface([320, crease + 3], 1.0, 0.6);
         let (_, in_the_open) = scene.surface([320, 350], 1.0, 0.6);
-        assert!(at_crease < 0.9 && in_the_open > 0.99, "{at_crease} {in_the_open}");
+        assert!(
+            at_crease < 0.9 && in_the_open > 0.99,
+            "{at_crease} {in_the_open}"
+        );
         // No strength, no shade.
         assert_eq!(scene.surface([320, crease + 3], 0.0, 0.6).1, 1.0);
     }
@@ -1708,7 +2280,12 @@ mod tests {
     #[test]
     fn what_the_resolve_left_counts_up_to_a_multiple() {
         let depth = wall(4.0);
-        let scene = Scene { depth: &depth, size: [640, 360], near: 0.1, tan_y: 0.45 };
+        let scene = Scene {
+            depth: &depth,
+            size: [640, 360],
+            near: 0.1,
+            tan_y: 0.45,
+        };
         let light = vec![[0.5f32; 3]; CELLS as usize];
         let points = scene.gather(&light, &scene.place());
         let set = Pass { most: 4.0, ..SET };
@@ -1718,25 +2295,55 @@ mod tests {
         assert!(near(raise([100.0; 3])[0], 2.0, 1e-3));
         // A coloured leftover keeps its colour, at four times the luminance.
         let magenta = raise([50.0, 0.0, 50.0]);
-        assert!(near(luma(magenta), luma([0.5; 3]) * 4.0, 0.3) && magenta[1] >= 0.5 - 1e-3, "{magenta:?}");
+        assert!(
+            near(luma(magenta), luma([0.5; 3]) * 4.0, 0.3) && magenta[1] >= 0.5 - 1e-3,
+            "{magenta:?}"
+        );
         // Replaced when the multiple is 0.
-        assert!(near(scene.raise([320, 180], &points, [0.5, 0.5, 0.5, 1.0], &SET, [100.0; 3])[0], 0.5, 1e-3));
+        assert!(near(
+            scene.raise([320, 180], &points, [0.5, 0.5, 0.5, 1.0], &SET, [100.0; 3])[0],
+            0.5,
+            1e-3
+        ));
         // For the fresh seconds after the light around jumped, what was left
         // counts for no more than the estimate, then rises to the multiple.
         let fresh = Pass { fresh: 2.0, ..set };
-        let after = |age: f32| scene.raise([320, 180], &points, [0.5, 0.5, 0.5, age], &fresh, [100.0; 3])[0];
-        assert!(near(after(0.001), 0.5, 2e-3) && near(after(1.0), 1.25, 1e-3) && near(after(2.0), 2.0, 1e-3) && near(after(9.0), 2.0, 1e-3));
+        let after = |age: f32| {
+            scene.raise(
+                [320, 180],
+                &points,
+                [0.5, 0.5, 0.5, age],
+                &fresh,
+                [100.0; 3],
+            )[0]
+        };
+        assert!(
+            near(after(0.001), 0.5, 2e-3)
+                && near(after(1.0), 1.25, 1e-3)
+                && near(after(2.0), 2.0, 1e-3)
+                && near(after(9.0), 2.0, 1e-3)
+        );
     }
 
     /// The light is packed as R9G9B9E5 and comes back within a 512th of its
     /// brightest part.
     #[test]
     fn the_light_is_packed_as_r9g9b9e5() {
-        for c in [[0.0f32; 3], [1.0, 0.5, 0.25], [0.01, 0.02, 0.03], [300.0, 2.0, 0.1], [65408.0, 1.0, 0.0], [1e-5, 0.0, 0.0]] {
+        for c in [
+            [0.0f32; 3],
+            [1.0, 0.5, 0.25],
+            [0.01, 0.02, 0.03],
+            [300.0, 2.0, 0.1],
+            [65408.0, 1.0, 0.0],
+            [1e-5, 0.0, 0.0],
+        ] {
             let back = unpack(pack(c));
             let top = c[0].max(c[1]).max(c[2]);
             for k in 0..3 {
-                assert!((back[k] - c[k]).abs() <= top / 256.0 + 2e-5, "{c:?} {back:?}");
+                assert!(
+                    (back[k] - c[k]).abs() <= top / 256.0 + 2e-5,
+                    "{c:?} {back:?}"
+                );
             }
         }
         assert_eq!(pack([0.0; 3]) & 0x07ff_ffff, 0);

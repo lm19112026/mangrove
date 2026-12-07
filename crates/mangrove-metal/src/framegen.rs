@@ -181,8 +181,9 @@ impl Kernels {
             return wm.library(device, KERNELS).map_err(str::to_owned);
         }
         let _ = (wm, from_source);
-        let msc = crate::Msc::get()
-            .ok_or_else(|| "no mangrovemsc to compile frame generation's Metal kernels".to_owned())?;
+        let msc = crate::Msc::get().ok_or_else(|| {
+            "no mangrovemsc to compile frame generation's Metal kernels".to_owned()
+        })?;
         let source = std::ffi::CStr::from_bytes_with_nul(SOURCE.as_bytes())
             .map_err(|_| "a NUL inside frame generation's Metal source".to_owned())?;
         msc.library_from_source(device, source)
@@ -279,7 +280,10 @@ pub struct Scratch {
     field: Owned,
     field_motion: Owned,
     at_t: Owned,
-    mask: Owned,
+    /// The UI mask (R8 at the pictures' size): `encode_ui_over`'s, which a
+    /// generator of its own (MVFG's) owns without the rest of a
+    /// [`Scratch`].
+    pub mask: Owned,
     /// MetalFX's frame interpolator's depth (R32Float) and motion
     /// (RG16Float, render pixels), from a snapshot ([`encode_split`]).
     pub interpolator_depth: Owned,
@@ -311,7 +315,7 @@ impl Scratch {
 /// One compute encoder's commands, each encoded as it comes. winemetal
 /// keeps a pipeline's threadgroup size for the commands of one call only,
 /// so a dispatch goes in one call with its pipeline.
-struct Encoder<'a> {
+pub(crate) struct Encoder<'a> {
     wm: &'a Winemetal,
     encoder: Handle,
     fence: Handle,
@@ -323,7 +327,7 @@ impl<'a> Encoder<'a> {
     ///
     /// # Safety
     /// `cmdbuf` has no encoder open; `fence` is 0 or a live `MTLFence`.
-    unsafe fn new(wm: &'a Winemetal, cmdbuf: Handle, fence: Handle) -> Encoder<'a> {
+    pub(crate) unsafe fn new(wm: &'a Winemetal, cmdbuf: Handle, fence: Handle) -> Encoder<'a> {
         // SAFETY: by the caller; the encoder is autoreleased into the
         // caller's pool.
         let encoder = unsafe { (wm.MTLCommandBuffer_computeCommandEncoder)(cmdbuf, false) };
@@ -354,11 +358,11 @@ impl<'a> Encoder<'a> {
     }
 
     /// The pipeline of the dispatches from here (set with each).
-    fn pipeline(&self, pso: Handle, group: [u64; 2]) {
+    pub(crate) fn pipeline(&self, pso: Handle, group: [u64; 2]) {
         self.pso.set((pso, group));
     }
 
-    fn texture(&self, index: u8, texture: Handle) {
+    pub(crate) fn texture(&self, index: u8, texture: Handle) {
         let c = CmdSetTexture {
             base: CmdBase::new(COMPUTE_SET_TEXTURE),
             texture,
@@ -367,7 +371,7 @@ impl<'a> Encoder<'a> {
         self.command(&c.base);
     }
 
-    fn buffer(&self, index: u8, buffer: Handle) {
+    pub(crate) fn buffer(&self, index: u8, buffer: Handle) {
         let c = CmdSetBuffer {
             base: CmdBase::new(compute::SET_BUFFER),
             buffer,
@@ -378,18 +382,22 @@ impl<'a> Encoder<'a> {
     }
 
     fn args(&self, args: &Args) {
+        self.bytes(std::ptr::from_ref(args).cast(), size_of::<Args>() as u64);
+    }
+
+    /// `length` bytes as `buffer(0)`'s contents: a kernel's arguments struct
+    /// (MVFG's [`crate::mvfg::MvfgArgs`] and this module's [`Args`] alike).
+    pub(crate) fn bytes(&self, ptr: *const std::ffi::c_void, length: u64) {
         let c = CmdSetBytes {
             base: CmdBase::new(SET_BYTES),
-            bytes: ConstMemoryPointer {
-                ptr: std::ptr::from_ref(args).cast(),
-            },
-            length: size_of::<Args>() as u64,
+            bytes: ConstMemoryPointer { ptr },
+            length,
             index: 0,
         };
         self.command(&c.base);
     }
 
-    fn dispatch(&self, threads: [u32; 2]) {
+    pub(crate) fn dispatch(&self, threads: [u32; 2]) {
         let (pso, group) = self.pso.get();
         let dispatch = CmdDispatchThreads {
             base: CmdBase::new(COMPUTE_DISPATCH_THREADS),
@@ -413,7 +421,7 @@ impl<'a> Encoder<'a> {
     }
 
     /// What the dispatches before wrote is seen by those after.
-    fn barrier(&self) {
+    pub(crate) fn barrier(&self) {
         let c = CmdMemoryBarrier {
             base: CmdBase::new(compute::MEMORY_BARRIER),
             scope: scope::BUFFERS | scope::TEXTURES,
@@ -421,7 +429,7 @@ impl<'a> Encoder<'a> {
         self.command(&c.base);
     }
 
-    fn end(self) {
+    pub(crate) fn end(self) {
         if self.fence != 0 {
             self.fence_op(compute::UPDATE_FENCE);
         }
@@ -575,12 +583,14 @@ pub unsafe fn encode_split(
     e.end();
 }
 
-/// Encodes `made` (a picture made elsewhere, MetalFX's) into `out` with
-/// the UI over it: the mask of [`encode_interpolate`], then the current
-/// picture wherever it says the title drew over the scene.
+/// Encodes `made` (a picture made elsewhere, MetalFX's or MVFG's) into `out`
+/// with the UI over it: the mask (from the two pictures and the snapshot),
+/// then the current picture wherever it says the title drew over the scene.
+/// The mask texture is the caller's (a [`Scratch`]'s, or one of its own).
 ///
 /// # Safety
-/// As [`encode_interpolate`]; `made` readable at the pictures' size.
+/// As [`encode_interpolate`]; `made` readable at the pictures' size, `args`
+/// carrying the render size and the pictures' size.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn encode_ui_over(
     wm: &Winemetal,
@@ -590,27 +600,24 @@ pub unsafe fn encode_ui_over(
     current: Handle,
     previous: Handle,
     snapshot: Handle,
-    scratch: &Scratch,
+    mask: Handle,
     made: Handle,
     out: Handle,
     args: &Args,
 ) {
-    let mut args = *args;
-    args.render = scratch.render;
-    args.out_size = scratch.out_size;
     // SAFETY: by the caller.
     let e = unsafe { Encoder::new(wm, cmdbuf, fence) };
     e.pipeline(k.mask, GROUP);
-    e.args(&args);
+    e.args(args);
     e.texture(0, current);
     e.texture(1, previous);
     e.texture(2, snapshot);
-    e.texture(3, scratch.mask.0);
+    e.texture(3, mask);
     e.dispatch(args.out_size);
     e.barrier();
     e.pipeline(k.ui_over, GROUP);
     e.texture(0, current);
-    e.texture(1, scratch.mask.0);
+    e.texture(1, mask);
     e.texture(2, made);
     e.texture(3, out);
     e.dispatch(args.out_size);

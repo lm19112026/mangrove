@@ -165,9 +165,13 @@ fn root(device: &ID3D12Device) -> ID3D12RootSignature {
     // SAFETY: plain D3D12 calls; the description and blob outlive them.
     unsafe {
         let mut blob: Option<ID3DBlob> = None;
-        mangrove_d3d12::D3D12SerializeVersionedRootSignature(&desc, &mut blob, std::ptr::null_mut())
-            .ok()
-            .expect("a root signature");
+        mangrove_d3d12::D3D12SerializeVersionedRootSignature(
+            &desc,
+            &mut blob,
+            std::ptr::null_mut(),
+        )
+        .ok()
+        .expect("a root signature");
         let blob = blob.expect("a root signature");
         device
             .CreateRootSignature(
@@ -527,13 +531,15 @@ fn work_marked_as_the_compute_queues_is_timed_apart() {
     let after = mangrove_d3d12::queues::totals();
     let on = std::env::var("MANGROVE_QUEUE_TIMES").is_ok_and(|v| v == "1");
     if on {
-        assert!(after.0 > before.0, "a command buffer of the compute queue's work");
+        assert!(
+            after.0 > before.0,
+            "a command buffer of the compute queue's work"
+        );
         assert_eq!(after.1 - before.1, 5, "the compute queue's dispatches");
     } else {
         assert_eq!(after, before, "nothing timed apart without the switch");
     }
 }
-
 
 /// Queue B waits for a fence queue A signals: A's signal submitted first,
 /// then B's wait submitted before A's signal (D3D12 holds B's work; ours
@@ -940,9 +946,13 @@ fn two() -> Option<Two> {
     // SAFETY: plain D3D12 calls; the description and blob outlive them.
     let (root, graphics) = unsafe {
         let mut blob: Option<ID3DBlob> = None;
-        mangrove_d3d12::D3D12SerializeVersionedRootSignature(&desc, &mut blob, std::ptr::null_mut())
-            .ok()
-            .expect("a root signature");
+        mangrove_d3d12::D3D12SerializeVersionedRootSignature(
+            &desc,
+            &mut blob,
+            std::ptr::null_mut(),
+        )
+        .ok()
+        .expect("a root signature");
         let blob = blob.expect("a root signature");
         let root: ID3D12RootSignature = k
             .device

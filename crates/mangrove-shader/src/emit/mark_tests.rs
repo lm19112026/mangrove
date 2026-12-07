@@ -65,7 +65,12 @@ fn lower_marked(
     write_marks: WriteMarks,
 ) -> lower::Lowered {
     // User SGPRs: through the last parameter's, at least 5.
-    let user = layout.iter().map(|p| u32::from(p.user_data) + p.sgprs).max().unwrap_or(0).max(5);
+    let user = layout
+        .iter()
+        .map(|p| u32::from(p.user_data) + p.sgprs)
+        .max()
+        .unwrap_or(0)
+        .max(5);
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
@@ -316,9 +321,84 @@ fn heap_only_write_marks_keep_the_heaps_and_root_views_marks() {
 fn heap_only_write_marks_keep_read_marks() {
     let all = store_through(Through::Table, true, WriteMarks::All);
     let heap_only = store_through(Through::Table, true, WriteMarks::HeapOnly);
-    assert!(all.heap && heap_only.heap, "the texture view comes from the heap itself");
-    assert_eq!(all.shape.atomics.len(), 3, "the read's mark and the store's two: {:?}", all.shape);
+    assert!(
+        all.heap && heap_only.heap,
+        "the texture view comes from the heap itself"
+    );
+    assert_eq!(
+        all.shape.atomics.len(),
+        3,
+        "the read's mark and the store's two: {:?}",
+        all.shape
+    );
     assert!(heap_only.view_marks, "the bitmap for the read mark");
-    assert_eq!(heap_only.shape.atomics.len(), 1, "the read's mark only: {:?}", heap_only.shape);
-    assert!(heap_only.shape.atomics.iter().all(|&b| b != 0), "{:?}", heap_only.shape);
+    assert_eq!(
+        heap_only.shape.atomics.len(),
+        1,
+        "the read's mark only: {:?}",
+        heap_only.shape
+    );
+    assert!(
+        heap_only.shape.atomics.iter().all(|&b| b != 0),
+        "{:?}",
+        heap_only.shape
+    );
+}
+
+/// With [`WriteMarks::None`] no store marks at all, through any view (D2
+/// step 3: a program whose written views are all read in place — no atomic,
+/// and no bitmap for a store's marks), and the read marks stay, as under
+/// [`WriteMarks::HeapOnly`] (mt503).
+#[test]
+fn none_write_marks_leave_every_write_unmarked() {
+    for through in [Through::Table, Through::Heap, Through::Root] {
+        let none = store_through(through, false, WriteMarks::None);
+        assert!(
+            !none.view_marks,
+            "{through:?}: no bitmap for a store's marks"
+        );
+        assert!(
+            none.shape.atomics.is_empty(),
+            "{through:?}: {:?}",
+            none.shape
+        );
+    }
+    let read = store_through(Through::Table, true, WriteMarks::None);
+    assert!(read.view_marks, "{:?}: the read's mark", read.shape);
+    assert_eq!(read.shape.atomics.len(), 1, "{:?}", read.shape);
+    assert!(
+        read.shape.atomics.iter().all(|&b| b != 0),
+        "{:?}",
+        read.shape
+    );
+}
+
+/// `MANGROVE_SHADER_OPT=read_marks_stub` (a diagnostic) writes no read
+/// mark: the atomic of the read goes, the store's two stay, and a program
+/// that only reads binds no bitmap for it. `read_marks_lanes` keeps the
+/// mark and leaves out the wave coalescing's operations.
+#[test]
+fn read_marks_can_be_stubbed_or_left_uncoalesced() {
+    use super::shader_opt::{READ_MARKS_LANES, READ_MARKS_STUB, with_shader_opt};
+    let plain = store_through(Through::Table, true, WriteMarks::HeapOnly);
+    assert_eq!(plain.shape.atomics.len(), 1);
+    let stub = with_shader_opt(READ_MARKS_STUB, || {
+        store_through(Through::Table, true, WriteMarks::HeapOnly)
+    });
+    assert!(stub.shape.atomics.is_empty(), "{:?}", stub.shape);
+    assert!(!stub.view_marks, "nothing marks, so no bitmap");
+    let all = with_shader_opt(READ_MARKS_STUB, || {
+        store_through(Through::Table, true, WriteMarks::All)
+    });
+    assert_eq!(all.shape.atomics.len(), 2, "the store's marks stay");
+    let lanes = with_shader_opt(READ_MARKS_LANES, || {
+        store_through(Through::Table, true, WriteMarks::HeapOnly)
+    });
+    assert_eq!(lanes.shape.atomics.len(), 1, "the mark stays");
+    assert!(
+        lanes.shape.instructions < plain.shape.instructions,
+        "the coalescing's instructions are gone: {} vs {}",
+        lanes.shape.instructions,
+        plain.shape.instructions
+    );
 }

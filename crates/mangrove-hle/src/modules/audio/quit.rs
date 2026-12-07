@@ -527,7 +527,10 @@ fn settle_metal() -> (u32, Option<u32>) {
         );
     }
     if flights.is_some_and(|n| n != 0) {
-        tracing::warn!(flights, "quit: command buffers still in flight after {LANDING_LIMIT:?}");
+        tracing::warn!(
+            flights,
+            "quit: command buffers still in flight after {LANDING_LIMIT:?}"
+        );
     }
     (encoding, flights)
 }
@@ -834,7 +837,11 @@ mod tests {
                 // SAFETY: winemetal calls on our queue, its command buffer and
                 // encoder; ungated, a pool of our own holds them.
                 unsafe {
-                    let pool = if gated { 0 } else { (wm.NSAutoreleasePool_alloc_init)() };
+                    let pool = if gated {
+                        0
+                    } else {
+                        (wm.NSAutoreleasePool_alloc_init)()
+                    };
                     let cmdbuf = (wm.MTLCommandQueue_commandBuffer)(queue);
                     let encoder = (wm.MTLCommandBuffer_computeCommandEncoder)(cmdbuf, false);
                     let _ = open.send(());
@@ -885,7 +892,12 @@ mod tests {
         let file = dir.path().join("quit");
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
-            .args(["--exact", "modules::audio::quit::tests::encoding_child", "--ignored", "--nocapture"])
+            .args([
+                "--exact",
+                "modules::audio::quit::tests::encoding_child",
+                "--ignored",
+                "--nocapture",
+            ])
             .env(VARIABLE, &file)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -910,7 +922,10 @@ mod tests {
             text
         });
         let mut seen = Vec::new();
-        while !seen.iter().any(|l: &String| l.contains("encoding child ready") || l.contains("no Metal")) {
+        while !seen
+            .iter()
+            .any(|l: &String| l.contains("encoding child ready") || l.contains("no Metal"))
+        {
             match received.recv_timeout(Duration::from_secs(120)) {
                 Ok(line) => seen.push(line),
                 Err(_) => {
@@ -952,7 +967,10 @@ mod tests {
             return;
         }
         assert_eq!(code, Some(0), "{out}\n{errors}");
-        assert!(errors.contains("Mangrove: quit: 0 thread(s) still encoding Metal work"), "{errors}");
+        assert!(
+            errors.contains("Mangrove: quit: 0 thread(s) still encoding Metal work"),
+            "{errors}"
+        );
     }
 
     /// Ending the other threads, as the quit does where audio streams are
@@ -969,7 +987,10 @@ mod tests {
             return;
         }
         assert_eq!(code, Some(0), "{out}\n{errors}");
-        assert!(errors.contains("encoding child: 0 thread(s) still encoding"), "{errors}");
+        assert!(
+            errors.contains("encoding child: 0 thread(s) still encoding"),
+            "{errors}"
+        );
         assert!(errors.contains("the encoding thread gone true"), "{errors}");
     }
 
@@ -1066,9 +1087,7 @@ mod tests {
             1
         };
         assert!(
-            errors.contains(&format!(
-                "Mangrove: quit: {streams} audio stream(s) closed (0 capture)"
-            )),
+            errors.contains(&format!("{streams} audio stream(s) closed (0 capture)")),
             "{errors}"
         );
         assert!(took < Duration::from_secs(3), "{took:?}");

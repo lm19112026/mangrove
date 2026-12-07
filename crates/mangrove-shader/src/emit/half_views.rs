@@ -475,9 +475,14 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (10 | u, TYPED_U32_PROPS))?;
             let i32t = self.s.t.i32;
             let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
-            let r = self
-                .s
-                .op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu]);
+            let r = self.s.op(
+                c,
+                "bufferLoad.i32",
+                Attr::ReadOnly,
+                ret,
+                68,
+                &[h, index, iu],
+            );
             Ok((r, None))
         } else {
             let h = self.handle(site, src, false, (10 | u, TYPED_F32_PROPS))?;

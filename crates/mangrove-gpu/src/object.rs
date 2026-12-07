@@ -96,6 +96,7 @@ pub(crate) fn release_ref(this: This) -> u32 {
 }
 
 /// An object's reference count.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn refs(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     unsafe { &*this }.refs.load(Ordering::Acquire)
@@ -429,7 +430,13 @@ pub(crate) fn test_object(release: extern "system" fn(This) -> u32) -> This {
     let table: &'static Table<7> = Box::leak(Box::new(Table(functions)));
     let mut this = std::ptr::null();
     assert_eq!(
-        hand_out(DEVICE, Box::new(Object::new(table)), &[1; 16], &[[1; 16]], &mut this),
+        hand_out(
+            DEVICE,
+            Box::new(Object::new(table)),
+            &[1; 16],
+            &[[1; 16]],
+            &mut this
+        ),
         S_OK
     );
     this

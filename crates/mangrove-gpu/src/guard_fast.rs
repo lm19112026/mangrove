@@ -31,6 +31,8 @@
 //! (disagreements must be 0). Unset, nothing changes; a once-line names the
 //! switches, a frame report line counts.
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 

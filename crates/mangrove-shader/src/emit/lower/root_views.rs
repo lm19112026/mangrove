@@ -15,7 +15,9 @@ impl Lower<'_> {
             return None;
         };
         let rp = self.x.native.layout.get(address.param)?;
-        let cbv = self.used_kind(src).is_some_and(|u| u.kind == ResourceType::Cbv);
+        let cbv = self
+            .used_kind(src)
+            .is_some_and(|u| u.kind == ResourceType::Cbv);
         if !self.root_memory || rp.root != RootType::Descriptor || cbv {
             return None;
         }
@@ -71,6 +73,8 @@ impl Lower<'_> {
     /// With [`super::super::root_bounds`]: whether byte offset `off` from a root
     /// view's address is near it (from 16 MiB before to 64 MiB after).
     pub(super) fn root_near(&mut self, off: V) -> Option<V> {
+        // Title memory through a root view: `MANGROVE_BVH_BOUNDS` bounds it.
+        super::super::features::note(super::super::Features::ROOT_VIEW);
         if !super::super::root_bounds() {
             return None;
         }
@@ -86,7 +90,12 @@ impl Lower<'_> {
     /// finds in the null view (reads 0, stores dropped), and leave the
     /// lanes that mark, so they count as no miss. `hi` and the `active`
     /// lanes as they go to [`Self::memory`].
-    pub(super) fn root_bounded(&mut self, near: Option<V>, hi: V, active: Option<V>) -> (V, Option<V>) {
+    pub(super) fn root_bounded(
+        &mut self,
+        near: Option<V>,
+        hi: V,
+        active: Option<V>,
+    ) -> (V, Option<V>) {
         let Some(near) = near else {
             return (hi, active);
         };

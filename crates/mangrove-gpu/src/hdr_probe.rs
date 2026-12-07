@@ -13,6 +13,8 @@
 //! center-pixel RGBA. Bounded to [`MAX_PROBES`] targets per frame so it
 //! completes quickly without exhausting memory.
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -154,7 +156,8 @@ pub(crate) fn decode_ufloat(bits: u32, mantissa_bits: u32) -> f32 {
 /// Decodes one pixel at `px` into `[r, g, b, a]` for a supported DXGI format.
 pub(crate) fn decode_pixel(format: u32, px: &[u8]) -> Option<[f32; 4]> {
     let u16_at = |i: usize| u16::from_le_bytes([px[2 * i], px[2 * i + 1]]);
-    let u32_at = |i: usize| u32::from_le_bytes([px[4 * i], px[4 * i + 1], px[4 * i + 2], px[4 * i + 3]]);
+    let u32_at =
+        |i: usize| u32::from_le_bytes([px[4 * i], px[4 * i + 1], px[4 * i + 2], px[4 * i + 3]]);
     Some(match format {
         1 | 2 => [
             f32::from_bits(u32_at(0)),
@@ -168,7 +171,12 @@ pub(crate) fn decode_pixel(format: u32, px: &[u8]) -> Option<[f32; 4]> {
             decode_f16(u16_at(2)),
             decode_f16(u16_at(3)),
         ],
-        15 | 16 => [f32::from_bits(u32_at(0)), f32::from_bits(u32_at(1)), 0.0, 1.0],
+        15 | 16 => [
+            f32::from_bits(u32_at(0)),
+            f32::from_bits(u32_at(1)),
+            0.0,
+            1.0,
+        ],
         23 | 24 => {
             let v = u32_at(0);
             [
@@ -251,8 +259,7 @@ pub(crate) fn compute_stats(
 
     let step_x = (width / PERCENTILE_GRID).max(1);
     let step_y = (height / PERCENTILE_GRID).max(1);
-    let est_samples =
-        width.div_ceil(step_x) * height.div_ceil(step_y) * info.stat_channels;
+    let est_samples = width.div_ceil(step_x) * height.div_ceil(step_y) * info.stat_channels;
     let mut samples = Vec::with_capacity(est_samples);
 
     let mut min = f32::INFINITY;
@@ -459,7 +466,9 @@ impl ProbeClock {
             return false;
         }
         let target = self.target_frame.load(Ordering::Relaxed);
-        target != UNARMED && next_frame >= target && self.probed.load(Ordering::Relaxed) < max_probes
+        target != UNARMED
+            && next_frame >= target
+            && self.probed.load(Ordering::Relaxed) < max_probes
     }
 
     /// Reserves the next pass index (`0..max_probes`), or `None` if capped.
@@ -664,8 +673,14 @@ fn probe_texture_with_clock(
                 SubresourceIndex: 0,
             },
         };
-        list.list
-            .CopyTextureRegion(&to, 0, 0, 0, &from, src_box.as_ref().map(std::ptr::from_ref));
+        list.list.CopyTextureRegion(
+            &to,
+            0,
+            0,
+            0,
+            &from,
+            src_box.as_ref().map(std::ptr::from_ref),
+        );
     }
     crate::list::ensure_state(list, resource, restore_state);
     list.keep(&buffer);
@@ -698,7 +713,9 @@ fn probe_texture_with_clock(
             let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
             if let Some(s) = compute_stats(format, width, height, pitch, rows) {
                 if let Some(sink) = &sink {
-                    sink.lock().unwrap_or_else(|e| e.into_inner()).push((kind, s));
+                    sink.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((kind, s));
                 }
                 tracing::info!(
                     target: "mangrove_gpu::hdr_probe",
@@ -799,8 +816,14 @@ mod tests {
         assert_eq!(decode_pixel(34, &f16x2), Some([1.0, -1.0, 0.0, 1.0]));
 
         // R32_FLOAT & R16_FLOAT
-        assert_eq!(decode_pixel(41, &42.5f32.to_le_bytes()), Some([42.5, 0.0, 0.0, 1.0]));
-        assert_eq!(decode_pixel(54, &0x4000u16.to_le_bytes()), Some([2.0, 0.0, 0.0, 1.0]));
+        assert_eq!(
+            decode_pixel(41, &42.5f32.to_le_bytes()),
+            Some([42.5, 0.0, 0.0, 1.0])
+        );
+        assert_eq!(
+            decode_pixel(54, &0x4000u16.to_le_bytes()),
+            Some([2.0, 0.0, 0.0, 1.0])
+        );
 
         // R8G8B8A8_UNORM / SRGB & B8G8R8A8_UNORM
         let rgba8 = decode_pixel(28, &[255, 0, 128, 255]).unwrap();
@@ -879,7 +902,10 @@ mod tests {
         assert_eq!(stats.inf_count, 1);
         assert_eq!(stats.neg_count, 0);
         assert_eq!(stats.gt100_count, 0);
-        assert_eq!((stats.min, stats.p50, stats.p95, stats.max), (0.0, 0.0, 0.0, 0.0));
+        assert_eq!(
+            (stats.min, stats.p50, stats.p95, stats.max),
+            (0.0, 0.0, 0.0, 0.0)
+        );
         assert!(stats.center[0].is_infinite());
     }
 
@@ -1076,8 +1102,11 @@ void cs(uint3 tid : SV_DispatchThreadID) {
                     ..Default::default()
                 })
                 .unwrap();
-            host.device
-                .CreateRenderTargetView(&rt_host, None, rtv.GetCPUDescriptorHandleForHeapStart());
+            host.device.CreateRenderTargetView(
+                &rt_host,
+                None,
+                rtv.GetCPUDescriptorHandleForHeapStart(),
+            );
             let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
@@ -1160,7 +1189,11 @@ void cs(uint3 tid : SV_DispatchThreadID) {
             "expected >= 2 probes (rtv + uav)"
         );
         let captured = results.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(captured.len(), 2, "both graphics RTV and compute UAV passes must report stats");
+        assert_eq!(
+            captured.len(),
+            2,
+            "both graphics RTV and compute UAV passes must report stats"
+        );
 
         let (rt_kind, rt_stats) = captured[0];
         assert_eq!(rt_kind, "rtv");

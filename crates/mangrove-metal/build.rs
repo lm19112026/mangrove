@@ -1,6 +1,7 @@
-//! Compiles the tests' Metal kernel and frame generation's kernels
-//! (`src/framegen_msl.rs`) where Apple's Metal compiler is (a Mac with
-//! Xcode). Without `xcrun metal`, `framegen.metal` is compiled at run time
+//! Compiles the tests' Metal kernel, frame generation's kernels
+//! (`src/framegen_msl.rs`) and MVFG's kernels (`src/mvfg_msl.rs`) where
+//! Apple's Metal compiler is (a Mac with Xcode). Without `xcrun metal`,
+//! `framegen.metal` and `mvfg.metal` are compiled at run time
 //! through `mangrovemsc` (`newLibraryWithSource:`, as in `mangrove-d3d12`),
 //! while the GPU test `no_copy` stays behind `mangrove_test_metallib`. The
 //! sources live in Rust strings, so that the repository holds only file
@@ -19,6 +20,7 @@ kernel void double_plus_one(device uint *words [[buffer(0)]], uint i [[thread_po
 "#;
 
 include!("src/framegen_msl.rs");
+include!("src/mvfg_msl.rs");
 
 /// Compiles `source` into `<name>.metallib` in `out`; whether it was.
 fn metallib(out: &std::path::Path, name: &str, source: &str) -> bool {
@@ -55,8 +57,10 @@ fn metallib(out: &std::path::Path, name: &str, source: &str) -> bool {
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(mangrove_test_metallib)");
     println!("cargo::rustc-check-cfg=cfg(mangrove_framegen_kernel)");
+    println!("cargo::rustc-check-cfg=cfg(mangrove_mvfg_kernel)");
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=src/framegen_msl.rs");
+    println!("cargo::rerun-if-changed=src/mvfg_msl.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -70,5 +74,12 @@ fn main() {
     }
     if metallib(&out, "framegen", FRAMEGEN_MSL) {
         println!("cargo::rustc-cfg=mangrove_framegen_kernel");
+    }
+    if metallib(&out, "mvfg", MVFG_MSL) {
+        println!("cargo::rustc-cfg=mangrove_mvfg_kernel");
+    } else {
+        println!(
+            "cargo::warning=no Metal compiler (xcrun metal): MVFG's kernels are compiled at run time through mangrovemsc"
+        );
     }
 }

@@ -414,8 +414,10 @@ kernel void view_translate(device const uint *records [[buffer(0)]],
         }
         miss = true;
     } else if (ours) {
-        // Constants named whole and kinds to come: not this kernel's.
-        return;
+        // Constants named whole and kinds to come: not this kernel's to
+        // make — named as misses, so the CPU path that gathers them still
+        // sees them (the miss list is optional).
+        miss = true;
     } else if (a.foreign == 0u) {
         what = 2u;
     }
@@ -458,6 +460,217 @@ kernel void view_translate(device const uint *records [[buffer(0)]],
         }
     }
     if (a.has_addresses != 0u && i < a.address_slots) {
+        device uint *w = addresses + 4ul * ulong(i);
+        for (uint k = 0u; k < 4u; k++) {
+            w[k] = live ? v.address[k] : 0u;
+        }
+    }
+}
+
+// One dispatch translating every heap at a submission's head
+// (`MangroveTranslateHeapsAhead`, Mangrove's `MANGROVE_GPU_VIEWS_HEAD=1`):
+// every run names the heap it translates (a row of `heaps`), and the kernel
+// reaches that heap's records, its own buffer, its side tables and its miss
+// list by the GPU addresses in its row — device pointers in Apple Silicon's
+// one address space. The rows, the placed hash, the dying list and the
+// ranges of every live copy of title memory are one shared set, bound as
+// buffers; a constant record resolves through the ranges to the copy's GPU
+// address (in place or host copy), as `heap_translate` does; a heap's
+// `flags` say which of its side tables it has (bit 0 strides, bit 1 marks,
+// bit 2 addresses).
+struct HeapTrans {
+    ulong records;
+    ulong heap;
+    ulong strides;
+    ulong marks;
+    ulong addresses;
+    ulong miss;
+    uint count;
+    uint stride;
+    uint tag;
+    uint side_slots;
+    uint address_slots;
+    uint miss_capacity;
+    uint flags;
+    uint unused;
+};
+
+struct HeapRunAll {
+    uint first;
+    uint count;
+    uint heap;
+    uint unused;
+};
+
+struct ViewArgsAll {
+    uint runs;
+    uint row_total;
+    uint rows;
+    uint placed_mask;
+    uint dying;
+    uint foreign;
+    uint has_placed;
+    uint range_count;
+};
+
+kernel void view_translate_all(device const HeapTrans *heaps [[buffer(0)]],
+                               device const HeapRunAll *runs [[buffer(1)]],
+                               constant ViewArgsAll &a [[buffer(2)]],
+                               device const ViewRow *rows [[buffer(3)]],
+                               device const PlacedKey *placed [[buffer(4)]],
+                               device const ulong *dying [[buffer(5)]],
+                               device const HeapRange *ranges [[buffer(6)]],
+                               uint2 at [[thread_position_in_grid]]) {
+    if (at.y >= a.runs) {
+        return;
+    }
+    HeapRunAll run = runs[at.y];
+    if (at.x >= run.count) {
+        return;
+    }
+    HeapTrans h = heaps[run.heap];
+    uint i = run.first + at.x;
+    if (i >= h.count) {
+        return;
+    }
+    device const uint *records = (device const uint *)h.records;
+    device const uint *r = records + ulong(i) * ulong(h.stride);
+    uint tag = r[0];
+    uint index = r[1];
+    uint generation = r[2];
+    bool ours = tag == h.tag && generation != 0u;
+    uint kind = generation >> 30;
+    // What to do: 0 leave (check `dying`), 1 the row's entry, 2 null.
+    uint what = 0u;
+    uint row = 0xffffffffu;
+    bool miss = false;
+    if (ours && kind == 0u) {
+        if (index < a.rows) {
+            row = index;
+        }
+        miss = true;
+    } else if (ours && kind == 2u) {
+        if (a.has_placed != 0u) {
+            ulong payload = (ulong(generation & 0x3fffffffu) << 32) | ulong(index);
+            uint hslot = placed_hash(payload) & a.placed_mask;
+            for (uint probe = 0u; probe <= a.placed_mask && probe < 64u; probe++) {
+                PlacedKey k = placed[hslot];
+                if (k.payload == payload) {
+                    row = k.row;
+                    break;
+                }
+                if (k.payload == 0ul) {
+                    break;
+                }
+                hslot = (hslot + 1u) & a.placed_mask;
+            }
+        }
+        miss = true;
+    } else if (ours) {
+        // Constants named whole: resolved through the ranges table (every
+        // live copy of title memory, in place and host copies). The entry
+        // is the copy's GPU address at the constant's offset, and the side
+        // tables get what the CPU's constants path writes (stride 4, no
+        // mark, no address) — the same words `translate_gpu_constants`
+        // writes beside `MangroveTranslateHeap`. A constant in no range is
+        // named as a miss and the next sync's CPU path makes it (one
+        // submission late); so is any other kind.
+        ulong payload = (ulong(generation & 0x3fffffffu) << 32) | ulong(index);
+        ulong address = payload & ((1ul << 47) - 1ul);
+        uint code = uint(payload >> 47);
+        ulong size = (code >> 14) == 0u ? ulong(code) : ulong(code & 0x3fffu) << 8;
+        uint lo = 0u;
+        uint hi = a.range_count;
+        while (lo < hi) {
+            uint mid = (lo + hi) / 2u;
+            if (ranges[mid].start <= address) {
+                lo = mid + 1u;
+            } else {
+                hi = mid;
+            }
+        }
+        bool hit = lo > 0u && size >= 4ul;
+        if (hit) {
+            HeapRange g = ranges[lo - 1u];
+            hit = address >= g.start && address + size <= g.end;
+            // The placement's write stays inside the hit: `g` is the
+            // range it names, and nothing outside this block can see it.
+            if (hit) {
+                device ulong *out = (device ulong *)h.heap + ulong(i) * 3ul;
+                out[0] = g.gpu + (address - g.start);
+                out[1] = 0ul;
+                out[2] = size & 0xfffffffcul;
+                if (i < h.side_slots && (h.flags & 3u) != 0u) {
+                    if ((h.flags & 1u) != 0u) {
+                        device uint *strides = (device uint *)h.strides;
+                        strides[i] = 4u;
+                    }
+                    if ((h.flags & 2u) != 0u) {
+                        device uint *marks = (device uint *)h.marks;
+                        marks[2u * i] = 0xffffffffu;
+                        marks[2u * i + 1u] = 0u;
+                    }
+                }
+                if ((h.flags & 4u) != 0u && i < h.address_slots) {
+                    device uint *addresses = (device uint *)h.addresses;
+                    device uint *w = addresses + 4ul * ulong(i);
+                    w[0] = 0u;
+                    w[1] = 0u;
+                    w[2] = 0u;
+                    w[3] = 0u;
+                }
+                return;
+            }
+        }
+        miss = true;
+    } else if (a.foreign == 0u) {
+        what = 2u;
+    }
+    ViewRow v;
+    if (row < a.row_total) {
+        v = rows[row];
+        bool current = kind == 2u || v.generation == generation;
+        if (current && (v.flags & 1u) != 0u) {
+            what = 1u;
+            miss = false;
+        } else if (current && (v.flags & 2u) != 0u) {
+            what = 2u;
+            miss = false;
+        }
+    }
+    if (miss && h.miss_capacity != 0u) {
+        device atomic_uint *counter = (device atomic_uint *)h.miss;
+        uint m = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+        if (m < h.miss_capacity) {
+            device atomic_uint *listed =
+                (device atomic_uint *)(h.miss + 4ul + 4ul * ulong(m));
+            atomic_store_explicit(listed, i, memory_order_relaxed);
+        }
+    }
+    device ulong *out = (device ulong *)h.heap + ulong(i) * 3ul;
+    if (what == 0u) {
+        if (a.dying == 0u || !is_dying(dying, a.dying, ulong3(out[0], out[1], out[2]))) {
+            return;
+        }
+        what = 2u;
+    }
+    bool live = what == 1u;
+    out[0] = live ? v.gpu_va : 0ul;
+    out[1] = live ? v.view_id : 0ul;
+    out[2] = live ? v.metadata : 0ul;
+    if (i < h.side_slots && (h.flags & 3u) != 0u) {
+        if ((h.flags & 1u) != 0u) {
+            device uint *strides = (device uint *)h.strides;
+            strides[i] = live ? v.stride : 0u;
+        }
+        if ((h.flags & 2u) != 0u) {
+            device uint *marks = (device uint *)h.marks;
+            marks[2u * i] = live ? v.mark0 : 0xffffffffu;
+            marks[2u * i + 1u] = live ? v.mark1 : 0u;
+        }
+    }
+    if ((h.flags & 4u) != 0u && i < h.address_slots) {
+        device uint *addresses = (device uint *)h.addresses;
         device uint *w = addresses + 4ul * ulong(i);
         for (uint k = 0u; k < 4u; k++) {
             w[k] = live ? v.address[k] : 0u;

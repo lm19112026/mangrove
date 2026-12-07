@@ -91,6 +91,9 @@ extern "system" fn completed(this: This) -> u64 {
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     crate::queue::pump_held_if_free(crate::queue::Why::Fence);
     let fence = fence(this);
+    if wait_probe_enabled() && !event.is_null() {
+        note_wait(this, value, fence.value.load(Ordering::Acquire));
+    }
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
         if !event.is_null() {
@@ -128,7 +131,9 @@ pub(crate) fn set(this: This, value: u64) -> HRESULT {
         if reached {
             set_event(event);
             WAITED.0.fetch_add(1, Ordering::Relaxed);
-            WAITED.1.fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            WAITED
+                .1
+                .fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         !reached
     });
@@ -152,27 +157,83 @@ pub(crate) fn moved() {
     }
 }
 
+/// `MANGROVE_TITLE_WAIT_PROBE=1` (off by default; D3 "the title one frame
+/// ahead"): what the title's CPU fence waits ask for, counted per frame by
+/// where the awaited value comes from ([`take_wait_probe`]).
+fn wait_probe_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MANGROVE_TITLE_WAIT_PROBE"))
+}
+
+/// Waits for a value not reached yet, since the last frame line: all; those
+/// a signal queued behind a flight in the air sets (the title waits for the
+/// GPU's work of a frame already handed over); those no queued signal sets
+/// (it waits for something not yet submitted, or for a title Signal); and
+/// the summed distance in values to the fence's current value.
+#[allow(dead_code)]
+static WAIT_PROBE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+#[allow(unused_variables)]
+fn note_wait(this: This, wanted: u64, current: u64) {
+    #[cfg(windows)]
+    if wanted > current {
+        let queued = crate::host::host()
+            .and_then(|h| h.queued_signal(this as usize))
+            .is_some_and(|v| v >= wanted);
+        WAIT_PROBE[0].fetch_add(1, Ordering::Relaxed);
+        WAIT_PROBE[if queued { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+        WAIT_PROBE[3].fetch_add(wanted - current, Ordering::Relaxed);
+    }
+}
+
+/// The probe's counts since the last call and its frame line, `None` when
+/// off.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn take_wait_probe(frames: f64) -> Option<String> {
+    if !wait_probe_enabled() {
+        return None;
+    }
+    let n = WAIT_PROBE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let per = |i: usize| n[i] as f64 / frames.max(f64::MIN_POSITIVE);
+    Some(format!(
+        "title fence waits (events for a value not reached) per frame {:.2}: for a signal queued behind a flight in \
+         the air {:.2} (the title waits for the GPU's work already handed over); for a value no queued signal sets \
+         {:.2} (work not yet submitted, or a title Signal); mean distance to the fence's value {:.1}",
+        per(0),
+        per(1),
+        per(2),
+        n[3] as f64 / n[0].max(1) as f64,
+    ))
+}
+
 /// Events the title waited on for a fence value, and their summed waits in
 /// microseconds (the held-work frame line: work held back shows here as the
 /// title's own waits).
 static WAITED: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
 
 /// Events set since the last call and how long they waited, summed.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn take_waited() -> (u64, std::time::Duration) {
     let n = WAITED.0.swap(0, Ordering::Relaxed);
-    (n, std::time::Duration::from_micros(WAITED.1.swap(0, Ordering::Relaxed)))
+    (
+        n,
+        std::time::Duration::from_micros(WAITED.1.swap(0, Ordering::Relaxed)),
+    )
 }
 
 /// A fence's value.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn value(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
 
 /// Keeps a fence alive while a queue holds a Signal of it, until
 /// [`let_go`].
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn keep(this: This) {
     object::add_ref(this);
 }
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn let_go(this: This) {
     release(this);
 }

@@ -15,12 +15,12 @@ use std::collections::HashMap;
 
 use super::*;
 use cmds::{Cmds, Out};
-use submit::{Batch, Open};
 use mangrove_metal::render::{
     self as rm, Chain, ColorAttachment, DepthAttachment, RenderPassInfo, StencilAttachment, cmd,
     stage,
 };
 use mangrove_metal::{CmdBase, Size, USAGE_READ, USAGE_SAMPLE, USAGE_WRITE, bind};
+use submit::{Batch, Open};
 
 /// The converter's draw-argument and draw-uniform buffer indices
 /// (`kIRArgumentBufferDrawArgumentsBindPoint`, `...UniformsBindPoint`).
@@ -209,9 +209,16 @@ impl Arena {
                 Some(c) => c,
                 None => {
                     let size = len.max(CHUNK);
-                    let (b, _, cpu) =
-                        gpu.wm
-                            .new_buffer(gpu.device, size, mangrove_metal::STORAGE_SHARED)?;
+                    let (b, _, cpu) = gpu.wm.new_buffer(
+                        gpu.device,
+                        size,
+                        mangrove_metal::STORAGE_SHARED | crate::untracked(),
+                    )?;
+                    // A Metal 4 encoder reads what its argument table names
+                    // only through the residency sets (D6): the chunk joins
+                    // the set where every other allocation joins it, or a
+                    // run's kernels read none of it.
+                    residency::add(b);
                     Chunk(b, cpu, size)
                 }
             };
@@ -250,8 +257,11 @@ pub(crate) fn recycle(gpu: &Gpu, chunks: Vec<Chunk>) {
         if c.2 == CHUNK && free.0.len() < FREE_MAX {
             free.0.push(c);
         } else {
-            // SAFETY: our buffer, released once.
-            unsafe { (gpu.wm.NSObject_release)(c.0) };
+            // The chunk leaves the set here: `residency::release` takes the
+            // arena's reference with it and gives the buffer back once the
+            // work sent before is done (a chunk kept in `FREE` stays in the
+            // set for the next take).
+            residency::release(gpu, c.0);
         }
     }
 }
@@ -507,8 +517,10 @@ fn open(
     // A draw pass's encoder put off to its end, where its store actions
     // are known (`actions`): only where its draws are kept for it until
     // then.
-    let later =
-        clear.is_none() && actions::on() && batch.batching_encoders() && debug::msc(gpu).is_none();
+    let later = clear.is_none()
+        && (actions::on() || actions::memoryless())
+        && batch.batching_encoders()
+        && debug::msc(gpu).is_none();
     let encoder = if later {
         if !batch.render_later(&info) {
             return false;
@@ -930,7 +942,7 @@ fn scratch_depth(
                     u32::from(samples),
                     mangrove_metal::texture_usage::RENDER_TARGET,
                 ),
-                options: mangrove_metal::STORAGE_PRIVATE,
+                options: mangrove_metal::STORAGE_PRIVATE | crate::untracked(),
                 ..Default::default()
             };
             // SAFETY: a winemetal call; `info` outlives it.

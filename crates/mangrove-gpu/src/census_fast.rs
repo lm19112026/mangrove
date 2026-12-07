@@ -43,9 +43,7 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| {
         let enabled = crate::switch::on("MANGROVE_CENSUS_FAST");
         if enabled {
-            tracing::info!(
-                "fast bindless UAV range cache enabled (MANGROVE_CENSUS_FAST=1)"
-            );
+            tracing::info!("fast bindless UAV range cache enabled (MANGROVE_CENSUS_FAST=1)");
         }
         enabled
     })
@@ -123,11 +121,7 @@ impl<S> SnapshotCache<S> {
     /// are not retained past their last slot.
     pub(crate) fn invalidate(&self) {
         self.generation.fetch_add(1, Release);
-        let dropped = self
-            .cached
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let dropped = self.cached.lock().unwrap_or_else(|e| e.into_inner()).take();
         drop(dropped);
     }
 
@@ -250,7 +244,11 @@ mod tests {
                 .iter()
                 .filter(|((_, addr, end, uav), _)| *uav && addr < end)
                 .map(|((_, addr, end, _), (_, copy))| {
-                    (Arc::as_ptr(copy) as usize, *addr as usize, (end - addr) as usize)
+                    (
+                        Arc::as_ptr(copy) as usize,
+                        *addr as usize,
+                        (end - addr) as usize,
+                    )
                 })
                 .collect();
             out.sort_unstable();
@@ -290,7 +288,10 @@ mod tests {
         let set = |slot: u32, spec: Option<(&Arc<CopyBuf>, u64, u64, bool)>| {
             let mut guard = reg.lock().unwrap();
             let entry = spec.map(|(copy, start, end, uav)| {
-                ((Arc::as_ptr(copy) as usize, start, end, uav), Arc::clone(copy))
+                (
+                    (Arc::as_ptr(copy) as usize, start, end, uav),
+                    Arc::clone(copy),
+                )
             });
             guard.set(&cache, slot, entry);
         };
@@ -462,8 +463,14 @@ mod tests {
                         let n = snap.len();
                         let expected: Vec<_> =
                             (0..n as u64).map(|k| (pc, (16 * k) as usize, 8)).collect();
-                        assert_eq!(snap, expected, "snapshot must be a consistent prefix of {n}");
-                        assert!(n >= last_len, "observed older snapshot {n} after {last_len}");
+                        assert_eq!(
+                            snap, expected,
+                            "snapshot must be a consistent prefix of {n}"
+                        );
+                        assert!(
+                            n >= last_len,
+                            "observed older snapshot {n} after {last_len}"
+                        );
                         last_len = n;
                     }
                 });

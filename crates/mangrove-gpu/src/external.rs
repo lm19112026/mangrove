@@ -6,8 +6,8 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
@@ -88,21 +88,23 @@ fn metal_exports() -> Option<&'static MetalExports> {
                 }
             })?;
             // SAFETY: valid module handle and NUL-terminated export name.
-            let record = unsafe {
-                GetProcAddress(module, mangrove_metal::external::RECORD.as_ptr().cast())
-            }
-            .map(|f| {
-                // SAFETY: exact `MangroveMetalRecord` ABI exported by `mangrove-d3d12`.
-                unsafe {
-                    std::mem::transmute::<
-                        unsafe extern "system" fn() -> isize,
-                        mangrove_metal::external::RecordFn,
-                    >(f)
-                }
-            })?;
+            let record =
+                unsafe { GetProcAddress(module, mangrove_metal::external::RECORD.as_ptr().cast()) }
+                    .map(|f| {
+                        // SAFETY: exact `MangroveMetalRecord` ABI exported by `mangrove-d3d12`.
+                        unsafe {
+                            std::mem::transmute::<
+                                unsafe extern "system" fn() -> isize,
+                                mangrove_metal::external::RecordFn,
+                            >(f)
+                        }
+                    })?;
             // SAFETY: valid module handle and NUL-terminated export name.
             let present_pace = unsafe {
-                GetProcAddress(module, mangrove_metal::external::PRESENT_PACE.as_ptr().cast())
+                GetProcAddress(
+                    module,
+                    mangrove_metal::external::PRESENT_PACE.as_ptr().cast(),
+                )
             }
             .map(|f| {
                 // SAFETY: exact `MangrovePresentPace` ABI exported by `mangrove-d3d12`.
@@ -178,9 +180,7 @@ pub unsafe fn encode_blit_copy(
     dst: mangrove_metal::Handle,
     size: [u32; 2],
 ) {
-    use mangrove_metal::{
-        CmdBase, CmdCopyTextureToTexture, CmdFence, Origin, Size, blit,
-    };
+    use mangrove_metal::{CmdBase, CmdCopyTextureToTexture, CmdFence, Origin, Size, blit};
     let mut update = CmdFence {
         base: CmdBase::new(blit::UPDATE_FENCE),
         fence,
@@ -219,6 +219,40 @@ pub unsafe fn encode_blit_copy(
     let _ = &mut update;
 }
 
+/// Whether MVFG frame generation (`MANGROVE_MVFG=1`) is requested and
+/// supported by the active Metal host. It is checked first: with both it and
+/// `MANGROVE_FRAMEGEN` set, MVFG's own generation takes the pair (the host
+/// logs that once).
+pub fn mvfg_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = crate::switch::on("MANGROVE_MVFG");
+        if asked && !metal_record_supported() {
+            tracing::warn!(
+                "MANGROVE_MVFG=1 requested, but native Metal host exports are unavailable"
+            );
+            return false;
+        }
+        if asked {
+            tracing::info!("MVFG frame generation enabled (MANGROVE_MVFG=1)");
+        }
+        asked
+    })
+}
+
+/// Whether MVFG generates pictures now: it was enabled at the start and the
+/// in-game menu has not turned it off.
+pub fn mvfg_active() -> bool {
+    mvfg_enabled() && mangrove_core::overlay::registry().get_bool(mangrove_core::overlay::Id::Mvfg)
+}
+
+/// Whether MetalFX Frame Generation generates pictures now: enabled at the
+/// start and not turned off in the menu.
+pub fn framegen_active() -> bool {
+    framegen_enabled()
+        && mangrove_core::overlay::registry().get_bool(mangrove_core::overlay::Id::Framegen)
+}
+
 /// Whether MetalFX Frame Generation (`MANGROVE_FRAMEGEN=1`) is requested and
 /// supported by the active Metal host.
 pub fn framegen_enabled() -> bool {
@@ -226,7 +260,9 @@ pub fn framegen_enabled() -> bool {
     *ON.get_or_init(|| {
         let asked = crate::switch::on("MANGROVE_FRAMEGEN");
         if asked && !metal_record_supported() {
-            tracing::warn!("MANGROVE_FRAMEGEN=1 requested, but native Metal host exports are unavailable");
+            tracing::warn!(
+                "MANGROVE_FRAMEGEN=1 requested, but native Metal host exports are unavailable"
+            );
             return false;
         }
         if asked {
@@ -362,7 +398,10 @@ pub(crate) fn take_framegen_presented() -> (u64, u64) {
 mod tests {
     use super::*;
 
-    fn dummy_snapshot(jitter_x: f32, reset: bool) -> (FrameGenSnapshot, Arc<mangrove_metal::framegen::Owned>) {
+    fn dummy_snapshot(
+        jitter_x: f32,
+        reset: bool,
+    ) -> (FrameGenSnapshot, Arc<mangrove_metal::framegen::Owned>) {
         let owned = Arc::new(mangrove_metal::framegen::Owned(0));
         let snap = FrameGenSnapshot {
             generation: 0,
@@ -387,7 +426,10 @@ mod tests {
         let (s2, o2) = dummy_snapshot(0.2, true);
         let g1 = push_framegen_snapshot(s1);
         let g2 = push_framegen_snapshot(s2);
-        assert!(g2 > g1, "generations must increase monotonically ({g1} -> {g2})");
+        assert!(
+            g2 > g1,
+            "generations must increase monotonically ({g1} -> {g2})"
+        );
 
         let taken = take_latest_framegen_snapshot().expect("latest snapshot");
         assert_eq!(taken.generation, g2);

@@ -26,10 +26,13 @@ pub fn init(default_level: &str) {
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
+        .with(crate::overlay::console::ConsoleLayer)
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
                 .with_writer(std::io::stderr),
         )
         .try_init();
+    // The log console's switches (`MANGROVE_CONSOLE`), now the environment is final.
+    crate::overlay::console::sync();
 }

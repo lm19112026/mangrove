@@ -200,7 +200,10 @@ fn main() {
     // asked for every copy whole: each copy's memory in one range.
     let mut current: HashMap<usize, (usize, Ranges)> = HashMap::with_capacity(COPIES);
     for (key, &(start, len)) in world.iter().enumerate() {
-        current.insert(key, (key, Ranges::whole(start as usize, (start + len) as usize)));
+        current.insert(
+            key,
+            (key, Ranges::whole(start as usize, (start + len) as usize)),
+        );
     }
 
     // One submission both ways on the same state, untimed: what they
@@ -309,7 +312,12 @@ impl Pending {
             while i < self.copies.len() {
                 let overlaps = {
                     let (start, end, ranges) = &self.copies[i];
-                    *start < to && *end > from && ranges.0.iter().any(|(r_from, r_to)| *r_from < to && *r_to > from)
+                    *start < to
+                        && *end > from
+                        && ranges
+                            .0
+                            .iter()
+                            .any(|(r_from, r_to)| *r_from < to && *r_to > from)
                 };
                 if overlaps {
                     let (start, _, _) = self.copies.swap_remove(i);

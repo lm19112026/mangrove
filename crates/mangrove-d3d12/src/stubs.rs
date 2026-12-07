@@ -159,7 +159,7 @@ impl ID3D12Device_Impl for Device_Impl {
                 .new_buffer(
                     self.gpu.device,
                     (count.max(1) * ENTRY) as u64,
-                    mangrove_metal::STORAGE_SHARED,
+                    mangrove_metal::STORAGE_SHARED | crate::untracked(),
                 )
                 .ok_or(windows_core::Error::from(E_OUTOFMEMORY))?
         } else {
@@ -925,9 +925,11 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         let mut batch = submit::Batch::on_lane(gpu, queue, lists.len(), self.lane);
         drop(locking);
         // View rows written ahead (`gpu_views`), then views written since
-        // the last submission, in GPU order.
+        // the last submission, in GPU order; then the heaps' translations
+        // queued for one dispatch each (`MANGROVE_GPU_VIEWS_HEAD=1`).
         gpu_views::apply_writes(&mut batch);
         patches::apply(&mut batch);
+        gpu_views::encode_ahead_all(&mut batch);
         let mut exec_state = exec::State::default();
         HEAD_DRAINED.fetch_add(1, std::sync::atomic::Ordering::Release);
         // Where passes' attachments are counted (`actions`), the lists'
@@ -956,6 +958,10 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
                 submit::add(submit::S::Lists, 1);
             }
         }
+        // Taken first, then encoded: in parts on several threads where the
+        // submission is large enough (`parallel`, `MANGROVE_D3D12_ENCODE_THREADS`),
+        // else one list after another as before.
+        let mut all: Vec<std::sync::Arc<Recorded>> = Vec::with_capacity(lists.len());
         for list in lists.iter().flatten().filter(|_| !actions::counting()) {
             if let Ok(list) = list.cast_object_ref::<List>() {
                 // A closed list may be executed again, so it keeps its
@@ -972,9 +978,17 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
                 };
                 drop(copying);
                 repeat::executed(&recorded.cmds);
+                all.push(recorded);
+            }
+        }
+        submit::add(submit::S::Lists, all.len() as u64);
+        if let Some(cuts) = parallel::plan(&all, &batch) {
+            let _t = prof::time(prof::P::Run);
+            parallel::encode(&mut batch, all, &cuts);
+        } else {
+            for recorded in &all {
                 let _t = prof::time(prof::P::Run);
-                exec::run(&recorded, &mut exec_state, &mut batch);
-                submit::add(submit::S::Lists, 1);
+                exec::run(recorded, &mut exec_state, &mut batch);
             }
         }
         // Commits what is left.
@@ -1358,10 +1372,24 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
             .any(|b| b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING);
         let mut buffers = Vec::new();
         let mut every = false;
+        // Behind unordered writes (`Cmd::Barrier::after_writes`): anything
+        // but a whole transition out of a state no shader writes through.
+        let after_writes = barriers.iter().any(|b| {
+            b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+                || b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE
+                || {
+                    // SAFETY: the union's member its type names.
+                    let before = unsafe { b.Anonymous.Transition.StateBefore };
+                    before == D3D12_RESOURCE_STATE_COMMON
+                        || before.0 & D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 != 0
+                }
+        });
         // `Cmd::Barrier::named`: every barrier beside unordered writes
         // names a buffer whole.
         let mut ranges: Vec<(u64, u64, Handle)> = Vec::new();
         let mut nameable = !aliasing;
+        // Whether every barrier of the call names a buffer.
+        let mut buffers_only = !aliasing;
         for b in barriers {
             // SAFETY: the union's member its type names; a borrowed pointer.
             let named = unsafe {
@@ -1396,6 +1424,7 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
                 Some(Some(r)) => {
                     let buffer = resource::of(Some(r))
                         .filter(|r| r.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+                    buffers_only &= buffer.is_some();
                     if let Some(r) = buffer {
                         buffers.push(std::ptr::from_ref(r) as usize);
                     }
@@ -1421,8 +1450,12 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
                 Some(None) => {
                     every = true;
                     nameable = false;
+                    buffers_only = false;
                 }
-                None => nameable = false,
+                None => {
+                    nameable = false;
+                    buffers_only = false;
+                }
             }
         }
         if !nameable || ranges.iter().any(|n| n.2 == 0) {
@@ -1442,6 +1475,8 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
             every,
             named: ranges,
             transitions,
+            after_writes,
+            buffers_only,
         });
     }
     fn ExecuteBundle(&self, pcommandlist: windows_core::Ref<ID3D12GraphicsCommandList>) {
@@ -2137,6 +2172,25 @@ impl ID3D12DeviceChild_Impl for Resource_Impl {
 }
 
 impl ID3D12Pageable_Impl for Resource_Impl {}
+
+impl ID3DDestructionNotifier_Impl for Resource_Impl {
+    /// A counted buffer (`mangrove-gpu`'s `memtel`) registers one callback
+    /// with its data; the first registration stands, and the resource fires
+    /// it as it drops ([`Resource::drop`]).
+    fn RegisterDestructionCallback(
+        &self,
+        callbackfn: PFN_DESTRUCTION_CALLBACK,
+        pdata: *const core::ffi::c_void,
+    ) -> windows_core::Result<u32> {
+        let _ = self.destroyed.set((callbackfn, pdata));
+        Ok(1)
+    }
+
+    /// Nothing unregisters: the count stands to the destruction.
+    fn UnregisterDestructionCallback(&self, _callbackid: u32) -> windows_core::Result<()> {
+        Ok(())
+    }
+}
 
 impl ID3D12Resource_Impl for Resource_Impl {
     fn Map(

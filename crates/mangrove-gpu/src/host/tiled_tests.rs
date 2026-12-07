@@ -10,7 +10,10 @@ fn lookup(at: usize, len: usize, out: &mut Vec<Option<Tile>>) -> bool {
     let shown = SHOWN.lock().unwrap();
     out.clear();
     out.extend((at / PAGE..(at + len).div_ceil(PAGE)).map(|page| {
-        shown.iter().find(|(a, _)| *a == page * PAGE).map(|(_, t)| t.clone())
+        shown
+            .iter()
+            .find(|(a, _)| *a == page * PAGE)
+            .map(|(_, t)| t.clone())
     }));
     true
 }
@@ -35,16 +38,23 @@ fn a_buffer_on_gpu_physical_pages_is_read_and_written_in_place() {
         windows_sys::Win32::System::Memory::VirtualAlloc(
             std::ptr::null(),
             4 * PAGE,
-            windows_sys::Win32::System::Memory::MEM_RESERVE | windows_sys::Win32::System::Memory::MEM_COMMIT,
+            windows_sys::Win32::System::Memory::MEM_RESERVE
+                | windows_sys::Win32::System::Memory::MEM_COMMIT,
             windows_sys::Win32::System::Memory::PAGE_READWRITE,
         )
     } as usize;
     assert_ne!(at, 0);
     let order = [2usize, 0, 3, 1];
     for (k, &tile) in order.iter().enumerate() {
-        // SAFETY: our reservation's page and the heap's tile.
-        assert!(unsafe { heap.alias_view(at + k * PAGE, tile * PAGE, PAGE) }, "remap page {k}");
-        SHOWN.lock().unwrap().push((at + k * PAGE, heap.tile(tile * PAGE).unwrap()));
+        assert!(
+            // SAFETY: our reservation's page and the heap's tile.
+            unsafe { heap.alias_view(at + k * PAGE, tile * PAGE, PAGE) },
+            "remap page {k}"
+        );
+        SHOWN
+            .lock()
+            .unwrap()
+            .push((at + k * PAGE, heap.tile(tile * PAGE).unwrap()));
     }
     // The title writes each page through its own address.
     for k in 0..4 {
@@ -62,7 +72,13 @@ fn a_buffer_on_gpu_physical_pages_is_read_and_written_in_place() {
         // SAFETY: mapped readback memory, no copy into it in flight.
         unsafe { out_ptr.cast::<u32>().write_volatile(0xDEAD_DEAD) };
         let list = host.new_list().unwrap();
-        list.copy_buffer(&out, 0, &copy.buffer, copy.offset((at + page * PAGE) as u64), 4);
+        list.copy_buffer(
+            &out,
+            0,
+            &copy.buffer,
+            copy.offset((at + page * PAGE) as u64),
+            4,
+        );
         list.keep(&out);
         HostCommands::close(&list);
         host.execute(&[&list]);
@@ -77,12 +93,21 @@ fn a_buffer_on_gpu_physical_pages_is_read_and_written_in_place() {
     // SAFETY: mapped upload memory.
     unsafe { src_ptr.cast::<u32>().write_volatile(0xBEEF) };
     let list = host.new_list().unwrap();
-    list.copy_buffer(&copy.buffer, copy.offset((at + 2 * PAGE + 8) as u64), &src, 0, 4);
+    list.copy_buffer(
+        &copy.buffer,
+        copy.offset((at + 2 * PAGE + 8) as u64),
+        &src,
+        0,
+        4,
+    );
     list.keep(&src);
     HostCommands::close(&list);
     host.execute(&[&list]);
-    // SAFETY: mapped read-write.
-    assert_eq!(unsafe { ((at + 2 * PAGE + 8) as *const u32).read_volatile() }, 0xBEEF);
+    assert_eq!(
+        // SAFETY: mapped read-write.
+        unsafe { ((at + 2 * PAGE + 8) as *const u32).read_volatile() },
+        0xBEEF
+    );
 
     // The title maps tile 3 at its second page as well: the copy follows.
     // SAFETY: as above.
@@ -311,8 +336,14 @@ fn multi_run_physical_views_share_canonical_buffer_and_retile_in_place() {
     crate::shadow::register(res2, at2 as u64, (4 * PAGE) as u64);
     let copy1 = crate::shadow::find(at1 as u64, (4 * PAGE) as u64).expect("copy1");
     let copy2 = crate::shadow::find(at2 as u64, (4 * PAGE) as u64).expect("copy2");
-    assert!(copy1.is_aliased(), "copy1 reads multi-run physical pages in place");
-    assert!(copy2.is_aliased(), "copy2 reads multi-run physical pages in place");
+    assert!(
+        copy1.is_aliased(),
+        "copy1 reads multi-run physical pages in place"
+    );
+    assert!(
+        copy2.is_aliased(),
+        "copy2 reads multi-run physical pages in place"
+    );
 
     let (out, out_ptr) = host.mapped_buffer(64, true).expect("readback");
     let read = |copy: &crate::shadow::Shadow, base: usize, page: usize| {
@@ -342,7 +373,13 @@ fn multi_run_physical_views_share_canonical_buffer_and_retile_in_place() {
     // SAFETY: mapped upload memory.
     unsafe { src_ptr.cast::<u32>().write_volatile(0xCAFE_BABE) };
     let list = host.new_list().unwrap();
-    list.copy_buffer(&copy1.buffer, copy1.offset((at1 + 2 * PAGE + 12) as u64), &src, 0, 4);
+    list.copy_buffer(
+        &copy1.buffer,
+        copy1.offset((at1 + 2 * PAGE + 12) as u64),
+        &src,
+        0,
+        4,
+    );
     list.keep(&src);
     HostCommands::close(&list);
     host.execute(&[&list]);
@@ -365,14 +402,23 @@ fn multi_run_physical_views_share_canonical_buffer_and_retile_in_place() {
     crate::tiled::physical_retiled(at1 + PAGE, PAGE, &[heap.tile(3 * PAGE)]);
     let copy1_new = crate::shadow::find(at1 as u64, (4 * PAGE) as u64).expect("copy1 after retile");
     assert!(copy1_new.is_aliased());
-    assert_eq!(read(&copy1_new, at1, 1), 0x3002, "at1 page 1 now shows tile 3");
-    assert_eq!(read(&copy2, at2, 1), 0x3001, "at2 page 1 still shows tile 0");
+    assert_eq!(
+        read(&copy1_new, at1, 1),
+        0x3002,
+        "at1 page 1 now shows tile 3"
+    );
+    assert_eq!(
+        read(&copy2, at2, 1),
+        0x3001,
+        "at2 page 1 still shows tile 0"
+    );
 
     crate::shadow::unregister(res1, at1 as u64);
     crate::shadow::unregister(res2, at2 as u64);
-    SHOWN.lock().unwrap().retain(|(a, _)| {
-        (*a < at1 || *a >= at1 + 4 * PAGE) && (*a < at2 || *a >= at2 + 4 * PAGE)
-    });
+    SHOWN
+        .lock()
+        .unwrap()
+        .retain(|(a, _)| (*a < at1 || *a >= at1 + 4 * PAGE) && (*a < at2 || *a >= at2 + 4 * PAGE));
     crate::tiled::TEST_PHYSICAL_RUNS.with(|c| c.set(None));
     crate::alias::TEST_PHYSICAL_TILES.with(|c| c.set(None));
 }
@@ -406,6 +452,8 @@ fn loose_window_on_partial_physical_pages_is_wrapped_in_place() {
         )
     } as usize;
     assert_ne!(raw, 0);
+    // An earlier test's copies over this reused address are not ours.
+    crate::shadow::drop_copies_over_for_test(raw, raw + 8 * PAGE);
     let window = raw.next_multiple_of(4 * PAGE);
     // Map only pages 0..3 as physical tiles `[2, 0, 3]` (page 3 stays non-physical).
     for (k, tile) in [2usize, 0, 3].into_iter().enumerate() {
@@ -432,7 +480,13 @@ fn loose_window_on_partial_physical_pages_is_wrapped_in_place() {
         // SAFETY: the previous copy has completed.
         unsafe { out_ptr.cast::<u32>().write_volatile(0xDEAD_DEAD) };
         let list = host.new_list().unwrap();
-        list.copy_buffer(&out, 0, &view.buffer, view.offset((window + page * PAGE) as u64), 4);
+        list.copy_buffer(
+            &out,
+            0,
+            &view.buffer,
+            view.offset((window + page * PAGE) as u64),
+            4,
+        );
         list.keep(&out);
         HostCommands::close(&list);
         host.execute(&[&list]);
@@ -540,8 +594,11 @@ fn host_memory_title_buffer_zero_copy_roundtrip() {
         return;
     };
 
-    // SAFETY: `tb.buffer` is live.
-    assert_eq!(tb.gpu, unsafe { tb.buffer.GetGPUVirtualAddress() } + tb.offset);
+    assert_eq!(
+        tb.gpu,
+        // SAFETY: `tb.buffer` is live.
+        unsafe { tb.buffer.GetGPUVirtualAddress() } + tb.offset
+    );
 
     let (readback, readback_ptr) = host.readback_buffer(64).expect("readback buffer");
     let (upload, upload_ptr) = host.upload_buffer(64).expect("upload buffer");
@@ -551,8 +608,11 @@ fn host_memory_title_buffer_zero_copy_roundtrip() {
     list.copy_buffer(&readback, 0, &tb.buffer, tb.offset, 4);
     HostCommands::close(&list);
     host.execute(&[&list]);
-    // SAFETY: `host.execute` waited for completion.
-    assert_eq!(unsafe { readback_ptr.cast::<u32>().read_volatile() }, 0x1357_2468);
+    assert_eq!(
+        // SAFETY: `host.execute` waited for completion.
+        unsafe { readback_ptr.cast::<u32>().read_volatile() },
+        0x1357_2468
+    );
 
     // 2. CPU write is visible to the GPU without a refresh copy.
     // SAFETY: `ptr` is mapped title memory.
@@ -561,8 +621,11 @@ fn host_memory_title_buffer_zero_copy_roundtrip() {
     list.copy_buffer(&readback, 0, &tb.buffer, tb.offset, 4);
     HostCommands::close(&list);
     host.execute(&[&list]);
-    // SAFETY: `host.execute` waited for completion.
-    assert_eq!(unsafe { readback_ptr.cast::<u32>().read_volatile() }, 0xCAFE_BABE);
+    assert_eq!(
+        // SAFETY: `host.execute` waited for completion.
+        unsafe { readback_ptr.cast::<u32>().read_volatile() },
+        0xCAFE_BABE
+    );
 
     // 3. GPU write is visible to the CPU without a copy-back.
     // SAFETY: `upload_ptr` is mapped upload memory.
@@ -571,8 +634,11 @@ fn host_memory_title_buffer_zero_copy_roundtrip() {
     list.copy_buffer(&tb.buffer, tb.offset + 16, &upload, 0, 4);
     HostCommands::close(&list);
     host.execute(&[&list]);
-    // SAFETY: `host.execute` waited for completion.
-    assert_eq!(unsafe { ptr.add(16).cast::<u32>().read_volatile() }, 0xBEEF_F00D);
+    assert_eq!(
+        // SAFETY: `host.execute` waited for completion.
+        unsafe { ptr.add(16).cast::<u32>().read_volatile() },
+        0xBEEF_F00D
+    );
 
     drop(tb);
     // SAFETY: `tb` is dropped before freeing the backing allocation.
@@ -689,8 +755,11 @@ void main() { out_buf.Store(0, 0xCAFEBABEu); }";
     HostCommands::close(&list);
     host.execute(&[&list]);
 
-    // SAFETY: `host.execute` waited for completion.
-    assert_eq!(unsafe { out_ptr.cast::<u32>().read_volatile() }, 0xCAFE_BABE);
+    assert_eq!(
+        // SAFETY: `host.execute` waited for completion.
+        unsafe { out_ptr.cast::<u32>().read_volatile() },
+        0xCAFE_BABE
+    );
 }
 
 #[test]
@@ -777,7 +846,10 @@ fn host_textures_copy_and_barrier_roundtrip() {
         DepthOrArraySize: 1,
         MipLevels: 1,
         Format: FORMAT,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
         ..Default::default()
     };
@@ -790,10 +862,24 @@ fn host_textures_copy_and_barrier_roundtrip() {
     // SAFETY: plain 4x4 RGBA8 default textures.
     unsafe {
         host.device
-            .CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &tex_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tex_a)
+            .CreateCommittedResource(
+                &default_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut tex_a,
+            )
             .unwrap();
         host.device
-            .CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &tex_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut tex_b)
+            .CreateCommittedResource(
+                &default_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut tex_b,
+            )
             .unwrap();
     }
     let (tex_a, tex_b) = (tex_a.unwrap(), tex_b.unwrap());
@@ -827,22 +913,48 @@ fn host_textures_copy_and_barrier_roundtrip() {
     }
 
     let list = host.new_list().expect("new list");
-    let partial = TextureBox { left: 0, top: 0, front: 0, right: W, bottom: 2, back: 1 };
-    let bottom = TextureBox { left: 0, top: 2, front: 0, right: W, bottom: H, back: 1 };
+    let partial = TextureBox {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: W,
+        bottom: 2,
+        back: 1,
+    };
+    let bottom = TextureBox {
+        left: 0,
+        top: 2,
+        front: 0,
+        right: W,
+        bottom: H,
+        back: 1,
+    };
     list.copy_texture_region(
-        &TextureCopyLocation::Subresource { resource: &tex_a, index: 0 },
+        &TextureCopyLocation::Subresource {
+            resource: &tex_a,
+            index: 0,
+        },
         0,
         0,
         0,
-        &TextureCopyLocation::PlacedFootprint { resource: &upload, footprint },
+        &TextureCopyLocation::PlacedFootprint {
+            resource: &upload,
+            footprint,
+        },
         Some(&partial),
     );
     list.copy_texture_region(
-        &TextureCopyLocation::Subresource { resource: &tex_a, index: 0 },
+        &TextureCopyLocation::Subresource {
+            resource: &tex_a,
+            index: 0,
+        },
         0,
         2,
         0,
-        &TextureCopyLocation::PlacedFootprint { resource: &upload, footprint },
+        &TextureCopyLocation::PlacedFootprint {
+            resource: &upload,
+            footprint,
+        },
         Some(&bottom),
     );
     list.texture_barriers(&[
@@ -852,11 +964,17 @@ fn host_textures_copy_and_barrier_roundtrip() {
     list.copy_texture_resource(&tex_b, &tex_a);
     list.texture_barrier(&tex_b, TextureState::COPY_DEST, TextureState::COPY_SOURCE);
     list.copy_texture_region(
-        &TextureCopyLocation::PlacedFootprint { resource: &readback, footprint },
+        &TextureCopyLocation::PlacedFootprint {
+            resource: &readback,
+            footprint,
+        },
         0,
         0,
         0,
-        &TextureCopyLocation::Subresource { resource: &tex_b, index: 0 },
+        &TextureCopyLocation::Subresource {
+            resource: &tex_b,
+            index: 0,
+        },
         None,
     );
     HostCommands::close(&list);
@@ -868,7 +986,11 @@ fn host_textures_copy_and_barrier_roundtrip() {
             let got = unsafe {
                 std::slice::from_raw_parts(readback_ptr.add((y * ROW_PITCH + x * 4) as usize), 4)
             };
-            assert_eq!(got, &[0x10 + x as u8, 0x20 + y as u8, 0x30, 0xFF], "pixel ({x}, {y})");
+            assert_eq!(
+                got,
+                &[0x10 + x as u8, 0x20 + y as u8, 0x30, 0xFF],
+                "pixel ({x}, {y})"
+            );
         }
     }
 }
@@ -1094,7 +1216,10 @@ fn host_present_rejects_unpresentable_format_without_window() {
         DepthOrArraySize: 1,
         MipLevels: 1,
         Format: DXGI_FORMAT_R32_UINT,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         ..Default::default()
     };
     let heap = D3D12_HEAP_PROPERTIES {
@@ -1105,7 +1230,14 @@ fn host_present_rejects_unpresentable_format_without_window() {
     // SAFETY: plain 4x4 R32_UINT texture, never opened in a swap chain.
     unsafe {
         host.device
-            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut tex)
+            .CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut tex,
+            )
             .unwrap();
     }
     let tex = tex.unwrap();
@@ -1203,7 +1335,10 @@ fn host_render_targets_clear_and_bind_roundtrip() {
         DepthOrArraySize: 1,
         MipLevels: 1,
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
         ..Default::default()
     };
@@ -1214,7 +1349,10 @@ fn host_render_targets_clear_and_bind_roundtrip() {
         DepthOrArraySize: 1,
         MipLevels: 1,
         Format: DXGI_FORMAT_D32_FLOAT,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
         ..Default::default()
     };
@@ -1223,10 +1361,24 @@ fn host_render_targets_clear_and_bind_roundtrip() {
     // SAFETY: valid 4x4 render-target and depth-stencil textures.
     unsafe {
         host.device
-            .CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &color_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut color_tex)
+            .CreateCommittedResource(
+                &default_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &color_desc,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                None,
+                &mut color_tex,
+            )
             .unwrap();
         host.device
-            .CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &depth_desc, D3D12_RESOURCE_STATE_DEPTH_WRITE, None, &mut depth_tex)
+            .CreateCommittedResource(
+                &default_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &depth_desc,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                None,
+                &mut depth_tex,
+            )
             .unwrap();
     }
     let (color_tex, depth_tex) = (color_tex.unwrap(), depth_tex.unwrap());
@@ -1277,7 +1429,9 @@ fn host_render_targets_clear_and_bind_roundtrip() {
         let from = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(&color_tex),
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
         };
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
@@ -1335,12 +1489,18 @@ fn host_execution_heaps_and_resolve_roundtrip() {
         DepthOrArraySize: 1,
         MipLevels: 1,
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 4,
+            Quality: 0,
+        },
         Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
         ..Default::default()
     };
     let dst_desc = D3D12_RESOURCE_DESC {
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Flags: D3D12_RESOURCE_FLAG_NONE,
         ..msaa_desc
     };
@@ -1349,10 +1509,24 @@ fn host_execution_heaps_and_resolve_roundtrip() {
     // SAFETY: valid 4x MSAA and resolved 4x4 RGBA8 textures.
     unsafe {
         host.device
-            .CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &msaa_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut msaa)
+            .CreateCommittedResource(
+                &default_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &msaa_desc,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                None,
+                &mut msaa,
+            )
             .unwrap();
         host.device
-            .CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &dst_desc, D3D12_RESOURCE_STATE_RESOLVE_DEST, None, &mut dst)
+            .CreateCommittedResource(
+                &default_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &dst_desc,
+                D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                None,
+                &mut dst,
+            )
             .unwrap();
     }
     let (msaa, dst) = (msaa.unwrap(), dst.unwrap());
@@ -1365,7 +1539,8 @@ fn host_execution_heaps_and_resolve_roundtrip() {
     list.set_descriptor_heaps(&[&heap]);
     // SAFETY: an open command list and valid RTV/resolve resources.
     unsafe {
-        list.list.ClearRenderTargetView(rtv, &[0.0, 1.0, 0.0, 1.0], None);
+        list.list
+            .ClearRenderTargetView(rtv, &[0.0, 1.0, 0.0, 1.0], None);
         list.list.ResourceBarrier(&[super::transition(
             &msaa,
             D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -1399,7 +1574,9 @@ fn host_execution_heaps_and_resolve_roundtrip() {
         let from = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(&dst),
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
         };
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
@@ -1510,8 +1687,10 @@ root_uav.Store(0, k0 + cbv_val + root_srv.Load(0) + table_srv.Load(0));
         .ok()
         .and(blob)
     };
-    let (Some(vs), Some(ps)) = (compile(s!("vs"), s!("vs_5_1")), compile(s!("ps"), s!("ps_5_1")))
-    else {
+    let (Some(vs), Some(ps)) = (
+        compile(s!("vs"), s!("vs_5_1")),
+        compile(s!("ps"), s!("ps_5_1")),
+    ) else {
         return;
     };
     let gfx_table = [srv(1, 1)];
@@ -1657,7 +1836,11 @@ root_uav.Store(0, k0 + cbv_val + root_srv.Load(0) + table_srv.Load(0));
     list.set_compute_constants(0, &[12, 0, 0, 0], 0);
     list.set_compute_descriptor_table(1, &gpu(0));
     list.dispatch(1, 1, 1);
-    list.buffer_barrier(&cs_dst, BufferState::UnorderedAccess, BufferState::CopySource);
+    list.buffer_barrier(
+        &cs_dst,
+        BufferState::UnorderedAccess,
+        BufferState::CopySource,
+    );
     list.copy_buffer(&cs_rb, 0, &cs_dst, 0, 64);
 
     // Graphics root bindings and table draw.
@@ -1685,7 +1868,11 @@ root_uav.Store(0, k0 + cbv_val + root_srv.Load(0) + table_srv.Load(0));
         bottom: 1,
     }]);
     list.draw_instanced(3, 1, 0, 0);
-    list.buffer_barrier(&gfx_uav, BufferState::UnorderedAccess, BufferState::CopySource);
+    list.buffer_barrier(
+        &gfx_uav,
+        BufferState::UnorderedAccess,
+        BufferState::CopySource,
+    );
     list.copy_buffer(&gfx_rb, 0, &gfx_uav, 0, 64);
 
     HostCommands::close(&list);

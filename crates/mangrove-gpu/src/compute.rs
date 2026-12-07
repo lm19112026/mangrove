@@ -122,7 +122,10 @@ pub(crate) fn pipeline_with_digest(
     // SAFETY: `rs_blob` and `code` own their serialized byte slices.
     let (rs_bytes, cs_bytes) = unsafe {
         (
-            std::slice::from_raw_parts(rs_blob.GetBufferPointer().cast::<u8>(), rs_blob.GetBufferSize()),
+            std::slice::from_raw_parts(
+                rs_blob.GetBufferPointer().cast::<u8>(),
+                rs_blob.GetBufferSize(),
+            ),
             std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()),
         )
     };
@@ -142,7 +145,10 @@ pub(crate) fn pipeline_with_digest(
 /// A root signature of `params` (tests and `replay::testing`: a pass of
 /// their own).
 #[cfg(any(test, feature = "replay-testing"))]
-pub(crate) fn root_signature(device: &ID3D12Device, params: &[Param]) -> Result<ID3D12RootSignature> {
+pub(crate) fn root_signature(
+    device: &ID3D12Device,
+    params: &[Param],
+) -> Result<ID3D12RootSignature> {
     let blob = serialize_root_signature(params)?;
     // SAFETY: `blob` owns its serialized root signature bytes.
     let bytes = unsafe {

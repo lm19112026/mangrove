@@ -129,7 +129,7 @@ fn build_mesh(
             PrimSpec::AllLanesLiteral { word } => {
                 words.extend([
                     0x7E12_02FF,
-                    word, // v_mov_b32 v9, word
+                    word,        // v_mov_b32 v9, word
                     0xF800_0941, // exp prim v9, off, off, off done
                     0x0000_0009,
                 ]);
@@ -230,10 +230,9 @@ fn psv0_mesh_counts(dxil: &[u8]) -> Option<(u16, u16)> {
 #[test]
 fn mesh_index_cases_translate() {
     #[cfg(windows)]
-    let mut validator = super::validator::Validator::load(
-        super::validator::Validator::default_path().as_deref(),
-    )
-    .ok();
+    let mut validator =
+        super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
+            .ok();
 
     let cases = [
         (
@@ -638,8 +637,17 @@ mod gpu {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let ps = constant_color_ps();
-        let sanity_ms =
-            build_mesh(3, 1, 3, &[PrimSpec::Literal { lane: 0, word: TRIANGLE }], false).unwrap();
+        let sanity_ms = build_mesh(
+            3,
+            1,
+            3,
+            &[PrimSpec::Literal {
+                lane: 0,
+                word: TRIANGLE,
+            }],
+            false,
+        )
+        .unwrap();
 
         let cases: &[(&str, HostShader, u32, Option<usize>)] = &[
             (
@@ -894,9 +902,8 @@ mod gpu {
                     Ok(texels) => {
                         let lit = texels.iter().filter(|t| t[3] != 0.0).count();
                         let exact_lit = texels.iter().filter(|t| **t == LIT_COLOR).count();
-                        let sanity = run_mesh(&host, &sanity_ms, &ps, 0).map(|t| {
-                            t.iter().filter(|p| **p == LIT_COLOR).count()
-                        });
+                        let sanity = run_mesh(&host, &sanity_ms, &ps, 0)
+                            .map(|t| t.iter().filter(|p| **p == LIT_COLOR).count());
                         eprintln!(
                             "[{label}] {name}: OK lit={lit}/256 exact={exact_lit}/256 first={:?} sanity={sanity:?}",
                             texels[0]
@@ -915,9 +922,8 @@ mod gpu {
                         }
                     }
                     Err(e) => {
-                        let sanity = run_mesh(&host, &sanity_ms, &ps, 0).map(|t| {
-                            t.iter().filter(|p| **p == LIT_COLOR).count()
-                        });
+                        let sanity = run_mesh(&host, &sanity_ms, &ps, 0)
+                            .map(|t| t.iter().filter(|p| **p == LIT_COLOR).count());
                         eprintln!("[{label}] {name}: ERR {e} | sanity={sanity:?}");
                         failures.push(format!("[{label}] {name}: ERR {e}"));
                     }

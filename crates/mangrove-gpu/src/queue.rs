@@ -133,6 +133,11 @@ extern "system" fn release(this: This) -> u32 {
 /// Queues the lists' host lists behind what the queue holds, and runs what
 /// may run (`crate::hold`; decision 0007).
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
+    // The submitting thread is a title thread like any other
+    // (`MANGROVE_TITLE_PRIORITY`); `execute_x` runs through here too.
+    crate::title_priority::seen();
+    #[cfg(not(windows))]
+    let _ = this;
     if lists.is_null() {
         return;
     }
@@ -141,11 +146,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         title_submits();
+        let arrived = std::time::Instant::now();
         // Lists recorded for a later translation are translated before the
         // queues' lock is taken: the translation may want it.
         for &l in lists {
             crate::list::settle(l);
         }
+        let settled = std::time::Instant::now();
         let mut held = held_for(Why::Submission);
         let entered = std::time::Instant::now();
         // Direct title memory: the lookups made for these lists see the
@@ -164,6 +171,12 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             }
         }
         account().submissions += 1;
+        // `MANGROVE_SYNC_AT_ECL=1`: the heap sync for what the title wrote
+        // starts now, beside the flight in the air.
+        crate::prep_overlap::at_submit();
+        if crate::timeline::enabled() {
+            crate::timeline::title(count, arrived, settled, entered, std::time::Instant::now());
+        }
         if crate::host::async_submit_enabled() {
             drop(held);
             ensure_submit_worker();
@@ -238,7 +251,11 @@ pub(crate) fn map_pages_for_test(
     pool: u64,
 ) -> HRESULT {
     let range = PageRange { kind, start, count };
-    let batch = PageBatch { destination, count: 1, ranges: &raw const range };
+    let batch = PageBatch {
+        destination,
+        count: 1,
+        ranges: &raw const range,
+    };
     copy_page_mappings(this, 1, &batch, pool, start + count, 0)
 }
 
@@ -248,6 +265,7 @@ pub(crate) fn map_pages_for_test(
 /// read-backs, captures, page mappings), our timer, or a completed Flight-1
 /// landing.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum Why {
     Submission,
     Signal,
@@ -285,8 +303,7 @@ static HANG_DRAIN: crate::hang::Label = crate::hang::Label("SUBMIT_DRAIN (the qu
 #[cfg(windows)]
 static HANG_HELD: crate::hang::Label = crate::hang::Label("HELD (every queue's held work)");
 #[cfg(windows)]
-static HANG_IDLE: crate::hang::Label =
-    crate::hang::Label("mangrove-submit's wait for work (idle)");
+static HANG_IDLE: crate::hang::Label = crate::hang::Label("mangrove-submit's wait for work (idle)");
 #[cfg(windows)]
 static HANG_PRESENTS: crate::hang::Label =
     crate::hang::Label("a wait for queued presents to be prepared or shown (PresentX)");
@@ -346,7 +363,14 @@ fn submit_worker() {
         }
         let started = std::time::Instant::now();
         {
+            // The trace and the stall note see this take of the pump lock
+            // (`MANGROVE_TRACE_TITLE_LOCK`, `MANGROVE_STALL_S`).
+            let mut _hold = SiteHold::take(SITE_WORKER);
+            let _wait = crate::stall::doing(crate::stall::Doing::DrainLock, 0);
             let _drain = crate::hang::lock(&SUBMIT_DRAIN, &HANG_DRAIN);
+            _hold.acquired();
+            crate::stall::took(TAKER_DRAIN);
+            drop(_wait);
             worker_part(WorkerPart::DrainLock, started);
             let _on = OnSubmit::enter();
             pump_ready_under_drain(Why::Submission);
@@ -692,11 +716,14 @@ impl HeldTick {
 
     fn new() -> Self {
         use windows_sys::Win32::System::Threading::{
-            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer, TIMER_ALL_ACCESS,
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer,
+            TIMER_ALL_ACCESS,
         };
         let make = |flags| {
             // SAFETY: no name, default security; the handle is checked.
-            let t = unsafe { CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), flags, TIMER_ALL_ACCESS) };
+            let t = unsafe {
+                CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), flags, TIMER_ALL_ACCESS)
+            };
             (!t.is_null()).then_some(t)
         };
         let Some(timer) = make(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION).or_else(|| make(0)) else {
@@ -705,7 +732,8 @@ impl HeldTick {
         // First due in one tick (relative, in 100 ns units), then every tick.
         let due: i64 = -(i64::from(Self::MS) * 10_000);
         // SAFETY: a timer handle of ours; no completion routine.
-        let set = unsafe { SetWaitableTimer(timer, &due, Self::MS as i32, None, std::ptr::null(), 0) };
+        let set =
+            unsafe { SetWaitableTimer(timer, &due, Self::MS as i32, None, std::ptr::null(), 0) };
         if set == 0 {
             // SAFETY: the handle made above, closed once.
             unsafe { windows_sys::Win32::Foundation::CloseHandle(timer) };
@@ -781,6 +809,7 @@ fn pump_ready_under_drain(why: Why) -> bool {
     let mut segments_count = 0u32;
     let mut unknown_count = 0u32;
     let mut coalesced_bop_total = 0u32;
+    let mut in_air_total = 0u32;
     let mut hazard_splits_total = 0u32;
     let mut waited_all = Vec::new();
     let started = std::time::Instant::now();
@@ -812,6 +841,14 @@ fn pump_ready_under_drain(why: Why) -> bool {
                                   wait: &crate::hold::ValueWait| {
                     seg.will_write(wait)
                 };
+                // `MANGROVE_EARLY_PUMP=1` (D3 step 0): a flight in the air
+                // whose bottom-of-pipe write satisfies a held segment's wait
+                // lets the piece take it, with the piece waiting on that
+                // flight's fence value at its head, on the GPU.
+                let in_air_will_write =
+                    |wait: &crate::hold::ValueWait| -> Option<crate::hold::InAir> {
+                        host.in_air_bop_writer(wait)
+                    };
                 // `MANGROVE_LEAN_PUMP=1`: each segment's flags once a take,
                 // the piece's kept as it grows (`crate::hold::JoinFlags`).
                 type List = std::sync::Arc<crate::host::HostList>;
@@ -838,6 +875,7 @@ fn pump_ready_under_drain(why: Why) -> bool {
                     &read_value,
                     &fence,
                     &will_write,
+                    Some(&in_air_will_write),
                     &can_join,
                     coalesce_pieces() && !crate::host::async_compute_enabled(),
                 );
@@ -918,24 +956,33 @@ fn pump_ready_under_drain(why: Why) -> bool {
                 waited,
                 unknown,
                 coalesced_bop_waits,
+                coalesced_bop_waits_in_air,
+                in_air_waits,
                 hazard_splits,
             } => {
                 pieces += 1;
                 segments_count += segments.len() as u32;
                 unknown_count += unknown;
                 coalesced_bop_total += coalesced_bop_waits;
+                in_air_total += coalesced_bop_waits_in_air;
                 hazard_splits_total += hazard_splits;
                 waited_all.extend(waited);
                 let at = std::time::Instant::now();
                 let use_async = crate::host::async_compute_enabled()
                     && !queues.is_empty()
                     && queues.iter().all(|&q| queue(q as This).kind == 2);
+                // `MANGROVE_EARLY_PUMP=1`: the piece's flights wait on the
+                // flights in the air at their head, on the GPU. A piece split
+                // into parts by copy ordering runs its parts in order, so the
+                // wait belongs to the part that goes first.
+                let mut waits = in_air_waits;
                 for_each_copy_ordered_part(segments, |part| {
                     let (run_segments, barriers) = part.into_iter().unzip();
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::PumpExecutes, 1);
+                    let waits = std::mem::take(&mut waits);
                     if crate::host::flight1_enabled() {
-                        host.execute_flight1_on(run_segments, barriers, use_async);
+                        host.execute_flight1_on(run_segments, barriers, use_async, &waits);
                     } else {
                         host.execute_sync_segments(run_segments, barriers);
                     }
@@ -970,6 +1017,7 @@ fn pump_ready_under_drain(why: Why) -> bool {
         a.segments += segments_count;
         a.unknown += unknown_count;
         a.coalesced_bop_waits += coalesced_bop_total;
+        a.coalesced_bop_waits_in_air += in_air_total;
         a.hazard_splits += hazard_splits_total;
         for (queue, waited) in waited_all {
             a.released.push((kind(queue), waited, why));
@@ -984,7 +1032,12 @@ fn pump_ready_under_drain(why: Why) -> bool {
 #[cfg(windows)]
 fn pump_unlocked(why: Why) {
     let waits = crate::hang::waits(&HANG_DRAIN);
+    let mut _hold = SiteHold::take(why as usize);
+    let _wait = crate::stall::doing(crate::stall::Doing::DrainLock, why as u64);
     let _drain = lock_timed(&SUBMIT_DRAIN, &BLOCKED_US[why as usize][0]);
+    _hold.acquired();
+    crate::stall::took(TAKER_DRAIN);
+    drop(_wait);
     waits.acquired();
     let _on = OnSubmit::enter();
     let entered = std::time::Instant::now();
@@ -1007,7 +1060,13 @@ pub(crate) fn drain_submit(why: Why) {
     // The calling thread waits here for the submit worker's turn and the
     // flight in the air, then runs what is left: counted as `why`'s.
     let waits = crate::hang::waits(&HANG_DRAIN);
+    // The trace and the stall note see this take of the pump lock.
+    let mut _hold = SiteHold::take(why as usize);
+    let _wait = crate::stall::doing(crate::stall::Doing::DrainLock, why as u64);
     let _drain = lock_timed(&SUBMIT_DRAIN, &BLOCKED_US[why as usize][0]);
+    _hold.acquired();
+    crate::stall::took(TAKER_DRAIN);
+    drop(_wait);
     waits.acquired();
     let _on = OnSubmit::enter();
     let entered = std::time::Instant::now();
@@ -1093,7 +1152,15 @@ pub(crate) fn log_drains(frames: f64) {
     let sites: Vec<String> = syncs
         .iter()
         .take(6)
-        .map(|(l, n, us)| format!("{}:{} {:.1}x {:.1} ms", l.file(), l.line(), per(*n), *us as f64 / 1e3 / frames))
+        .map(|(l, n, us)| {
+            format!(
+                "{}:{} {:.1}x {:.1} ms",
+                l.file(),
+                l.line(),
+                per(*n),
+                *us as f64 / 1e3 / frames
+            )
+        })
         .collect();
     tracing::info!(
         "queued host work drained per frame: by presents {:.1}; page mappings done at once {:.1}, queued \
@@ -1102,7 +1169,11 @@ pub(crate) fn log_drains(frames: f64) {
         per(at_once),
         per(queued),
         per(syncs.iter().map(|s| s.1).sum()),
-        if sites.is_empty() { "none".into() } else { sites.join(", ") }
+        if sites.is_empty() {
+            "none".into()
+        } else {
+            sites.join(", ")
+        }
     );
 }
 
@@ -1117,6 +1188,8 @@ pub(crate) fn on_flight_landed() {
     } else if crate::host::flight1_enabled()
         && let Ok(_drain) = SUBMIT_DRAIN.try_lock()
     {
+        let mut _hold = SiteHold::take(Why::Flight as usize);
+        _hold.acquired();
         let _on = OnSubmit::enter();
         pump_ready_under_drain(Why::Flight);
     }
@@ -1125,7 +1198,25 @@ pub(crate) fn on_flight_landed() {
 #[cfg(windows)]
 fn held() -> std::sync::MutexGuard<'static, Holding> {
     let _waits = crate::hang::waits(&HANG_HELD);
-    HELD.lock().unwrap_or_else(|e| e.into_inner())
+    // The stall note: this thread waits for the held work's lock
+    // (`MANGROVE_STALL_S`).
+    let _note = crate::stall::doing(crate::stall::Doing::HeldLock, 0);
+    let guard = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    crate::stall::took(TAKER_HELD);
+    guard
+}
+
+/// Whether another thread holds `SUBMIT_DRAIN` right now, looked at
+/// without waiting (`crate::stall::say`'s line).
+#[cfg(windows)]
+pub(crate) fn drain_lock_held() -> bool {
+    SUBMIT_DRAIN.try_lock().is_err()
+}
+
+/// Whether another thread holds `HELD` right now (`crate::stall::say`).
+#[cfg(windows)]
+pub(crate) fn held_lock_held() -> bool {
+    HELD.try_lock().is_err()
 }
 
 /// Microseconds the threads that ran held work spent on it, by what ran it
@@ -1155,7 +1246,12 @@ fn add_run(why: Why, entered: std::time::Instant) {
 #[cfg(windows)]
 fn held_for(why: Why) -> std::sync::MutexGuard<'static, Holding> {
     let _waits = crate::hang::waits(&HANG_HELD);
-    lock_timed(&HELD, &BLOCKED_US[why as usize][0])
+    // The stall note: this thread waits for the held work's lock
+    // (`MANGROVE_STALL_S`).
+    let _note = crate::stall::doing(crate::stall::Doing::HeldLock, 0);
+    let guard = lock_timed(&HELD, &BLOCKED_US[why as usize][0]);
+    crate::stall::took(TAKER_HELD);
+    guard
 }
 
 /// Locks `lock`, adding the microseconds it waited to `waited`.
@@ -1204,7 +1300,11 @@ static PRESENT_RETURNED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 #[cfg(windows)]
 fn epoch_us() -> u64 {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as u64
+        + 1
 }
 
 /// The title threads' time held in our queue work, all of it ([`BLOCKED_US`]
@@ -1240,7 +1340,9 @@ fn title_submits() {
     let gap = epoch_us().saturating_sub(returned);
     // `take_blocked` may have cleared the counters meanwhile: then nothing
     // is subtracted.
-    let held = held_total().saturating_sub(PRESENT_RETURNED[1].load(Ordering::Relaxed)).min(gap);
+    let held = held_total()
+        .saturating_sub(PRESENT_RETURNED[1].load(Ordering::Relaxed))
+        .min(gap);
     TITLE_GAP[0].fetch_add(gap, Ordering::Relaxed);
     TITLE_GAP[1].fetch_add(held, Ordering::Relaxed);
     TITLE_GAP[2].fetch_add(1, Ordering::Relaxed);
@@ -1272,6 +1374,137 @@ pub(crate) fn take_blocked() -> [[u64; 2]; WHY_NAMES.len()] {
         .map(|w| w.each_ref().map(|a| a.swap(0, Ordering::Relaxed)))
 }
 
+/// [`crate::stall::TAKER`]'s indices: the two pump locks.
+#[cfg(windows)]
+const TAKER_DRAIN: usize = 0;
+#[cfg(windows)]
+const TAKER_HELD: usize = 1;
+
+/// `MANGROVE_TRACE_TITLE_LOCK=1` (off by default): how long the queues'
+/// pump lock (`SUBMIT_DRAIN`) was waited for and held, by the call site
+/// that took it — after BareMetalVI's `BAREMETAL_TRACE_TITLE_LOCK` (the
+/// lock hold+wait per call site, the ones that held it longest). The
+/// frame report's [`log_title_lock`] line names the sites, milliseconds
+/// waited + held per frame and the takes' count; the waits are counted as
+/// before with it off ([`BLOCKED_US`], [`WORKER_PARTS`]).
+#[cfg(windows)]
+pub(crate) fn trace_title_lock() -> bool {
+    #[cfg(test)]
+    match TEST_TRACE.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MANGROVE_TRACE_TITLE_LOCK"))
+}
+
+/// Tests: [`trace_title_lock`] (0 as the environment says, 1 off, 2 on).
+#[cfg(all(windows, test))]
+pub(crate) static TEST_TRACE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The takes' sites, in [`SITE_NAMES`]' order: each [`Why`] (its index,
+/// the drain pumps it through), a landed flight (`Why::Flight`, which
+/// never indexes [`BLOCKED_US`]), and the submit worker.
+#[cfg(windows)]
+const SITE_NAMES: [&str; 9] = [
+    "title submissions",
+    "queue signals",
+    "queue waits",
+    "fence calls",
+    "presents",
+    "our syncs",
+    "our timer",
+    "a landed flight",
+    "the submit worker",
+];
+
+/// [`SITE_NAMES`]' index of the submit worker's own takes.
+#[cfg(windows)]
+const SITE_WORKER: usize = 8;
+
+/// Per site ([`SITE_NAMES`]): microseconds waiting for the lock, holding
+/// it, and takes ([`SiteHold`], [`log_title_lock`]).
+#[cfg(windows)]
+static SITE_US: [[AtomicU64; 3]; SITE_NAMES.len()] =
+    [const { [const { AtomicU64::new(0) }; 3] }; SITE_NAMES.len()];
+
+/// Notes one take of `SUBMIT_DRAIN` at site `site`: the microseconds
+/// until the lock is taken ([`SiteHold::acquired`]) are its wait, the
+/// rest its hold.
+#[cfg(windows)]
+pub(crate) struct SiteHold(Option<(usize, std::time::Instant, Option<std::time::Instant>)>);
+
+#[cfg(windows)]
+impl SiteHold {
+    /// Notes the ask for the lock at `site`.
+    pub(crate) fn take(site: usize) -> Self {
+        if !trace_title_lock() {
+            return Self(None);
+        }
+        Self(Some((site, std::time::Instant::now(), None)))
+    }
+
+    /// The lock is taken: everything since [`take`](SiteHold::take) was
+    /// its wait, the rest its hold.
+    fn acquired(&mut self) {
+        if let Some((_, _, split)) = &mut self.0 {
+            *split = Some(std::time::Instant::now());
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SiteHold {
+    fn drop(&mut self) {
+        let Some((site, asked, split)) = self.0.take() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let split = split.unwrap_or(now);
+        let cell = &SITE_US[site];
+        cell[0].fetch_add(
+            split.saturating_duration_since(asked).as_micros() as u64,
+            Ordering::Relaxed,
+        );
+        cell[1].fetch_add(
+            now.saturating_duration_since(split).as_micros() as u64,
+            Ordering::Relaxed,
+        );
+        cell[2].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The frame report's line for [`SITE_US`], per frame over `frames`:
+/// nothing with the trace off and nothing took the lock.
+#[cfg(windows)]
+pub(crate) fn log_title_lock(frames: f64) {
+    if !trace_title_lock() {
+        return;
+    }
+    let sites: Vec<String> = SITE_NAMES
+        .iter()
+        .zip(SITE_US.each_ref())
+        .filter_map(|(name, cell)| {
+            let [wait, hold, n] = cell.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+            (n > 0).then(|| {
+                format!(
+                    "{name} {:.1}+{:.1} ms ({n:.0})",
+                    wait as f64 / 1e3 / frames,
+                    hold as f64 / 1e3 / frames
+                )
+            })
+        })
+        .collect();
+    if sites.is_empty() {
+        return;
+    }
+    tracing::info!(
+        "the queues' pump lock per frame, ms waited + held (takes), by call site: {}",
+        sites.join(", ")
+    );
+}
+
 /// Runs held work that may run now (`why` for the frame line).
 pub(crate) fn pump_held(why: Why) {
     #[cfg(windows)]
@@ -1301,6 +1534,10 @@ pub(crate) fn pump_held_if_free(why: Why) {
             }
         } else if crate::host::flight1_enabled() {
             if let Ok(_drain) = SUBMIT_DRAIN.try_lock() {
+                // The trace sees this take of the pump lock (a try: no
+                // wait, the hold is what the line reads).
+                let mut _hold = SiteHold::take(why as usize);
+                _hold.acquired();
                 let _on = OnSubmit::enter();
                 let entered = std::time::Instant::now();
                 pump_ready_under_drain(why);
@@ -1382,16 +1619,30 @@ fn pump_work(held: &mut Holding, why: Why) {
     if held.is_empty() {
         return;
     }
-    let Some(host) = crate::host::host() else { return };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
     let read = read_value;
     for (queue, waits) in held.force_older_than(VALVE) {
         account().forced += 1;
-        tracing::warn!(queue = kind(queue), ?waits, "held work runs without its waits after {VALVE:?} (safety valve)");
+        tracing::warn!(
+            queue = kind(queue),
+            ?waits,
+            "held work runs without its waits after {VALVE:?} (safety valve)"
+        );
     }
     let fence = held_fence;
     let max_lists = join_lists();
-    let will_write = |seg: &std::sync::Arc<crate::host::HostList>, wait: &crate::hold::ValueWait| {
-        seg.will_write(wait)
+    let will_write = |seg: &std::sync::Arc<crate::host::HostList>,
+                      wait: &crate::hold::ValueWait| { seg.will_write(wait) };
+    // `MANGROVE_EARLY_PUMP=1` (D3 step 0): as in `pump_ready_under_drain`,
+    // a flight in the air whose bottom-of-pipe write satisfies a wait lets
+    // its segment go. This pump runs pieces synchronously: the first part
+    // lands every flight in the air before its lists run (`execute_sync`),
+    // so the waits the pump asks for are already satisfied when the piece
+    // runs, and are not forwarded to the GPU.
+    let in_air_will_write = |wait: &crate::hold::ValueWait| -> Option<crate::hold::InAir> {
+        host.in_air_bop_writer(wait)
     };
     let can_join = |piece: &[(std::sync::Arc<crate::host::HostList>, bool)],
                     next: &std::sync::Arc<crate::host::HostList>| {
@@ -1407,15 +1658,18 @@ fn pump_work(held: &mut Holding, why: Why) {
     };
     let started = std::time::Instant::now();
     let mut ran = std::time::Duration::ZERO;
-    let mut run = |segments| {
+    let mut run = |segments, _in_air_waits: Vec<crate::hold::InAir>| {
         let at = std::time::Instant::now();
         for_each_copy_ordered_part(segments, |part| {
-            let (lists, barriers): (Vec<_>, Vec<_>) =
-                part.iter().map(|(list, barrier)| (&**list, *barrier)).unzip();
+            let (lists, barriers): (Vec<_>, Vec<_>) = part
+                .iter()
+                .map(|(list, barrier)| (&**list, *barrier))
+                .unzip();
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::PumpExecutes, 1);
             host.execute_with_barriers(&lists, &barriers);
-            part.into_iter().for_each(|(list, _)| crate::list::recycle(list));
+            part.into_iter()
+                .for_each(|(list, _)| crate::list::recycle(list));
         });
         ran += at.elapsed();
     };
@@ -1427,6 +1681,7 @@ fn pump_work(held: &mut Holding, why: Why) {
         read: &read,
         fence: &fence,
         will_write: &will_write,
+        in_air_will_write: Some(&in_air_will_write),
         can_join: &can_join,
         coalesce: coalesce_pieces(),
         run: &mut run,
@@ -1439,6 +1694,7 @@ fn pump_work(held: &mut Holding, why: Why) {
         a.segments += pumped.segments;
         a.unknown += pumped.unknown;
         a.coalesced_bop_waits += pumped.coalesced_bop_waits;
+        a.coalesced_bop_waits_in_air += pumped.coalesced_bop_waits_in_air;
         a.hazard_splits += pumped.hazard_splits;
         for (queue, waited) in pumped.waited {
             a.released.push((kind(queue), waited, why));
@@ -1456,7 +1712,11 @@ fn pump_work(held: &mut Holding, why: Why) {
 #[cfg(windows)]
 fn read_value(address: u64, bytes: u8) -> Option<u64> {
     let mut value = [0u8; 8];
-    crate::host::read_into(address as *const u8, &mut value[..usize::from(bytes.min(8))]).then(|| u64::from_le_bytes(value))
+    crate::host::read_into(
+        address as *const u8,
+        &mut value[..usize::from(bytes.min(8))],
+    )
+    .then(|| u64::from_le_bytes(value))
 }
 
 /// A queue's type, for logs (0 graphics, 2 compute, 3 copy). Titles do not
@@ -1479,6 +1739,11 @@ struct Account {
     forced: u32,
     mappings: u32,
     coalesced_bop_waits: u32,
+    /// Waits satisfied by a bottom-of-pipe write of a flight in the air
+    /// (`MANGROVE_EARLY_PUMP=1`, D3 step 0): the segment was taken before
+    /// that flight landed, its piece waiting on the flight's fence at its
+    /// head.
+    coalesced_bop_waits_in_air: u32,
     hazard_splits: u32,
     /// Time in the pump outside host submissions.
     pump: std::time::Duration,
@@ -1521,7 +1786,10 @@ fn note_queue_wait(fence: usize, value: u64) {
 #[cfg(windows)]
 fn account() -> std::sync::MutexGuard<'static, Account> {
     static ACCOUNT: std::sync::OnceLock<std::sync::Mutex<Account>> = std::sync::OnceLock::new();
-    ACCOUNT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+    ACCOUNT
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// The frame line of held work: what waited, how long and what released it,
@@ -1544,6 +1812,7 @@ fn account_frame(frame: u64, drained: bool) {
         && a.unknown == 0
         && a.mappings == 0
         && a.queue_waits == 0
+        && a.coalesced_bop_waits_in_air == 0
     {
         return;
     }
@@ -1551,6 +1820,9 @@ fn account_frame(frame: u64, drained: bool) {
     let mut by = [0u32; 8];
     for r in &a.released {
         by[r.2 as usize] += 1;
+    }
+    if crate::timeline::enabled() {
+        crate::timeline::report(frame);
     }
     tracing::info!(
         frame,
@@ -1561,6 +1833,7 @@ fn account_frame(frame: u64, drained: bool) {
         early_resets = early,
         waited = a.released.len(),
         coalesced_bop_waits = a.coalesced_bop_waits,
+        coalesced_bop_waits_in_air = a.coalesced_bop_waits_in_air,
         hazard_splits = a.hazard_splits,
         longest_ms = longest.as_secs_f64() * 1e3,
         pump_ms = a.pump.as_secs_f64() * 1e3,
@@ -1570,8 +1843,9 @@ fn account_frame(frame: u64, drained: bool) {
         queue_waits_queued = a.queue_waits_queued,
         "held work this frame (submissions; host submissions, segments; lists cut at waits; lists reset or released \
          while held, each keeping its own host list; segments that waited, released by \
-         submission/signal/wait/fence/present/sync/timer/flight {by:?}; coalesced BoP waits and hazard splits; time in the pump \
-         outside host submissions; events the title waited on for fence values and their summed waits; queue Waits for \
+         submission/signal/wait/fence/present/sync/timer/flight {by:?}; coalesced BoP waits, \
+         of them those met by a flight in the air (MANGROVE_EARLY_PUMP=1), and hazard splits; \
+         time in the pump outside host submissions; events the title waited on for fence values and their summed waits; queue Waits for \
          a fence value not reached yet, and of them those a signal queued behind a flight in the air meets, which \
          MANGROVE_LATE_FENCE=1 lets go at once); held at the present: {}",
         blocked.len()
@@ -1579,18 +1853,43 @@ fn account_frame(frame: u64, drained: bool) {
     tracing::debug!(
         frame,
         "held work released this frame (queue type, ms, by): {:?}",
-        a.released.iter().map(|(k, d, w)| (k, d.as_secs_f64() * 1e3, w)).collect::<Vec<_>>()
+        a.released
+            .iter()
+            .map(|(k, d, w)| (k, d.as_secs_f64() * 1e3, w))
+            .collect::<Vec<_>>()
     );
     for (queue, items, waited, unmet) in &blocked {
         let level_warn = blocked.len() > 1;
         let unmet: Vec<String> = unmet
             .iter()
-            .map(|w| format!("{:#x} cmp {} {:#x} (is {:?})", w.address, w.comparison, w.reference, read_value(w.address, w.bytes)))
+            .map(|w| {
+                format!(
+                    "{:#x} cmp {} {:#x} (is {:?})",
+                    w.address,
+                    w.comparison,
+                    w.reference,
+                    read_value(w.address, w.bytes)
+                )
+            })
             .collect();
         if level_warn {
-            tracing::warn!(frame, queue = kind(*queue), items, waited_ms = waited.as_millis(), ?unmet, "two or more queues hold work at the present");
+            tracing::warn!(
+                frame,
+                queue = kind(*queue),
+                items,
+                waited_ms = waited.as_millis(),
+                ?unmet,
+                "two or more queues hold work at the present"
+            );
         } else {
-            tracing::info!(frame, queue = kind(*queue), items, waited_ms = waited.as_millis(), ?unmet, "a queue holds work at the present");
+            tracing::info!(
+                frame,
+                queue = kind(*queue),
+                items,
+                waited_ms = waited.as_millis(),
+                ?unmet,
+                "a queue holds work at the present"
+            );
         }
     }
     if a.forced > 0 || a.unknown > 0 || a.mappings > 0 {
@@ -1772,6 +2071,7 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
@@ -1924,7 +2224,9 @@ fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], selected: Option<usi
 fn shown_plane(found: &[Vec<This>], sdr_alternate: bool) -> (usize, Option<PresentSource>) {
     static PLANE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let want = *PLANE.get_or_init(|| {
-        std::env::var("MANGROVE_PRESENT_PLANE").ok().and_then(|v| v.parse().ok())
+        std::env::var("MANGROVE_PRESENT_PLANE")
+            .ok()
+            .and_then(|v| v.parse().ok())
     });
     pick_plane(want, found.len(), sdr_alternate, |i| {
         let &resource = found[i].first()?;
@@ -2716,10 +3018,20 @@ fn show(
             .and_then(crate::resource::host_copy);
         // Keep the overlay copy and its state together as for the picture:
         // eviction can replace the title resource's cached copy at any time.
-        let overlay_state = other.as_ref().map(|copy| copy.state.swap(COPY_SOURCE, Relaxed));
-        let overlay = other.as_ref().zip(overlay_state).map(|(copy, before)| (&copy.texture, before));
+        let overlay_state = other
+            .as_ref()
+            .map(|copy| copy.state.swap(COPY_SOURCE, Relaxed));
+        let overlay = other
+            .as_ref()
+            .zip(overlay_state)
+            .map(|(copy, before)| (&copy.texture, before));
         let shown = host.present_with_framegen(
-            &texture, state, overlay, frame, fg_snap, sdr_alternate.then_some(shown),
+            &texture,
+            state,
+            overlay,
+            frame,
+            fg_snap,
+            sdr_alternate.then_some(shown),
         );
         black_frame = shown.unwrap_or(false);
         if let Some((copy, before)) = other.as_ref().zip(overlay_state) {
@@ -3279,21 +3591,73 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 #[cfg(test)]
 mod tests {
 
+    /// The trace counts a take's wait and hold at its site, and nothing
+    /// with it off.
+    #[cfg(windows)]
+    #[test]
+    fn the_trace_counts_a_takes_wait_and_hold_per_site() {
+        super::TEST_TRACE.store(2, std::sync::atomic::Ordering::Release);
+        let before = super::SITE_US[4]
+            .each_ref()
+            .map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed));
+        {
+            let mut hold = super::SiteHold::take(4);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            hold.acquired();
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        let [wait, held, n] = super::SITE_US[4]
+            .each_ref()
+            .map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(n, 1, "one take counted");
+        assert!(wait >= 1_000, "the ask before the lock counted: {wait} us");
+        assert!(held >= 2_000, "the hold counted: {held} us");
+        let [b0, b1, b2] = before;
+        super::SITE_US[4][0].store(b0, std::sync::atomic::Ordering::Relaxed);
+        super::SITE_US[4][1].store(b1, std::sync::atomic::Ordering::Relaxed);
+        super::SITE_US[4][2].store(b2, std::sync::atomic::Ordering::Relaxed);
+        super::TEST_TRACE.store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_trace_off_notes_nothing() {
+        super::TEST_TRACE.store(1, std::sync::atomic::Ordering::Release);
+        let before = super::SITE_US[5]
+            .each_ref()
+            .map(|a| a.load(std::sync::atomic::Ordering::Relaxed));
+        drop(super::SiteHold::take(5));
+        let after = super::SITE_US[5]
+            .each_ref()
+            .map(|a| a.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(before, after, "nothing counted with the trace off");
+        super::TEST_TRACE.store(0, std::sync::atomic::Ordering::Release);
+    }
+
     /// The title's gap runs from a present returning to its next submission,
     /// once a present: later submissions add nothing.
     #[cfg(windows)]
     #[test]
     fn the_title_gap_runs_from_a_present_to_the_next_submission() {
-        let before = super::TITLE_GAP.each_ref().map(|a| a.load(std::sync::atomic::Ordering::Relaxed));
+        let before = super::TITLE_GAP
+            .each_ref()
+            .map(|a| a.load(std::sync::atomic::Ordering::Relaxed));
         drop(super::PresentReturning);
         std::thread::sleep(std::time::Duration::from_millis(5));
         super::title_submits();
         super::title_submits();
-        let after = super::TITLE_GAP.each_ref().map(|a| a.load(std::sync::atomic::Ordering::Relaxed));
+        let after = super::TITLE_GAP
+            .each_ref()
+            .map(|a| a.load(std::sync::atomic::Ordering::Relaxed));
         // Other tests present and submit too, and the frame report takes the
         // counts: only what this one adds at least is checked.
         assert!(after[2] > before[2] || after[2] >= 1, "a frame measured");
-        assert!(after[0] >= before[0] + 5_000 || after[0] >= 5_000, "{} then {} us", before[0], after[0]);
+        assert!(
+            after[0] >= before[0] + 5_000 || after[0] >= 5_000,
+            "{} then {} us",
+            before[0],
+            after[0]
+        );
     }
     use super::*;
     use crate::object::slot;
@@ -3308,7 +3672,8 @@ mod tests {
             for offset in [0x120, 0x128] {
                 // SAFETY: an unwritten slot holds `object::missing`, which
                 // takes no arguments.
-                let f: extern "system" fn() -> HRESULT = unsafe { std::mem::transmute(table.0[offset / 8]) };
+                let f: extern "system" fn() -> HRESULT =
+                    unsafe { std::mem::transmute(table.0[offset / 8]) };
                 assert_eq!(f(), object::E_NOTIMPL, "{offset:#x}");
             }
         }
@@ -3380,9 +3745,22 @@ mod tests {
             // SAFETY: a non-zero size; leaked, as title memory outlives a test.
             let address = unsafe { std::alloc::alloc_zeroed(layout) } as u64;
             let words: [u32; 14] = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0x105, 0, 0];
-            let iid = guid(0x696442be, 0xa72e, 0x4059, [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad]);
+            let iid = guid(
+                0x696442be,
+                0xa72e,
+                0x4059,
+                [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+            );
             let mut out = std::ptr::null();
-            let made = crate::resource::create_at_address(std::ptr::null(), address, words.as_ptr().cast(), 0, std::ptr::null(), &iid, &mut out);
+            let made = crate::resource::create_at_address(
+                std::ptr::null(),
+                address,
+                words.as_ptr().cast(),
+                0,
+                std::ptr::null(),
+                &iid,
+                &mut out,
+            );
             assert_eq!(made, S_OK);
             out
         };
@@ -3400,7 +3778,10 @@ mod tests {
         // The second plane names a list of something that is not ours.
         let bogus = Box::new([planes.as_ptr() as This]);
         planes[10] = bogus.as_ptr() as u64;
-        assert_eq!(plane_resources(2, planes.as_ptr().cast()), (vec![vec![a]], false));
+        assert_eq!(
+            plane_resources(2, planes.as_ptr().cast()),
+            (vec![vec![a]], false)
+        );
     }
 
     /// Where a queue's signal is: newer layouts have it two slots later.

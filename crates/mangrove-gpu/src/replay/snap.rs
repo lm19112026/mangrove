@@ -372,7 +372,6 @@ unsafe impl Send for CpuBuffer {}
 // SAFETY: as above; the mapping is only read.
 unsafe impl Sync for CpuBuffer {}
 
-
 /// A slot of a heap a frame uses: its number, its generation and what
 /// it holds.
 type HeapSlot = (u32, u32, Slot);
@@ -743,7 +742,9 @@ impl Capture {
             // SAFETY: a live buffer in memory the CPU sees.
             unsafe { object.Map(0, None, Some(&mut data))? };
             if data.is_null() {
-                r.problem("a buffer the CPU sees has no mapping: what the CPU wrote to it is missing");
+                r.problem(
+                    "a buffer the CPU sees has no mapping: what the CPU wrote to it is missing",
+                );
                 continue;
             }
             self.buffers.push(CpuBuffer {
@@ -1115,11 +1116,7 @@ impl Capture {
             .filter(|c| c.file != ZERO)
             .map(|c| c.len)
             .sum();
-        let views: u64 = self
-            .heaps
-            .iter()
-            .map(|(h, _)| u64::from(h.count))
-            .sum();
+        let views: u64 = self.heaps.iter().map(|(h, _)| u64::from(h.count)).sum();
         notes.push(format!(
             "frame {} ({}); {} submissions, {} lists, {} resources, {} pipelines, {} views in {} heaps",
             self.number,
@@ -1143,7 +1140,10 @@ impl Capture {
         notes.push(format!(
             "the title stood still {:.1} s in the frame's first submission, {:.1} s in all: {}",
             self.first.as_secs_f64(),
-            self.took.values().sum::<std::time::Duration>().as_secs_f64(),
+            self.took
+                .values()
+                .sum::<std::time::Duration>()
+                .as_secs_f64(),
             self.took
                 .iter()
                 .map(|(what, d)| format!("{what} {:.1} s", d.as_secs_f64()))
@@ -1443,10 +1443,7 @@ mod tests {
         live[PAGE + 5] = 1;
         live[2 * PAGE] = 2;
         live[5 * PAGE + 99] = 3;
-        assert_eq!(
-            find(&live, &mut taken),
-            [(PAGE, 2 * PAGE), (5 * PAGE, 100)]
-        );
+        assert_eq!(find(&live, &mut taken), [(PAGE, 2 * PAGE), (5 * PAGE, 100)]);
         // The pages taken, one after the other.
         assert_eq!(taken[..2 * PAGE], live[PAGE..3 * PAGE]);
         assert_eq!(taken[2 * PAGE..2 * PAGE + 100], live[5 * PAGE..]);

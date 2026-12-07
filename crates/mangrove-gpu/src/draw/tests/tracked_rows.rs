@@ -47,12 +47,17 @@ fn check_rows(address: usize, mixed: bool) {
         // SAFETY: each of the three pages is a live allocation owned by this test.
         unsafe { std::ptr::write_bytes(at as *mut u8, value, PAGE) };
     };
-    let object =
-        texture_at_address(address as u64, &texture_words(WIDTH as u32, HEIGHT as u32, 28, 0x100, 0));
+    let object = texture_at_address(
+        address as u64,
+        &texture_words(WIDTH as u32, HEIGHT as u32, 28, 0x100, 0),
+    );
     let (_, desc) = crate::resource::texture_memory(object).unwrap();
     let layout = crate::resource::texture_layout(&desc).unwrap();
     let layout = &layout.planes[0].layout;
-    assert_eq!(layout.offset(0, 0, ROWS_PER_PAGE as u32, 0).unwrap(), PAGE as u64);
+    assert_eq!(
+        layout.offset(0, 0, ROWS_PER_PAGE as u32, 0).unwrap(),
+        PAGE as u64
+    );
     assert_eq!(layout.size, (3 * PAGE) as u64);
     let copy = crate::resource::host_copy(object).unwrap();
     let staging = crate::texture::staging(object, &copy.texture).unwrap();
@@ -75,12 +80,20 @@ fn check_rows(address: usize, mixed: bool) {
     let submit = |expected: [u8; 3], copies| {
         let list = host.new_list().unwrap();
         readable(&list, &used(ResourceType::Srv), &view, false);
-        run(&list, &slots, &read, 0, Some(&output), (8, HEIGHT as u32 / 8));
+        run(
+            &list,
+            &slots,
+            &read,
+            0,
+            Some(&output),
+            (8, HEIGHT as u32 / 8),
+        );
         list.close();
         let before = crate::texture::copied(object);
         host.execute(&[&list]);
         // SAFETY: the completed dispatch wrote WIDTH * HEIGHT float4s.
-        let pixels = unsafe { std::slice::from_raw_parts(mapped.cast::<[f32; 4]>(), WIDTH * HEIGHT) };
+        let pixels =
+            unsafe { std::slice::from_raw_parts(mapped.cast::<[f32; 4]>(), WIDTH * HEIGHT) };
         for (page, group) in pixels.chunks(WIDTH * ROWS_PER_PAGE).enumerate() {
             let want = f32::from(expected[page]) / 255.0;
             let wrong = group
@@ -152,9 +165,7 @@ fn check_block_rows(address: usize, mixed: bool) {
     // pitch (bytes of one) is the layout's, so the page geometry follows it.
     let probe = texture_at_address(address as u64, &words(32));
     let (_, desc) = crate::resource::texture_memory(probe).unwrap();
-    let pitch = crate::resource::texture_layout(&desc)
-        .unwrap()
-        .planes[0]
+    let pitch = crate::resource::texture_layout(&desc).unwrap().planes[0]
         .layout
         .offset(0, 0, 1, 0)
         .unwrap() as usize;
@@ -178,7 +189,10 @@ fn check_block_rows(address: usize, mixed: bool) {
     let (_, desc) = crate::resource::texture_memory(object).unwrap();
     let layout = crate::resource::texture_layout(&desc).unwrap();
     let layout = &layout.planes[0].layout;
-    assert_eq!(layout.offset(0, 0, rows_per_page as u32 / 4, 0).unwrap(), PAGE as u64);
+    assert_eq!(
+        layout.offset(0, 0, rows_per_page as u32 / 4, 0).unwrap(),
+        PAGE as u64
+    );
     assert_eq!(layout.size, (3 * PAGE) as u64);
     let copy = crate::resource::host_copy(object).unwrap();
     let staging = crate::texture::staging(object, &copy.texture).unwrap();
@@ -201,12 +215,20 @@ fn check_block_rows(address: usize, mixed: bool) {
     let submit = |expected: [u16; 3], copies| {
         let list = host.new_list().unwrap();
         readable(&list, &used(ResourceType::Srv), &view, false);
-        run(&list, &slots, &read, 0, Some(&output), (8, height as u32 / 8));
+        run(
+            &list,
+            &slots,
+            &read,
+            0,
+            Some(&output),
+            (8, height as u32 / 8),
+        );
         list.close();
         let before = crate::texture::copied(object);
         host.execute(&[&list]);
         // SAFETY: the completed dispatch wrote WIDTH * height float4s.
-        let pixels = unsafe { std::slice::from_raw_parts(mapped.cast::<[f32; 4]>(), WIDTH * height) };
+        let pixels =
+            unsafe { std::slice::from_raw_parts(mapped.cast::<[f32; 4]>(), WIDTH * height) };
         for (page, group) in pixels.chunks(WIDTH * rows_per_page).enumerate() {
             let want = decoded(expected[page]);
             let wrong = group

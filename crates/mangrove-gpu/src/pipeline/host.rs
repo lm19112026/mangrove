@@ -342,7 +342,11 @@ impl GraphicsState {
                 )
             })
             .collect();
-        let depth_bounds = if self.depth_bounds { " depth bounds" } else { "" };
+        let depth_bounds = if self.depth_bounds {
+            " depth bounds"
+        } else {
+            ""
+        };
         format!(
             "{:?} {} {:?} {:?} {inputs:?} {} {} {:?} {} {:?}{depth_bounds}",
             self.blend,
@@ -524,7 +528,9 @@ fn linked_stages(
 /// (stage and container) gets from this build with this run's switches, as
 /// [`HostPipeline::new`] chooses it ([`linked_stages`]); and whether it is
 /// one made for the pipeline rather than the stage's own translation.
-pub(crate) fn retranslated(stages: &[(&'static str, &[u8])]) -> Vec<(Result<Vec<u8>, String>, bool)> {
+pub(crate) fn retranslated(
+    stages: &[(&'static str, &[u8])],
+) -> Vec<(Result<Vec<u8>, String>, bool)> {
     let shaders: Vec<Arc<Shader>> = stages
         .iter()
         .map(|(stage, bytes)| super::shader(stage, bytes))
@@ -558,9 +564,10 @@ impl HostPipeline {
         // HostPipeline is also constructed by prebuild and replay tooling,
         // outside Pending::new. Enforce the app-installed policy here before
         // any stage can be translated through linked or standalone paths.
-        if let Some(shader) = shaders.iter().find(|shader| {
-            super::super::pipeline_filter::reason(&shader.full_hash).is_some()
-        }) {
+        if let Some(shader) = shaders
+            .iter()
+            .find(|shader| super::super::pipeline_filter::reason(&shader.full_hash).is_some())
+        {
             super::super::pipeline_filter::note_match(&shader.full_hash);
             return None;
         }
@@ -720,9 +727,24 @@ impl HostPipeline {
                 }
             }
             for (used, kind, register, out) in [
-                (t.memory, D3D12_ROOT_PARAMETER_TYPE_SRV, 0, &mut stage.memory),
-                (t.memory_writes, D3D12_ROOT_PARAMETER_TYPE_UAV, 0, &mut stage.memory_dirty),
-                (t.view_addresses, D3D12_ROOT_PARAMETER_TYPE_SRV, 1, &mut stage.view_addresses),
+                (
+                    t.memory,
+                    D3D12_ROOT_PARAMETER_TYPE_SRV,
+                    0,
+                    &mut stage.memory,
+                ),
+                (
+                    t.memory_writes,
+                    D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    0,
+                    &mut stage.memory_dirty,
+                ),
+                (
+                    t.view_addresses,
+                    D3D12_ROOT_PARAMETER_TYPE_SRV,
+                    1,
+                    &mut stage.view_addresses,
+                ),
             ] {
                 if used {
                     *out = Some(params.len() as u32);
@@ -765,8 +787,14 @@ impl HostPipeline {
             .then(|| {
                 let first = params.len() as u32;
                 for (kind, register) in [
-                    (D3D12_ROOT_PARAMETER_TYPE_SRV, mangrove_shader::emit::VIEW_MARKS),
-                    (D3D12_ROOT_PARAMETER_TYPE_UAV, mangrove_shader::emit::VIEW_WRITES),
+                    (
+                        D3D12_ROOT_PARAMETER_TYPE_SRV,
+                        mangrove_shader::emit::VIEW_MARKS,
+                    ),
+                    (
+                        D3D12_ROOT_PARAMETER_TYPE_UAV,
+                        mangrove_shader::emit::VIEW_WRITES,
+                    ),
                 ] {
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: kind,
@@ -947,7 +975,11 @@ impl HostPipeline {
             VS: code(0),
             PS: code(1),
             GS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: if gs.is_empty() { std::ptr::null() } else { gs.as_ptr().cast() },
+                pShaderBytecode: if gs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    gs.as_ptr().cast()
+                },
                 BytecodeLength: gs.len(),
             },
             BlendState: host_blend(&g.blend, &g.targets),
@@ -968,7 +1000,8 @@ impl HostPipeline {
         };
         let vs_bytes = code_bytes(&code(0));
         let ps_bytes = code_bytes(&code(1));
-        let name = super::library::name("graphics", &root_blob, &[&vs_bytes, &ps_bytes, &gs], &state);
+        let name =
+            super::library::name("graphics", &root_blob, &[&vs_bytes, &ps_bytes, &gs], &state);
         let backend_inputs = backend_input_elements(g);
         let backend_desc = backend_graphics_desc(
             GraphicsPipelineStages::Vertex {
@@ -986,7 +1019,10 @@ impl HostPipeline {
             let vertex = VertexStream {
                 vs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, desc.VS),
                 gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, desc.GS),
-                input: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, desc.InputLayout),
+                input: Sub(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT,
+                    desc.InputLayout,
+                ),
                 strip_cut: Sub(
                     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE,
                     desc.IBStripCutValue,
@@ -1101,21 +1137,39 @@ fn stream_pipeline<S, D>(
         topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
     }
     let mut stream = Stream {
-        root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+        root: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            root.as_raw(),
+        ),
         stages,
         ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-        blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
-        mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
+        blend: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,
+            host_blend(&g.blend, &g.targets),
+        ),
+        mask: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK,
+            g.sample_mask,
+        ),
         raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
         depth,
-        targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
-        dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
+        targets: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+            g.targets,
+        ),
+        dsv: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+            g.depth_format,
+        ),
         samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
         // A vertex pipeline needs its type. A mesh pipeline's, which the
         // host derives from the mesh shader anyway, is given too: a
         // pipeline library compares descriptions with it, and loads none
         // made from a stream without it.
-        topology: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, host_topology(g)),
+        topology: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+            host_topology(g),
+        ),
     };
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
         SizeInBytes: size_of_val(&stream),

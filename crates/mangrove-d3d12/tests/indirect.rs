@@ -161,9 +161,13 @@ fn pipeline(
     // SAFETY: plain D3D12 calls; the descriptions and blobs outlive them.
     unsafe {
         let mut blob: Option<ID3DBlob> = None;
-        mangrove_d3d12::D3D12SerializeVersionedRootSignature(&desc, &mut blob, std::ptr::null_mut())
-            .ok()
-            .expect("a root signature");
+        mangrove_d3d12::D3D12SerializeVersionedRootSignature(
+            &desc,
+            &mut blob,
+            std::ptr::null_mut(),
+        )
+        .ok()
+        .expect("a root signature");
         let blob = blob.expect("a root signature");
         let root: ID3D12RootSignature = device
             .CreateRootSignature(
@@ -307,6 +311,23 @@ fn counted(count: Option<u32>) -> Option<u32> {
 fn every_record_runs_without_a_count() {
     if let Some(ran) = counted(None) {
         assert_eq!(ran, 8);
+    }
+}
+
+/// `MANGROVE_D3D12_ICB=1`: the records run as one indirect command buffer
+/// (counted where the switch is on), and the counter the title's pipeline
+/// adds to holds the same sum as with a dispatch per record.
+#[test]
+fn records_run_as_an_indirect_command_buffer_where_the_switch_is_on() {
+    let before = mangrove_d3d12::test_icb_runs();
+    let Some(ran) = counted(None) else { return };
+    assert_eq!(ran, 8);
+    let after = mangrove_d3d12::test_icb_runs();
+    if std::env::var("MANGROVE_D3D12_ICB").is_ok_and(|v| v == "1") {
+        assert_eq!(after.0 - before.0, 1, "one run");
+        assert_eq!(after.1 - before.1, 4, "of four records");
+    } else {
+        assert_eq!(after, before, "no run without the switch");
     }
 }
 
@@ -520,7 +541,10 @@ fn an_indirect_dispatch_waits_for_a_barrier_only_where_one_came() {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
     let shared = env("MANGROVE_D3D12_DISPATCH_BARRIERS") == "d3d12"
         && env("MANGROVE_D3D12_INDIRECT_ENCODERS") == "0"
-        && !matches!(env("MANGROVE_D3D12_ENCODER_ORDER").as_str(), "d3d12" | "none")
+        && !matches!(
+            env("MANGROVE_D3D12_ENCODER_ORDER").as_str(),
+            "d3d12" | "none"
+        )
         && env("MANGROVE_D3D12_INDIRECT") != "cpu"
         && env("MANGROVE_D3D12_SYNC") != "1";
     let scope = env("MANGROVE_D3D12_INDIRECT_SCOPE") == "1";

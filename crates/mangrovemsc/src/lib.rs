@@ -207,3 +207,26 @@ pub unsafe extern "system" fn mangrove_msc_archived_pipeline(params: *mut c_void
 pub unsafe extern "system" fn mangrove_msc_tiles(params: *mut c_void) -> i32 {
     call(11, params)
 }
+
+/// Metal 4 command encoding for the title's compute and copy work (D6),
+/// unix call 12: `params` is an `Mtl4Params` (`crates/mangrovemsc-unix`'s
+/// `mtl4`), whose `op` says what to do. 0 on success.
+///
+/// # Safety
+/// `params` points to an `Mtl4Params` whose Metal objects and command chain
+/// are live.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn mangrove_msc_mtl4(params: *mut c_void) -> i32 {
+    call(12, params)
+}
+
+/// Indirect command buffers for `ExecuteIndirect`'s dispatches (D8), unix
+/// call 13: `params` is an `IcbParams` (`crates/mangrovemsc-unix`'s `icb`),
+/// whose `op` says what to do. 0 on success.
+///
+/// # Safety
+/// `params` points to an `IcbParams` whose Metal objects are live.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn mangrove_msc_icb(params: *mut c_void) -> i32 {
+    call(13, params)
+}

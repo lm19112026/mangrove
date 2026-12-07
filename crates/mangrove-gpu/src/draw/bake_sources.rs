@@ -284,12 +284,12 @@ pub(super) fn prepare_bake_sources(state: &State, list: &HostList, p: &HostPipel
         if host.kept(index) {
             let existing = match &*view {
                 View::Shader(r, _) => Some(*r as This),
-                View::Placed(..) => crate::descriptor::host::placed_texture(&view).and_then(|v| {
-                    match v {
+                View::Placed(..) => {
+                    crate::descriptor::host::placed_texture(&view).and_then(|v| match v {
                         View::Shader(r, _) => Some(r as This),
                         _ => None,
-                    }
-                }),
+                    })
+                }
                 _ => None,
             };
             if let Some(res) = existing
@@ -409,8 +409,7 @@ fn resolve_buffer(state: &State, binding: BufferBinding) -> Option<(u64, u64, Op
             if addr == 0 {
                 return None;
             }
-            let len = crate::shadow::find(addr, 1)
-                .map_or(FALLBACK_ROOT_LEN, |s| s.left(addr));
+            let len = crate::shadow::find(addr, 1).map_or(FALLBACK_ROOT_LEN, |s| s.left(addr));
             Some((addr, len, None))
         }
     }
@@ -423,9 +422,9 @@ fn read_title_u32(addr: u64) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     #[cfg(windows)]
     use crate::backend::HostGpu;
-    use super::*;
     use std::collections::HashMap;
 
     #[test]
@@ -719,7 +718,8 @@ mod tests {
         let c0 = 128u32;
         let c5 = 128 + 5u32;
         let s_mov = |d: u32, s: u32| 0xBE80_0300 | (d << 16) | s;
-        let s_lshl = |d: u32, a: u32, b: u32| (0b10 << 30) | (0x1e << 23) | (d << 16) | (b << 8) | a;
+        let s_lshl =
+            |d: u32, a: u32, b: u32| (0b10 << 30) | (0x1e << 23) | (d << 16) | (b << 8) | a;
         let s_load = |op: u32, d: u32, b: u32, off: u32, soff: u32| {
             [
                 (0x3D << 26) | (op << 18) | (d << 6) | (b >> 1),
@@ -807,7 +807,10 @@ mod tests {
         )
         .expect("emit bindless PS");
 
-        assert!(ps_host.heap, "translated PS must index ResourceDescriptorHeap");
+        assert!(
+            ps_host.heap,
+            "translated PS must index ResourceDescriptorHeap"
+        );
         assert_eq!(
             ps_host.heap_index_sources,
             vec![HeapIndexSource::CbvWord {
@@ -857,7 +860,12 @@ mod tests {
             [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
         );
         assert_eq!(
-            crate::descriptor::create_heap(std::ptr::null(), desc.as_ptr().cast(), &heap_iid, &mut heap_ptr),
+            crate::descriptor::create_heap(
+                std::ptr::null(),
+                desc.as_ptr().cast(),
+                &heap_iid,
+                &mut heap_ptr
+            ),
             S_OK
         );
         let title_heap = crate::descriptor::heap(heap_ptr);
@@ -987,7 +995,8 @@ mod tests {
 
         // SAFETY: open command list with live render target.
         unsafe {
-            list.list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
+            list.list
+                .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
             list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.list.RSSetViewports(&[D3D12_VIEWPORT {
                 Width: 4.0,
@@ -1059,7 +1068,12 @@ mod tests {
             readback.Unmap(0, None);
             px
         };
-        let want = [0x40 as f32 / 255.0, 0x80 as f32 / 255.0, 0xC0 as f32 / 255.0, 1.0];
+        let want = [
+            0x40 as f32 / 255.0,
+            0x80 as f32 / 255.0,
+            0xC0 as f32 / 255.0,
+            1.0,
+        ];
         for (c, (g, w)) in pixel.iter().zip(want).enumerate() {
             assert!(
                 (g - w).abs() < 1e-2,

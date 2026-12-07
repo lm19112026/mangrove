@@ -24,23 +24,24 @@
 pub mod amd;
 #[cfg(windows)]
 mod crash;
+pub mod crt_routines;
 pub mod descriptor_sites;
 pub mod graphics_experiments;
-pub mod masked;
-pub mod probe_guard;
 pub mod map_budget;
-pub mod time_step;
-pub mod wide;
+pub mod masked;
 #[cfg(windows)]
 mod patch;
 pub mod prepare;
+pub mod probe_guard;
 pub(crate) mod publish;
 pub mod resolution;
 pub mod resolve;
-pub mod target_pool;
-pub mod title_spin;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
+pub mod target_pool;
+pub mod time_step;
+pub mod title_spin;
+pub mod wide;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod step_lines;
@@ -67,9 +68,9 @@ pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use stacks::dump_stacks_on_schedule;
 #[cfg(windows)]
-pub use threads::{disable_thread_calls, in_title_image};
-#[cfg(windows)]
 pub use threads::exit_notices;
+#[cfg(windows)]
+pub use threads::{disable_thread_calls, in_title_image};
 #[cfg(windows)]
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]

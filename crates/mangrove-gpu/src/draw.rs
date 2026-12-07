@@ -138,11 +138,8 @@ pub(crate) struct State {
     fixed: Fixed,
     /// Per-list descriptor preparation memo (`MANGROVE_TABLE_MEMO`): maps a
     /// table entry key to `(descriptor_bytes, deferred_epoch, read_tested_depth, seen)`.
-    entry_memo: std::collections::HashMap<
-        EntryKey,
-        EntryValue,
-        std::hash::BuildHasherDefault<MemoHasher>,
-    >,
+    entry_memo:
+        std::collections::HashMap<EntryKey, EntryValue, std::hash::BuildHasherDefault<MemoHasher>>,
     /// Pending RTVs drawn while `MANGROVE_HDR_PROBE` is active, flushed on
     /// target switch or list close: `(resources, last_pipeline_name)`.
     hdr_rtvs: Option<(Vec<usize>, String)>,
@@ -463,6 +460,103 @@ fn flush_memo_local() {
     });
 }
 
+/// `MANGROVE_TABLE_SHARE_COUNT=1` (counting only, needs `MANGROVE_TABLE_MEMO`
+/// 1 or 2; D9, cross-list shared tables): of the table entries a list meets
+/// for the first time (its own memo misses), how many another list of the
+/// same frame already prepared: with the same descriptor bytes (a shared
+/// cache could have served them), with other bytes, or none did.
+fn share_count_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MANGROVE_TABLE_SHARE_COUNT"))
+}
+
+const SHARES: usize = 5;
+static SHARE: [AtomicU64; SHARES] = [const { AtomicU64::new(0) }; SHARES];
+const SHARE_SHARDS: usize = 64;
+type ShareShard = std::collections::HashMap<EntryKey, (u64, usize, [u64; 4])>;
+static SHARE_SEEN: [std::sync::Mutex<Option<ShareShard>>; SHARE_SHARDS] =
+    [const { std::sync::Mutex::new(None) }; SHARE_SHARDS];
+
+/// What the first sight of `key` in the list `list` says (see
+/// [`share_count_on`]): counts 0 first sights, 1 new in the frame, 2 an
+/// earlier list of the frame had it with equal bytes, 3 with other bytes,
+/// 4 the same list again (it was dropped from its memo).
+fn share_count_note(frame: u64, list: usize, key: EntryKey, bytes: [u64; 4]) -> usize {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::hash::BuildHasherDefault::<MemoHasher>::default().build_hasher();
+    h.write_u64(key.0);
+    let shard = (h.finish() >> 7) as usize % SHARE_SHARDS;
+    let mut seen = SHARE_SEEN[shard].lock().unwrap_or_else(|e| e.into_inner());
+    let map = seen.get_or_insert_with(Default::default);
+    let kind = match map.insert(key, (frame, list, bytes)) {
+        Some((f, l, b)) if f == frame => {
+            if l == list {
+                4
+            } else if b == bytes {
+                2
+            } else {
+                3
+            }
+        }
+        _ => 1,
+    };
+    if map.len() > 1 << 20 {
+        map.retain(|_, v| v.0 == frame);
+    }
+    kind
+}
+
+fn share_count(list: usize, key: EntryKey, bytes: [u64; 4]) {
+    if !share_count_on() {
+        return;
+    }
+    let kind = share_count_note(crate::frame::current(), list, key, bytes);
+    SHARE[0].fetch_add(1, Ordering::Relaxed);
+    SHARE[kind].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The share line for the frame report (`MANGROVE_TABLE_SHARE_COUNT=1`).
+pub(crate) fn table_share_line(frames: f64) {
+    if !share_count_on() {
+        return;
+    }
+    let v: [u64; SHARES] = std::array::from_fn(|i| SHARE[i].swap(0, Ordering::Relaxed));
+    if v[0] == 0 {
+        return;
+    }
+    let f = frames.max(1.0);
+    tracing::info!(
+        "table share (MANGROVE_TABLE_SHARE_COUNT=1) per frame: {:.0} entries first met in a list; \
+         {:.0} ({:.1}%) already prepared by another list of the frame with the same bytes (a shared cache could serve them), \
+         {:.0} with other bytes, {:.0} met again by the same list, {:.0} new in the frame",
+        v[0] as f64 / f,
+        v[2] as f64 / f,
+        100.0 * v[2] as f64 / v[0] as f64,
+        v[3] as f64 / f,
+        v[4] as f64 / f,
+        v[1] as f64 / f,
+    );
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+
+    /// The sight of a key: new, then by another list with equal bytes,
+    /// with other bytes, by the same list; another frame starts again.
+    #[test]
+    fn a_first_sight_says_who_prepared_the_entry_before() {
+        let key: EntryKey = (0xFEED_0001, ResourceType::Srv, 0);
+        let a = [1, 2, 3, 4];
+        let frame = 9_000_001;
+        assert_eq!(share_count_note(frame, 1, key, a), 1);
+        assert_eq!(share_count_note(frame, 2, key, a), 2);
+        assert_eq!(share_count_note(frame, 3, key, [9, 2, 3, 4]), 3);
+        assert_eq!(share_count_note(frame, 3, key, [9, 2, 3, 4]), 4);
+        assert_eq!(share_count_note(frame + 1, 1, key, a), 1);
+    }
+}
+
 /// Logs compact per-frame descriptor memo stats when `MANGROVE_TABLE_MEMO != 0`.
 pub(crate) fn table_memo_line(frames: f64) {
     let mode = table_memo();
@@ -626,7 +720,12 @@ fn dropped(list: &HostList, pipeline: usize, kind: &str) {
     }
     #[cfg(feature = "diagnostics")]
     {
-        list.note_op(|| format!("DROPPED {kind} ({why}) {}", crate::pipeline::shaders_of(pipeline as This)));
+        list.note_op(|| {
+            format!(
+                "DROPPED {kind} ({why}) {}",
+                crate::pipeline::shaders_of(pipeline as This)
+            )
+        });
         if let Some(last) = FRAME.lock().unwrap_or_else(|e| e.into_inner()).last_mut() {
             last.push_str(" DROPPED");
         }
@@ -651,7 +750,14 @@ fn not_run(why: &'static str) {
 /// indirectly. Leaving a kind out breaks the picture; what the GPU time
 /// does without it says what that kind costs the host.
 pub(crate) const KINDS: [&str; 8] = [
-    "mesh", "draw", "indexed", "dispatch", "imesh", "idraw", "iindexed", "idispatch",
+    "mesh",
+    "draw",
+    "indexed",
+    "dispatch",
+    "imesh",
+    "idraw",
+    "iindexed",
+    "idispatch",
 ];
 static KIND_COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
@@ -1150,12 +1256,16 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)
+        let Some(p) =
+            crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)
         else {
             return false;
         };
         if p.compute || p.mesh != mesh {
-            once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
+            once!(
+                mesh,
+                "a draw or mesh dispatch with another kind of pipeline"
+            );
             not_run("another kind of pipeline");
             return false;
         }
@@ -1232,6 +1342,9 @@ impl State {
     /// False if the draw or dispatch must not run: a table it reads could
     /// not be made.
     fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // What earlier commands wrote into copies over direct memory goes
+        // to the spans first (`HostList::flush_direct_backs`).
+        list.flush_direct_backs();
         // What its shaders write is withheld only if the program uses title
         // memory and a list using it misses (`crate::memory::withholding`).
         let _writer = list.writer_uses_memory(p.stages.iter().any(|s| s.memory.is_some()));
@@ -1244,7 +1357,9 @@ impl State {
         // set after them. Title memory's views need a view heap: ours where
         // the title binds none (the BVH builder's dispatches may not).
         let memory_heap = self.heaps[0] == 0
-            && p.stages.iter().any(|s| s.memory.is_some() || has_root_views(&s.translated().host));
+            && p.stages
+                .iter()
+                .any(|s| s.memory.is_some() || has_root_views(&s.translated().host));
         self.bind_heaps(list, memory_heap);
         // Records mode (`crate::records`): a program reading its views by
         // record needs the bound view heap's canonical and reserved slots.
@@ -1297,7 +1412,10 @@ impl State {
             // Shaders using title memory mark in a bitmap of their own, held
             // back while their results are (`crate::memory::withholding`).
             let memory = p.stages.iter().any(|s| s.memory.is_some());
-            let (Some(table), Some(bitmap)) = (heap.and_then(|h| h.marks()), crate::shadow::view_writes(memory)) else {
+            let (Some(table), Some(bitmap)) = (
+                heap.and_then(|h| h.marks()),
+                crate::shadow::view_writes(memory),
+            ) else {
                 once!("a shader marking its writes without a view heap: dropped");
                 not_run("write marks without a view heap");
                 return false;
@@ -1464,7 +1582,9 @@ impl State {
                             match offset {
                                 Some(offset) => offset,
                                 None => {
-                                    not_run("a root view's offset: no root view, or outside title buffers");
+                                    not_run(
+                                        "a root view's offset: no root view, or outside title buffers",
+                                    );
                                     return false;
                                 }
                             }
@@ -1490,7 +1610,11 @@ impl State {
                     list.set_graphics_constants(param, values, 0);
                 }
             }
-            for (views, kind) in [(&stage.root_cbvs, 0), (&stage.root_srvs, 1), (&stage.root_uavs, 2)] {
+            for (views, kind) in [
+                (&stage.root_cbvs, 0),
+                (&stage.root_srvs, 1),
+                (&stage.root_uavs, 2),
+            ] {
                 for &(slot, param) in views {
                     if kind == 1 && slot == mangrove_shader::emit::VIEW_STRIDES {
                         // The bound view heap's stride table; without one
@@ -1636,7 +1760,10 @@ impl State {
         read_end: Option<u32>,
     ) -> Option<(u32, u32)> {
         let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) else {
-            once!(slot, "a shader reads a root view the title did not set: dropped");
+            once!(
+                slot,
+                "a shader reads a root view the title did not set: dropped"
+            );
             not_run("a root view the title did not set");
             return None;
         };
@@ -1681,7 +1808,11 @@ impl State {
         if uav {
             // Writes through the view are marked wherever they land in the
             // copy; else declared for 1 MiB.
-            let len = if shadow.marked() { shadow.left(address) } else { shadow.left(address).min(1 << 20) };
+            let len = if shadow.marked() {
+                shadow.left(address)
+            } else {
+                shadow.left(address).min(1 << 20)
+            };
             shadow.gpu_writes(list, address, len, true);
         }
         let copy = std::sync::Arc::as_ptr(&shadow) as usize;
@@ -1945,7 +2076,11 @@ impl State {
         });
         #[cfg(feature = "diagnostics")]
         self.probe_small(list, true);
-        crate::census::direct(&p.name, [x, y, z], p.stages.first().and_then(|s| s.translated().threads));
+        crate::census::direct(
+            &p.name,
+            [x, y, z],
+            p.stages.first().and_then(|s| s.translated().threads),
+        );
         list.dispatch(x, y, z);
         self.probe_hdr_compute(list);
         #[cfg(feature = "diagnostics")]
@@ -2005,7 +2140,9 @@ impl State {
                 match &image(ResourceType::Uav, estimate::RADIANCE) {
                     Some((_, radiance)) => estimate::keep(list, *radiance),
                     None => {
-                        once!("no ambient estimate: the light visible surfaces send out is not at its place in the table");
+                        once!(
+                            "no ambient estimate: the light visible surfaces send out is not at its place in the table"
+                        );
                         false
                     }
                 }
@@ -2021,7 +2158,9 @@ impl State {
                 match &light {
                     Some((_, light)) => estimate::raise(list, *light, depth.as_ref().map(|d| d.1)),
                     None => {
-                        once!("no ambient estimate: the resolve's light image is not at its place in the table");
+                        once!(
+                            "no ambient estimate: the resolve's light image is not at its place in the table"
+                        );
                         false
                     }
                 }
@@ -2040,7 +2179,9 @@ impl State {
                     crate::ambient::raise(list, *light, depth.as_ref().map(|d| d.1))
                 }
                 None => {
-                    once!("no ambient light: the resolve's light image is not at its place in the table");
+                    once!(
+                        "no ambient light: the resolve's light image is not at its place in the table"
+                    );
                     false
                 }
             }
@@ -2101,7 +2242,12 @@ impl State {
         };
         const UNORDERED: u32 = 0x8;
         for stage in &p.stages {
-            for u in stage.translated().used.iter().filter(|u| u.kind == ResourceType::Uav) {
+            for u in stage
+                .translated()
+                .used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Uav)
+            {
                 let (RootType::Table, Some(Root::Table(table))) =
                     (u.root, self.compute.get(usize::from(u.slot)))
                 else {
@@ -2165,11 +2311,14 @@ impl State {
                     // A slot the host never made: what the title's memory
                     // holds there (our record, zeros, or words it wrote itself).
                     if slot == "null" && self.heaps[0] != 0 {
-                        let at = crate::descriptor::heap(self.heaps[0] as This).start + u64::from(index) * 32;
+                        let at = crate::descriptor::heap(self.heaps[0] as This).start
+                            + u64::from(index) * 32;
                         let mut words = [0u8; 32];
                         if crate::host::read_into(at as *const u8, &mut words) {
-                            let w: Vec<u32> =
-                                words.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                            let w: Vec<u32> = words
+                                .chunks(4)
+                                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                .collect();
                             let _ = write!(text, " (title words {w:x?}");
                             if let Some(view) = crate::descriptor::view(at) {
                                 let _ = write!(text, ": {}", describe(Some(&*view)));
@@ -2179,30 +2328,56 @@ impl State {
                     }
                 }
             }
-            let viewed = t.host.user_data.iter().filter(|u| is_root_view(u)).map(|u| u.slot);
-            let slots: std::collections::BTreeSet<u8> =
-                stage.root_cbvs.iter().chain(&stage.root_srvs).map(|r| r.0).chain(viewed).collect();
+            let viewed = t
+                .host
+                .user_data
+                .iter()
+                .filter(|u| is_root_view(u))
+                .map(|u| u.slot);
+            let slots: std::collections::BTreeSet<u8> = stage
+                .root_cbvs
+                .iter()
+                .chain(&stage.root_srvs)
+                .map(|r| r.0)
+                .chain(viewed)
+                .collect();
             for slot in slots {
                 if let Some(Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) {
                     let host = crate::shadow::find(*address, 1)
                         .map(|s| (s.gpu(*address), s.left(*address)));
                     // Its first dwords (a vertex stream header, say).
                     let mut head = [0u8; 16];
-                    let head = crate::host::read_into(*address as *const u8, &mut head)
-                        .then(|| head.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<_>>());
-                    let _ = write!(text, " root{slot}={address:#x} host {host:x?} head {head:x?}");
+                    let head =
+                        crate::host::read_into(*address as *const u8, &mut head).then(|| {
+                            head.chunks(4)
+                                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                .collect::<Vec<_>>()
+                        });
+                    let _ = write!(
+                        text,
+                        " root{slot}={address:#x} host {host:x?} head {head:x?}"
+                    );
                 }
             }
         }
         let _ = write!(text, " tables {:?}", self.reads(compute, true));
         if !compute {
-            let mem = |r: usize| crate::resource::texture_memory(r as This).map_or(0, |(p, _)| p as u64);
-            let targets: Vec<String> = self.targets.iter().map(|&t| format!("{t:#x} mem {:#x}", mem(t))).collect();
-            let _ = write!(text, " targets {targets:?} depth {:#x} mem {:#x}", self.depth, mem(self.depth));
+            let mem =
+                |r: usize| crate::resource::texture_memory(r as This).map_or(0, |(p, _)| p as u64);
+            let targets: Vec<String> = self
+                .targets
+                .iter()
+                .map(|&t| format!("{t:#x} mem {:#x}", mem(t)))
+                .collect();
+            let _ = write!(
+                text,
+                " targets {targets:?} depth {:#x} mem {:#x}",
+                self.depth,
+                mem(self.depth)
+            );
         }
         text
     }
-
 
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
@@ -2257,6 +2432,7 @@ impl State {
         let (hit, depth_hit) = match self.entry_memo.get(&key) {
             None => {
                 memo_count(5);
+                share_count(list as *const HostList as usize, key, bytes);
                 (false, false)
             }
             Some(&(saved_bytes, _, _, _)) if saved_bytes != bytes => {
@@ -2309,13 +2485,7 @@ impl State {
         }
     }
 
-    fn entry_end(
-        &mut self,
-        list: &HostList,
-        memo: EntryMemo,
-        view: Option<&View>,
-        writes: bool,
-    ) {
+    fn entry_end(&mut self, list: &HostList, memo: EntryMemo, view: Option<&View>, writes: bool) {
         let EntryMemo::Do {
             key,
             bytes,
@@ -2744,7 +2914,8 @@ impl State {
                 .and_then(|i| written.get(i).copied())
                 .unwrap_or(true)
         };
-        let prev_depth = TESTED_DEPTH.with(|d| d.replace((if compute { 0 } else { self.depth }, false)));
+        let prev_depth =
+            TESTED_DEPTH.with(|d| d.replace((if compute { 0 } else { self.depth }, false)));
         let tables = |u: &&UsedResource| u.root == RootType::Table;
         // Records mode (`crate::records`): the program reads the records the
         // title's own tables hold, so no table is made afresh; each entry's
@@ -3119,7 +3290,9 @@ impl State {
         if !crate::capture::listed(crate::queue::presented() + 1) {
             return;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
         for stage in &p.stages {
             for u in &stage.translated().used {
                 let (RootType::Table, Some(Root::Table(table))) =
@@ -3127,7 +3300,9 @@ impl State {
                 else {
                     continue;
                 };
-                let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+                let Some(view) =
+                    crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                else {
                     continue;
                 };
                 let range = match &*view {
@@ -3137,8 +3312,13 @@ impl State {
                 let Some((at, len)) = range.filter(|r| r.1 <= 64) else {
                     continue;
                 };
-                let Some(shadow) = crate::shadow::find(at, len) else { continue };
-                let who = format!("{} {:?} s{}+{} {at:#x}+{len}", stage.shader.hash, u.kind, u.slot, u.table_offset_dwords);
+                let Some(shadow) = crate::shadow::find(at, len) else {
+                    continue;
+                };
+                let who = format!(
+                    "{} {:?} s{}+{} {at:#x}+{len}",
+                    stage.shader.hash, u.kind, u.slot, u.table_offset_dwords
+                );
                 let (s, w) = (shadow.clone(), who.clone());
                 list.defer_host(move || tracing::info!(target: "mangrove_gpu::trace", "small {w} at submission: {}", s.peek(at, len)));
                 list.defer_after(move || tracing::info!(target: "mangrove_gpu::trace", "small {who} after the list: {}", shadow.peek(at, len)));
@@ -3154,25 +3334,41 @@ impl State {
         if !crate::capture::listed(crate::queue::presented() + 1) {
             return;
         }
-        let (Some(p), Some(host)) = (crate::pipeline::host_pipeline(self.pipeline as This), crate::host::host()) else {
+        let (Some(p), Some(host)) = (
+            crate::pipeline::host_pipeline(self.pipeline as This),
+            crate::host::host(),
+        ) else {
             return;
         };
         for stage in &p.stages {
-            for u in stage.translated().used.iter().filter(|u| u.kind == ResourceType::Uav) {
-                let (RootType::Table, Some(Root::Table(table))) = (u.root, self.compute.get(usize::from(u.slot))) else {
+            for u in stage
+                .translated()
+                .used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Uav)
+            {
+                let (RootType::Table, Some(Root::Table(table))) =
+                    (u.root, self.compute.get(usize::from(u.slot)))
+                else {
                     continue;
                 };
-                let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+                let Some(view) =
+                    crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                else {
                     continue;
                 };
                 let View::Unordered(r, ..) = &*view else {
                     continue;
                 };
                 let resource = *r;
-                let Some(t) = crate::resource::host_resource(resource as This) else { continue };
+                let Some(t) = crate::resource::host_resource(resource as This) else {
+                    continue;
+                };
                 // SAFETY: a live resource.
                 let d = unsafe { t.GetDesc() };
-                if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D && d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D
+                    && d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                {
                     continue;
                 }
                 const COPY_SOURCE: u32 = 0x800;
@@ -3190,7 +3386,16 @@ impl State {
                 // SAFETY: as above.
                 unsafe impl Sync for Readback {}
                 let buffer = Readback(buffer);
-                let who = format!("{} s{}+{} {resource:#x} {}x{}x{} f{}", stage.shader.hash, u.slot, u.table_offset_dwords, d.Width, d.Height, d.DepthOrArraySize, d.Format.0);
+                let who = format!(
+                    "{} s{}+{} {resource:#x} {}x{}x{} f{}",
+                    stage.shader.hash,
+                    u.slot,
+                    u.table_offset_dwords,
+                    d.Width,
+                    d.Height,
+                    d.DepthOrArraySize,
+                    d.Format.0
+                );
                 list.defer_after(move || {
                     let mut data = std::ptr::null_mut();
                     // SAFETY: the list has run; the mapping spans the first slice.
@@ -3396,7 +3601,8 @@ impl State {
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
     fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
-        let Some(p) = crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)
+        let Some(p) =
+            crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)
         else {
             return false;
         };
@@ -3536,7 +3742,12 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             crate::pipeline::note_drop(self.pipeline as This, "indirect");
-            list.note_op(|| format!("DROPPED indirect kind {kind} (skipped) {}", crate::pipeline::shaders_of(self.pipeline as This)));
+            list.note_op(|| {
+                format!(
+                    "DROPPED indirect kind {kind} (skipped) {}",
+                    crate::pipeline::shaders_of(self.pipeline as This)
+                )
+            });
             return Some(false);
         }
         const DRAW: u32 = 0;
@@ -3570,7 +3781,12 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| {
             crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
-            list.note_op(|| format!("DROPPED indirect kind {kind} max {max} ({what}) {}", crate::pipeline::shaders_of(pipeline)));
+            list.note_op(|| {
+                format!(
+                    "DROPPED indirect kind {kind} max {max} ({what}) {}",
+                    crate::pipeline::shaders_of(pipeline)
+                )
+            });
         };
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
@@ -3727,7 +3943,12 @@ impl State {
             match crate::pipeline::host_pipeline(self.pipeline as This) {
                 None => {
                     crate::pipeline::note_drop(self.pipeline as This, "indirect");
-                    list.note_op(|| format!("DROPPED indirect kind {kind} (no host pipeline) {}", crate::pipeline::shaders_of(pipeline)));
+                    list.note_op(|| {
+                        format!(
+                            "DROPPED indirect kind {kind} (no host pipeline) {}",
+                            crate::pipeline::shaders_of(pipeline)
+                        )
+                    });
                 }
                 Some(p) => why(&format!(
                     "prepare failed (compute {}, mesh {}): {}",
@@ -3929,9 +4150,7 @@ fn readable_entry(list: &HostList, u: &UsedResource, view: &View, marked: bool, 
         if uav_writes {
             shadow.gpu_writes(list, address, len, marked);
         } else if u.kind == ResourceType::Srv && crate::descriptor::host::three_channel_srv(view) {
-            for widened in
-                crate::shadow::widened_in(address as usize, (address + len) as usize)
-            {
+            for widened in crate::shadow::widened_in(address as usize, (address + len) as usize) {
                 list.mark_widened_read(&widened.buffer);
             }
         }
@@ -3977,7 +4196,9 @@ fn readable_entry(list: &HostList, u: &UsedResource, view: &View, marked: bool, 
             } else {
                 // No shader stores through it (`crate::twin`: a depth
                 // texture's twin stays as current as it was).
-                crate::twin::reading(|| crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS));
+                crate::twin::reading(|| {
+                    crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS)
+                });
             }
         }
         _ => {}
@@ -4108,15 +4329,25 @@ fn describe(view: Option<&View>) -> String {
             // Its console memory: another view of it (a placed one) is
             // another host texture.
             let at = crate::resource::texture_memory(r).map_or(0, |(p, _)| p as u64);
-            format!("{}x{} f{} flags {:#x} mem {at:#x}", d.Width, d.Height, d.Format.0, d.Flags.0)
+            format!(
+                "{}x{} f{} flags {:#x} mem {at:#x}",
+                d.Width, d.Height, d.Format.0, d.Flags.0
+            )
         })
     };
     // Small buffers (exposure, counters): their title memory now, as floats.
     let small = |range: Option<(u64, u64)>| match range {
-        Some((at, len)) if len <= 64 && crate::texture::committed(at as *const u8, len as usize) => {
+        Some((at, len))
+            if len <= 64 && crate::texture::committed(at as *const u8, len as usize) =>
+        {
             // SAFETY: `len` committed bytes of title memory.
             let b = unsafe { std::slice::from_raw_parts(at as *const u8, len as usize) };
-            let f: Vec<f32> = b.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+            let f: Vec<f32> = b
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
             format!(" = {f:?}")
         }
         _ => String::new(),
@@ -4150,7 +4381,9 @@ fn describe(view: Option<&View>) -> String {
         Some(View::Constant(address, size)) if *size >= 16 => {
             let mut bytes = [0u8; 16];
             if crate::host::read_into(*address as *const u8, &mut bytes) {
-                let v: [f32; 4] = std::array::from_fn(|i| f32::from_le_bytes([0, 1, 2, 3].map(|k| bytes[4 * i + k])));
+                let v: [f32; 4] = std::array::from_fn(|i| {
+                    f32::from_le_bytes([0, 1, 2, 3].map(|k| bytes[4 * i + k]))
+                });
                 format!("Constant({address:#x}, {size}) {v:?}")
             } else {
                 format!("Constant({address:#x}, {size})")
@@ -4276,15 +4509,12 @@ mod tests {
         // Views only: our sampler heap after them.
         assert_eq!(State::wanted([0x10, 0], false), [0x10, SAMPLERS_OURS]);
         // Neither, with title memory's views needed: ours of both kinds.
-        assert_eq!(
-            State::wanted([0, 0], true),
-            [MEMORY_HEAP, SAMPLERS_OURS]
-        );
+        assert_eq!(State::wanted([0, 0], true), [MEMORY_HEAP, SAMPLERS_OURS]);
         // A title sampler heap stays whatever the views are.
         assert_eq!(State::wanted([0, 0x20], true), [MEMORY_HEAP, 0x20]);
     }
-    use crate::object::{HRESULT, S_OK};
     use crate::compute::{Param, srv, uav};
+    use crate::object::{HRESULT, S_OK};
     use windows::core::s;
 
     /// A root constant's dword 4 is a value: only a root descriptor's dword
@@ -4335,9 +4565,15 @@ void main() {
     /// view, the marks, the write bitmap and three constants.
     const MARKED_WRITES: &[Param] = &[
         Param::Table(&[uav(0, 1)]),
-        Param::Srv { register: 0, space: 0 },
+        Param::Srv {
+            register: 0,
+            space: 0,
+        },
         Param::Uav { register: 1 },
-        Param::Constants { register: 0, count: 3 },
+        Param::Constants {
+            register: 0,
+            count: 3,
+        },
     ];
 
     /// Whether the host's HLSL compiler builds the marked write shader. Wine's
@@ -4347,7 +4583,9 @@ void main() {
         match crate::compute::pipeline(MARKED_WRITE_SOURCE, s!("root"), 0, MARKED_WRITES) {
             Ok(_) => true,
             Err(e) if crate::under_wine() => {
-                eprintln!("skipped: Wine's HLSL compiler cannot build the marked write shader ({e})");
+                eprintln!(
+                    "skipped: Wine's HLSL compiler cannot build the marked write shader ({e})"
+                );
                 false
             }
             Err(e) => panic!("the marked write shader does not build: {e}"),
@@ -4546,8 +4784,8 @@ void main() {
     #[test]
     fn writewatch_and_untracked_uav_copy_back_preserve_cpu_writes() {
         use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualAlloc,
-            VirtualFree, VirtualQuery,
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree, VirtualQuery,
         };
         let Some(host) = crate::host::host() else {
             return;
@@ -4569,7 +4807,10 @@ void main() {
         const LIVE_PARAMS: &[Param] = &[
             Param::Table(&[uav(0, 1)]),
             Param::Uav { register: 1 },
-            Param::Constants { register: 0, count: 4 },
+            Param::Constants {
+                register: 0,
+                count: 4,
+            },
         ];
         let (root, pso) = compile_cs(LIVE_MARKED_WRITE, LIVE_PARAMS);
         let dispatch = |list: &HostList,
@@ -4586,11 +4827,14 @@ void main() {
             let constants = [byte_offset, value, mark_word_bytes, mark_mask];
             // SAFETY: an open list and live objects.
             unsafe {
-                list.list.SetDescriptorHeaps(&[Some(heap_host.heap.clone())]);
+                list.list
+                    .SetDescriptorHeaps(&[Some(heap_host.heap.clone())]);
                 list.list.SetComputeRootSignature(&root);
-                list.list.SetComputeRootDescriptorTable(0, heap_host.gpu(table_slot));
+                list.list
+                    .SetComputeRootDescriptorTable(0, heap_host.gpu(table_slot));
                 list.list.SetComputeRootUnorderedAccessView(1, writes);
-                list.list.SetComputeRoot32BitConstants(2, 4, constants.as_ptr().cast(), 0);
+                list.list
+                    .SetComputeRoot32BitConstants(2, 4, constants.as_ptr().cast(), 0);
                 list.list.SetPipelineState(&pso);
                 list.list.Dispatch(1, 1, 1);
             }
@@ -4608,12 +4852,22 @@ void main() {
             ((p + 16) as *mut u32).write_volatile(0x2222_2222);
         }
         let buf_pool = buffer_at_address(p as u64, crate::watch::PAGE as u64);
-        let shadow_pool = crate::shadow::find(p as u64, crate::watch::PAGE as u64).expect("pool shadow");
+        let shadow_pool =
+            crate::shadow::find(p as u64, crate::watch::PAGE as u64).expect("pool shadow");
         let pool_mark = shadow_pool.mark_entry(p as u64).map(|(bit, _)| bit);
-        assert!(pool_mark.is_some(), "write-watched pool shadow must be marked");
+        assert!(
+            pool_mark.is_some(),
+            "write-watched pool shadow must be marked"
+        );
         let uav_at_0: [u32; 10] = [39, 1, 0, 0, 64, 0, 0, 0, 1, 0];
         let slot0 = title_heap.start;
-        crate::descriptor::create_uav(std::ptr::null(), buf_pool, std::ptr::null(), &uav_at_0, slot0);
+        crate::descriptor::create_uav(
+            std::ptr::null(),
+            buf_pool,
+            std::ptr::null(),
+            &uav_at_0,
+            slot0,
+        );
         let view0 = crate::descriptor::view(slot0).expect("pool uav view");
         let _ = heap_host.mirror(0, slot0, true);
 
@@ -4630,8 +4884,7 @@ void main() {
         // SAFETY: bytes inside our page.
         let cpu_after = unsafe { ((p + 16) as *const u32).read_volatile() };
         assert_eq!(
-            cpu_after,
-            0xCAFE_BABE,
+            cpu_after, 0xCAFE_BABE,
             "unarmed marked copy-back must keep CPU write on write-watched page"
         );
 
@@ -4651,8 +4904,16 @@ void main() {
         assert_eq!(host.log_messages(), None);
         // SAFETY: bytes inside our page.
         unsafe {
-            assert_eq!((p as *const u32).read_volatile(), 0xDEAD_BEEF, "armed GPU write copied back");
-            assert_eq!(((p + 16) as *const u32).read_volatile(), 0xCAFE_BABE, "armed copy-back preserved CPU write");
+            assert_eq!(
+                (p as *const u32).read_volatile(),
+                0xDEAD_BEEF,
+                "armed GPU write copied back"
+            );
+            assert_eq!(
+                ((p + 16) as *const u32).read_volatile(),
+                0xCAFE_BABE,
+                "armed copy-back preserved CPU write"
+            );
         }
 
         // Case 3: Write-watched pool page + declared `gpu_writes(..., false)`
@@ -4672,8 +4933,16 @@ void main() {
         assert_eq!(host.log_messages(), None);
         // SAFETY: bytes inside our page.
         unsafe {
-            assert_eq!((p as *const u32).read_volatile(), 0xDEAD_BEEF, "declared GPU write copied back");
-            assert_eq!(((p + 16) as *const u32).read_volatile(), 0xCAFE_BABE, "declared copy-back preserved CPU write");
+            assert_eq!(
+                (p as *const u32).read_volatile(),
+                0xDEAD_BEEF,
+                "declared GPU write copied back"
+            );
+            assert_eq!(
+                ((p + 16) as *const u32).read_volatile(),
+                0xCAFE_BABE,
+                "declared copy-back preserved CPU write"
+            );
         }
         crate::shadow::unregister(buf_pool as usize, p as u64);
 
@@ -4685,16 +4954,28 @@ void main() {
             .find_map(|_| {
                 // SAFETY: fresh reservation released immediately, then two adjacent pages.
                 unsafe {
-                    let base = VirtualAlloc(std::ptr::null(), 2 * page, MEM_RESERVE, PAGE_READWRITE) as usize;
+                    let base = VirtualAlloc(std::ptr::null(), 2 * page, MEM_RESERVE, PAGE_READWRITE)
+                        as usize;
                     VirtualFree(base as *mut _, 0, MEM_RELEASE);
                     let at = |q: usize, kind: u32| {
-                        VirtualAlloc(q as *const _, page, MEM_RESERVE | MEM_COMMIT | kind, PAGE_READWRITE) as usize
+                        VirtualAlloc(
+                            q as *const _,
+                            page,
+                            MEM_RESERVE | MEM_COMMIT | kind,
+                            PAGE_READWRITE,
+                        ) as usize
                     };
-                    let (a, b) = (at(base, crate::watch::tests::MEM_WRITE_WATCH), at(base + page, 0));
+                    let (a, b) = (
+                        at(base, crate::watch::tests::MEM_WRITE_WATCH),
+                        at(base + page, 0),
+                    );
                     if base != 0 && a == base && b == base + page {
                         return Some((a, b));
                     }
-                    [a, b].into_iter().filter(|&q| q != 0).for_each(crate::watch::tests::free);
+                    [a, b]
+                        .into_iter()
+                        .filter(|&q| q != 0)
+                        .for_each(crate::watch::tests::free);
                     None
                 }
             })
@@ -4705,12 +4986,19 @@ void main() {
             ((plain + 16) as *mut u32).write_volatile(0x2222_2222);
         }
         let buf_mixed = buffer_at_address(pool as u64, (2 * page) as u64);
-        let shadow_mixed = crate::shadow::find(pool as u64, (2 * page) as u64).expect("mixed shadow");
+        let shadow_mixed =
+            crate::shadow::find(pool as u64, (2 * page) as u64).expect("mixed shadow");
         let plain_mark = shadow_mixed.mark_entry(plain as u64).map(|(bit, _)| bit);
         // Raw UAV starting at `plain` (offset `page` = 16384 dwords).
         let uav_plain: [u32; 10] = [39, 1, (page / 4) as u32, 0, 64, 0, 0, 0, 1, 0];
         let slot1 = title_heap.start + 32;
-        crate::descriptor::create_uav(std::ptr::null(), buf_mixed, std::ptr::null(), &uav_plain, slot1);
+        crate::descriptor::create_uav(
+            std::ptr::null(),
+            buf_mixed,
+            std::ptr::null(),
+            &uav_plain,
+            slot1,
+        );
         let view1 = crate::descriptor::view(slot1).expect("mixed plain uav view");
         let _ = heap_host.mirror(1, slot1, true);
 
@@ -4894,7 +5182,9 @@ void main() {
         let mut state = State::default();
         state.set_heaps(&[heap]);
         state.set_view(true, 0, p as u64 + 4096);
-        let (index, offset) = state.root_view(&list, true, 0, true, None).expect("root uav");
+        let (index, offset) = state
+            .root_view(&list, true, 0, true, None)
+            .expect("root uav");
         assert_eq!(offset, 4096);
         dispatch_marked_uav(&list, heap_host, &shader, index, index, offset, 0xBEEF_CAFE);
         list.close();
@@ -4935,8 +5225,18 @@ void main() {
     }
 
     fn compile() -> (ID3D12RootSignature, ID3D12PipelineState) {
-        let constants = Param::Constants { register: 0, count: 2 };
-        compile_cs(SOURCE, &[Param::Table(&[srv(0, 1)]), Param::Table(&[uav(0, 1)]), constants])
+        let constants = Param::Constants {
+            register: 0,
+            count: 2,
+        };
+        compile_cs(
+            SOURCE,
+            &[
+                Param::Table(&[srv(0, 1)]),
+                Param::Table(&[uav(0, 1)]),
+                constants,
+            ],
+        )
     }
 
     /// A compute shader with a root signature of `params`.
@@ -4965,12 +5265,32 @@ uint ps() : SV_Target { return 1; }
         let blob = |entry: windows::core::PCSTR, target: windows::core::PCSTR| {
             let mut code: Option<ID3DBlob> = None;
             // SAFETY: the source and names outlive the call.
-            unsafe { D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("equal"), None, None, entry, target, 0, 0, &mut code, None) }.unwrap();
+            unsafe {
+                D3DCompile(
+                    SOURCE.as_ptr().cast(),
+                    SOURCE.len(),
+                    s!("equal"),
+                    None,
+                    None,
+                    entry,
+                    target,
+                    0,
+                    0,
+                    &mut code,
+                    None,
+                )
+            }
+            .unwrap();
             code.unwrap()
         };
         let (vs, ps) = (blob(s!("vs"), s!("vs_5_1")), blob(s!("ps"), s!("ps_5_1")));
         // SAFETY: the blobs' own bytes.
-        let bytes = |b: &ID3DBlob| unsafe { D3D12_SHADER_BYTECODE { pShaderBytecode: b.GetBufferPointer(), BytecodeLength: b.GetBufferSize() } };
+        let bytes = |b: &ID3DBlob| unsafe {
+            D3D12_SHADER_BYTECODE {
+                pShaderBytecode: b.GetBufferPointer(),
+                BytecodeLength: b.GetBufferSize(),
+            }
+        };
         // The empty root signature, serialized (not embedded in the shader:
         // Wine's HLSL compiler ignores `[RootSignature]`).
         let root = crate::compute::root_signature(&host.device, &[]).unwrap();
@@ -4983,7 +5303,10 @@ uint ps() : SV_Target { return 1; }
             PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             NumRenderTargets: 1,
             DSVFormat: DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             ..Default::default()
         };
         desc.RTVFormats[0] = DXGI_FORMAT_R32_UINT;
@@ -4995,7 +5318,8 @@ uint ps() : SV_Target { return 1; }
         desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
         desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_EQUAL;
         // SAFETY: a complete description.
-        let pso: ID3D12PipelineState = unsafe { host.device.CreateGraphicsPipelineState(&desc) }.unwrap();
+        let pso: ID3D12PipelineState =
+            unsafe { host.device.CreateGraphicsPipelineState(&desc) }.unwrap();
         let target_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: 64,
@@ -5003,22 +5327,46 @@ uint ps() : SV_Target { return 1; }
             DepthOrArraySize: 1,
             MipLevels: 1,
             Format: DXGI_FORMAT_R32_UINT,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
             ..Default::default()
         };
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
         let mut target: Option<ID3D12Resource> = None;
         // SAFETY: plain creation.
         unsafe {
-            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &target_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut target)
+            host.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &target_desc,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                None,
+                &mut target,
+            )
         }
         .unwrap();
         let target = target.unwrap();
         let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut total = 0;
         // SAFETY: outputs for one subresource.
-        unsafe { host.device.GetCopyableFootprints(&target_desc, 0, 1, 0, Some(&mut f), None, None, Some(&mut total)) };
+        unsafe {
+            host.device.GetCopyableFootprints(
+                &target_desc,
+                0,
+                1,
+                0,
+                Some(&mut f),
+                None,
+                None,
+                Some(&mut total),
+            )
+        };
         let (raw, data) = host.shared_buffer(total).unwrap();
         let list = host.new_list().unwrap();
         crate::list::ensure_state(&list, depth, 0x10);
@@ -5034,13 +5382,28 @@ uint ps() : SV_Target { return 1; }
             let l = &list.list;
             l.ClearRenderTargetView(rtv, &[0.0; 4], None);
             l.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
-            l.RSSetViewports(&[D3D12_VIEWPORT { Width: 64.0, Height: 64.0, MaxDepth: 1.0, ..Default::default() }]);
-            l.RSSetScissorRects(&[windows::Win32::Foundation::RECT { right: 64, bottom: 64, ..Default::default() }]);
+            l.RSSetViewports(&[D3D12_VIEWPORT {
+                Width: 64.0,
+                Height: 64.0,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]);
+            l.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                right: 64,
+                bottom: 64,
+                ..Default::default()
+            }]);
             l.SetGraphicsRootSignature(&root);
             l.SetPipelineState(&pso);
-            l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            l.IASetPrimitiveTopology(
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            );
             l.DrawInstanced(64 * 64 * 6, 1, 0, 0);
-            l.ResourceBarrier(&[crate::host::transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            l.ResourceBarrier(&[crate::host::transition(
+                &target,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&raw),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -5049,7 +5412,9 @@ uint ps() : SV_Target { return 1; }
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&target),
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
             };
             l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
         }
@@ -5058,17 +5423,43 @@ uint ps() : SV_Target { return 1; }
         (0..64 * 64)
             .map(|i| {
                 // SAFETY: inside the mapped buffer, by the footprint.
-                unsafe { (data.add(f.Offset as usize + (i / 64) * f.Footprint.RowPitch as usize + (i % 64) * 4) as *const u32).read() == 1 }
+                unsafe {
+                    (data.add(
+                        f.Offset as usize + (i / 64) * f.Footprint.RowPitch as usize + (i % 64) * 4,
+                    ) as *const u32)
+                        .read()
+                        == 1
+                }
             })
             .collect()
     }
 
     /// A title buffer of `bytes` in memory of its own.
     pub(super) fn buffer(bytes: u64) -> This {
-        let desc: [u32; 14] = [1, 0, 0, 0, bytes as u32, (bytes >> 32) as u32, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+        let desc: [u32; 14] = [
+            1,
+            0,
+            0,
+            0,
+            bytes as u32,
+            (bytes >> 32) as u32,
+            1,
+            1 | 1 << 16,
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+        ];
         let properties = [1u32, 0, 0, 0, 0];
         let mut out = std::ptr::null();
-        let iid = crate::object::guid(0x696442be, 0xa72e, 0x4059, [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad]);
+        let iid = crate::object::guid(
+            0x696442be,
+            0xa72e,
+            0x4059,
+            [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+        );
         let made: HRESULT = crate::resource::create_committed(
             std::ptr::null(),
             properties.as_ptr().cast(),
@@ -5095,7 +5486,9 @@ uint ps() : SV_Target { return 1; }
         if !crate::under_wine() {
             return;
         }
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
         let (src, dst) = (buffer(4 * 12), buffer(256));
         let (src_bytes, dst_bytes) = (
             crate::resource::buffer_bytes(src).unwrap().0,
@@ -5108,7 +5501,12 @@ uint ps() : SV_Target { return 1; }
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), src_bytes, 48) };
         let null = std::ptr::null();
         let heap_desc: [u32; 8] = [0, 2, 1, 0, 0, 0, 0, 0];
-        let iid = crate::object::guid(0x8efb471d, 0x616c, 0x4f49, [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51]);
+        let iid = crate::object::guid(
+            0x8efb471d,
+            0x616c,
+            0x4f49,
+            [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
+        );
         let uav_words = [39, 1, 0, 0, 64, 0, 0, 0, 1, 0];
         let out = crate::shadow::find(dst_bytes as u64, 256).expect("the output's host copy");
         for (format, kind, w) in [(6, "float", 0x3f80_0000), (7, "uint", 1), (8, "int", 1)] {
@@ -5122,8 +5520,14 @@ uint ps() : SV_Target { return 1; }
             crate::descriptor::create_srv(null, src, &srv_words, title_heap.start);
             crate::descriptor::create_uav(null, dst, null, &uav_words, title_heap.start + 32);
             let heap_host = title_heap.host().expect("a host view heap");
-            assert!(heap_host.made(0) && heap_host.kept(0), "the source view is made");
-            assert!(heap_host.made(1) && heap_host.kept(1), "the output view is made");
+            assert!(
+                heap_host.made(0) && heap_host.kept(0),
+                "the source view is made"
+            );
+            assert!(
+                heap_host.made(1) && heap_host.kept(1),
+                "the output view is made"
+            );
             let source = format!(
                 r#"Buffer<{kind}4> src : register(t0);
 RWByteAddressBuffer dst : register(u0);
@@ -5140,7 +5544,8 @@ void main(uint3 id : SV_DispatchThreadID) {{
             let list = host.new_list().unwrap();
             // SAFETY: an open list and live objects of ours.
             unsafe {
-                list.list.SetDescriptorHeaps(&[Some(heap_host.heap.clone())]);
+                list.list
+                    .SetDescriptorHeaps(&[Some(heap_host.heap.clone())]);
                 list.list.SetComputeRootSignature(&root);
                 list.list.SetComputeRootDescriptorTable(0, heap_host.gpu(0));
                 list.list.SetComputeRootDescriptorTable(1, heap_host.gpu(1));
@@ -5170,21 +5575,33 @@ void main(uint3 id : SV_DispatchThreadID) {{
         if !crate::under_wine() {
             return;
         }
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
         let (src, dst) = (buffer(48), buffer(256));
         let (src_bytes, dst_bytes) = (
             crate::resource::buffer_bytes(src).unwrap().0,
             crate::resource::buffer_bytes(dst).unwrap().0,
         );
-        let initial = [1000u32, 2000, 3000, 1003, 2003, 3003, 1006, 2006, 3006, 1009, 2009, 3009];
+        let initial = [
+            1000u32, 2000, 3000, 1003, 2003, 3003, 1006, 2006, 3006, 1009, 2009, 3009,
+        ];
         // SAFETY: the source buffer's 48 bytes.
         unsafe { std::ptr::copy_nonoverlapping(initial.as_ptr().cast::<u8>(), src_bytes, 48) };
 
         let null = std::ptr::null();
         let heap_desc: [u32; 8] = [0, 5, 1, 0, 0, 0, 0, 0];
-        let iid = crate::object::guid(0x8efb471d, 0x616c, 0x4f49, [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51]);
+        let iid = crate::object::guid(
+            0x8efb471d,
+            0x616c,
+            0x4f49,
+            [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
+        );
         let mut heap = null;
-        assert_eq!(crate::descriptor::create_heap(null, heap_desc.as_ptr().cast(), &iid, &mut heap), S_OK);
+        assert_eq!(
+            crate::descriptor::create_heap(null, heap_desc.as_ptr().cast(), &iid, &mut heap),
+            S_OK
+        );
         let title_heap = crate::descriptor::heap(heap);
         // The raw view starts inside the second RGB32 element. Its range is
         // dword-aligned, so it shares the source shadow, while the widening
@@ -5198,10 +5615,23 @@ void main(uint3 id : SV_DispatchThreadID) {{
         let first_result = [39, 1, 4, 0, 4, 0, 0, 0, 1, 0];
         crate::descriptor::create_uav(null, dst, null, &first_result, title_heap.start + 128);
         let heap_host = title_heap.host().expect("a host view heap");
-        assert!(heap_host.made(0) && heap_host.kept(0), "the source UAV is made");
-        assert!(heap_host.made(1) && heap_host.kept(1), "the widened SRV is made");
-        assert!(heap_host.made(2) && heap_host.kept(2), "the output UAV is made");
-        assert_eq!(heap_host.widened_buffers().len(), 1, "one live widened source view");
+        assert!(
+            heap_host.made(0) && heap_host.kept(0),
+            "the source UAV is made"
+        );
+        assert!(
+            heap_host.made(1) && heap_host.kept(1),
+            "the widened SRV is made"
+        );
+        assert!(
+            heap_host.made(2) && heap_host.kept(2),
+            "the output UAV is made"
+        );
+        assert_eq!(
+            heap_host.widened_buffers().len(),
+            1,
+            "one live widened source view"
+        );
 
         let writer = compile_cs(
             r#"
@@ -5235,7 +5665,8 @@ void main() { dst.Store4(0, asuint(src[1])); }
         readable(&list, &used(ResourceType::Uav), &source_view, false);
         // SAFETY: an open list, live objects and descriptors in our heap.
         unsafe {
-            list.list.SetDescriptorHeaps(&[Some(heap_host.heap.clone())]);
+            list.list
+                .SetDescriptorHeaps(&[Some(heap_host.heap.clone())]);
             list.list.SetComputeRootSignature(&writer.0);
             list.list.SetComputeRootDescriptorTable(0, heap_host.gpu(0));
             list.list.SetPipelineState(&writer.1);
@@ -5248,9 +5679,17 @@ void main() { dst.Store4(0, asuint(src[1])); }
         // writes retained from earlier in this list.
         let late_srv_words = [7, 1, 0x1688, 0, 0, 0, 4, 0, 0, 0];
         crate::descriptor::create_srv(null, src, &late_srv_words, title_heap.start + 96);
-        assert!(heap_host.made(3) && heap_host.kept(3), "the late SRV is made");
-        assert_eq!(heap_host.widened_buffers().len(), 2, "a distinct late widened view");
-        let late_view = crate::descriptor::view(title_heap.start + 96).expect("the late SRV record");
+        assert!(
+            heap_host.made(3) && heap_host.kept(3),
+            "the late SRV is made"
+        );
+        assert_eq!(
+            heap_host.widened_buffers().len(),
+            2,
+            "a distinct late widened view"
+        );
+        let late_view =
+            crate::descriptor::view(title_heap.start + 96).expect("the late SRV record");
         readable(&list, &used(ResourceType::Srv), &late_view, false);
         // SAFETY: the widening copy finished and the descriptors are live.
         unsafe {
@@ -5318,13 +5757,17 @@ void main() { dst.Store4(0, asuint(src[1])); }
         if !crate::under_wine() {
             return;
         }
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
         let (src, dst) = (buffer(48), buffer(256));
         let (src_bytes, dst_bytes) = (
             crate::resource::buffer_bytes(src).unwrap().0,
             crate::resource::buffer_bytes(dst).unwrap().0,
         );
-        let initial = [1000u32, 2000, 3000, 1003, 2003, 3003, 1006, 2006, 3006, 1009, 2009, 3009];
+        let initial = [
+            1000u32, 2000, 3000, 1003, 2003, 3003, 1006, 2006, 3006, 1009, 2009, 3009,
+        ];
         // SAFETY: the source buffer's 48 bytes.
         unsafe { std::ptr::copy_nonoverlapping(initial.as_ptr().cast::<u8>(), src_bytes, 48) };
 
@@ -5336,16 +5779,26 @@ void main() { dst.Store4(0, asuint(src[1])); }
         let srv_view = View::Shader(src as usize, Some([7, 1, 0x1688, 0, 0, 0, 4, 0, 0, 0]));
         let null = std::ptr::null();
         let heap_desc: [u32; 8] = [0, 3, 1, 0, 0, 0, 0, 0];
-        let iid = crate::object::guid(0x8efb471d, 0x616c, 0x4f49, [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51]);
+        let iid = crate::object::guid(
+            0x8efb471d,
+            0x616c,
+            0x4f49,
+            [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
+        );
         let mut heap = null;
-        assert_eq!(crate::descriptor::create_heap(null, heap_desc.as_ptr().cast(), &iid, &mut heap), S_OK);
+        assert_eq!(
+            crate::descriptor::create_heap(null, heap_desc.as_ptr().cast(), &iid, &mut heap),
+            S_OK
+        );
         let title_heap = crate::descriptor::heap(heap);
         crate::descriptor::create_uav(null, src, null, &old_raw, title_heap.start);
         crate::descriptor::create_uav(null, dst, null, &output_raw, title_heap.start + 64);
         let heap_host = title_heap.host().expect("a host view heap");
         let viewed = std::sync::Arc::new(crate::bindless::Viewed::new(fast_census));
         viewed.set(0, Some(&old), true);
-        crate::shadow::find(src_bytes as u64, 48).expect("the source copy").update(src_bytes as usize, 48);
+        crate::shadow::find(src_bytes as u64, 48)
+            .expect("the source copy")
+            .update(src_bytes as usize, 48);
 
         let writer = compile_cs(
             r#"
@@ -5368,7 +5821,8 @@ void main() { dst.Store4(0, asuint(src[1])); }
         list.mark_widened_heap(&viewed);
         // SAFETY: an open list and live descriptors.
         unsafe {
-            list.list.SetDescriptorHeaps(&[Some(heap_host.heap.clone())]);
+            list.list
+                .SetDescriptorHeaps(&[Some(heap_host.heap.clone())]);
             list.list.SetComputeRootSignature(&writer.0);
             list.list.SetComputeRootDescriptorTable(0, heap_host.gpu(0));
             list.list.SetPipelineState(&writer.1);
@@ -5412,21 +5866,33 @@ void main() { dst.Store4(0, asuint(src[1])); }
         if !crate::under_wine() {
             return;
         }
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
         let (src, dst) = (buffer(48), buffer(256));
         let (src_bytes, dst_bytes) = (
             crate::resource::buffer_bytes(src).unwrap().0,
             crate::resource::buffer_bytes(dst).unwrap().0,
         );
-        let initial = [1000u32, 2000, 3000, 1003, 2003, 3003, 1006, 2006, 3006, 1009, 2009, 3009];
+        let initial = [
+            1000u32, 2000, 3000, 1003, 2003, 3003, 1006, 2006, 3006, 1009, 2009, 3009,
+        ];
         // SAFETY: the source buffer's 48 bytes.
         unsafe { std::ptr::copy_nonoverlapping(initial.as_ptr().cast::<u8>(), src_bytes, 48) };
 
         let null = std::ptr::null();
         let heap_desc: [u32; 8] = [0, 2, 1, 0, 0, 0, 0, 0];
-        let iid = crate::object::guid(0x8efb471d, 0x616c, 0x4f49, [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51]);
+        let iid = crate::object::guid(
+            0x8efb471d,
+            0x616c,
+            0x4f49,
+            [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
+        );
         let mut heap = null;
-        assert_eq!(crate::descriptor::create_heap(null, heap_desc.as_ptr().cast(), &iid, &mut heap), S_OK);
+        assert_eq!(
+            crate::descriptor::create_heap(null, heap_desc.as_ptr().cast(), &iid, &mut heap),
+            S_OK
+        );
         let title_heap = crate::descriptor::heap(heap);
         let srv_words = [6, 1, 0x1688, 0, 0, 0, 4, 0, 0, 0];
         let output_raw = [39, 1, 0, 0, 64, 0, 0, 0, 1, 0];
@@ -5456,12 +5922,16 @@ void main() { dst.Store4(0, asuint(src[0])); }
         let mut state = State::default();
         state.set_heaps(&[heap]);
         state.set_view(true, 0, src_bytes as u64);
-        let (writer_slot, _) = state.root_view(&list, true, 0, true, None).expect("a root UAV");
+        let (writer_slot, _) = state
+            .root_view(&list, true, 0, true, None)
+            .expect("a root UAV");
         // SAFETY: an open list, live objects and descriptors in our heap.
         unsafe {
-            list.list.SetDescriptorHeaps(&[Some(heap_host.heap.clone())]);
+            list.list
+                .SetDescriptorHeaps(&[Some(heap_host.heap.clone())]);
             list.list.SetComputeRootSignature(&writer.0);
-            list.list.SetComputeRootDescriptorTable(0, heap_host.gpu(writer_slot));
+            list.list
+                .SetComputeRootDescriptorTable(0, heap_host.gpu(writer_slot));
             list.list.SetPipelineState(&writer.1);
             list.list.Dispatch(1, 1, 1);
             crate::backend::HostCommands::uav_barrier(&list);
@@ -5479,7 +5949,10 @@ void main() { dst.Store4(0, asuint(src[0])); }
         list.close();
         host.execute(&[&list]);
         let out = crate::shadow::find(dst_bytes as u64, 256).expect("the output copy");
-        assert_eq!(out.read_host(dst_bytes as u64, 4), [9, 8, 7, 1.0f32.to_bits()]);
+        assert_eq!(
+            out.read_host(dst_bytes as u64, 4),
+            [9, 8, 7, 1.0f32.to_bits()]
+        );
     }
 
     /// Root views (`mangrove_shader::emit`, "Root SRVs and root UAVs") through
@@ -5502,8 +5975,16 @@ void main() { dst.Store4(0, asuint(src[0])); }
         let null = std::ptr::null();
         let heap_desc: [u32; 8] = [0, 8, 1, 0, 0, 0, 0, 0];
         let mut heap = null;
-        let iid = crate::object::guid(0x8efb471d, 0x616c, 0x4f49, [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51]);
-        assert_eq!(crate::descriptor::create_heap(null, heap_desc.as_ptr().cast(), &iid, &mut heap), S_OK);
+        let iid = crate::object::guid(
+            0x8efb471d,
+            0x616c,
+            0x4f49,
+            [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
+        );
+        assert_eq!(
+            crate::descriptor::create_heap(null, heap_desc.as_ptr().cast(), &iid, &mut heap),
+            S_OK
+        );
         let title_heap = crate::descriptor::heap(heap);
         let uav: [u32; 10] = [39, 1, 0, 0, 64, 0, 0, 0, 1, 0];
         crate::descriptor::create_uav(null, dst, null, &uav, title_heap.start + 32);
@@ -5517,9 +5998,19 @@ void main() { dst.Store4(0, asuint(src[0])); }
         source.write_host(sentinel, &[0x5a; 4]);
         let cases = [
             // Data 1.5 MiB past the root address.
-            (src + 0x100, 0x18_0000u32, (0..16).map(|k| 0x5000 + k).collect::<Vec<u32>>()),
+            (
+                src + 0x100,
+                0x18_0000u32,
+                (0..16).map(|k| 0x5000 + k).collect::<Vec<u32>>(),
+            ),
             // The copy's last 256 bytes: four lanes inside, the rest past it.
-            (src + 4 * MIB - 256, 0, (0..16).map(|k| if k < 4 { 0x7000 + k } else { 0 }).collect()),
+            (
+                src + 4 * MIB - 256,
+                0,
+                (0..16)
+                    .map(|k| if k < 4 { 0x7000 + k } else { 0 })
+                    .collect(),
+            ),
         ];
         for (round, (address, offset, want)) in cases.into_iter().enumerate() {
             if round > 0 {
@@ -5530,19 +6021,30 @@ void main() { dst.Store4(0, asuint(src[0])); }
             state.set_heaps(&[heap]);
             state.set_view(true, 0, address);
             let read_end = (round == 0).then_some(offset + 15 * 64 + 4);
-            let (index, at) = state.root_view(&list, true, 0, false, read_end).expect("a root view");
-            assert_eq!(u64::from(at), address - src, "the root address's offset in the copy");
+            let (index, at) = state
+                .root_view(&list, true, 0, false, read_end)
+                .expect("a root view");
+            assert_eq!(
+                u64::from(at),
+                address - src,
+                "the root address's offset in the copy"
+            );
             state.set_view(true, 1, address - 0x40);
-            let other = state.root_view(&list, true, 1, false, Some(4)).expect("a root view");
+            let other = state
+                .root_view(&list, true, 1, false, Some(4))
+                .expect("a root view");
             assert_eq!(other, (index, at - 0x40), "one view per copy");
             let constants = [at, offset];
             // SAFETY: an open list, live objects of ours.
             unsafe {
-                list.list.SetDescriptorHeaps(&[Some(heap_host.heap.clone())]);
+                list.list
+                    .SetDescriptorHeaps(&[Some(heap_host.heap.clone())]);
                 list.list.SetComputeRootSignature(&root);
-                list.list.SetComputeRootDescriptorTable(0, heap_host.gpu(index));
+                list.list
+                    .SetComputeRootDescriptorTable(0, heap_host.gpu(index));
                 list.list.SetComputeRootDescriptorTable(1, heap_host.gpu(1));
-                list.list.SetComputeRoot32BitConstants(2, 2, constants.as_ptr().cast(), 0);
+                list.list
+                    .SetComputeRoot32BitConstants(2, 2, constants.as_ptr().cast(), 0);
                 list.list.SetPipelineState(&pso);
                 list.list.Dispatch(1, 1, 1);
             }
@@ -5550,14 +6052,22 @@ void main() { dst.Store4(0, asuint(src[0])); }
             for k in 0..16u64 {
                 let at = address + u64::from(offset) + 64 * k;
                 if at + 4 <= src + 4 * MIB {
-                    let value = if round == 0 { 0x5000 + k as u32 } else { 0x7000 + k as u32 };
+                    let value = if round == 0 {
+                        0x5000 + k as u32
+                    } else {
+                        0x7000 + k as u32
+                    };
                     // SAFETY: inside the title buffer.
                     unsafe { (at as *mut u32).write(value) };
                 }
             }
             host.execute(&[&list]);
             assert_eq!(out.read_host(dst_bytes as u64, 16), want, "round {round}");
-            assert_eq!(source.read_host(sentinel, 1), [0x5a5a_5a5a], "bytes outside the refresh");
+            assert_eq!(
+                source.read_host(sentinel, 1),
+                [0x5a5a_5a5a],
+                "bytes outside the refresh"
+            );
         }
 
         // Rebind the same slots to a null SRV, then to a null UAV. The
@@ -5566,13 +6076,20 @@ void main() { dst.Store4(0, asuint(src[0])); }
             list.reset();
             let mut state = State::default();
             state.set_heaps(&[heap]);
-            assert!(state.root_view(&list, true, 0, false, None).is_none(), "unset root");
+            assert!(
+                state.root_view(&list, true, 0, false, None).is_none(),
+                "unset root"
+            );
             state.set_view(true, 0, if null_uav { src + 0x18_0100 } else { 0 });
             state.set_view(true, 1, if null_uav { 0 } else { dst_bytes as u64 });
             let (input, at) = state.root_view(&list, true, 0, false, None).unwrap();
             let (output, out_at) = state.root_view(&list, true, 1, true, None).unwrap();
             assert_ne!(input, output);
-            assert_eq!(state.root_slots.len(), 1, "only the real buffer needs a dynamic view");
+            assert_eq!(
+                state.root_slots.len(),
+                1,
+                "only the real buffer needs a dynamic view"
+            );
             assert_eq!(out_at, 0);
             if !null_uav {
                 assert_eq!(at, 0);
@@ -5580,11 +6097,15 @@ void main() { dst.Store4(0, asuint(src[0])); }
             let constants = [at, 0];
             // SAFETY: all descriptors are in the bound heap and held through execution.
             unsafe {
-                list.list.SetDescriptorHeaps(&[Some(heap_host.heap.clone())]);
+                list.list
+                    .SetDescriptorHeaps(&[Some(heap_host.heap.clone())]);
                 list.list.SetComputeRootSignature(&root);
-                list.list.SetComputeRootDescriptorTable(0, heap_host.gpu(input));
-                list.list.SetComputeRootDescriptorTable(1, heap_host.gpu(output));
-                list.list.SetComputeRoot32BitConstants(2, 2, constants.as_ptr().cast(), 0);
+                list.list
+                    .SetComputeRootDescriptorTable(0, heap_host.gpu(input));
+                list.list
+                    .SetComputeRootDescriptorTable(1, heap_host.gpu(output));
+                list.list
+                    .SetComputeRoot32BitConstants(2, 2, constants.as_ptr().cast(), 0);
                 list.list.SetPipelineState(&pso);
                 list.list.Dispatch(1, 1, 1);
             }
@@ -5603,14 +6124,42 @@ void main() { dst.Store4(0, asuint(src[0])); }
 
     /// A 2D resource description as words: size, format, layout, flags.
     fn texture_words(width: u32, height: u32, format: u32, layout: u32, flags: u32) -> [u32; 14] {
-        [3, 0, 0, 0, width, 0, height, 1 | 1 << 16, format, 1, 0, layout, flags, 0]
+        [
+            3,
+            0,
+            0,
+            0,
+            width,
+            0,
+            height,
+            1 | 1 << 16,
+            format,
+            1,
+            0,
+            layout,
+            flags,
+            0,
+        ]
     }
 
     /// A title texture (resource object) at `address`.
     fn texture_at_address(address: u64, words: &[u32; 14]) -> This {
-        let iid = crate::object::guid(0x696442be, 0xa72e, 0x4059, [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad]);
+        let iid = crate::object::guid(
+            0x696442be,
+            0xa72e,
+            0x4059,
+            [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+        );
         let mut out = std::ptr::null();
-        let made = crate::resource::create_at_address(std::ptr::null(), address, words.as_ptr().cast(), 0, std::ptr::null(), &iid, &mut out);
+        let made = crate::resource::create_at_address(
+            std::ptr::null(),
+            address,
+            words.as_ptr().cast(),
+            0,
+            std::ptr::null(),
+            &iid,
+            &mut out,
+        );
         assert_eq!(made, S_OK);
         out
     }
@@ -5647,7 +6196,11 @@ void main() { dst.Store4(0, asuint(src[0])); }
     /// buffer its host descriptor names at submission, not the old one.
     #[test]
     fn a_table_slot_rewritten_before_submission_refreshes_its_new_view() {
-        for mode in [Rewrite::Mirrored, Rewrite::Copied, Rewrite::DuringSubmission] {
+        for mode in [
+            Rewrite::Mirrored,
+            Rewrite::Copied,
+            Rewrite::DuringSubmission,
+        ] {
             check_table_slot_rewrite(mode, false);
         }
     }
@@ -5711,8 +6264,7 @@ void main() { dst.Store4(0, asuint(src[0])); }
         let title_heap = crate::descriptor::heap(heap);
         if let Some(memory) = memory {
             assert_eq!(
-                title_heap.start,
-                memory as u64,
+                title_heap.start, memory as u64,
                 "the placed heap starts at its memory"
             );
         }
@@ -5815,7 +6367,8 @@ void main() { dst.Store4(0, asuint(src[0])); }
             list.list
                 .SetComputeRootDescriptorTable(0, host_heap.gpu(table));
             list.list.SetComputeRootDescriptorTable(1, host_heap.gpu(1));
-            list.list.SetComputeRoot32BitConstants(2, 2, [0u32; 2].as_ptr().cast(), 0);
+            list.list
+                .SetComputeRoot32BitConstants(2, 2, [0u32; 2].as_ptr().cast(), 0);
             list.list.SetPipelineState(&pso);
             list.list.Dispatch(1, 1, 1);
         }
@@ -7078,7 +7631,10 @@ void main(uint3 id : SV_DispatchThreadID) {
             // SAFETY: plain creation.
             let heap = unsafe { host.device.CreateDescriptorHeap(&desc) }.unwrap();
             // SAFETY: a plain query.
-            let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+            let step = unsafe {
+                host.device
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            };
             Slots(heap, step)
         }
 
@@ -7086,7 +7642,10 @@ void main(uint3 id : SV_DispatchThreadID) {
             // SAFETY: a live heap.
             let mut at = unsafe { self.0.GetCPUDescriptorHandleForHeapStart() };
             at.ptr += (i * self.1) as usize;
-            assert!(crate::descriptor::host::make_view(view, at).is_some(), "slot {i} made");
+            assert!(
+                crate::descriptor::host::make_view(view, at).is_some(),
+                "slot {i} made"
+            );
         }
 
         fn gpu(&self, i: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
@@ -7114,7 +7673,8 @@ void main(uint3 id : SV_DispatchThreadID) {
             list.list.SetPipelineState(pso);
             list.list.SetComputeRootDescriptorTable(0, slots.gpu(table));
             if let Some(out) = out {
-                list.list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+                list.list
+                    .SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
             }
             list.list.Dispatch(groups.0, groups.1, 1);
         }
@@ -7172,21 +7732,37 @@ void main(uint3 id : SV_DispatchThreadID) {
                 false,
             ),
         ];
-        for (round, (written, size, put, format, read_size, want, shared)) in cases.into_iter().enumerate() {
+        for (round, (written, size, put, format, read_size, want, shared)) in
+            cases.into_iter().enumerate()
+        {
             let address = title_memory(1 << 20);
             let object = texture_at_address(address, &texture_words(size, size, written, 0x105, 4));
-            let view = placed_view(address, texture_words(read_size, read_size, format, 0x105, 0));
-            let Some(View::Shader(placed, _)) = crate::descriptor::host::placed_texture(&view) else {
+            let view = placed_view(
+                address,
+                texture_words(read_size, read_size, format, 0x105, 0),
+            );
+            let Some(View::Shader(placed, _)) = crate::descriptor::host::placed_texture(&view)
+            else {
                 panic!("round {round}: a placed texture");
             };
             let a = crate::resource::host_copy(object).unwrap();
             let b = crate::resource::host_copy(placed as This).unwrap();
-            assert_eq!(std::sync::Arc::ptr_eq(&a, &b), shared, "round {round}: one host texture");
-            let unordered = View::Unordered(object as usize, 0, Some([written, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+            assert_eq!(
+                std::sync::Arc::ptr_eq(&a, &b),
+                shared,
+                "round {round}: one host texture"
+            );
+            let unordered = View::Unordered(
+                object as usize,
+                0,
+                Some([written, 4, 0, 0, 0, 0, 0, 0, 0, 0]),
+            );
             slots.make(0, &unordered);
             slots.make(1, &view);
             let write = compile_cs(
-                &format!("{put}\n[numthreads(8, 8, 1)]\nvoid main(uint3 id : SV_DispatchThreadID) {{ put(id.xy); }}"),
+                &format!(
+                    "{put}\n[numthreads(8, 8, 1)]\nvoid main(uint3 id : SV_DispatchThreadID) {{ put(id.xy); }}"
+                ),
                 WRITES,
             );
             let list = host.new_list().unwrap();
@@ -7194,11 +7770,21 @@ void main(uint3 id : SV_DispatchThreadID) {
             readable(&list, &used(ResourceType::Uav), &unordered, false);
             run(&list, &slots, &write, 0, None, (size / 8, size / 8));
             readable(&list, &used(ResourceType::Srv), &view, false);
-            run(&list, &slots, &read, 1, Some(&out), (read_size / 8, read_size / 8));
+            run(
+                &list,
+                &slots,
+                &read,
+                1,
+                Some(&out),
+                (read_size / 8, read_size / 8),
+            );
             list.close();
             host.execute(&[&list]);
             let copied = crate::texture::ALIAS_COPIES.load(Ordering::Relaxed) > copies;
-            assert_eq!(copied, !shared, "round {round}: a copy only where not shared");
+            assert_eq!(
+                copied, !shared,
+                "round {round}: a copy only where not shared"
+            );
             let n = read_size as usize;
             for i in [0usize, 7, n * 9 + 33, n * n - 1] {
                 let (x, y) = (i % n, i / n);
@@ -7270,7 +7856,10 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
                     crate::list::ensure_state(&list, target, 0x4);
                     let rtv = host.rtv(&gpu, None);
                     crate::backend::HostRenderTargets::clear_render_target_view(
-                        &list, &rtv, expected, &[],
+                        &list,
+                        &rtv,
+                        expected,
+                        &[],
                     );
                 } else {
                     let uav = View::Unordered(
@@ -7342,7 +7931,11 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
         let (n, x) = submit(Some(0x80));
         assert_eq!(n, 1, "written: uploaded again");
         assert!((x - 128.0 / 255.0).abs() < 1e-6);
-        assert_eq!(submit(Some(0x80)).0, 0, "the same bytes in a shared page: not uploaded");
+        assert_eq!(
+            submit(Some(0x80)).0,
+            0,
+            "the same bytes in a shared page: not uploaded"
+        );
     }
 
     /// A title write into one page of a large mip detiles and copies the
@@ -7360,9 +7953,7 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
         let address = crate::watch::tests::pool(32) as u64;
         let object = texture_at_address(address, &texture_words(512, 512, 28, 0x100, 0));
         let (_, desc) = crate::resource::texture_memory(object).unwrap();
-        let layout = crate::resource::texture_layout(&desc)
-            .unwrap()
-            .planes[0]
+        let layout = crate::resource::texture_layout(&desc).unwrap().planes[0]
             .layout
             .clone();
         let row = |y: u32| layout.offset(0, 0, y, 0).unwrap() as usize;
@@ -7441,10 +8032,15 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
         // SAFETY: inside the mapped output.
         let texel = || unsafe { (data as *const [f32; 4]).read() }[0];
         // SAFETY: the texture's memory, 256-byte rows of 64 texels.
-        let write = |byte: u8| unsafe { std::ptr::write_bytes(address as *mut u8, byte, 64 * 64 * 4) };
+        let write =
+            |byte: u8| unsafe { std::ptr::write_bytes(address as *mut u8, byte, 64 * 64 * 4) };
         write(0x40);
         host.execute(&[&reading()]);
-        assert!((texel() - 64.0 / 255.0).abs() < 1e-6, "uploaded: {}", texel());
+        assert!(
+            (texel() - 64.0 / 255.0).abs() < 1e-6,
+            "uploaded: {}",
+            texel()
+        );
         // The title writes the memory again and a list reading the texture
         // is recorded: its upload is due.
         write(0x80);
@@ -7492,16 +8088,32 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
         // SAFETY: inside the mapped output.
         let texel = || unsafe { (data as *const [f32; 4]).read() }[0];
         let list = record();
-        assert!(crate::resource::give_up_now(object), "fed from title memory");
-        assert!(crate::resource::made_copy(object).is_none(), "its title texture let go");
+        assert!(
+            crate::resource::give_up_now(object),
+            "fed from title memory"
+        );
+        assert!(
+            crate::resource::made_copy(object).is_none(),
+            "its title texture let go"
+        );
         host.execute(&[&list]);
-        assert!((texel() - 64.0 / 255.0).abs() < 1e-6, "the recorded list read it");
+        assert!(
+            (texel() - 64.0 / 255.0).abs() < 1e-6,
+            "the recorded list read it"
+        );
         // SAFETY: inside the mapped output.
         unsafe { std::ptr::write_bytes(data, 0, 16) };
         let list = record();
         host.execute(&[&list]);
-        assert!((texel() - 64.0 / 255.0).abs() < 1e-6, "made again with its bytes");
-        assert_eq!(crate::texture::uploads(object), 1, "uploaded into the new one");
+        assert!(
+            (texel() - 64.0 / 255.0).abs() < 1e-6,
+            "made again with its bytes"
+        );
+        assert_eq!(
+            crate::texture::uploads(object),
+            1,
+            "uploaded into the new one"
+        );
     }
 
     /// A dynamic texture descriptor a recorded list names stays made through
@@ -7519,9 +8131,19 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
         let null = std::ptr::null();
         let heap_desc: [u32; 8] = [0, 8, 1, 0, 0, 0, 0, 0];
         let mut heap = null;
-        let iid = crate::object::guid(0x8efb471d, 0x616c, 0x4f49, [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51]);
-        assert_eq!(crate::descriptor::create_heap(null, heap_desc.as_ptr().cast(), &iid, &mut heap), S_OK);
-        let slots = crate::descriptor::heap(heap).host().expect("a host view heap");
+        let iid = crate::object::guid(
+            0x8efb471d,
+            0x616c,
+            0x4f49,
+            [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
+        );
+        assert_eq!(
+            crate::descriptor::create_heap(null, heap_desc.as_ptr().cast(), &iid, &mut heap),
+            S_OK
+        );
+        let slots = crate::descriptor::heap(heap)
+            .host()
+            .expect("a host view heap");
         let dynamic = slots.dynamic(1).expect("a dynamic slot");
         assert!(dynamic >= slots.count(), "past the title's recorded slots");
         slots.make_at(dynamic, &view);
@@ -7535,18 +8157,29 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
         // SAFETY: outputs for the texture's one subresource.
         unsafe {
             let desc = texture.texture.GetDesc();
-            host.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut footprint), None, None, Some(&mut total));
+            host.device.GetCopyableFootprints(
+                &desc,
+                0,
+                1,
+                0,
+                Some(&mut footprint),
+                None,
+                None,
+                Some(&mut total),
+            );
         }
         let (readback, data) = host.shared_buffer(total).unwrap();
         let list = host.new_list().unwrap();
         readable(&list, &used(ResourceType::Uav), &view, false);
         let at = host.cpu_view();
-        let resource = crate::descriptor::host::make_view(&view, at).expect("a matching CPU descriptor");
+        let resource =
+            crate::descriptor::host::make_view(&view, at).expect("a matching CPU descriptor");
         let values = [0x1122_3344, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00];
         // SAFETY: an open list and live objects; the clear names the dynamic slot.
         unsafe {
             list.list.SetDescriptorHeaps(&[Some(slots.heap.clone())]);
-            list.list.ClearUnorderedAccessViewUint(slots.gpu(dynamic), at, &resource, &values, &[]);
+            list.list
+                .ClearUnorderedAccessViewUint(slots.gpu(dynamic), at, &resource, &values, &[]);
         }
         crate::list::ensure_state(&list, object, 0x800);
         // SAFETY: borrowed resources; the copy is recorded before they are released.
@@ -7554,12 +8187,16 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&readback),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: footprint,
+                },
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&texture.texture),
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
             };
             list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
         }
@@ -7568,16 +8205,29 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
         // Force the eviction pass directly: an unordered texture is not a
         // normal candidate, but the dynamic-slot rule applies to every view.
         crate::descriptor::evict(&std::collections::HashSet::from([raw]));
-        assert!(slots.kept(dynamic), "the recorded list's descriptor is retained");
-        assert_eq!(slots.textures_at(&[dynamic]), [raw], "still views the held texture");
+        assert!(
+            slots.kept(dynamic),
+            "the recorded list's descriptor is retained"
+        );
+        assert_eq!(
+            slots.textures_at(&[dynamic]),
+            [raw],
+            "still views the held texture"
+        );
 
         host.execute(&[&list]);
         // SAFETY: inside the mapped readback, at the first and last texels.
         unsafe {
             let word = |x: u32, y: u32| {
-                (data.add(y as usize * footprint.Footprint.RowPitch as usize + x as usize * 4) as *const u32).read()
+                (data.add(y as usize * footprint.Footprint.RowPitch as usize + x as usize * 4)
+                    as *const u32)
+                    .read()
             };
-            assert_eq!(word(0, 0), values[0], "the recorded clear used the descriptor");
+            assert_eq!(
+                word(0, 0),
+                values[0],
+                "the recorded clear used the descriptor"
+            );
             assert_eq!(word(63, 63), values[0], "the whole texture was cleared");
         }
 
@@ -7589,7 +8239,9 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
             0
         );
         assert_eq!(
-            crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(object, 0x10)(object),
+            crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(object, 0x10)(
+                object
+            ),
             0
         );
         drop(texture);
@@ -7605,13 +8257,17 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
         };
         let slots = Slots::new(2);
         let read = compile_cs(READ, READS);
-        let outs: Vec<_> = (0..2).map(|_| host.shared_buffer(64 * 64 * 16).unwrap()).collect();
+        let outs: Vec<_> = (0..2)
+            .map(|_| host.shared_buffer(64 * 64 * 16).unwrap())
+            .collect();
         let pool = crate::watch::tests::pool(2);
         let views: Vec<View> = (0..2usize)
             .map(|k| {
                 let address = (pool + k * crate::watch::PAGE) as u64;
                 // SAFETY: the texture's memory in our pool, 256-byte rows of 64 texels.
-                unsafe { std::ptr::write_bytes(address as *mut u8, 0x40 * (k as u8 + 1), 64 * 64 * 4) };
+                unsafe {
+                    std::ptr::write_bytes(address as *mut u8, 0x40 * (k as u8 + 1), 64 * 64 * 4)
+                };
                 let object = texture_at_address(address, &texture_words(64, 64, 28, 0x100, 0));
                 let mut desc = [0u32; 10];
                 desc[..6].copy_from_slice(&[28, 4, 0x1688, 0, 0, 1]);
@@ -7632,7 +8288,11 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
         for (k, (_, data)) in outs.iter().enumerate() {
             // SAFETY: inside the mapped output.
             let texel = unsafe { (*data as *const [f32; 4]).read() };
-            assert!((texel[0] - (0x40 * (k + 1)) as f32 / 255.0).abs() < 1e-6, "texture {k}: {}", texel[0]);
+            assert!(
+                (texel[0] - (0x40 * (k + 1)) as f32 / 255.0).abs() < 1e-6,
+                "texture {k}: {}",
+                texel[0]
+            );
         }
     }
 
@@ -7671,7 +8331,10 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
         assert_eq!(submit(0x40).0, 1, "its own page written: uploaded");
         let (n, x) = submit(0x80);
         assert_eq!(n, 1);
-        assert!((x - 128.0 / 255.0).abs() < 1e-6, "a reused staging buffer carries the new bytes: {x}");
+        assert!(
+            (x - 128.0 / 255.0).abs() < 1e-6,
+            "a reused staging buffer carries the new bytes: {x}"
+        );
     }
 
     /// A title write into one mip of a texture uploads that mip alone (the
@@ -7691,7 +8354,9 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
         words[7] = 1 | 2 << 16;
         let object = texture_at_address(address, &words);
         let (_, desc) = crate::resource::texture_memory(object).unwrap();
-        let layout = crate::resource::texture_layout(&desc).unwrap().planes[0].layout.clone();
+        let layout = crate::resource::texture_layout(&desc).unwrap().planes[0]
+            .layout
+            .clone();
         let mip1 = layout.mips[1].offset as usize;
         // SAFETY: the texture's memory (its layout's size).
         unsafe { std::ptr::write_bytes(address as *mut u8, 0x40, layout.size as usize) };
@@ -7776,7 +8441,18 @@ void main(uint3 id : SV_DispatchThreadID) {
         let mut f = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
         let mut total = 0;
         // SAFETY: outputs for two subresources.
-        unsafe { host.device.GetCopyableFootprints(&dd, 0, 2, 0, Some(f.as_mut_ptr()), None, None, Some(&mut total)) };
+        unsafe {
+            host.device.GetCopyableFootprints(
+                &dd,
+                0,
+                2,
+                0,
+                Some(f.as_mut_ptr()),
+                None,
+                None,
+                Some(&mut total),
+            )
+        };
         let (raw, raw_data) = host.shared_buffer(total).unwrap();
         let list = host.new_list().unwrap();
         for v in &planes {
@@ -7793,18 +8469,24 @@ void main(uint3 id : SV_DispatchThreadID) {
             // SAFETY: a borrowed pointer the copy does not release.
             pResource: unsafe { std::mem::transmute_copy(r) },
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: sub,
+            },
         };
         let to = |fp: D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as above.
             pResource: unsafe { std::mem::transmute_copy(&raw) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: fp,
+            },
         };
         // SAFETY: an open list, the texture in the copy source state.
         unsafe {
-            list.list.CopyTextureRegion(&to(f[0]), 0, 0, 0, &at(&copy.texture, 0), None);
-            list.list.CopyTextureRegion(&to(f[1]), 0, 0, 0, &at(&copy.texture, 1), None);
+            list.list
+                .CopyTextureRegion(&to(f[0]), 0, 0, 0, &at(&copy.texture, 0), None);
+            list.list
+                .CopyTextureRegion(&to(f[1]), 0, 0, 0, &at(&copy.texture, 1), None);
         }
         list.close();
         host.execute(&[&list]);
@@ -7813,15 +8495,24 @@ void main(uint3 id : SV_DispatchThreadID) {
         for (x, y) in [(0usize, 0usize), (5, 0), (63, 2), (17, 40), (63, 63)] {
             let k = (1 + x + 64 * y) as u32;
             // SAFETY: inside the mapped buffers.
-            let [depth_bits, stencil] = unsafe { (data.add((y * 64 + x) * 8) as *const [u32; 2]).read() };
+            let [depth_bits, stencil] =
+                unsafe { (data.add((y * 64 + x) * 8) as *const [u32; 2]).read() };
             let got = f32::from_bits(depth_bits);
-            assert!((got - k as f32 / 65535.0).abs() < 1e-7, "depth at {x},{y}: {got}");
+            assert!(
+                (got - k as f32 / 65535.0).abs() < 1e-7,
+                "depth at {x},{y}: {got}"
+            );
             assert_eq!(stencil, ((x ^ y) & 0xff) as u32, "stencil at {x},{y}");
             // SAFETY: inside the mapped buffer, by the footprints.
             let (word, byte) = unsafe {
                 (
-                    (raw_data.add(f[0].Offset as usize + y * f[0].Footprint.RowPitch as usize + x * 4) as *const u32).read(),
-                    raw_data.add(f[1].Offset as usize + y * f[1].Footprint.RowPitch as usize + x).read(),
+                    (raw_data
+                        .add(f[0].Offset as usize + y * f[0].Footprint.RowPitch as usize + x * 4)
+                        as *const u32)
+                        .read(),
+                    raw_data
+                        .add(f[1].Offset as usize + y * f[1].Footprint.RowPitch as usize + x)
+                        .read(),
                 )
             };
             assert_eq!(word, float(k), "depth at {x},{y}");
@@ -7850,7 +8541,13 @@ void main(uint3 id : SV_DispatchThreadID) {
         let handle = host.dsv(&copy.texture, Some(&dsv));
         // SAFETY: an open list, the texture in the depth write state.
         unsafe {
-            list.list.ClearDepthStencilView(handle, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.75, 0x11, None)
+            list.list.ClearDepthStencilView(
+                handle,
+                D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+                0.75,
+                0x11,
+                None,
+            )
         };
         readable(&list, &used(ResourceType::Uav), &planes[0], false);
         let twin = copy.twin.get().and_then(Option::as_ref).expect("a twin");
@@ -7859,7 +8556,18 @@ void main(uint3 id : SV_DispatchThreadID) {
             // SAFETY: a live resource.
             let pd = unsafe { plane.texture.GetDesc() };
             // SAFETY: an output for one subresource.
-            unsafe { host.device.GetCopyableFootprints(&pd, 0, 1, f[p].Offset, Some(&mut g[p]), None, None, None) };
+            unsafe {
+                host.device.GetCopyableFootprints(
+                    &pd,
+                    0,
+                    1,
+                    f[p].Offset,
+                    Some(&mut g[p]),
+                    None,
+                    None,
+                    None,
+                )
+            };
             if let Some(b) = list.move_texture(plane, 0x800) {
                 // SAFETY: an open list.
                 unsafe { list.list.ResourceBarrier(&[b]) };
@@ -7867,8 +8575,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         // SAFETY: an open list, the twin's planes in the copy source state.
         unsafe {
-            list.list.CopyTextureRegion(&to(g[0]), 0, 0, 0, &at(&twin.planes[0].texture, 0), None);
-            list.list.CopyTextureRegion(&to(g[1]), 0, 0, 0, &at(&twin.planes[1].texture, 0), None);
+            list.list
+                .CopyTextureRegion(&to(g[0]), 0, 0, 0, &at(&twin.planes[0].texture, 0), None);
+            list.list
+                .CopyTextureRegion(&to(g[1]), 0, 0, 0, &at(&twin.planes[1].texture, 0), None);
         }
         list.close();
         host.execute(&[&list]);
@@ -7876,8 +8586,13 @@ void main(uint3 id : SV_DispatchThreadID) {
             // SAFETY: inside the mapped buffer, by the footprints.
             let (half, byte) = unsafe {
                 (
-                    (raw_data.add(g[0].Offset as usize + y * g[0].Footprint.RowPitch as usize + x * 2) as *const u16).read(),
-                    raw_data.add(g[1].Offset as usize + y * g[1].Footprint.RowPitch as usize + x).read(),
+                    (raw_data
+                        .add(g[0].Offset as usize + y * g[0].Footprint.RowPitch as usize + x * 2)
+                        as *const u16)
+                        .read(),
+                    raw_data
+                        .add(g[1].Offset as usize + y * g[1].Footprint.RowPitch as usize + x)
+                        .read(),
                 )
             };
             assert_eq!(half, 49151, "16-bit depth at {x},{y}");
@@ -8083,7 +8798,6 @@ void main(uint3 id : SV_DispatchThreadID) {
         let _ = crate::object::slot::<Release>(depth, 0x10)(depth);
     }
 
-
     /// Unordered-access-only 1D and 3D title textures (the colour grading
     /// bakes: a 4096 R32_FLOAT curve, a 64^3 RGBA16F table) keep what a
     /// dispatch writes through their unordered views, whole (a 3D view of
@@ -8098,7 +8812,15 @@ void main(uint3 id : SV_DispatchThreadID) {
         // Description words (dimension, width, height, depth | mips << 16,
         // format), the unordered view's and shader view's words, the
         // shaders' bodies, groups, a texel to check and its value.
-        type Case = ([u32; 5], [u32; 10], [u32; 10], &'static str, &'static str, (u32, u32), [f32; 4]);
+        type Case = (
+            [u32; 5],
+            [u32; 10],
+            [u32; 10],
+            &'static str,
+            &'static str,
+            (u32, u32),
+            [f32; 4],
+        );
         let cases: [Case; 2] = [
             (
                 [2, 4096, 1, 1 | 1 << 16, 41],
@@ -8128,11 +8850,15 @@ void main(uint3 id : SV_DispatchThreadID) {
             slots.make(0, &unordered);
             slots.make(1, &shader);
             let write = compile_cs(
-                &format!("{put}\n[numthreads(8, 8, 1)]\nvoid main(uint3 id : SV_DispatchThreadID) {{ for (uint z = 0; z < 64; z++) put(uint3(id.xy, z)); }}"),
+                &format!(
+                    "{put}\n[numthreads(8, 8, 1)]\nvoid main(uint3 id : SV_DispatchThreadID) {{ for (uint z = 0; z < 64; z++) put(uint3(id.xy, z)); }}"
+                ),
                 WRITES,
             );
             let read = compile_cs(
-                &format!("{get}\nRWByteAddressBuffer o : register(u1);\n[numthreads(8, 8, 1)]\nvoid main(uint3 id : SV_DispatchThreadID) {{ o.Store4((id.y * 64 + id.x) * 16, asuint(get(id))); }}"),
+                &format!(
+                    "{get}\nRWByteAddressBuffer o : register(u1);\n[numthreads(8, 8, 1)]\nvoid main(uint3 id : SV_DispatchThreadID) {{ o.Store4((id.y * 64 + id.x) * 16, asuint(get(id))); }}"
+                ),
                 READS,
             );
             let list = host.new_list().unwrap();
@@ -8200,11 +8926,12 @@ void main(uint3 id : SV_DispatchThreadID) {
         let start = bytes as u64;
         // SAFETY: a plain CPU-side heap of one view.
         let cpu: ID3D12DescriptorHeap = unsafe {
-            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 1,
-                ..Default::default()
-            })
+            host.device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
         }
         .unwrap();
         // SAFETY: a live heap.
@@ -8223,10 +8950,21 @@ void main(uint3 id : SV_DispatchThreadID) {
             // SAFETY: a live buffer.
             unsafe { made.GetDesc() }.Width
         };
-        assert_eq!(width(start + 456), 1 << 16, "on an element: the buffer's copy");
-        assert_ne!(width(start + 102), 1 << 16, "off: a copy of its own bytes (in a shared buffer)");
+        assert_eq!(
+            width(start + 456),
+            1 << 16,
+            "on an element: the buffer's copy"
+        );
+        assert_ne!(
+            width(start + 102),
+            1 << 16,
+            "off: a copy of its own bytes (in a shared buffer)"
+        );
         let (copy, address, len) = crate::descriptor::host::view_copy(&view(start + 102)).unwrap();
-        assert_eq!((copy.range(), address, len), ((start + 102, 4 * 456), start + 102, 4 * 456));
+        assert_eq!(
+            (copy.range(), address, len),
+            ((start + 102, 4 * 456), start + 102, 4 * 456)
+        );
         drop(copy);
         // A slot made from the view holds its copy: after more than a
         // thousand other views' copies, draws still find (and refresh) the
@@ -8234,18 +8972,39 @@ void main(uint3 id : SV_DispatchThreadID) {
         let null = std::ptr::null();
         let heap_desc: [u32; 8] = [0, 8, 1, 0, 0, 0, 0, 0];
         let mut heap = null;
-        let iid = crate::object::guid(0x8efb471d, 0x616c, 0x4f49, [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51]);
-        assert_eq!(crate::descriptor::create_heap(null, heap_desc.as_ptr().cast(), &iid, &mut heap), S_OK);
-        let slots = crate::descriptor::heap(heap).host().expect("a host view heap");
+        let iid = crate::object::guid(
+            0x8efb471d,
+            0x616c,
+            0x4f49,
+            [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
+        );
+        assert_eq!(
+            crate::descriptor::create_heap(null, heap_desc.as_ptr().cast(), &iid, &mut heap),
+            S_OK
+        );
+        let slots = crate::descriptor::heap(heap)
+            .host()
+            .expect("a host view heap");
         slots.make_at(0, &view(start + 102));
-        let shown = std::sync::Arc::downgrade(&crate::descriptor::host::view_copy(&view(start + 102)).unwrap().0);
+        let shown = std::sync::Arc::downgrade(
+            &crate::descriptor::host::view_copy(&view(start + 102))
+                .unwrap()
+                .0,
+        );
         for k in 1..1200 {
             if (102 + 4 * k) % 456 != 0 {
                 crate::descriptor::host::view_copy(&view(start + 102 + 4 * k)).unwrap();
             }
         }
-        let found = crate::descriptor::host::view_copy(&view(start + 102)).unwrap().0;
-        assert!(shown.upgrade().is_some_and(|s| std::sync::Arc::ptr_eq(&s, &found)), "the slot's copy");
+        let found = crate::descriptor::host::view_copy(&view(start + 102))
+            .unwrap()
+            .0;
+        assert!(
+            shown
+                .upgrade()
+                .is_some_and(|s| std::sync::Arc::ptr_eq(&s, &found)),
+            "the slot's copy"
+        );
         drop(found);
         let list = host.new_list().expect("retirement submission");
         list.close();
@@ -8636,7 +9395,9 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     #[test]
     fn set_targets_caches_keys_and_clears_on_host_state_lost() {
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
         let Ok(list) = host.new_list() else { return };
         let mut state = State::default();
         state.set_targets(&list, &[], 0);
@@ -8688,8 +9449,9 @@ void main() {
             Param::Uav { register: 0 },
             Param::Uav { register: 1 },
         ];
-        let (root, pso) = crate::compute::pipeline(DIRECT_ROOT_HLSL, s!("direct_roots"), 0, &params)
-            .expect("direct root view test pipeline");
+        let (root, pso) =
+            crate::compute::pipeline(DIRECT_ROOT_HLSL, s!("direct_roots"), 0, &params)
+                .expect("direct root view test pipeline");
 
         let native = NativeProgram {
             stage: HwStage::Cs,
@@ -8854,7 +9616,9 @@ void main() {
 
     #[test]
     fn table_memo_skips_repeat_entries_and_verifies_zero_mismatches() {
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
         let list = host.new_list().expect("host command list");
         let p = crate::watch::tests::pool(1);
         let buf = buffer_at_address(p as u64, crate::watch::PAGE as u64);
@@ -8894,12 +9658,18 @@ void main() {
             assert_eq!(list.deferred_steps(), steps_after_cbv);
 
             state.table_entry(&list, &u_srv, false, false);
-            assert!(TESTED_DEPTH.with(std::cell::Cell::get).1, "first SRV read marks tested depth");
+            assert!(
+                TESTED_DEPTH.with(std::cell::Cell::get).1,
+                "first SRV read marks tested depth"
+            );
             let epoch_after_srv = list.epoch();
             let steps_after_srv = list.deferred_steps();
             TESTED_DEPTH.with(|d| d.set((tex as usize, false)));
             state.table_entry(&list, &u_srv, false, false);
-            assert!(TESTED_DEPTH.with(std::cell::Cell::get).1, "verified SRV hit preserves tested depth");
+            assert!(
+                TESTED_DEPTH.with(std::cell::Cell::get).1,
+                "verified SRV hit preserves tested depth"
+            );
             assert_eq!(list.epoch(), epoch_after_srv);
             assert_eq!(list.deferred_steps(), steps_after_srv);
 
@@ -8936,8 +9706,11 @@ void main() {
         }
 
         list.close();
-        // SAFETY: plain device health query.
-        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok(), "host device must stay alive");
+        assert!(
+            // SAFETY: plain device health query.
+            unsafe { host.device.GetDeviceRemovedReason() }.is_ok(),
+            "host device must stay alive"
+        );
         crate::shadow::unregister(buf as usize, p as u64);
         let release = crate::object::slot::<extern "system" fn(This) -> u32>;
         assert_eq!(release(tex, 0x10)(tex), 0);
@@ -9054,7 +9827,9 @@ void main() {
 
     #[test]
     fn table_memo_invalidates_on_descriptor_change_epoch_bump_stores_and_reset() {
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
         let list = host.new_list().expect("host command list");
         let p = crate::watch::tests::pool(1);
         let buf = buffer_at_address(p as u64, crate::watch::PAGE as u64);
@@ -9084,13 +9859,25 @@ void main() {
         crate::descriptor::create_cbv(std::ptr::null(), &cbv_b, slot0);
         state.table_entry(&list, &u_cbv, false, false);
         let c = local_memo_counts();
-        assert_eq!((c[0], c[1], c[5]), (3, 1, 2), "changed descriptor bytes miss");
+        assert_eq!(
+            (c[0], c[1], c[5]),
+            (3, 1, 2),
+            "changed descriptor bytes miss"
+        );
         state.table_entry(&list, &u_cbv, false, false);
-        assert_eq!(local_memo_counts()[1], 2, "updated descriptor hits on repeat");
+        assert_eq!(
+            local_memo_counts()[1],
+            2,
+            "updated descriptor hits on repeat"
+        );
         crate::descriptor::create_cbv(std::ptr::null(), &cbv_a, slot0);
         state.table_entry(&list, &u_cbv, false, false);
         let c = local_memo_counts();
-        assert_eq!((c[0], c[1], c[5]), (5, 2, 3), "ABA descriptor restoration misses");
+        assert_eq!(
+            (c[0], c[1], c[5]),
+            (5, 2, 3),
+            "ABA descriptor restoration misses"
+        );
 
         // (b) `list.deferred_epoch()` bump (e.g., deferred copy) -> epoch miss.
         let src = [0x5Au8; 16];
@@ -9113,8 +9900,15 @@ void main() {
         state.reset(std::ptr::null());
         list.close();
         list.reset();
-        assert!(state.entry_memo.is_empty(), "State::reset clears entry_memo");
-        assert_ne!(list.epoch(), epoch_before_reset, "HostList::reset advances epoch");
+        assert!(
+            state.entry_memo.is_empty(),
+            "State::reset clears entry_memo"
+        );
+        assert_ne!(
+            list.epoch(),
+            epoch_before_reset,
+            "HostList::reset advances epoch"
+        );
         assert_ne!(
             list.deferred_epoch(),
             def_epoch_before_reset,
@@ -9127,8 +9921,11 @@ void main() {
         assert_eq!(local_memo_counts()[1], 3, "post-reset call misses cleanly");
 
         list.close();
-        // SAFETY: plain device health query.
-        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok(), "host device must stay alive");
+        assert!(
+            // SAFETY: plain device health query.
+            unsafe { host.device.GetDeviceRemovedReason() }.is_ok(),
+            "host device must stay alive"
+        );
         crate::shadow::unregister(buf as usize, p as u64);
         let release = crate::object::slot::<extern "system" fn(This) -> u32>;
         assert_eq!(release(buf, 0x10)(buf), 0);
@@ -9137,7 +9934,9 @@ void main() {
 
     #[test]
     fn table_memo_hits_for_read_only_entries_and_never_skips_writable_uav() {
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
         let list = host.new_list().expect("host command list");
         let p = crate::watch::tests::pool(1);
         let buf = buffer_at_address(p as u64, crate::watch::PAGE as u64);
@@ -9156,7 +9955,12 @@ void main() {
             [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
         );
         assert_eq!(
-            crate::descriptor::create_heap(null, sampler_heap_desc.as_ptr().cast(), &iid, &mut sampler_heap_raw),
+            crate::descriptor::create_heap(
+                null,
+                sampler_heap_desc.as_ptr().cast(),
+                &iid,
+                &mut sampler_heap_raw
+            ),
             S_OK
         );
         let sampler_title_heap = crate::descriptor::heap(sampler_heap_raw);
@@ -9243,7 +10047,10 @@ void main() {
             );
             let c = local_memo_counts();
             // Only the 3 non-writing entries (CBV, SRV, Sampler) hit memo (x2 = 6).
-            assert_eq!(c[0], 6, "writable UAV bypasses memo; 3 non-UAV entries looked up twice");
+            assert_eq!(
+                c[0], 6,
+                "writable UAV bypasses memo; 3 non-UAV entries looked up twice"
+            );
             assert_eq!(c[1], 6, "all 3 non-UAV entries hit in active skip mode");
 
             // (3) Even when `write_unknown == true`, CBV/SRV/Sampler still memoize
@@ -9255,14 +10062,20 @@ void main() {
                 "write_unknown forces UAV write step"
             );
             let c = local_memo_counts();
-            assert_eq!(c[0], 9, "CBV/SRV/Sampler still looked up under write_unknown");
+            assert_eq!(
+                c[0], 9,
+                "CBV/SRV/Sampler still looked up under write_unknown"
+            );
             assert_eq!(c[1], 9, "CBV/SRV/Sampler still hit under write_unknown");
         }
 
         list.close();
-        // SAFETY: plain device health query; catches WARP CreateSampler/view
         // validation removals immediately rather than poisoning later tests.
-        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok(), "host device must stay alive");
+        assert!(
+            // SAFETY: plain device health query; catches WARP CreateSampler/view
+            unsafe { host.device.GetDeviceRemovedReason() }.is_ok(),
+            "host device must stay alive"
+        );
         crate::shadow::unregister(buf as usize, p as u64);
         let release = crate::object::slot::<extern "system" fn(This) -> u32>;
         assert_eq!(release(tex, 0x10)(tex), 0);
@@ -9276,7 +10089,9 @@ void main() {
         const COPY_SOURCE: u32 = 0x800;
         const RENDER_TARGET: u32 = 0x4;
 
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
         let list = host.new_list().expect("host command list");
         let mem_a = crate::watch::tests::pool(1) as u64;
         let mem_b = crate::watch::tests::pool(1) as u64;
@@ -9331,7 +10146,10 @@ void main() {
             state.table_entry(&list, &u_a, false, false);
             let c = local_memo_counts();
             assert_eq!(c[0], 1, "1 lookup");
-            assert_eq!(c[1], 1, "active skip hit survives unrelated tex_b transition");
+            assert_eq!(
+                c[1], 1,
+                "active skip hit survives unrelated tex_b transition"
+            );
 
             // Transition `tex_a` itself -> must invalidate `tex_a`'s memo entry!
             crate::list::ensure_state(&list, tex_a, COPY_SOURCE);
@@ -9351,12 +10169,18 @@ void main() {
             state.table_entry(&list, &u_a, false, false);
             let c = local_memo_counts();
             assert_eq!(c[0], 3, "3 lookups");
-            assert_eq!(c[1], 2, "tex_a hits again after re-entering SHADER_RESOURCE");
+            assert_eq!(
+                c[1], 2,
+                "tex_a hits again after re-entering SHADER_RESOURCE"
+            );
         }
 
         list.close();
-        // SAFETY: plain device health query.
-        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok(), "host device must stay alive");
+        assert!(
+            // SAFETY: plain device health query.
+            unsafe { host.device.GetDeviceRemovedReason() }.is_ok(),
+            "host device must stay alive"
+        );
         let release = crate::object::slot::<extern "system" fn(This) -> u32>;
         assert_eq!(release(tex_a, 0x10)(tex_a), 0);
         assert_eq!(release(tex_b, 0x10)(tex_b), 0);
@@ -9375,7 +10199,10 @@ void main() {
         }
         let buf = buffer_at_address(p as u64, len as u64);
         let copy = crate::shadow::find(p as u64, len as u64).expect("shadow copy");
-        assert!(!copy.is_aliased(), "test requires a non-aliased shadow buffer");
+        assert!(
+            !copy.is_aliased(),
+            "test requires a non-aliased shadow buffer"
+        );
         let (out_buf, out_data) = host.shared_buffer(256).expect("output buffer");
         // SAFETY: live output buffer.
         let out_gpu = unsafe { out_buf.GetGPUVirtualAddress() };
@@ -9416,7 +10243,9 @@ void main() {
         // SAFETY: open command list and live root/PSO/buffers.
         unsafe {
             list1.list.SetComputeRootSignature(&writer.0);
-            list1.list.SetComputeRootUnorderedAccessView(0, copy.gpu(p as u64));
+            list1
+                .list
+                .SetComputeRootUnorderedAccessView(0, copy.gpu(p as u64));
             list1.list.SetPipelineState(&writer.1);
             list1.list.Dispatch(1, 1, 1);
         }
@@ -9437,7 +10266,9 @@ void main() {
         // SAFETY: open command list and live root/PSO/buffers.
         unsafe {
             list2.list.SetComputeRootSignature(&reader.0);
-            list2.list.SetComputeRootShaderResourceView(0, copy.gpu(p as u64));
+            list2
+                .list
+                .SetComputeRootShaderResourceView(0, copy.gpu(p as u64));
             list2.list.SetComputeRootUnorderedAccessView(1, out_gpu);
             list2.list.SetPipelineState(&reader.1);
             list2.list.Dispatch(1, 1, 1);
@@ -9472,7 +10303,12 @@ void main() {
         let len = crate::watch::PAGE;
         // SAFETY: fresh plain committed page (untracked by fault tracking).
         let p = unsafe {
-            VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+            VirtualAlloc(
+                std::ptr::null(),
+                len,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
         } as usize;
         assert_ne!(p, 0);
         run_shadow_preserve_gpu_write_repro(p, len);

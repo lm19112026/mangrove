@@ -195,7 +195,11 @@ fn user_data_row_is_cached_and_marked_typed_store_reads_view_strides_once() {
     let marked = lowered_with_marks(true);
     for (label, l) in [("unmarked", &unmarked), ("marked", &marked)] {
         let indices: Vec<u32> = l.user_data.iter().map(|u| u.index).collect();
-        assert_eq!(indices, [0, 1, 2, 3], "{label}: all four user_data dwords stay reflected");
+        assert_eq!(
+            indices,
+            [0, 1, 2, 3],
+            "{label}: all four user_data dwords stay reflected"
+        );
         assert_eq!(
             l.user_data_loads, 1,
             "{label}: four dwords in one 16-byte CBV row must emit a single cbufferLoadLegacy"

@@ -50,11 +50,7 @@ pub(crate) fn output_size_for_target(source: (u32, u32), target: (u32, u32)) -> 
     size_for_target(source, target, *cap)
 }
 
-fn size_for_target(
-    source: (u32, u32),
-    target: (u32, u32),
-    cap: Option<(u32, u32)>,
-) -> (u32, u32) {
+fn size_for_target(source: (u32, u32), target: (u32, u32), cap: Option<(u32, u32)>) -> (u32, u32) {
     const MAX: u32 = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
     let limit = cap.map_or((MAX, MAX), |cap| {
         // With an explicit cap, a smaller source also bounds presentation.
@@ -77,6 +73,74 @@ cbuffer C : register(b0) {
 Texture2D<float4> picture : register(t0);
 Texture2D<float4> overlay : register(t1);
 RWTexture2D<float4> result : register(u0);
+#ifdef HUD
+// The in-game overlay's words (mangrove-core's `overlay::screen::Screen::words`):
+// the header, the 16 colors, the font, the cells and the graph's values.
+StructuredBuffer<uint> hud : register(t2);
+
+float3 hud_color(uint i) {
+    uint v = hud[16 + i];
+    return float3(v & 255, (v >> 8) & 255, (v >> 16) & 255) / 255.0;
+}
+
+// The picture's pixel `px` with the overlay's panel drawn over it.
+float4 hud_apply(uint2 px, float4 c) {
+    uint scale = hud[2];
+    uint cols = hud[3];
+    uint rows = hud[4];
+    uint pad = 2 * scale;
+    uint2 origin = uint2(hud[0], hud[1]);
+    uint2 panel = uint2(cols * 6 * scale + 2 * pad, rows * 9 * scale + 2 * pad);
+    if (any(px < origin) || any(px >= origin + panel)) return c;
+    uint2 at = px - origin;
+    float3 shaded = lerp(c.rgb, hud_color(0), hud[12] / 255.0);
+    if (any(at < pad)) return float4(shaded, c.a);
+    uint2 q = at - pad;
+    if (q.x >= cols * 6 * scale || q.y >= rows * 9 * scale) return float4(shaded, c.a);
+    uint2 cell = q / uint2(6 * scale, 9 * scale);
+    uint2 inner = (q % uint2(6 * scale, 9 * scale)) / scale;
+    uint graph_cols = hud[7];
+    if (graph_cols != 0 && cell.x >= hud[5] && cell.x < hud[5] + graph_cols
+        && cell.y >= hud[6] && cell.y < hud[6] + hud[8]) {
+        uint width = graph_cols * 6 * scale;
+        uint height = hud[8] * 9 * scale;
+        uint x = q.x - hud[5] * 6 * scale;
+        uint y = q.y - hud[6] * 9 * scale;
+        uint count = hud[9];
+        uint top = max(hud[10], 1);
+        uint target = hud[11];
+        uint from_right = (width - 1 - x) / scale;
+        uint above = height - 1 - y;
+        uint mark = target * height / top;
+        if (above / scale == mark / scale && mark < height) return float4(hud_color(6), c.a);
+        if (from_right < count) {
+            uint idx = count - 1 - from_right;
+            uint pair = hud[hud[14] + idx / 2];
+            uint ms = (idx & 1) != 0 ? (pair >> 16) : (pair & 0xFFFF);
+            uint bar = max(min(ms, top) * height / top, scale);
+            if (above < bar) {
+                uint pick = ms <= target ? 3 : (ms <= 2 * target ? 4 : 5);
+                return float4(hud_color(pick), c.a);
+            }
+        }
+        return float4(shaded, c.a);
+    }
+    uint v = hud[hud[13] + cell.y * cols + cell.x];
+    uint code = v & 255;
+    float3 color = shaded;
+    uint bg = (v >> 12) & 15;
+    if (bg != 0) color = lerp(c.rgb, hud_color(bg), 235.0 / 255.0);
+    if (code >= 32 && inner.x < 5 && inner.y < 8) {
+        uint word = hud[32 + (code - 32) * 2 + inner.y / 4];
+        uint row = (word >> ((inner.y % 4) * 8)) & 255;
+        if (((row >> (4 - inner.x)) & 1) != 0) color = hud_color((v >> 8) & 15);
+    }
+    return float4(color, c.a);
+}
+#define OUT(color) result[id.xy] = hud_apply(id.xy, color)
+#else
+#define OUT(color) result[id.xy] = color
+#endif
 
 float2 sample_position(float2 uv, uint2 size) {
     float2 extent = float2(size);
@@ -104,7 +168,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= outputSize)) return;
     uint2 origin = (outputSize - fitSize) / 2;
     if (any(id.xy < origin) || any(id.xy >= origin + fitSize)) {
-        result[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        OUT(float4(0.0, 0.0, 0.0, 1.0));
         return;
     }
     uint2 local = id.xy - origin;
@@ -123,7 +187,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     if (grading != 0) p.rgb = graded(p.rgb);
     if (overlaySize.x == 0) {
-        result[id.xy] = p;
+        OUT(p);
         return;
     }
     float4 o;
@@ -139,7 +203,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         float4 bottom = lerp(premultiply(overlay.Load(int3(lo.x, hi.y, 0))), premultiply(overlay.Load(int3(hi, 0))), weight.x);
         o = lerp(top, bottom, weight.y);
     }
-    result[id.xy] = float4(p.rgb * (1.0 - o.a) + o.rgb, 1.0);
+    OUT(float4(p.rgb * (1.0 - o.a) + o.rgb, 1.0));
 }
 "#;
 
@@ -164,7 +228,9 @@ pub(crate) fn grade() -> Option<[f32; 3]> {
                 curve = g[2],
                 "the picture is graded when presented (MANGROVE_GRADE)"
             ),
-            None => tracing::info!("the picture is presented as the title made it (MANGROVE_GRADE neutral or off)"),
+            None => tracing::info!(
+                "the picture is presented as the title made it (MANGROVE_GRADE neutral or off)"
+            ),
         }
         grade
     })
@@ -197,11 +263,138 @@ pub(crate) fn gradable(format: DXGI_FORMAT) -> bool {
 /// The pass's pipeline and its shader-visible heap of three views
 /// (picture, overlay, result). Presents run one at a time, under the
 /// presenter's lock, and each waits for its list, so one heap serves all.
+///
+/// The in-game overlay draws in the same dispatch through a second pipeline
+/// (the same source with `HUD` defined and a fourth view, the overlay's words),
+/// made the first time the overlay is on. With the overlay off the first
+/// pipeline runs as before.
 pub(crate) struct Compositor {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     heap: ID3D12DescriptorHeap,
     step: u32,
+    hud: std::sync::OnceLock<Option<HudPipeline>>,
+}
+
+/// The overlay's variant of the pass: its pipeline and its heap of four views
+/// (picture, overlay, words, result).
+struct HudPipeline {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    heap: ID3D12DescriptorHeap,
+}
+
+/// The overlay's words in a buffer the GPU reads, for one presented picture.
+pub(crate) struct HudFrame {
+    pub(crate) words: ID3D12Resource,
+    pub(crate) count: u32,
+}
+
+/// Words a drawing may have: the font, a screen of a few thousand cells and
+/// the graph fit well within.
+const HUD_WORDS: usize = 8192;
+
+/// Upload buffers the overlay's words are written to, one in turn for each
+/// presented picture, so a write never lands in a buffer a list still reads.
+pub(crate) struct HudUpload {
+    buffers: [ID3D12Resource; 4],
+    mapped: [MappedWords; 4],
+    next: usize,
+}
+
+struct MappedWords(*mut u32);
+// SAFETY: the pointer is a persistent mapping of a buffer this struct owns;
+// only the presenter, under its lock, writes through it.
+unsafe impl Send for MappedWords {}
+
+impl HudUpload {
+    pub(crate) fn new(device: &ID3D12Device) -> Result<Self> {
+        let make = || -> Result<(ID3D12Resource, MappedWords)> {
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation and a persistent mapping of an upload
+            // buffer, which the CPU only writes.
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_UPLOAD,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: (HUD_WORDS * 4) as u64,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut buffer,
+                )?;
+                let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
+                let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
+                buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut at))?;
+                Ok((buffer, MappedWords(at.cast())))
+            }
+        };
+        let [a, b, c, d] = [make()?, make()?, make()?, make()?];
+        Ok(Self {
+            buffers: [a.0, b.0, c.0, d.0],
+            mapped: [a.1, b.1, c.1, d.1],
+            next: 0,
+        })
+    }
+
+    /// Writes `words` to the next buffer; `None` when they do not fit.
+    pub(crate) fn write(&mut self, words: &[u32]) -> Option<HudFrame> {
+        if words.len() > HUD_WORDS {
+            return None;
+        }
+        let at = self.next;
+        self.next = (self.next + 1) % self.buffers.len();
+        // SAFETY: the mapping holds `HUD_WORDS` words and `words` fits.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), self.mapped[at].0, words.len()) };
+        Some(HudFrame {
+            words: self.buffers[at].clone(),
+            count: words.len() as u32,
+        })
+    }
+}
+
+/// The overlay's pipeline source: the pass with `HUD` defined.
+fn hud_source() -> String {
+    format!("#define HUD 1\n{SOURCE}")
+}
+
+impl HudPipeline {
+    fn new(device: &ID3D12Device) -> Result<Self> {
+        use crate::compute::{Param, srv, uav};
+        let ranges = [srv(0, 3), uav(0, 1)];
+        let params = [
+            Param::Table(&ranges),
+            Param::Constants {
+                register: 0,
+                count: 12,
+            },
+        ];
+        let (root, pso) = crate::compute::pipeline(&hud_source(), s!("composite_hud"), 0, &params)?;
+        // SAFETY: plain object creation.
+        let heap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 4,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ..Default::default()
+            })?
+        };
+        Ok(Self { root, pso, heap })
+    }
 }
 
 impl Compositor {
@@ -231,6 +424,7 @@ impl Compositor {
                 pso,
                 heap,
                 step,
+                hud: std::sync::OnceLock::new(),
             })
         }
     }
@@ -239,7 +433,9 @@ impl Compositor {
     /// picture and optional overlay must be in a non-pixel shader resource
     /// state and the output-sized `result` (in `format`) in the unordered
     /// access state; they stay so. `grade` is what [`grade`] gives, `None`
-    /// for the picture as is.
+    /// for the picture as is. `hud` has the in-game overlay's words to draw
+    /// over the result; `None` (or a pipeline that could not be made) records
+    /// the pass without it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record<L>(
         &self,
@@ -250,18 +446,37 @@ impl Compositor {
         result: &ID3D12Resource,
         format: DXGI_FORMAT,
         grade: Option<[f32; 3]>,
+        hud: Option<&HudFrame>,
     ) where
         L: HostExecution<DescriptorHeap = ID3D12DescriptorHeap>
             + HostCompute<RootSignature = ID3D12RootSignature, PipelineState = ID3D12PipelineState>
             + HostGraphicsBindings<GpuView = D3D12_GPU_DESCRIPTOR_HANDLE>,
     {
-        // SAFETY: live resources and our heap of three views.
+        let hud_pipeline = hud.and_then(|_| {
+            self.hud
+                .get_or_init(|| {
+                    HudPipeline::new(device)
+                        .map_err(|e| {
+                            tracing::warn!(error = %e, "the overlay's presentation pipeline could not be created");
+                        })
+                        .ok()
+                })
+                .as_ref()
+        });
+        let (root, pso, heap) = hud_pipeline.map_or((&self.root, &self.pso, &self.heap), |h| {
+            (&h.root, &h.pso, &h.heap)
+        });
+        // SAFETY: live resources and our heap of three views (four with the
+        // overlay's words, before the result's).
         let (constants, groups_x, groups_y, heap_gpu) = unsafe {
-            let at = self.heap.GetCPUDescriptorHandleForHeapStart();
+            let at = heap.GetCPUDescriptorHandleForHeapStart();
             let slot = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: at.ptr + (i * self.step) as usize,
             };
-            for (i, (texture, format)) in [picture, overlay.unwrap_or(picture)].into_iter().enumerate() {
+            for (i, (texture, format)) in [picture, overlay.unwrap_or(picture)]
+                .into_iter()
+                .enumerate()
+            {
                 let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                     Format: format,
                     ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -280,7 +495,25 @@ impl Compositor {
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 ..Default::default()
             };
-            device.CreateUnorderedAccessView(result, None, Some(&view), slot(2));
+            let mut result_slot = 2;
+            if let (Some(_), Some(frame)) = (hud_pipeline, hud) {
+                let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_UNKNOWN,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: 0,
+                            NumElements: frame.count,
+                            StructureByteStride: 4,
+                            Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                        },
+                    },
+                };
+                device.CreateShaderResourceView(&frame.words, Some(&view), slot(2));
+                result_slot = 3;
+            }
+            device.CreateUnorderedAccessView(result, None, Some(&view), slot(result_slot));
             let p = picture.0.GetDesc();
             let out = result.GetDesc();
             let (ow, oh) = overlay.map_or((0, 0), |(texture, _)| {
@@ -309,12 +542,12 @@ impl Compositor {
                 constants,
                 (out.Width as u32).div_ceil(8),
                 out.Height.div_ceil(8),
-                self.heap.GetGPUDescriptorHandleForHeapStart(),
+                heap.GetGPUDescriptorHandleForHeapStart(),
             )
         };
-        list.set_descriptor_heaps(&[&self.heap]);
-        list.set_compute_root_signature(&self.root);
-        list.set_pipeline_state(&self.pso);
+        list.set_descriptor_heaps(&[heap]);
+        list.set_compute_root_signature(root);
+        list.set_pipeline_state(pso);
         list.set_compute_descriptor_table(0, &heap_gpu);
         list.set_compute_constants(1, &constants, 0);
         list.dispatch(groups_x, groups_y, 1);
@@ -327,6 +560,8 @@ pub(crate) struct PresentPass<'a> {
     pub(crate) format: DXGI_FORMAT,
     pub(crate) overlay: Option<(&'a ID3D12Resource, u32, DXGI_FORMAT)>,
     pub(crate) grade: Option<[f32; 3]>,
+    /// The in-game overlay's words, while it is on.
+    pub(crate) hud: Option<HudFrame>,
 }
 
 /// Prepare the back-buffer copy source, returning its state after the copy.
@@ -369,6 +604,7 @@ pub(crate) fn prepare_present_source(
             &pass.target,
             pass.format,
             pass.grade,
+            pass.hud.as_ref(),
         );
         if let Some((overlay, state, _)) = pass.overlay {
             let state = D3D12_RESOURCE_STATES(state as i32);
@@ -444,7 +680,10 @@ mod tests {
     #[test]
     fn generated_and_real_pictures_share_the_active_viewport() {
         let Some(host) = crate::host::host() else {
-            assert!(!crate::switch::on("MANGROVE_TEST_NO_SKIP"), "viewport readback needs D3D12");
+            assert!(
+                !crate::switch::on("MANGROVE_TEST_NO_SKIP"),
+                "viewport readback needs D3D12"
+            );
             return;
         };
         const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -468,7 +707,9 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         });
-        let pictures = frames.each_ref().map(|pixels| texture(W, H, pixels, &upload, &mut keep));
+        let pictures = frames
+            .each_ref()
+            .map(|pixels| texture(W, H, pixels, &upload, &mut keep));
         let mut ui = [[0; 4]; (W * H) as usize];
         ui[1] = [32, 240, 64, 255];
         let overlay = texture(W, H, &ui, &upload, &mut keep);
@@ -484,6 +725,7 @@ mod tests {
                 format,
                 overlay: Some((&overlay, READ.0 as u32, format)),
                 grade: None,
+                hud: None,
             };
             let footprint = rgba8_footprint(width, height);
             let stride = footprint.row_pitch;
@@ -495,15 +737,31 @@ mod tests {
             for (picture, expected) in pictures.iter().zip(&frames) {
                 let run = host.new_list().unwrap();
                 let (source, after) = prepare_present_source(
-                    &host.device, &run, (picture, format, READ), READ, Some(&pass),
+                    &host.device,
+                    &run,
+                    (picture, format, READ),
+                    READ,
+                    Some(&pass),
                 );
                 run.copy_texture_region(
-                    &TextureCopyLocation::PlacedFootprint { resource: &readback, footprint },
-                    0, 0, 0,
-                    &TextureCopyLocation::Subresource { resource: &source, index: 0 },
+                    &TextureCopyLocation::PlacedFootprint {
+                        resource: &readback,
+                        footprint,
+                    },
+                    0,
+                    0,
+                    0,
+                    &TextureCopyLocation::Subresource {
+                        resource: &source,
+                        index: 0,
+                    },
                     None,
                 );
-                run.texture_barrier(&source, TextureState::COPY_SOURCE, TextureState(after.0 as u32));
+                run.texture_barrier(
+                    &source,
+                    TextureState::COPY_SOURCE,
+                    TextureState(after.0 as u32),
+                );
                 run.close();
                 host.execute(&[&run]);
                 let mut data = std::ptr::null_mut();
@@ -520,7 +778,8 @@ mod tests {
                             [0, 0, 0, 255]
                         };
                         // SAFETY: x and y are within the mapped footprint.
-                        let actual = unsafe { *data.cast::<[u8; 4]>().add((y * stride / 4 + x) as usize) };
+                        let actual =
+                            unsafe { *data.cast::<[u8; 4]>().add((y * stride / 4 + x) as usize) };
                         assert_eq!(actual, expected, "canvas {width}x{height}, texel {x},{y}");
                     }
                 }
@@ -600,7 +859,9 @@ mod tests {
             upload.Map(0, None, Some(&mut data)).unwrap();
             for y in 0..height {
                 for x in 0..width {
-                    let at = data.cast::<u8>().add((y * (width * 4).next_multiple_of(256) + x * 4) as usize);
+                    let at = data
+                        .cast::<u8>()
+                        .add((y * (width * 4).next_multiple_of(256) + x * 4) as usize);
                     std::ptr::copy_nonoverlapping(texels[(y * width + x) as usize].as_ptr(), at, 4);
                 }
             }
@@ -666,7 +927,9 @@ mod tests {
     }
 
     fn check_presented_pixels((w, h): (u32, u32), (image_w, image_h): (u32, u32)) {
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
         let compositor = Compositor::new(&host.device).unwrap();
         let left = (w - image_w) / 2;
@@ -685,9 +948,21 @@ mod tests {
         for blend in [false, true] {
             let run = host.new_list().unwrap();
             let result = result_texture(&host.device, u64::from(w), h, format).unwrap();
-            compositor.record(&host.device, &run, (&picture, format),
-                blend.then_some((&overlay, format)), &result, format, None);
-            let back = buffer(D3D12_HEAP_TYPE_READBACK, u64::from(stride) * u64::from(h), D3D12_RESOURCE_STATE_COPY_DEST);
+            compositor.record(
+                &host.device,
+                &run,
+                (&picture, format),
+                blend.then_some((&overlay, format)),
+                &result,
+                format,
+                None,
+                None,
+            );
+            let back = buffer(
+                D3D12_HEAP_TYPE_READBACK,
+                u64::from(stride) * u64::from(h),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
             run.texture_barrier(
                 &result,
                 TextureState::UNORDERED_ACCESS,
@@ -730,15 +1005,20 @@ mod tests {
                         };
                     }
                     // SAFETY: x and y are inside the mapped output footprint.
-                    let actual = unsafe { *data.cast::<[u8; 4]>().add((y * stride / 4 + x) as usize) };
-                    assert!(actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
-                        "pixel {x},{y}, overlay {blend}: {actual:?} vs {expected:?}");
+                    let actual =
+                        unsafe { *data.cast::<[u8; 4]>().add((y * stride / 4 + x) as usize) };
+                    assert!(
+                        actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
+                        "pixel {x},{y}, overlay {blend}: {actual:?} vs {expected:?}"
+                    );
                 }
             }
             // SAFETY: this test owns the finished readback.
             unsafe { back.Unmap(0, None) };
         }
-        eprintln!("verified {image_w}x{image_h} image on {w}x{h} output with and without the overlay");
+        eprintln!(
+            "verified {image_w}x{image_h} image on {w}x{h} output with and without the overlay"
+        );
     }
 
     #[test]
@@ -780,6 +1060,7 @@ mod tests {
             &result,
             format,
             Some([1.5, 0.0, 0.0]),
+            None,
         );
         let back = buffer(
             D3D12_HEAP_TYPE_READBACK,
@@ -814,11 +1095,20 @@ mod tests {
         let texel = |x: usize, y: usize| unsafe { *data.cast::<[u8; 4]>().add(y * 64 + x) };
         // Luma 0.4614: each channel goes 1.5 times as far from it.
         let vivid = texel(1, 0);
-        assert!(vivid.iter().zip([241, 91, 16, 77]).all(|(a, b)| a.abs_diff(b) <= 1),
-            "saturated orange: {vivid:?}");
+        assert!(
+            vivid
+                .iter()
+                .zip([241, 91, 16, 77])
+                .all(|(a, b)| a.abs_diff(b) <= 1),
+            "saturated orange: {vivid:?}"
+        );
         let gray = texel(2, 2);
-        assert!(gray.iter().zip([128, 128, 128, 77]).all(|(a, b)| a.abs_diff(b) <= 1),
-            "a gray stays: {gray:?}");
+        assert!(
+            gray.iter()
+                .zip([128, 128, 128, 77])
+                .all(|(a, b)| a.abs_diff(b) <= 1),
+            "a gray stays: {gray:?}"
+        );
     }
 
     /// A 4x4 red picture under a 2x2 overlay whose top-left texel is opaque
@@ -850,6 +1140,7 @@ mod tests {
             Some((&overlay, format)),
             &result,
             format,
+            None,
             None,
         );
         let back = buffer(
@@ -891,7 +1182,146 @@ mod tests {
         );
         assert_eq!(texel(3, 3), [255, 0, 0, 255]);
         let mixed = texel(1, 1);
-        assert!(mixed.iter().zip([88, 143, 24, 255]).all(|(a, b)| a.abs_diff(b) <= 1),
-            "filter the alpha-weighted colors at the boundary with clear texels: {mixed:?}");
+        assert!(
+            mixed
+                .iter()
+                .zip([88, 143, 24, 255])
+                .all(|(a, b)| a.abs_diff(b) <= 1),
+            "filter the alpha-weighted colors at the boundary with clear texels: {mixed:?}"
+        );
+    }
+
+    /// The overlay's pass draws what the CPU drawing of the same words does.
+    #[test]
+    fn the_overlay_is_drawn_over_the_final_picture_as_the_cpu_drawing_is() {
+        use mangrove_core::overlay::screen::{Graph, Screen, color};
+        let Some(host) = crate::host::host() else {
+            assert!(
+                !crate::switch::on("MANGROVE_TEST_NO_SKIP"),
+                "the overlay's pass needs D3D12"
+            );
+            return;
+        };
+        mangrove_core::logging::init("warn");
+        let device = &host.device;
+        if let Err(e) = HudPipeline::new(device) {
+            panic!("the overlay's pipeline could not be made: {e}");
+        }
+        const W: u32 = 200;
+        const H: u32 = 110;
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let texels: Vec<[u8; 4]> = (0..W * H)
+            .map(|p| [(p % W) as u8, (p / W * 2) as u8, 90, 255])
+            .collect();
+        let compositor = Compositor::new(device).expect("the pass compiles");
+        let mut keep = Vec::new();
+        let upload = host.new_list().unwrap();
+        let picture = texture(W, H, &texels, &upload, &mut keep);
+        upload.close();
+        host.execute(&[&upload]);
+
+        let mut screen = Screen::new(14, 6);
+        screen.put(0, 0, "Rendered 29.8", color::GREEN, 0);
+        screen.put(0, 1, "g{[~|", color::WHITE, color::SELECT);
+        screen.fill_row(2, color::SELECT);
+        screen.put(1, 2, "AzQ09", color::YELLOW, color::SELECT);
+        screen.graph = Some(Graph {
+            col: 0,
+            row: 3,
+            cols: 14,
+            rows: 3,
+            values: vec![80, 200, 333, 400, 900, 1000, 50, 650],
+            top: 1000,
+        });
+        for scale in [1, 2] {
+            let origin = (8 * scale, 6 * scale);
+            let words = screen.words(origin, scale);
+            let mut hud = HudUpload::new(device).expect("the words' buffers");
+            let frame = hud.write(&words).expect("the words fit");
+            let run = host.new_list().unwrap();
+            let result = result_texture(device, u64::from(W), H, format).unwrap();
+            compositor.record(
+                device,
+                &run,
+                (&picture, format),
+                None,
+                &result,
+                format,
+                None,
+                Some(&frame),
+            );
+            let footprint = rgba8_footprint(W, H);
+            let stride = footprint.row_pitch;
+            let back = buffer(
+                D3D12_HEAP_TYPE_READBACK,
+                u64::from(stride) * u64::from(H),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            run.texture_barrier(
+                &result,
+                TextureState::UNORDERED_ACCESS,
+                TextureState::COPY_SOURCE,
+            );
+            run.copy_texture_region(
+                &TextureCopyLocation::PlacedFootprint {
+                    resource: &back,
+                    footprint,
+                },
+                0,
+                0,
+                0,
+                &TextureCopyLocation::Subresource {
+                    resource: &result,
+                    index: 0,
+                },
+                None,
+            );
+            run.close();
+            host.execute(&[&run]);
+            let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: a finished readback buffer.
+            unsafe { back.Map(0, None, Some(&mut data)) }.unwrap();
+            let (pw, ph) = screen.panel_size(scale);
+            let mut worst = 0u8;
+            let mut inside = 0;
+            for y in 0..H {
+                for x in 0..W {
+                    // SAFETY: inside the mapped buffer: H rows at the pitch.
+                    let got = unsafe {
+                        *data
+                            .cast::<u8>()
+                            .add((y * stride + x * 4) as usize)
+                            .cast::<[u8; 4]>()
+                    };
+                    let under = texels[(y * W + x) as usize];
+                    let in_panel =
+                        x >= origin.0 && y >= origin.1 && x < origin.0 + pw && y < origin.1 + ph;
+                    let want = if in_panel {
+                        inside += 1;
+                        screen.shade(
+                            (x - origin.0, y - origin.1),
+                            scale,
+                            [under[0], under[1], under[2]],
+                        )
+                    } else {
+                        [under[0], under[1], under[2]]
+                    };
+                    for c in 0..3 {
+                        worst = worst.max(got[c].abs_diff(want[c]));
+                    }
+                    assert_eq!(got[3], 255, "alpha at {x},{y}");
+                    assert!(
+                        got[..3].iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2),
+                        "scale {scale} pixel {x},{y}: got {got:?}, the CPU drawing {want:?}"
+                    );
+                }
+            }
+            // SAFETY: this test owns the mapped buffer.
+            unsafe { back.Unmap(0, None) };
+            eprintln!(
+                "overlay at scale {scale}: {inside} pixels in the panel, largest difference {worst}"
+            );
+            assert!(inside > 1000);
+        }
     }
 }

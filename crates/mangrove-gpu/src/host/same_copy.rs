@@ -58,7 +58,10 @@ pub(crate) fn mode() -> Mode {
         *MODE.get_or_init(|| {
             let mode = parse(std::env::var("MANGROVE_SAME_COPIES").ok().as_deref());
             if mode != Mode::Off {
-                tracing::info!(?mode, "title copies compared before they run (MANGROVE_SAME_COPIES)");
+                tracing::info!(
+                    ?mode,
+                    "title copies compared before they run (MANGROVE_SAME_COPIES)"
+                );
             }
             mode
         })
@@ -107,7 +110,9 @@ pub(super) fn in_place(dst: usize, src: usize, len: usize) -> bool {
         // The host copies first: compared in memory, they tell most copies
         // that change something without a second read through the kernel.
         if !super::read_into(src as *const u8, from)
-            || !crate::shadow::over(dst, dst + len).iter().all(|copy| copy.holds(dst, from))
+            || !crate::shadow::over(dst, dst + len)
+                .iter()
+                .all(|copy| copy.holds(dst, from))
         {
             return false;
         }

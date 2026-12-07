@@ -43,19 +43,10 @@ pub(super) fn record(host: &Host, list: &HostList, back: &ID3D12Resource) -> Opt
         assert_eq!((d.Width, d.Height), (u64::from(SIZE), SIZE));
         assert!(matches!(
             d.Format,
-            DXGI_FORMAT_R8G8B8A8_UNORM
-                | DXGI_FORMAT_R10G10B10A2_UNORM
-                | DXGI_FORMAT_B8G8R8A8_UNORM
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM
         ));
         list.texture_barrier(back, TextureState::COPY_DEST, TextureState::COPY_SOURCE);
-        list.copy_texture_region(
-            &footprint(&readback, d.Format),
-            0,
-            0,
-            0,
-            &whole(back),
-            None,
-        );
+        list.copy_texture_region(&footprint(&readback, d.Format), 0, 0, 0, &whole(back), None);
         list.texture_barrier(back, TextureState::COPY_SOURCE, TextureState::COPY_DEST);
         data as usize
     })

@@ -96,7 +96,7 @@ pub(crate) fn describe(
         depth,
         array_length: slices,
         bits: TextureInfo::bits(kind, mips, desc.SampleDesc.Count.max(1), usage),
-        options: mangrove_metal::STORAGE_PRIVATE,
+        options: mangrove_metal::STORAGE_PRIVATE | crate::untracked(),
         ..Default::default()
     };
     Ok((info, mips, slices))
@@ -135,9 +135,16 @@ static VIEW_BASE: Mutex<Option<HashMap<Handle, Handle>>> = Mutex::new(None);
 
 /// Whether the textures views are of are kept ([`base_of`]): where
 /// encoders are ordered exactly, discards are taken or passes' attachments
-/// counted.
+/// counted, or dispatches encoded ahead of a pass past transitions
+/// (`MANGROVE_D3D12_DISPATCHES_AHEAD=2`, which tells a transition's texture
+/// from the pass's attachments by it: without the bases a view never equals
+/// the transition's texture, and a dispatch that reads the pass's own
+/// target ran ahead of it).
 pub(crate) fn bases_kept() -> bool {
-    order::exact() || draw::discards() || actions::counting()
+    order::exact()
+        || draw::discards()
+        || actions::counting()
+        || crate::exec::dispatches_ahead_level() >= 2
 }
 
 /// The texture `h` views where it is a view of ours, else `h` (where
@@ -621,7 +628,7 @@ pub(crate) fn typed_buffer(
                     1,
                     texture_usage::SHADER_READ | texture_usage::SHADER_WRITE,
                 ),
-                options: mangrove_metal::STORAGE_SHARED,
+                options: mangrove_metal::STORAGE_SHARED | crate::untracked(),
                 ..Default::default()
             };
             let row = (width * elem).next_multiple_of(256);
@@ -1101,9 +1108,11 @@ pub(crate) fn static_sampler_table(
         })
         .collect();
     let len = size_of_val(entries.as_slice()) as u64;
-    let (buffer, va, cpu) = gpu
-        .wm
-        .new_buffer(gpu.device, len, mangrove_metal::STORAGE_SHARED)?;
+    let (buffer, va, cpu) = gpu.wm.new_buffer(
+        gpu.device,
+        len,
+        mangrove_metal::STORAGE_SHARED | crate::untracked(),
+    )?;
     // SAFETY: fresh shared memory of at least `len` bytes.
     unsafe { std::ptr::copy_nonoverlapping(entries.as_ptr().cast::<u8>(), cpu, len as usize) };
     residency::add(buffer);

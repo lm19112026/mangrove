@@ -297,7 +297,7 @@ fn signed_scalar_arithmetic_sets_scc_on_overflow() {
 fn scalar_quad_masks_pack_nibbles_and_set_scc() {
     let pack_words = |opcode: u32| {
         [
-            0xBE90_0000 | opcode << 8,   // s_quadmask s16, s0 (pairs for b64)
+            0xBE90_0000 | opcode << 8, // s_quadmask s16, s0 (pairs for b64)
             sop2(0x0a, 18, 129, 128),  // s_cselect_b32 s18, 1, 0
             sop2(0x1e, 18, 18, 144),   // s_lshl_b32 s18, s18, 16
             sop2(0x10, 16, 16, 18),    // s_or_b32 s16, s16, s18
@@ -333,12 +333,12 @@ fn is_f16_nan(bits: u16) -> bool {
 #[test]
 fn a_branch_to_fallthrough_keeps_both_values_at_a_join() {
     let shader = build_valu_cs(&[
-        0xBF06_0100,            // s_cmp_eq_u32 s0, s1
-        0xBF85_0002,            // s_cbranch_scc1 -> the s2 = 1 path
-        s_mov_b32(2, 128),      // s2 = 0
-        0xBF82_0002,            // s_branch -> the join
-        s_mov_b32(2, 129),      // s2 = 1
-        0xBF85_0000,            // s_cbranch_scc1 -> the following instruction
+        0xBF06_0100,             // s_cmp_eq_u32 s0, s1
+        0xBF85_0002,             // s_cbranch_scc1 -> the s2 = 1 path
+        s_mov_b32(2, 128),       // s2 = 0
+        0xBF82_0002,             // s_branch -> the join
+        s_mov_b32(2, 129),       // s2 = 1
+        0xBF85_0000,             // s_cbranch_scc1 -> the following instruction
         vop1(0x001, 0, sgpr(2)), // join: v0 = s2
     ]);
     run_cases(
@@ -601,7 +601,9 @@ fn normalized_codes(bits: u32) -> Vec<u32> {
     if bits <= 10 {
         return (0..1 << bits).collect();
     }
-    let edges = [1, 2, 3, 255, 256, 257, 261, 265, 269, 511, 512, 1000, 0x7FFF, 0x8000, 0x8001, 0xFFFE];
+    let edges = [
+        1, 2, 3, 255, 256, 257, 261, 265, 269, 511, 512, 1000, 0x7FFF, 0x8000, 0x8001, 0xFFFE,
+    ];
     (0..=0xFFFF).step_by(257).chain(edges).collect()
 }
 
@@ -615,9 +617,19 @@ fn normalized_buffer_formats_load_correctly_rounded_quotients() {
     let x = 0;
     // (format, bits, signed): 8_UNORM, 16_UNORM, 8_SNORM, 16_SNORM,
     // 2_10_10_10_UNORM and _SNORM.
-    for (format, bits, signed) in [(1u8, 8u32, false), (7, 16, false), (2, 8, true), (8, 16, true), (50, 10, false), (51, 10, true)] {
+    for (format, bits, signed) in [
+        (1u8, 8u32, false),
+        (7, 16, false),
+        (2, 8, true),
+        (8, 16, true),
+        (50, 10, false),
+        (51, 10, true),
+    ] {
         let shader = tbuffer_load_of_v1(x, format);
-        let cases: Vec<[u32; 4]> = normalized_codes(bits).iter().map(|&a| [a, 0, 0, 0]).collect();
+        let cases: Vec<[u32; 4]> = normalized_codes(bits)
+            .iter()
+            .map(|&a| [a, 0, 0, 0])
+            .collect();
         run_cases(&shader, &cases, |backend, _, [a, ..], got| {
             let want = if signed {
                 let top = (1i32 << (bits - 1)) - 1;
@@ -627,7 +639,10 @@ fn normalized_buffer_formats_load_correctly_rounded_quotients() {
                 (a as f32 / ((1u32 << bits) - 1) as f32).to_bits()
             };
             let sign = if signed { "signed" } else { "unsigned" };
-            assert_eq!(got, want, "{backend}: {bits}-bit {sign} normalized {a:#x} loads as {got:#010x}, want {want:#010x}");
+            assert_eq!(
+                got, want,
+                "{backend}: {bits}-bit {sign} normalized {a:#x} loads as {got:#010x}, want {want:#010x}"
+            );
         });
     }
 }
@@ -647,7 +662,10 @@ fn normalized_codes_truncate_back_to_themselves() {
         body.extend([0x07 << 25 | 0xFF, scale]);
         body.push(vop1(0x07, 0, vgpr(0)));
         let shader = build_valu_cs(&body);
-        let cases: Vec<[u32; 4]> = normalized_codes(bits).iter().map(|&a| [a, 0, 0, 0]).collect();
+        let cases: Vec<[u32; 4]> = normalized_codes(bits)
+            .iter()
+            .map(|&a| [a, 0, 0, 0])
+            .collect();
         run_cases(&shader, &cases, |backend, _, [a, ..], got| {
             assert_eq!(got, a, "{backend}: {bits}-bit code {a} comes back as {got}");
         });
@@ -1034,12 +1052,19 @@ fn v_cvt_off_f32_i4_uses_the_signed_low_nibble() {
 
     let mut cases: Vec<u32> = (0..16).collect();
     // Bits above the low nibble are ignored.
-    cases.extend([0xABCD_EF05, 0xFFFF_FFF8, 0x1234_5670, 0x8000_000F, 0x0000_00F7]);
+    cases.extend([
+        0xABCD_EF05,
+        0xFFFF_FFF8,
+        0x1234_5670,
+        0x8000_000F,
+        0x0000_00F7,
+    ]);
     let inputs: Vec<[u32; 4]> = cases.iter().map(|&x| [x, 0, 0, 0]).collect();
     run_cases(&shader, &inputs, |backend, i, inp, got| {
         let want = nibble(cases[i]).to_bits();
         assert_eq!(
-            got, want,
+            got,
+            want,
             "{backend}: v_cvt_off_f32_i4({:#010x}) = {got:#010x} ({:?}), want {want:#010x}",
             inp[0],
             f32::from_bits(got),
@@ -2095,7 +2120,13 @@ fn image_atomics_of_64_bits() {
             }
             let mut roots = vec![(0, Root::Constants(ud))];
             if locks {
-                roots.push((1, Root::View { srv: true, data: vec![super::VIEW_MARK_NONE, 0] }));
+                roots.push((
+                    1,
+                    Root::View {
+                        srv: true,
+                        data: vec![super::VIEW_MARK_NONE, 0],
+                    },
+                ));
                 roots.push((2, Root::Uav(super::VIEW_WRITES_BYTES / 4)));
             }
             let out = host
@@ -2113,7 +2144,10 @@ fn image_atomics_of_64_bits() {
             let got: Vec<u64> = out[0].chunks(2).map(|t| key(t[0], t[1])).collect();
             assert_eq!(got, want, "{label}");
             if locks {
-                assert!(out[1].iter().all(|&w| w == 0), "{label}: a lock left taken or a page marked");
+                assert!(
+                    out[1].iter().all(|&w| w == 0),
+                    "{label}: a lock left taken or a page marked"
+                );
             }
         }
     }
@@ -2133,7 +2167,14 @@ fn locked_atomics64(
     (width, height): (u32, u32),
     groups: u32,
 ) -> Option<(Vec<u64>, Vec<u32>, &'static str, std::time::Duration)> {
-    let shader = lower_cs32_with(words, &[(4, ResourceType::Uav, 0, 8)], true, true, rounds, umax);
+    let shader = lower_cs32_with(
+        words,
+        &[(4, ResourceType::Uav, 0, 8)],
+        true,
+        true,
+        rounds,
+        umax,
+    );
     let (host, label) = [("hardware", false), ("warp", true)]
         .into_iter()
         .find_map(|(label, warp)| Host::new(warp).ok().map(|h| (h, label)))?;
@@ -2308,9 +2349,9 @@ fn image_atomics_of_64_bits_umax_matches_the_locks() {
             } else {
                 0x16 << 25 | 6 << 17 | (v6 as u32 & 0xFF) << 9 | 157 // v_lshrrev_b32 v6, 29, v6
             },
-            vop1(0x001, 7, 128),                                  // v_mov_b32 v7, 0
-            0x25 << 25 | 1 << 17 | (v1 as u32 & 0xFF) << 9 | 18,  // v_add_nc_u32 v1, s18, v1
-            0x25 << 25 | 2 << 17 | (v2 as u32 & 0xFF) << 9 | 20,  // v_add_nc_u32 v2, s20, v2
+            vop1(0x001, 7, 128), // v_mov_b32 v7, 0
+            0x25 << 25 | 1 << 17 | (v1 as u32 & 0xFF) << 9 | 18, // v_add_nc_u32 v1, s18, v1
+            0x25 << 25 | 2 << 17 | (v2 as u32 & 0xFF) << 9 | 20, // v_add_nc_u32 v2, s20, v2
             0x16 << 25 | 2 << 17 | (v2 as u32 & 0xFF) << 9 | 158, // v_lshrrev_b32 v2, 30, v2
         ]);
         // umax v[1:2] into (x, 0): glc clear, the reduction's gate.
@@ -2446,7 +2487,8 @@ fn adds64_words() -> Vec<u32> {
 /// `rounds`) and checks that every add applied once and no lock is left
 /// taken. `false` with no SM 6.6 device.
 fn adds64_apply_once(words: &[u32], groups: u64, rounds: bool) -> bool {
-    let Some((got, locks, label, _)) = locked_atomics64(words, rounds, false, (32, 2), groups as u32)
+    let Some((got, locks, label, _)) =
+        locked_atomics64(words, rounds, false, (32, 2), groups as u32)
     else {
         return false;
     };
@@ -2528,7 +2570,8 @@ fn atomic_lock_rounds_timing() {
             let want: Vec<u64> = (0..n).flat_map(|_| (0..32).map(|l| l | 1 << 32)).collect();
             let mut warm = None;
             for _ in 0..2 {
-                let Some((got, _, label, took)) = locked_atomics64(&words, rounds, false, (32, n), 1)
+                let Some((got, _, label, took)) =
+                    locked_atomics64(&words, rounds, false, (32, n), 1)
                 else {
                     eprintln!("no SM 6.6 device; skipped");
                     return;
@@ -3573,7 +3616,8 @@ fn v_cvt_f32_f64_matches_ieee754() {
             );
         } else {
             assert_eq!(
-                got, want,
+                got,
+                want,
                 "{backend}: v_cvt_f32_f64({x} / {:#018x}) = {got:#010x}, want {want:#010x}",
                 x.to_bits(),
             );
@@ -3700,7 +3744,6 @@ fn v_cmp_class_f32_matches_rdna2() {
     });
 }
 
-
 /// `v_mov_b32` and `v_cndmask_b32` source modifiers (`abs`/`neg`) are bitwise
 /// sign-bit operations on 32-bit patterns (preserving denormals, `-0.0`, and
 /// NaN payloads/signaling bits), unless float output modifiers (`clamp`/`omod`)
@@ -3797,7 +3840,7 @@ fn v_mov_and_cndmask_b32_modifiers_are_bitwise() {
     // `v_cndmask_b32_e64 v0, -v1, |v2|, vcc`: select `-v1` when v3 == 0, `|v2|` when v3 != 0.
     let cndmask_body: [u32; 3] = [
         0x7C00_0000 | (0xC5 << 17) | (3 << 9) | 0x80, // v_cmp_ne_u32_e32 vcc, 0, v3
-        0x35 << 26 | 0x101 << 16 | (2 << 8), // VOP3 v_cndmask_b32 v0, abs=0b010 (src1)
+        0x35 << 26 | 0x101 << 16 | (2 << 8),          // VOP3 v_cndmask_b32 v0, abs=0b010 (src1)
         (1 << 29) | (106 << 18) | (u32::from(vgpr(2)) << 9) | u32::from(vgpr(1)), // neg=0b001 (src0), src2=vcc_lo (106)
     ];
     let cndmask_shader = build_valu_cs(&cndmask_body);
@@ -3819,4 +3862,3 @@ fn v_mov_and_cndmask_b32_modifiers_are_bitwise() {
         );
     });
 }
-

@@ -34,7 +34,15 @@ impl Lower<'_> {
     /// marked as the first page's is. Loads through `handle` then take the
     /// dwords on that page from its copy ([`Lower::tail_load`]). May end
     /// in a new block.
-    pub(super) fn page_tail(&mut self, lo: V, hi: V, bytes: u32, handle: V, offset: V, active: Option<V>) {
+    pub(super) fn page_tail(
+        &mut self,
+        lo: V,
+        hi: V,
+        bytes: u32,
+        handle: V,
+        offset: V,
+        active: Option<V>,
+    ) {
         let c = self.cur;
         let k = |l: &mut Self, x: u32| l.s.m.i32(x);
         let (page, low, size) = (k(self, 1 << 16), k(self, 0xFFFF), k(self, bytes));

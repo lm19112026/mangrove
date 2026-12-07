@@ -11,6 +11,7 @@ publish.workspace = true
 # names for the target (`tools/macos/gnullvm-cc.sh` on the Mac).
 [target.'cfg(windows)'.dependencies]
 mimalloc.workspace = true
+mangrove-core.workspace = true
 windows-sys = { workspace = true, features = ["Win32_System_Environment"] }
 
 [lints]

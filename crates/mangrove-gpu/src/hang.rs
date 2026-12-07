@@ -18,6 +18,7 @@
 //! (`MangroveHangReport`): so the next freeze names its cause. Again every
 //! [`AGAIN`] while it lasts.
 
+#![cfg_attr(not(windows), allow(dead_code))]
 use std::sync::OnceLock;
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;

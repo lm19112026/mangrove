@@ -100,15 +100,18 @@ impl<'a> Lower<'a> {
 
     /// Whether stores through the unordered view `h` mark their pages
     /// ([`Self::mark_view_write`]): with [`Parts::view_marks`], all of them
-    /// ([`WriteMarks::All`]), or with [`WriteMarks::HeapOnly`] those through
+    /// ([`WriteMarks::All`]), with [`WriteMarks::HeapOnly`] those through
     /// views no table names ([`Lower::untabled_writes`]): the heap itself's
-    /// and root views. A table's view marks nothing then: the host takes
-    /// the range it declares for it as written.
+    /// and root views, or none of them ([`WriteMarks::None`], D2 step 3: a
+    /// program whose written views are all read in place). A table's view
+    /// marks nothing then: the host takes the range it declares for it as
+    /// written.
     pub(super) fn writes_marked(&self, h: V) -> bool {
         self.x.view_marks
             && match self.x.write_marks {
                 WriteMarks::All => true,
                 WriteMarks::HeapOnly => self.untabled_writes.contains(&h),
+                WriteMarks::None => false,
             }
     }
 
@@ -237,8 +240,21 @@ impl<'a> Lower<'a> {
     /// Sets the read mark of resource-heap index `index` (module notes,
     /// "Read marks") where it is still clear, coalesced across the wave by
     /// [`Self::mark_lead`]. Nothing without [`Parts::view_marks`].
+    ///
+    /// `MANGROVE_SHADER_OPT=read_marks_stub` (a diagnostic, never a play
+    /// setting) writes no read mark at all: the host leaves the views it
+    /// makes lazily null, so a replay shows what the marks cost, not what a
+    /// game needs. `read_marks_lanes` marks in every lane without the wave
+    /// coalescing: the same bits end up set (a lane that reads a stale 0
+    /// only ORs again; in a pixel shader the helper lanes mark what their
+    /// quad's lanes read too), which prices the coalescing's own wave
+    /// operations.
     pub(super) fn mark_view_read(&mut self, index: V) {
         if !self.x.view_marks {
+            return;
+        }
+        features::note(Features::OPT);
+        if shader_opt::opt(shader_opt::READ_MARKS_STUB) {
             return;
         }
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -253,7 +269,11 @@ impl<'a> Lower<'a> {
             k(self, 0),
         );
         let n = self.s.m.bin(c, Bin::Add, index, base);
-        let lead = self.mark_lead(n);
+        let lead = if shader_opt::opt(shader_opt::READ_MARKS_LANES) {
+            None
+        } else {
+            self.mark_lead(n)
+        };
         let led = self.begin_guarded(lead);
         let c = self.cur;
         let word = self.s.m.bin(c, Bin::LShr, n, k5);

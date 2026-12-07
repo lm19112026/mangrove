@@ -88,6 +88,53 @@ struct State {
     pace: f64,
     /// `MANGROVE_PRESENT_PACING`, as it was when the swap chain was made.
     pacing: Pacing,
+    /// The last present not waited for (`MANGROVE_D3D12_PRESENT_NO_WAIT`):
+    /// read at the next present.
+    pending: Option<PendingPresent>,
+}
+
+/// A present's command buffer committed without waiting for it
+/// ([`present_no_wait`]), retained until the next present reads how it
+/// ended and when.
+struct PendingPresent {
+    wm: &'static mangrove_metal::Winemetal,
+    cmdbuf: Handle,
+    /// Its present's number.
+    n: u32,
+    /// Whether its end is a sample of the GPU's cadence (`pacing`): shown
+    /// at once by its interval, its drawable not late.
+    sample: bool,
+}
+
+impl Drop for PendingPresent {
+    fn drop(&mut self) {
+        // SAFETY: the command buffer we retained, released once.
+        unsafe { (self.wm.NSObject_release)(self.cmdbuf) };
+    }
+}
+
+/// `MANGROVE_D3D12_PRESENT_NO_WAIT=1` (off by default): a present waits for
+/// its command buffer only where it reads what it did (a frame copied out,
+/// a headless target). Otherwise it returns once committed, and the next
+/// present reads how it ended and its GPU end time (for
+/// `MANGROVE_PRESENT_PACING=gpu`). The wait held the order of submissions
+/// until the GPU had run the whole frame, so the presenting title thread
+/// prepared nothing meanwhile. The layer's few drawables bound how far
+/// ahead the CPU runs; work after the present still waits for its fence.
+/// From Zebeast's 0f8b25006 (M1 Max, Metal route: median 225 -> 213 ms,
+/// picture unchanged).
+fn present_no_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MANGROVE_D3D12_PRESENT_NO_WAIT").is_ok_and(|v| v == "1");
+        if on {
+            eprintln!(
+                "mangrove-d3d12: presents return once committed; the next present reads how the last one ended \
+                 (MANGROVE_D3D12_PRESENT_NO_WAIT=1)"
+            );
+        }
+        on
+    })
 }
 
 /// The last presented drawable's pixels, once armed.
@@ -170,7 +217,10 @@ pub(crate) fn create(
         return Err(invalid());
     }
     let Some((layer_format, _)) = path(desc.Format) else {
-        eprintln!("mangrove-d3d12: no swap chain of {:?} on Metal", desc.Format);
+        eprintln!(
+            "mangrove-d3d12: no swap chain of {:?} on Metal",
+            desc.Format
+        );
         if let (
             DXGI_FORMAT_R8G8B8A8_UNORM
             | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
@@ -250,6 +300,7 @@ pub(crate) fn create(
             offscreen: None,
             pace: 0.0,
             pacing: Pacing::from_env(),
+            pending: None,
         }),
     };
     {
@@ -320,7 +371,9 @@ fn dumps() -> (u32, Option<std::path::PathBuf>) {
         return (0, None);
     }
     let Ok(dir) = std::env::var("MANGROVE_METAL_DUMP_DIR") else {
-        eprintln!("mangrove-d3d12: MANGROVE_METAL_DUMP_EVERY needs MANGROVE_METAL_DUMP_DIR; no dumps");
+        eprintln!(
+            "mangrove-d3d12: MANGROVE_METAL_DUMP_EVERY needs MANGROVE_METAL_DUMP_DIR; no dumps"
+        );
         return (0, None);
     };
     let dir = if dir.starts_with('/') {
@@ -368,10 +421,11 @@ fn arm(gpu: &Gpu, s: &mut State) {
         // SAFETY: our buffer, released once.
         unsafe { (gpu.wm.NSObject_release)(old.buffer) };
     }
-    if let Some((buffer, _, cpu)) =
-        gpu.wm
-            .new_buffer(gpu.device, len as u64, mangrove_metal::STORAGE_SHARED)
-    {
+    if let Some((buffer, _, cpu)) = gpu.wm.new_buffer(
+        gpu.device,
+        len as u64,
+        mangrove_metal::STORAGE_SHARED | crate::untracked(),
+    ) {
         s.readback = Some(Readback {
             buffer,
             cpu,
@@ -474,6 +528,9 @@ impl SwapChain {
         // The GPU's end of the present's command buffer (host nanoseconds),
         // and how long its drawable took to come.
         let mut end = 0;
+        // This present's command buffer, retained when not waited for
+        // (`present_no_wait`).
+        let mut unwaited: Handle = 0;
         let drawable_wait;
         let started = std::time::Instant::now();
         let unlocked = unlocked();
@@ -652,15 +709,21 @@ impl SwapChain {
                 } else {
                     submit::phase(submit::Phase::PresentWait);
                 }
-                (wm.MTLCommandBuffer_waitUntilCompleted)(cmdbuf);
-                let status = (wm.MTLCommandBuffer_status)(cmdbuf);
-                if status == mangrove_metal::CommandBufferStatus::Completed {
-                    end = (wm.MTLCommandBuffer_property)(
-                        cmdbuf,
-                        mangrove_metal::property::GPU_END_TIME,
-                    );
+                if present_no_wait() && !copy_out && drawable != 0 {
+                    // Read at the next present, not waited for here.
+                    (wm.NSObject_retain)(cmdbuf);
+                    unwaited = cmdbuf;
                 } else {
-                    eprintln!("mangrove-d3d12: a present ended {status:?}");
+                    (wm.MTLCommandBuffer_waitUntilCompleted)(cmdbuf);
+                    let status = (wm.MTLCommandBuffer_status)(cmdbuf);
+                    if status == mangrove_metal::CommandBufferStatus::Completed {
+                        end = (wm.MTLCommandBuffer_property)(
+                            cmdbuf,
+                            mangrove_metal::property::GPU_END_TIME,
+                        );
+                    } else {
+                        eprintln!("mangrove-d3d12: a present ended {status:?}");
+                    }
                 }
             }
             (wm.NSObject_release)(pool);
@@ -675,13 +738,47 @@ impl SwapChain {
             submit::add(submit::S::PacedPresents, 1);
             submit::add(submit::S::PacedUs, (min_duration * 1e6) as u64);
         }
+        // The present before, not waited for: how it ended, and its sample
+        // of the cadence, if it is done. One still running a frame later
+        // gives none (nothing waits for it).
+        if let Some(before) = s.pending.take() {
+            // SAFETY: winemetal calls on the command buffer it retains.
+            let status = unsafe { (before.wm.MTLCommandBuffer_status)(before.cmdbuf) };
+            match status {
+                mangrove_metal::CommandBufferStatus::Completed => {
+                    // SAFETY: as above.
+                    let at = unsafe {
+                        (before.wm.MTLCommandBuffer_property)(
+                            before.cmdbuf,
+                            mangrove_metal::property::GPU_END_TIME,
+                        )
+                    };
+                    if let Pacing::Gpu(cadence) = &mut s.pacing
+                        && before.sample
+                        && at != 0
+                    {
+                        cadence.record(u64::from(before.n), at as f64 / 1e9);
+                    }
+                }
+                mangrove_metal::CommandBufferStatus::Error => {
+                    eprintln!("mangrove-d3d12: a present ended {status:?}");
+                }
+                _ => submit::add(submit::S::PresentsUnread, 1),
+            }
+        }
         // A present the interval shows at once is a sample of the GPU's
         // cadence, unless its drawable was late (`pacing`).
-        if let Pacing::Gpu(cadence) = &mut s.pacing
-            && shown_drawable
-            && gpu_timed
+        let sample = shown_drawable && gpu_timed && drawable_wait < pacing::DRAWABLE_WAIT;
+        if unwaited != 0 {
+            s.pending = Some(PendingPresent {
+                wm: gpu.wm,
+                cmdbuf: unwaited,
+                n,
+                sample,
+            });
+        } else if let Pacing::Gpu(cadence) = &mut s.pacing
+            && sample
             && end != 0
-            && drawable_wait < pacing::DRAWABLE_WAIT
         {
             cadence.record(u64::from(n), end as f64 / 1e9);
         }
@@ -807,7 +904,7 @@ fn offscreen(gpu: &Gpu, s: &mut State, width: u32, height: u32, format: u32) -> 
             1,
             texture_usage::SHADER_READ | texture_usage::SHADER_WRITE | texture_usage::RENDER_TARGET,
         ),
-        options: mangrove_metal::STORAGE_PRIVATE,
+        options: mangrove_metal::STORAGE_PRIVATE | crate::untracked(),
         ..Default::default()
     };
     // SAFETY: a winemetal call; `info` outlives it.

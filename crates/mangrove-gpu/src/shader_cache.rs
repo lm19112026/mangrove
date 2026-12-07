@@ -21,7 +21,7 @@ use std::sync::{Mutex, OnceLock};
 
 use mangrove_pipeline::{Cache, Converter};
 use mangrove_shader::emit::{
-    BufferBinding, HeapIndexSource, HostShader, ScalarSource, StaticSampler, UserData,
+    BufferBinding, Features, HeapIndexSource, HostShader, ScalarSource, StaticSampler, UserData,
 };
 use mangrove_shader::{HwStage, RootType};
 
@@ -30,9 +30,17 @@ static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in a folder of `dir` from now on: the folder
-/// of this translator, `None` if it cannot be opened.
+/// of this translator, `None` if it cannot be opened. The folder is named
+/// after what every translation of the run depends on ([`build`]), or, under
+/// [`per_shader_keys`], after [`core_build`] (the per-shader options key on
+/// the programs that carry them).
 pub fn use_shader_cache(dir: PathBuf) -> Option<PathBuf> {
-    let dir = dir.join(&blake3::Hash::from(*build()).to_hex()[..16]);
+    let key = if per_shader_keys() {
+        *core_build()
+    } else {
+        *build()
+    };
+    let dir = dir.join(&blake3::Hash::from(key).to_hex()[..16]);
     match Cache::open(&dir) {
         Ok(cache) => {
             tracing::info!(dir = %dir.display(), "shader cache");
@@ -51,11 +59,35 @@ pub fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
-/// What tells one set of translations from another ([`build`]). The warming
-/// of host pipelines keeps it beside them, so that a change of the
-/// translator makes the warmed ones stale.
+/// What tells one set of translations from another ([`build`],
+/// [`core_build`]). The warming of host pipelines keeps it beside them, so
+/// that a change of the translator makes the warmed ones stale.
 pub(crate) fn translation() -> [u8; 32] {
-    *build()
+    if per_shader_keys() {
+        *core_build()
+    } else {
+        *build()
+    }
+}
+
+/// Whether each entry keys on the options its own container's translation can
+/// depend on (`MANGROVE_SHADER_KEYS=per-shader`): an option change then
+/// re-keys only the programs the option touches, not all of them. Off by
+/// default until measured; the old path keys every entry on all of them.
+fn per_shader_keys() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = matches!(
+            std::env::var("MANGROVE_SHADER_KEYS").as_deref(),
+            Ok("per-shader") | Ok("1")
+        );
+        if on {
+            tracing::info!(
+                "MANGROVE_SHADER_KEYS=per-shader: the shader cache keys each entry on the options its own program's translation can depend on ([mangrove_shader::emit::Features])"
+            );
+        }
+        on
+    })
 }
 
 /// What a translation depends on besides its container: the translator
@@ -74,13 +106,18 @@ fn build() -> &'static [u8; 32] {
                 "MANGROVE_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        let k = key(
-            mangrove_shader::SOURCE_HASH,
-            ENCODING,
-            limit,
-            host_wave32(),
-            mangrove_shader::emit::thread_ticket(),
-        );
+        let k = base_key(limit, host_wave32(), mangrove_shader::emit::vmem_align4());
+        // The wave ticket (`MANGROVE_THREAD_TICKET`): the old path keys every
+        // translation on it; the per-shader keys gate it on a program's
+        // group ([`Features::TICKET`]).
+        let k = if mangrove_shader::emit::thread_ticket() {
+            let mut h = blake3::Hasher::new();
+            h.update(&k);
+            h.update(b"wave ticket");
+            *h.finalize().as_bytes()
+        } else {
+            k
+        };
         // Reciprocals by the host's own (`MANGROVE_SHADER_FAST_RCP`):
         // entries of their own, the others' keys unchanged.
         let k = if mangrove_shader::emit::fast_rcp() {
@@ -119,6 +156,19 @@ fn build() -> &'static [u8; 32] {
         } else {
             k
         };
+        // Exact shortcuts and diagnostics (`MANGROVE_SHADER_OPT`): entries of
+        // their own for each mask, the others' keys unchanged.
+        let k = match mangrove_shader::emit::shader_opt::shader_opt() {
+            0 => k,
+            mask => {
+                tracing::info!(mask, "MANGROVE_SHADER_OPT: shader shortcuts on");
+                let mut h = blake3::Hasher::new();
+                h.update(&k);
+                h.update(b"shader opt");
+                h.update(&mask.to_le_bytes());
+                *h.finalize().as_bytes()
+            }
+        };
         // Views read by their records (`MANGROVE_RECORDS=1`, `emit::records_abi`):
         // entries of their own, the others' keys unchanged. Both switches
         // together: the typed-as-raw key keyed again, so each of the four
@@ -150,18 +200,150 @@ fn host_wave32() -> bool {
 /// This file, whose `encode` and `decode` define the entries.
 const ENCODING: &[u8] = include_bytes!("shader_cache.rs");
 
-fn key(
-    translator: &str,
-    encoding: &[u8],
-    limit: u32,
-    wave32: bool,
-    thread_ticket: bool,
-) -> [u8; 32] {
+/// The translator, the entry's encoding, the loop limit, the host's waves
+/// and the vmem alignment: what every translation of a run depends on
+/// besides its container and the per-shader switches ([`build`],
+/// [`core_build`]).
+fn base_key(limit: u32, wave32: bool, vmem_align4: bool) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(translator.as_bytes());
-    h.update(blake3::hash(encoding).as_bytes());
+    h.update(mangrove_shader::SOURCE_HASH.as_bytes());
+    h.update(blake3::hash(ENCODING).as_bytes());
     h.update(&limit.to_le_bytes());
-    h.update(&[u8::from(wave32), u8::from(thread_ticket)]);
+    h.update(&[u8::from(wave32), u8::from(vmem_align4)]);
+    *h.finalize().as_bytes()
+}
+
+/// What every translation of a run depends on besides its container and the
+/// per-shader switches: [`base_key`] and the records mode. The folder of the
+/// per-shader keys ([`per_shader_keys`]) is named after it, and so is every
+/// entry of its path; the per-shader options themselves key on the programs
+/// that carry them ([`relevant_build`]).
+fn core_build() -> &'static [u8; 32] {
+    static CORE: OnceLock<[u8; 32]> = OnceLock::new();
+    CORE.get_or_init(|| {
+        let limit = mangrove_shader::emit::loop_limit();
+        let k = base_key(limit, host_wave32(), mangrove_shader::emit::vmem_align4());
+        // Records mode: entries of their own, as `build` keys it.
+        if mangrove_shader::emit::records_on() {
+            let mut h = blake3::Hasher::new();
+            h.update(&k);
+            h.update(if mangrove_shader::emit::records_v2() {
+                b"records 2".as_slice()
+            } else {
+                b"records".as_slice()
+            });
+            *h.finalize().as_bytes()
+        } else {
+            k
+        }
+    })
+}
+
+/// The option values one container's translation can depend on: the ones
+/// every translation keys on, and the ones the container's [`Features`] name
+/// (`mangrove_shader::emit`, noted at the sites where an option changes the
+/// translation). An option a container does not carry stays out of its key,
+/// so changing it does not re-key the container's entry.
+fn relevant_build(options: &mangrove_shader::emit::Options, features: Features) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    // Every translation: the caller's constants and the per-pipeline setting.
+    h.update(&[u8::from(options.view_marks)]);
+    h.update(&[match options.write_marks {
+        mangrove_shader::emit::WriteMarks::All => 0,
+        mangrove_shader::emit::WriteMarks::HeapOnly => 1,
+        mangrove_shader::emit::WriteMarks::None => 2,
+    }]);
+    h.update(&[u8::from(options.per_vertex_center)]);
+    h.update(&[u8::from(options.thread_limits)]);
+    if mangrove_shader::emit::cap_barriers_refused() {
+        h.update(b"cap barriers");
+    }
+    if mangrove_shader::emit::heap_indices_in_range() {
+        h.update(b"heap indices in range");
+    }
+    // One program's features: the option's value only where its feature is.
+    let mut option = |bit: Features, on: bool, tag: &[u8]| {
+        if features.contains(bit) {
+            h.update(&[u8::from(on)]);
+            if on {
+                h.update(tag);
+            }
+        }
+    };
+    option(
+        Features::F16_FMA,
+        mangrove_shader::emit::f16_fma(),
+        b"f16 fma",
+    );
+    option(
+        Features::RCP,
+        mangrove_shader::emit::fast_rcp(),
+        b"fast rcp",
+    );
+    option(
+        Features::TYPED_RAW,
+        mangrove_shader::emit::typed_as_raw(),
+        b"typed as raw",
+    );
+    option(Features::ATOMICS, options.atomic_locks, b"atomic locks");
+    option(
+        Features::ATOMICS,
+        options.atomic_lock_rounds,
+        b"atomic lock rounds",
+    );
+    option(Features::ATOMICS, options.atomic_umax, b"atomic umax");
+    option(Features::ATOMICS, options.racy_minmax, b"racy minmax");
+    option(
+        Features::BIAS,
+        options.bias_as_gradients,
+        b"bias as gradients",
+    );
+    option(Features::WAVE64, options.narrow_waves, b"narrow waves");
+    option(
+        Features::WAVE64,
+        options.disable_literal_halves,
+        b"literal halves disabled",
+    );
+    option(
+        Features::WAVE64,
+        options.halves_rendezvous,
+        b"halves rendezvous",
+    );
+    option(
+        Features::WAVE64,
+        options.halves_first_meet,
+        b"halves first meets",
+    );
+    option(
+        Features::WAVE64,
+        options.halves_reduce_meet,
+        b"halves reduction meets",
+    );
+    option(
+        Features::WAVE64,
+        options.halves_wide_meet,
+        b"halves wide meets",
+    );
+    option(
+        Features::TICKET,
+        mangrove_shader::emit::thread_ticket(),
+        b"wave ticket",
+    );
+    option(
+        Features::UAV_SIZE,
+        options.uav_size_level0,
+        b"uav size level 0",
+    );
+    option(
+        Features::ROOT_VIEW,
+        mangrove_shader::emit::root_bounds(),
+        b"root view bounds",
+    );
+    // The shortcut mask, for the programs a bit can change.
+    if features.contains(Features::OPT) {
+        h.update(b"shader opt");
+        h.update(&mangrove_shader::emit::shader_opt::shader_opt().to_le_bytes());
+    }
     *h.finalize().as_bytes()
 }
 
@@ -175,6 +357,89 @@ fn atomic_locks() -> bool {
         Ok("1") => true,
         _ => under_wine(),
     })
+}
+
+/// The write marks [`MANGROVE_DIRECT_WRITE_MARKS`] forces, if it names one
+/// (`emit`, "Write marks"): `heap-only` leaves the tables' views unmarked,
+/// `none` leaves every write unmarked (D2 step 3 of the plan: a program
+/// whose written views are all read in place), anything else marks all, as
+/// today. Unset, each pipeline's marks are decided from the views' kinds
+/// ([`per_pipeline_write_marks`]); the morning's `d2s3-new` run measures
+/// whether the top four are such programs at all.
+pub(crate) fn write_marks_override() -> Option<mangrove_shader::emit::WriteMarks> {
+    static MARKS: OnceLock<Option<mangrove_shader::emit::WriteMarks>> = OnceLock::new();
+    *MARKS.get_or_init(
+        || match std::env::var("MANGROVE_DIRECT_WRITE_MARKS").as_deref() {
+            Ok("heap-only") => Some(mangrove_shader::emit::WriteMarks::HeapOnly),
+            Ok("none") => Some(mangrove_shader::emit::WriteMarks::None),
+            Ok(_) => Some(mangrove_shader::emit::WriteMarks::All),
+            Err(_) => None,
+        },
+    )
+}
+
+/// The marks a container's pipeline needs (D2 step 3 of the plan): the
+/// marks' per-store atomics exist for the copy-back of host copies, and a
+/// program that writes no unordered view at all — or whose written
+/// unordered views all have no host copy (read in place, zero copy) —
+/// copies nothing back, and the marks are no cost of it
+/// ([`WriteMarks::None`]). A written unordered view and a host copy
+/// somewhere in the current views: `All`; no unordered view recorded yet
+/// (a pipeline made before the title binds its first heap): `All` too,
+/// the state is unknown. Which written view has the copy is a per-slot
+/// fact of the dispatch, and narrowing it further is the follow-up. An
+/// unknown (a tracking failure, a second program in the container, a
+/// container that does not parse) keeps `All`, as today.
+pub(crate) fn per_pipeline_write_marks(container: &[u8]) -> mangrove_shader::emit::WriteMarks {
+    let Ok(c) = mangrove_shader::Container::parse(container) else {
+        return mangrove_shader::emit::WriteMarks::All;
+    };
+    let Some(part) = c
+        .part(mangrove_shader::FourCC::DXIL)
+        .or(c.part(mangrove_shader::FourCC::ACCC))
+    else {
+        return mangrove_shader::emit::WriteMarks::All;
+    };
+    let Ok(programs) = mangrove_shader::native_programs(part.data) else {
+        return mangrove_shader::emit::WriteMarks::All;
+    };
+    let Some(program) = programs.iter().find(|p| {
+        matches!(
+            p.stage,
+            HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
+        )
+    }) else {
+        return mangrove_shader::emit::WriteMarks::All;
+    };
+    if programs.len() > 1 {
+        // Another stage in the container could store through a shared view.
+        return mangrove_shader::emit::WriteMarks::All;
+    }
+    let (written, unknown) = crate::pipeline::written_used(program, &program.used);
+    let writes_uav = unknown
+        || written
+            .iter()
+            .zip(&program.used)
+            .any(|(&w, u)| w && u.kind == mangrove_shader::ResourceType::Uav);
+    marks_for(writes_uav, crate::descriptor::uav_host_copy_state())
+}
+
+/// The marks [`per_pipeline_write_marks`] decides from the two facts it
+/// knows: whether the container writes an unordered view, and what the
+/// current unordered views say about host copies ([`None`]: none recorded
+/// yet — a pipeline made before the title binds its first heap). Nothing
+/// written: [`WriteMarks::None`]. Written and the state unknown or a host
+/// copy somewhere: `All` (which written view has the copy is a per-slot
+/// fact of the dispatch, and narrowing it further is the follow-up).
+/// Written and every current view read in place: `None`, the plan's
+/// per-pipeline decision; a view changing kind after the pipeline is the
+/// staleness edge.
+fn marks_for(writes_uav: bool, host_copy_uav: Option<bool>) -> mangrove_shader::emit::WriteMarks {
+    if writes_uav && host_copy_uav.unwrap_or(true) {
+        mangrove_shader::emit::WriteMarks::All
+    } else {
+        mangrove_shader::emit::WriteMarks::None
+    }
 }
 
 /// Whether the lanes of a wave first try their 64-bit atomics' locks in
@@ -213,7 +478,9 @@ fn racy_minmax() -> bool {
     *RACY.get_or_init(|| {
         let on = atomic_locks() && crate::switch::on("MANGROVE_ATOMIC_RACY");
         if on {
-            tracing::info!("MANGROVE_ATOMIC_RACY=1: compute programs' 64-bit min/max without locks");
+            tracing::info!(
+                "MANGROVE_ATOMIC_RACY=1: compute programs' 64-bit min/max without locks"
+            );
         }
         on
     })
@@ -230,11 +497,13 @@ fn rounds_on(locks: bool, var: Option<&str>) -> bool {
 /// `MANGROVE_BIAS_AS_GRADIENTS=0` or `1` overrides.
 fn bias_as_gradients() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("MANGROVE_BIAS_AS_GRADIENTS").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => under_wine(),
-    })
+    *ON.get_or_init(
+        || match std::env::var("MANGROVE_BIAS_AS_GRADIENTS").as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => under_wine(),
+        },
+    )
 }
 
 /// Whether translations take wave64 programs to run in 32-lane host waves:
@@ -368,8 +637,8 @@ pub(crate) fn under_wine() -> bool {
 
 /// [`build`] for translations with host workarounds (atomic locks, their
 /// rounds and umax reduction, bias as gradients, narrow waves, level-0
-/// size queries on writable images, and literal halves): their own cache
-/// entries, one per combination.
+/// size queries on writable images, literal halves, and unclamped heap
+/// indices): their own cache entries, one per combination.
 pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'static [u8; 32] {
     let locks = options.atomic_locks;
     let bias = options.bias_as_gradients;
@@ -383,6 +652,7 @@ pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'st
     let apart = options.host_wave32 && !options.halves_rendezvous;
     let cap_barriers = mangrove_shader::emit::cap_barriers_refused();
     let root_bounds = mangrove_shader::emit::root_bounds();
+    let heap_in_range = mangrove_shader::emit::heap_indices_in_range();
     let limits = options.thread_limits;
     let first_meet = options.host_wave32 && options.halves_rendezvous && options.halves_first_meet;
     let reduce_meet =
@@ -395,6 +665,7 @@ pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'st
         && !uav_level0
         && !apart
         && !cap_barriers
+        && !heap_in_range
         && !root_bounds
         && !limits
         && !first_meet
@@ -403,7 +674,7 @@ pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'st
     {
         return build();
     }
-    static BUILDS: [OnceLock<[u8; 32]>; 32768] = [const { OnceLock::new() }; 32768];
+    static BUILDS: [OnceLock<[u8; 32]>; 65536] = [const { OnceLock::new() }; 65536];
     let n = usize::from(locks)
         | usize::from(bias) << 1
         | usize::from(narrow) << 2
@@ -418,7 +689,8 @@ pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'st
         | usize::from(first_meet) << 11
         | usize::from(root_bounds) << 12
         | usize::from(reduce_meet) << 13
-        | usize::from(wide_meet) << 14;
+        | usize::from(wide_meet) << 14
+        | usize::from(heap_in_range) << 15;
     BUILDS[n].get_or_init(|| {
         let mut h = blake3::Hasher::new();
         h.update(build());
@@ -461,6 +733,9 @@ pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'st
         if cap_barriers {
             h.update(b"cap barriers refused");
         }
+        if heap_in_range {
+            h.update(b"heap indices in range");
+        }
         if limits {
             h.update(b"thread limits");
         }
@@ -479,7 +754,7 @@ pub(crate) fn runtime_options() -> mangrove_shader::emit::Options {
     // 32-lane waves, wave64 programs run in halves (`build` keys on it).
     mangrove_shader::emit::Options {
         view_marks: true,
-        write_marks: mangrove_shader::emit::WriteMarks::All,
+        write_marks: write_marks_override().unwrap_or(mangrove_shader::emit::WriteMarks::All),
         atomic_locks: atomic_locks(),
         atomic_lock_rounds: atomic_lock_rounds(),
         atomic_umax: atomic_umax(),
@@ -690,40 +965,165 @@ pub(crate) fn host_shader_with(
     let mut options = options;
     // One program at a time, if the switch lists hashes.
     options.uav_size_level0 = uav_size_level0_for(container);
-    let translate =
-        |c: &[u8]| mangrove_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
+    // The switch unset: each pipeline's write marks from the views' kinds
+    // (D2 step 3 of the plan); the switch set, its value for every
+    // pipeline (runtime_options already took it).
+    #[cfg(any(windows, test))]
+    if write_marks_override().is_none() {
+        options.write_marks = per_pipeline_write_marks(container);
+    }
+    if per_shader_keys() {
+        return match CACHE.get() {
+            Some(cache) => host_shader_per_shader(cache, container, options),
+            None => {
+                let (made, _) = mangrove_shader::emit::translate_with_features(container, options);
+                (made.map_err(|e| e.to_string()), false)
+            }
+        };
+    }
+    let translate = |c: &[u8]| {
+        let made = mangrove_shader::emit::translate_with(c, options);
+        (made.map_err(|e| e.to_string()), Features::EMPTY)
+    };
     let build = translation_build(options);
     match CACHE.get() {
         Some(cache) => cached(cache, build, container, translate),
-        None => (translate(container), false),
+        None => (translate(container).0, false),
     }
 }
 
-/// The cache entry's converter: the build and the container in, the
+/// [`host_shader_with`]'s per-shader path ([`per_shader_keys`]): the entry
+/// keys on the options the container's translation can depend on
+/// ([`Features`]), so an option change re-keys only the programs the option
+/// touches. The features of a container are kept beside it in the cache's
+/// folder, read before an entry's key is known and kept whole after a
+/// translation reports them; a container whose features are unknown is
+/// translated once, its features kept, and its translation put under the key
+/// they name.
+fn host_shader_per_shader(
+    cache: &Cache,
+    container: &[u8],
+    options: mangrove_shader::emit::Options,
+) -> (Result<HostShader, String>, bool) {
+    let core = *core_build();
+    let translate = |c: &[u8]| {
+        let (made, features) = mangrove_shader::emit::translate_with_features(c, options);
+        (made.map_err(|e| e.to_string()), features)
+    };
+    match read_features(cache, container) {
+        Some(features) => {
+            let relevant = relevant_build(&options, features);
+            cached_per_shader(cache, &core, &relevant, container, translate)
+        }
+        None => {
+            let (result, features) = translate(container);
+            write_features(cache, container, features);
+            let relevant = relevant_build(&options, features);
+            let input = [&core[..], &relevant[..], container].concat();
+            let made = Made {
+                bytes: encode(&result),
+            };
+            match cache.get_or_convert(&made, &input) {
+                Ok(path) => {
+                    MISSES.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(path = %path.display(), "shader translated and cached");
+                }
+                Err(e) => {
+                    tracing::warn!(error = format!("{e:#}"), "shader cache entry not written");
+                }
+            }
+            (result, false)
+        }
+    }
+}
+
+/// The cache entry's converter: the key's header and the container in, the
 /// encoded translation (or refusal) out. `ran` tells a miss from a hit;
 /// `made` keeps a miss's translation, so the entry just written is not read
 /// back (the first read of a new file costs about as much as a small
-/// translation where a virus scanner looks at it: 0.5-3 ms here).
+/// translation where a virus scanner looks at it: 0.5-3 ms here). `skip` is
+/// the header in front of the container: the build hash on the old path, the
+/// core and the relevant options on the per-shader one.
 struct Translate<F> {
     translate: F,
     ran: AtomicBool,
-    made: Mutex<Option<Result<HostShader, String>>>,
+    made: Mutex<Option<(Result<HostShader, String>, Features)>>,
+    skip: usize,
+    version: u32,
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
+impl<F: Fn(&[u8]) -> (Result<HostShader, String>, Features) + Send + Sync> Converter
+    for Translate<F>
+{
     fn id(&self) -> &'static str {
         "shader.dxil"
     }
     fn version(&self) -> u32 {
-        // The build fingerprint in the input does the versioning.
-        1
+        self.version
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let made = (self.translate)(&input[32..]);
+        let (made, features) = (self.translate)(&input[self.skip..]);
         let bytes = encode(&made);
-        *self.made.lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
+        *self.made.lock().unwrap_or_else(|e| e.into_inner()) = Some((made, features));
         Ok(bytes)
+    }
+}
+
+/// The per-shader entries' converter version: their key's header is the core
+/// and the relevant options, not the build hash, so their entries are of
+/// their own even where an old entry's bytes could collide.
+const PER_SHADER_ENTRY: u32 = 2;
+
+/// A [`Converter`] for a translation already made (the per-shader cold path:
+/// the translation ran before the key its features name was known), under
+/// the per-shader entries' `id` and `version`.
+struct Made {
+    bytes: Vec<u8>,
+}
+
+impl Converter for Made {
+    fn id(&self) -> &'static str {
+        "shader.dxil"
+    }
+    fn version(&self) -> u32 {
+        PER_SHADER_ENTRY
+    }
+    fn convert(&self, _: &[u8]) -> anyhow::Result<Vec<u8>> {
+        Ok(self.bytes.clone())
+    }
+}
+
+/// The features of one container's translation, kept beside it in the cache's
+/// folder: read before an entry's key is known, kept whole after a
+/// translation reports them.
+struct FeaturesRecord(Features);
+
+impl Converter for FeaturesRecord {
+    fn id(&self) -> &'static str {
+        "shader.features"
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn convert(&self, _: &[u8]) -> anyhow::Result<Vec<u8>> {
+        Ok(self.0.0.to_le_bytes().to_vec())
+    }
+}
+
+fn read_features(cache: &Cache, container: &[u8]) -> Option<Features> {
+    let path = cache.get(&FeaturesRecord(Features::EMPTY), container)?;
+    let bytes = crate::read_file(&path).ok()?;
+    let [a, b, c, d]: [u8; 4] = bytes.try_into().ok()?;
+    Some(Features(u32::from_le_bytes([a, b, c, d])))
+}
+
+fn write_features(cache: &Cache, container: &[u8], features: Features) {
+    if let Err(e) = cache.get_or_convert(&FeaturesRecord(features), container) {
+        tracing::warn!(
+            error = format!("{e:#}"),
+            "shader features record not written"
+        );
     }
 }
 
@@ -731,13 +1131,15 @@ fn cached(
     cache: &Cache,
     build: &[u8; 32],
     container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    translate: impl Fn(&[u8]) -> (Result<HostShader, String>, Features) + Send + Sync,
 ) -> (Result<HostShader, String>, bool) {
     let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
         ran: AtomicBool::new(false),
         made: Mutex::new(None),
+        skip: 32,
+        version: 1,
     };
     let made = || {
         converter
@@ -754,7 +1156,7 @@ fn cached(
                 break;
             }
         };
-        if let Some(shader) = made() {
+        if let Some((shader, _)) = made() {
             MISSES.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), "shader translated and cached");
             return (shader, false);
@@ -776,7 +1178,77 @@ fn cached(
     MISSES.fetch_add(1, Ordering::Relaxed);
     // A translation whose entry could not be written is not made again.
     (
-        made().unwrap_or_else(|| (converter.translate)(container)),
+        made()
+            .map(|(shader, _)| shader)
+            .unwrap_or_else(|| (converter.translate)(container).0),
+        false,
+    )
+}
+
+/// [`cached`] under the per-shader key ([`host_shader_per_shader`]): the
+/// header is the core and the relevant options, and a miss's translation
+/// reports the container's features, which the record keeps whole.
+fn cached_per_shader(
+    cache: &Cache,
+    core: &[u8; 32],
+    relevant: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> (Result<HostShader, String>, Features) + Send + Sync,
+) -> (Result<HostShader, String>, bool) {
+    let input = [&core[..], &relevant[..], container].concat();
+    let converter = Translate {
+        translate,
+        ran: AtomicBool::new(false),
+        made: Mutex::new(None),
+        skip: 64,
+        version: PER_SHADER_ENTRY,
+    };
+    let made = || {
+        converter
+            .made
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    };
+    for _ in 0..2 {
+        let path = match cache.get_or_convert(&converter, &input) {
+            Ok(path) => path,
+            Err(e) => {
+                tracing::warn!(error = format!("{e:#}"), "shader cache entry not written");
+                break;
+            }
+        };
+        if let Some((shader, features)) = made() {
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            // The translation reported the container's features: keep the
+            // record whole (a refusal's translation sees fewer sites than
+            // the retry's).
+            let whole =
+                read_features(cache, container).map_or(features, |known| known.union(features));
+            write_features(cache, container, whole);
+            tracing::debug!(path = %path.display(), "shader translated and cached");
+            return (shader, false);
+        }
+        if let Some(shader) = crate::read_file(&path).ok().and_then(|b| decode(&b)) {
+            let hit = !converter.ran.load(Ordering::Relaxed);
+            let (counter, what) = if hit {
+                (&HITS, "from the cache")
+            } else {
+                (&MISSES, "translated and cached")
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(path = %path.display(), "shader {what}");
+            return (shader, hit);
+        }
+        tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
+        let _ = std::fs::remove_file(&path);
+    }
+    MISSES.fetch_add(1, Ordering::Relaxed);
+    // A translation whose entry could not be written is not made again.
+    (
+        made()
+            .map(|(shader, _)| shader)
+            .unwrap_or_else(|| (converter.translate)(container).0),
         false,
     )
 }
@@ -1557,7 +2029,7 @@ mod tests {
         let runs = AtomicU64::new(0);
         let translate = |_: &[u8]| {
             runs.fetch_add(1, Ordering::Relaxed);
-            Ok(shader())
+            (Ok(shader()), Features::EMPTY)
         };
         assert_eq!(
             cached(&cache, &build, container, translate),
@@ -1595,12 +2067,137 @@ mod tests {
         let fails = AtomicU64::new(0);
         let fail = |_: &[u8]| {
             fails.fetch_add(1, Ordering::Relaxed);
-            Err::<HostShader, _>("unsupported".to_owned())
+            (
+                Err::<HostShader, _>("unsupported".to_owned()),
+                Features::EMPTY,
+            )
         };
         let refused = (Err("unsupported".to_owned()), false);
         assert_eq!(cached(&cache, &build, b"other", fail), refused);
         assert_eq!(cached(&cache, &build, b"other", fail), (refused.0, true));
         assert_eq!(fails.load(Ordering::Relaxed), 1);
+    }
+
+    /// The per-shader key ([`relevant_build`]): an option enters a
+    /// container's key only where the container's features name it, so an
+    /// option change re-keys only the programs the option touches.
+    #[test]
+    fn an_option_rekeys_only_the_programs_carrying_it() {
+        use mangrove_shader::emit::Options;
+        let plain = Options::default();
+        let locks = Options {
+            atomic_locks: true,
+            ..plain
+        };
+        let narrow = Options {
+            narrow_waves: true,
+            ..plain
+        };
+        let bias = Options {
+            bias_as_gradients: true,
+            ..plain
+        };
+        let level0 = Options {
+            uav_size_level0: true,
+            ..plain
+        };
+        // Programs without them: the switches stay out of their keys.
+        assert_eq!(
+            relevant_build(&locks, Features::EMPTY),
+            relevant_build(&plain, Features::EMPTY)
+        );
+        assert_eq!(
+            relevant_build(&narrow, Features::EMPTY),
+            relevant_build(&plain, Features::EMPTY)
+        );
+        assert_eq!(
+            relevant_build(&bias, Features::EMPTY),
+            relevant_build(&plain, Features::EMPTY)
+        );
+        assert_eq!(
+            relevant_build(&level0, Features::EMPTY),
+            relevant_build(&plain, Features::EMPTY)
+        );
+        // Programs carrying them: the switches are in their keys.
+        assert_ne!(
+            relevant_build(&locks, Features::ATOMICS),
+            relevant_build(&plain, Features::ATOMICS)
+        );
+        assert_ne!(
+            relevant_build(&narrow, Features::WAVE64),
+            relevant_build(&plain, Features::WAVE64)
+        );
+        assert_ne!(
+            relevant_build(&bias, Features::BIAS),
+            relevant_build(&plain, Features::BIAS)
+        );
+        assert_ne!(
+            relevant_build(&level0, Features::UAV_SIZE),
+            relevant_build(&plain, Features::UAV_SIZE)
+        );
+        // And they do not cross over: the locks switch is not in a wave64
+        // program's key either way.
+        assert_eq!(
+            relevant_build(&locks, Features::WAVE64),
+            relevant_build(&plain, Features::WAVE64)
+        );
+    }
+
+    /// The per-shader entries' keys ([`cached_per_shader`]): the core (what
+    /// every translation of a run shares) and the container's relevant
+    /// options together; either changing translates again, and the same key
+    /// comes back from the cache.
+    #[test]
+    fn per_shader_entries_come_back_under_their_own_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let container = b"a console container".as_slice();
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            (Ok(shader()), Features::EMPTY)
+        };
+        assert_eq!(
+            cached_per_shader(&cache, &[7u8; 32], &[1u8; 32], container, translate),
+            (Ok(shader()), false)
+        );
+        assert_eq!(
+            cached_per_shader(&cache, &[7u8; 32], &[1u8; 32], container, translate),
+            (Ok(shader()), true)
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "the second came from disk");
+        // An option the container does not carry: still that entry.
+        assert!(cached_per_shader(&cache, &[7u8; 32], &[1u8; 32], container, translate).1);
+        // An option it carries: another key, translated again.
+        assert_eq!(
+            cached_per_shader(&cache, &[7u8; 32], &[2u8; 32], container, translate),
+            (Ok(shader()), false)
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+        // The core is part of the key: a changed translator re-keys all.
+        assert_eq!(
+            cached_per_shader(&cache, &[8u8; 32], &[1u8; 32], container, translate),
+            (Ok(shader()), false)
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
+    }
+
+    /// A container whose features are not known yet translates once, keeps
+    /// the features its translation reported beside it, and comes back from
+    /// the cache under the key they name ([`host_shader_per_shader`]).
+    #[test]
+    fn an_unknown_container_is_keyed_by_what_its_translation_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let container = b"a console container".as_slice();
+        // Not a shader container: it refuses, and the refusal is an entry
+        // whose features name no option.
+        let (first, _) = host_shader_per_shader(&cache, container, runtime_options());
+        assert!(first.is_err(), "not a shader container");
+        assert_eq!(read_features(&cache, container), Some(Features::EMPTY));
+        let (second, hit) = host_shader_per_shader(&cache, container, runtime_options());
+        assert!(hit, "the refusal came back from the cache");
+        assert_eq!(format!("{:?}", second.err()), format!("{:?}", first.err()));
     }
 
     /// A translation whose entry cannot be written (the cache folder is
@@ -1615,7 +2212,7 @@ mod tests {
         let runs = AtomicU64::new(0);
         let translate = |_: &[u8]| {
             runs.fetch_add(1, Ordering::Relaxed);
-            Ok(shader())
+            (Ok(shader()), Features::EMPTY)
         };
         assert_eq!(
             cached(&cache, &[7; 32], b"a container", translate),
@@ -1624,28 +2221,17 @@ mod tests {
         assert_eq!(runs.load(Ordering::Relaxed), 1);
     }
 
-    /// The key's parts: a change to any of them (the translator's sources,
-    /// this file's encoding, the loop limit, the host's wave width) makes
-    /// another key, so no entry written before it is read.
+    /// The key's parts: the loop limit, the host's wave width and the vmem
+    /// alignment vary it, so no entry written under another setting is read
+    /// (the translator's sources and this file's encoding are constants of
+    /// the build, in every key).
     #[test]
     fn the_key_covers_translator_encoding_and_settings() {
-        let k = key("0123456789abcdef", b"encoding", 1 << 20, false, true);
-        assert_eq!(k, key("0123456789abcdef", b"encoding", 1 << 20, false, true));
-        assert_ne!(k, key("0123456789abcdee", b"encoding", 1 << 20, false, true));
-        assert_ne!(k, key("0123456789abcdef", b"encoding.", 1 << 20, false, true));
-        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 19, false, true));
-        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 20, true, true));
-        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 20, false, false));
-        assert_eq!(
-            *build(),
-            key(
-                mangrove_shader::SOURCE_HASH,
-                ENCODING,
-                mangrove_shader::emit::loop_limit(),
-                host_wave32(),
-                mangrove_shader::emit::thread_ticket(),
-            )
-        );
+        let k = base_key(1 << 20, false, true);
+        assert_eq!(k, base_key(1 << 20, false, true));
+        assert_ne!(k, base_key((1 << 20) + 1, false, true));
+        assert_ne!(k, base_key(1 << 20, true, true));
+        assert_ne!(k, base_key(1 << 20, false, false));
         // The encoding part is this file as built.
         assert!(
             std::str::from_utf8(ENCODING)
@@ -1676,5 +2262,32 @@ mod tests {
         let refusal = Err("GFX10 code at 0x10: x is not supported".to_owned());
         assert_eq!(decode(&encode(&refusal)), Some(refusal));
         assert_eq!(decode(&[b"VSHE".as_slice(), &[0xff]].concat()), None);
+    }
+
+    /// The marks D2 step 3 decides from the two facts (item 3): nothing
+    /// written needs no marks; a written unordered view keeps the marks
+    /// while the views' state is unknown (no view recorded yet) or a host
+    /// copy is somewhere, and drops them only while every current view is
+    /// read in place.
+    #[test]
+    fn marks_for_the_two_facts() {
+        use mangrove_shader::emit::WriteMarks;
+        assert_eq!(marks_for(false, None), WriteMarks::None);
+        assert_eq!(marks_for(false, Some(true)), WriteMarks::None);
+        assert_eq!(marks_for(false, Some(false)), WriteMarks::None);
+        assert_eq!(marks_for(true, None), WriteMarks::All);
+        assert_eq!(marks_for(true, Some(true)), WriteMarks::All);
+        assert_eq!(marks_for(true, Some(false)), WriteMarks::None);
+    }
+
+    /// A container that does not parse keeps today's marks: a tracking
+    /// failure or a foreign container must not silently drop them.
+    #[test]
+    fn per_pipeline_write_marks_of_a_junk_container_is_all() {
+        use mangrove_shader::emit::WriteMarks;
+        assert_eq!(
+            per_pipeline_write_marks(b"not a container at all"),
+            WriteMarks::All
+        );
     }
 }

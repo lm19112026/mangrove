@@ -207,9 +207,13 @@ fn kit() -> Option<Kit> {
     // SAFETY: plain D3D12 calls; descriptions and blobs outlive them.
     unsafe {
         let mut blob: Option<ID3DBlob> = None;
-        mangrove_d3d12::D3D12SerializeVersionedRootSignature(&desc, &mut blob, std::ptr::null_mut())
-            .ok()
-            .expect("a root signature");
+        mangrove_d3d12::D3D12SerializeVersionedRootSignature(
+            &desc,
+            &mut blob,
+            std::ptr::null_mut(),
+        )
+        .ok()
+        .expect("a root signature");
         let blob = blob.expect("a root signature");
         let root: ID3D12RootSignature = device
             .CreateRootSignature(
@@ -495,6 +499,96 @@ fn dispatches_either_side_of_a_uav_barrier_are_ordered() {
         let list = k.list(|l| {
             produce(&k, l, &x);
             barrier(l, &[uav_barrier()]);
+            read(&k, l, &y, &x);
+        });
+        k.run(&[list]);
+        produced(&k, &y, &format!("round {round}"));
+    }
+}
+
+/// `MANGROVE_EXACT_BARRIERS=1`: a list's UAV barrier stands before the
+/// dispatch that reads what an earlier dispatch wrote — their sets overlap
+/// — and before no other, where the later dispatch reads a buffer no
+/// dispatch since the last memory barrier wrote or read. With the switch
+/// off, both stand behind the list's barrier, as today. The causes count
+/// them (`mangrove_d3d12::dispatch_barriers_by_cause`): the overlap is
+/// always the list's barrier's (cause `Barrier`); the disjoint one goes
+/// behind `Every`'s only where every dispatch does. The overlap's picture:
+/// the reader sees what the producer wrote either way.
+#[test]
+fn exact_barriers_stand_only_where_the_dispatch_overlaps_the_writes() {
+    let Some(k) = kit() else { return };
+    let exact = std::env::var("MANGROVE_EXACT_BARRIERS").is_ok_and(|v| v == "1");
+    let every = std::env::var("MANGROVE_D3D12_DISPATCH_BARRIERS").map_or(true, |v| v != "d3d12");
+    const BARRIER: usize = 1;
+    const EVERY: usize = 6;
+    for round in 0..3 {
+        let (x, y, v, w) = (
+            k.buffer(N, 0),
+            k.buffer(N, 0),
+            k.buffer(N, 0),
+            k.buffer(N, 0),
+        );
+        let before = mangrove_d3d12::dispatch_barriers_by_cause();
+        let list = k.list(|l| {
+            produce(&k, l, &x);
+            barrier(l, &[uav_barrier()]);
+            read(&k, l, &y, &x);
+            barrier(l, &[uav_barrier()]);
+            read(&k, l, &w, &v);
+        });
+        k.run(&[list]);
+        produced(&k, &y, &format!("round {round}: the overlap"));
+        let after = mangrove_d3d12::dispatch_barriers_by_cause();
+        let got = (
+            after[BARRIER] - before[BARRIER],
+            after[EVERY] - before[EVERY],
+        );
+        let want = if exact { (1, u64::from(every)) } else { (2, 0) };
+        assert_eq!(
+            got, want,
+            "round {round}: exact={exact} every={every}: the barriers between \
+             the dispatches, by cause (Barrier, Every)"
+        );
+    }
+}
+
+/// Two dispatches either side of a transition of what the first wrote, out
+/// of unordered access, in one compute encoder: ordered as across a UAV
+/// barrier (`MANGROVE_D3D12_BARRIER_SCOPE=1` keeps this barrier between
+/// them), also with transitions of a buffer neither touches beside it,
+/// out of states no shader writes through (those alone order nothing).
+#[test]
+fn dispatches_either_side_of_a_transition_out_of_unordered_access_are_ordered() {
+    let Some(k) = kit() else { return };
+    for round in 0..3 {
+        let (x, y, other) = (k.buffer(N, 0), k.buffer(N, 0), k.buffer(N, 0));
+        let list = k.list(|l| {
+            produce(&k, l, &x);
+            barrier(
+                l,
+                &[transition(
+                    &other,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )],
+            );
+            barrier(
+                l,
+                &[transition(
+                    &x,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )],
+            );
+            barrier(
+                l,
+                &[transition(
+                    &other,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )],
+            );
             read(&k, l, &y, &x);
         });
         k.run(&[list]);

@@ -767,6 +767,7 @@ pub(crate) fn pipeline(
         args,
         args_len,
         static_samplers: pipeline::static_samplers(&root.parsed),
+        icb_pso: 0,
         name,
         graphics: Some(Box::new(g)),
     })
@@ -967,6 +968,7 @@ fn geometry_pipeline(
         args,
         args_len,
         static_samplers: pipeline::static_samplers(root),
+        icb_pso: 0,
         name,
         graphics: Some(Box::new(g)),
     })

@@ -210,7 +210,9 @@ impl Lower<'_> {
                 }
                 let h = self.records_heap_handle(c, index, nonuniform, props);
                 if typed_raw || picked && kind == 11 && super::super::typed_as_raw() {
-                    // Its word is read by this index (`raw_view_word`).
+                    // A typed view the host makes raw: its word is read by
+                    // this index (`raw_view_word`).
+                    super::super::features::note(super::super::Features::TYPED_RAW);
                     self.s.view_index.insert(h, index);
                 }
                 // A texture shader view's read mark (`emit` "Read marks") is
@@ -358,8 +360,9 @@ impl Lower<'_> {
         let index = self.s.m.select(c, found, index, null);
         let h = self.records_heap_handle(c, index, false, props);
         // A typed view the host makes raw: its word is read by this index
-        // (`raw_view_word`), as `Shader::heap_handle` notes it.
+        // (`raw_view_word`).
         if kind == 11 && super::super::typed_as_raw() {
+            super::super::features::note(super::super::Features::TYPED_RAW);
             self.s.view_index.insert(h, index);
         }
         Ok(h)
