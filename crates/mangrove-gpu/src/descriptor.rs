@@ -526,6 +526,7 @@ pub(crate) fn log_sync(frames: f64) {
     );
     #[cfg(windows)]
     gpu::log_stats(frames);
+    #[cfg(windows)]
     page_diff::log(frames);
     #[cfg(windows)]
     crate::port_descriptors::log(frames);
@@ -2027,6 +2028,7 @@ fn record(handle: u64, view: View) {
     put_record(handle, i, generation, &views.list[i as usize].0);
     // `MANGROVE_GPU_VIEWS_HEAD=1`: the row is made when the view is created,
     // by `mangrove-prep-next`, not when a slot meets it.
+    #[cfg(windows)]
     gpu_views::queue_pending_row(u64::from(generation) << 32 | u64::from(i));
     drop(views);
     #[cfg(windows)]
@@ -2820,11 +2822,13 @@ pub(crate) mod tests {
     /// ([`TEST_MIRROR_DEFER`]) to different values; they take this so one's
     /// window is not the other's — under `--test-threads=4` the writes
     /// otherwise race, and the switch is global.
+    #[cfg(windows)]
     pub(crate) static MIRROR_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// `MANGROVE_MIRROR_DEFER=1`: a heap's release makes its queued
     /// mirrors before the heap goes, so the release sees every descriptor
     /// written before it ([`HostHeap::drain_deferred`]).
+    #[cfg(windows)]
     #[test]
     fn a_released_heap_makes_its_queued_mirrors() {
         let _serialized = MIRROR_TESTS.lock().unwrap_or_else(|e| e.into_inner());

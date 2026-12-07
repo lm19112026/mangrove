@@ -153,7 +153,7 @@ pub(crate) fn line(frames: f64) -> Option<String> {
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn with_floor<R>(floor: i32, f: impl FnOnce() -> R) -> R {
     struct Restore(i32);
     impl Drop for Restore {
@@ -166,7 +166,7 @@ pub(crate) fn with_floor<R>(floor: i32, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use windows_sys::Win32::System::Threading::{

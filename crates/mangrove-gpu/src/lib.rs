@@ -86,6 +86,7 @@ mod framegen;
 // Diagnostics: the frame's host steps on the d3d12 line's clock (`MANGROVE_FLIGHT_TIMELINE`).
 #[cfg(windows)]
 mod timeline;
+#[cfg(windows)]
 mod mvfg;
 // A fork-join pool for the heap sync's parts (`MANGROVE_POOL_WAITS`,
 // `MANGROVE_SYNC_PARTS`); plain std, so its tests run everywhere.
@@ -198,8 +199,9 @@ mod timing_cuts;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod title_split;
 // The title's threads on the fast cores (MANGROVE_TITLE_PRIORITY=n, D5
-// step 3); its hooks are in title_split and the queue's execute.
-#[cfg_attr(not(windows), allow(dead_code))]
+// step 3); its hooks are in title_split and the queue's execute. Its own
+// `#![allow(dead_code)]` covers the Mac too (a second one here repeated
+// it, and a repeated attribute is an error).
 mod title_priority;
 // Which kinds of core our busy threads run on, from the Mac's kernel, and
 // the submit worker raised onto the fastest (`MANGROVE_CORES`).
