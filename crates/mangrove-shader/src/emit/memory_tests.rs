@@ -139,8 +139,8 @@ fn typed_store_program(soffset: u8) -> Result<HostShader, crate::ShaderError> {
         mesh_stride: 0,
         atomic_locks: false,
         atomic_lock_rounds: false,
-            atomic_umax: false,
-            racy_minmax: false,
+        atomic_umax: false,
+        racy_minmax: false,
         bias_as_gradients: false,
         narrow_waves: false,
         uav_size_level0: false,
@@ -310,8 +310,15 @@ fn program_at(far: Option<u32>) -> HostShader {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
-    let memory = res.scalar.iter().filter(|s| s.1.param == resource::MEMORY).count();
-    assert_eq!(memory, 11, "every access through the pointer is title memory");
+    let memory = res
+        .scalar
+        .iter()
+        .filter(|s| s.1.param == resource::MEMORY)
+        .count();
+    assert_eq!(
+        memory, 11,
+        "every access through the pointer is title memory"
+    );
     let io = io::raise(&p, &native).expect("io::raise");
     let l = lower::lower(&lower::Parts {
         halves_rendezvous: false,
@@ -341,7 +348,10 @@ fn program_at(far: Option<u32>) -> HostShader {
     .expect("lower");
     assert!(l.memory && l.memory_writes && l.view_addresses);
     assert!(l.memory_stores, "it stores and does atomics at a pointer");
-    assert!(l.root_uavs.is_empty(), "the root UAV is read as title memory");
+    assert!(
+        l.root_uavs.is_empty(),
+        "the root UAV is read as title memory"
+    );
     let distinct_rows: std::collections::BTreeSet<u32> =
         l.user_data.iter().map(|u| u.index / 4).collect();
     assert!(
@@ -375,7 +385,8 @@ fn program_at(far: Option<u32>) -> HostShader {
         half_views: l.half_views,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+        v.validate(&mut shader.dxil.clone())
+            .expect("DXIL validation failed");
     }
     shader
 }
@@ -429,7 +440,12 @@ fn reads_and_writes_title_memory(shader: HostShader, root_far: bool) {
     memory[3] = (pointer >> 32) as u32;
     // The next page (no copy) and another 256 MiB region (no block).
     let (next, far) = (TITLE + 0x1_0010, 0x55_0000_0040u64);
-    memory[4..8].copy_from_slice(&[next as u32, (next >> 32) as u32, far as u32, (far >> 32) as u32]);
+    memory[4..8].copy_from_slice(&[
+        next as u32,
+        (next >> 32) as u32,
+        far as u32,
+        (far >> 32) as u32,
+    ]);
     memory[0x40] = 0x2222_2222;
     // The root UAV's address, and what it loads there.
     let root_uav = TITLE + 0x200;
@@ -470,9 +486,21 @@ fn reads_and_writes_title_memory(shader: HostShader, root_far: bool) {
                     &Dispatch {
                         roots: vec![
                             (0, Root::Constants(ud)),
-                            (1, Root::View { srv: true, data: page_table(1, 3) }),
+                            (
+                                1,
+                                Root::View {
+                                    srv: true,
+                                    data: page_table(1, 3),
+                                },
+                            ),
                             (2, Root::Uav(2 * 4096 / 32)),
-                            (3, Root::View { srv: true, data: view_addresses.clone() }),
+                            (
+                                3,
+                                Root::View {
+                                    srv: true,
+                                    data: view_addresses.clone(),
+                                },
+                            ),
                         ],
                         views: &[
                             View::RawUav(9),
@@ -489,12 +517,26 @@ fn reads_and_writes_title_memory(shader: HostShader, root_far: bool) {
             let root_read = if root_far { 0 } else { 0x3333_3333 };
             assert_eq!(
                 out[0],
-                [0x1111_1111, 0x2222_2222, 0x2222_2222, 0, 0, root_read, image[0], image[1], image[2]],
+                [
+                    0x1111_1111,
+                    0x2222_2222,
+                    0x2222_2222,
+                    0,
+                    0,
+                    root_read,
+                    image[0],
+                    image[1],
+                    image[2]
+                ],
                 "{label}: reads"
             );
             assert_eq!(out[1][0x40 / 4], value, "{label}: the store");
             let root_store = if root_far { 0 } else { value };
-            assert_eq!(out[1][(0x200 + 0x20) / 4], root_store, "{label}: the root UAV store");
+            assert_eq!(
+                out[1][(0x200 + 0x20) / 4],
+                root_store,
+                "{label}: the root UAV store"
+            );
             let floats = [f32::from_bits(out[1][0x20]), f32::from_bits(out[1][0x21])];
             let want = [operand.min(1.0), operand.max(-1.0)];
             assert_eq!(floats, want, "{label}: float min and max");
@@ -504,7 +546,11 @@ fn reads_and_writes_title_memory(shader: HostShader, root_far: bool) {
             let marked: Vec<usize> = (0..out[2].len() * 32)
                 .filter(|&b| out[2][b / 32] >> (b % 32) & 1 != 0)
                 .collect();
-            assert_eq!(marked, [(far >> 28) as usize, entry, entry + 1], "{label}: pages");
+            assert_eq!(
+                marked,
+                [(far >> 28) as usize, entry, entry + 1],
+                "{label}: pages"
+            );
         }
         ran += 1;
     }
@@ -760,7 +806,9 @@ fn runs_across_two_copies_read_both() {
         assert_eq!(out[0][..4], want, "{label}: the scalar load");
         assert_eq!(out[0][4..], want, "{label}: the global load");
         // Nothing missed: no page is marked.
-        let marked: Vec<usize> = (0..out[3].len() * 32).filter(|&b| out[3][b / 32] >> (b % 32) & 1 != 0).collect();
+        let marked: Vec<usize> = (0..out[3].len() * 32)
+            .filter(|&b| out[3][b / 32] >> (b % 32) & 1 != 0)
+            .collect();
         assert!(marked.is_empty(), "{label}: pages marked: {marked:?}");
         ran += 1;
     }
@@ -780,7 +828,10 @@ fn root_views_read_their_copy_and_zeros_past_it() {
     }
     /// MUBUF `op` (offen) of `vdata` at `vaddr` through `s[srsrc:srsrc+3]`.
     const fn mubuf(op: u32, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
-        [0x38 << 26 | op << 18 | 1 << 12, 0x80 << 24 | (srsrc as u32 >> 2) << 16 | (vdata as u32) << 8 | vaddr as u32]
+        [
+            0x38 << 26 | op << 18 | 1 << 12,
+            0x80 << 24 | (srsrc as u32 >> 2) << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
     }
     const V_LSHLREV_B32: u32 = 0x1A;
     let mut w = vec![
@@ -888,15 +939,24 @@ fn root_views_read_their_copy_and_zeros_past_it() {
     fixed.code[4 * load + 4..4 * load + 8].copy_from_slice(&registers.to_le_bytes());
     assert_eq!(lower_shader(&fixed).root_srv_bytes, [(2, 52)]);
     let l = lower_shader(&native);
-    assert!(l.root_srv_bytes.is_empty(), "a shader with a dynamic load has no bound");
-    assert!(l.root_srvs.is_empty() && !l.memory, "no root descriptor, no title memory");
+    assert!(
+        l.root_srv_bytes.is_empty(),
+        "a shader with a dynamic load has no bound"
+    );
+    assert!(
+        l.root_srvs.is_empty() && !l.memory,
+        "no root descriptor, no title memory"
+    );
     let marks: Vec<(u32, u32)> = l
         .user_data
         .iter()
         .filter(|u| u.root == RootType::Descriptor)
         .map(|u| (u.index, u.dword))
         .collect();
-    assert_eq!(marks, [(6, super::ROOT_SRV_VIEW), (7, super::ROOT_VIEW_OFFSET)]);
+    assert_eq!(
+        marks,
+        [(6, super::ROOT_SRV_VIEW), (7, super::ROOT_VIEW_OFFSET)]
+    );
     let shader = HostShader {
         stage: HwStage::Cs,
         dxil: l.dxil,
@@ -918,7 +978,8 @@ fn root_views_read_their_copy_and_zeros_past_it() {
         half_views: l.half_views,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+        v.validate(&mut shader.dxil.clone())
+            .expect("DXIL validation failed");
     }
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
@@ -953,7 +1014,9 @@ fn root_views_read_their_copy_and_zeros_past_it() {
                 },
             )
             .unwrap_or_else(|e| panic!("{label}: {e}"));
-        let want: Vec<u32> = (0..32).map(|lane| if lane < 16 { 0x1000 + 4 + 16 * lane } else { 0 }).collect();
+        let want: Vec<u32> = (0..32)
+            .map(|lane| if lane < 16 { 0x1000 + 4 + 16 * lane } else { 0 })
+            .collect();
         assert_eq!(out[0], want, "{label}");
         ran += 1;
     }
@@ -1011,7 +1074,10 @@ fn writes_through_views_mark_their_pages() {
         stage: HwStage::Cs,
         wave64: false,
         vgprs: 8,
-        layout: vec![param(RootType::Constants, 0, 4, 0), param(RootType::Table, 4, 1, 1)],
+        layout: vec![
+            param(RootType::Constants, 0, 4, 0),
+            param(RootType::Table, 4, 1, 1),
+        ],
         used: (0..3).map(uav).collect(),
         io: StageIo::Cs(ComputeIo {
             rsrc2: 5 << 1,
@@ -1071,7 +1137,8 @@ fn writes_through_views_mark_their_pages() {
         half_views: l.half_views,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+        v.validate(&mut shader.dxil.clone())
+            .expect("DXIL validation failed");
     }
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
@@ -1294,8 +1361,8 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
             write_marks: Default::default(),
             atomic_locks: false,
             atomic_lock_rounds: false,
-        atomic_umax: false,
-        racy_minmax: false,
+            atomic_umax: false,
+            racy_minmax: false,
             bias_as_gradients: false,
             narrow_waves: false,
             uav_size_level0: false,
@@ -1340,7 +1407,8 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
         half_views: l.half_views,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+        v.validate(&mut shader.dxil.clone())
+            .expect("DXIL validation failed");
     }
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
@@ -1363,7 +1431,13 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
                 &Dispatch {
                     roots: vec![
                         (0, Root::Constants(ud)),
-                        (1, Root::View { srv: true, data: vec![super::VIEW_MARK_NONE; 4] }),
+                        (
+                            1,
+                            Root::View {
+                                srv: true,
+                                data: vec![super::VIEW_MARK_NONE; 4],
+                            },
+                        ),
                         (2, Root::Uav(words)),
                     ],
                     views: &[View::Texture(1, 1, &texel), View::Texture(1, 1, &texel)],
@@ -1373,8 +1447,14 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
             )
             .unwrap_or_else(|e| panic!("{label}: {e}"));
         let bits = &out[0];
-        let marked: Vec<usize> = (0..bits.len() * 32).filter(|&b| bits[b / 32] >> (b % 32) & 1 != 0).collect();
-        assert_eq!(marked, [super::VIEW_READS as usize + 1], "{label}: the slot read");
+        let marked: Vec<usize> = (0..bits.len() * 32)
+            .filter(|&b| bits[b / 32] >> (b % 32) & 1 != 0)
+            .collect();
+        assert_eq!(
+            marked,
+            [super::VIEW_READS as usize + 1],
+            "{label}: the slot read"
+        );
         ran += 1;
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
@@ -1604,7 +1684,8 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
     };
     let vp = ir::build(&vs_native.code, false, vs_native.vgprs).expect("vs ir");
     let vst = structure::structure(&vp).expect("vs structure");
-    let vres = resource::track(&vp, &vs_native.layout, vs_native.stage, Some(&vst)).expect("vs res");
+    let vres =
+        resource::track(&vp, &vs_native.layout, vs_native.stage, Some(&vst)).expect("vs res");
     let vio = io::raise(&vp, &vs_native).expect("vs io");
     let vs_lowered = lower::lower(&lower::Parts {
         halves_rendezvous: false,
@@ -1712,7 +1793,8 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
     };
     let pp = ir::build(&ps_native.code, false, ps_native.vgprs).expect("ps ir");
     let pst = structure::structure(&pp).expect("ps structure");
-    let pres = resource::track(&pp, &ps_native.layout, ps_native.stage, Some(&pst)).expect("ps res");
+    let pres =
+        resource::track(&pp, &ps_native.layout, ps_native.stage, Some(&pst)).expect("ps res");
     let pio = io::raise(&pp, &ps_native).expect("ps io");
     let ps_lowered = lower::lower(&lower::Parts {
         halves_rendezvous: false,
@@ -1763,8 +1845,10 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut vs_shader.dxil.clone()).expect("VS DXIL validation");
-        v.validate(&mut ps_shader.dxil.clone()).expect("PS DXIL validation");
+        v.validate(&mut vs_shader.dxil.clone())
+            .expect("VS DXIL validation");
+        v.validate(&mut ps_shader.dxil.clone())
+            .expect("PS DXIL validation");
     }
 
     let _one = super::valu_tests::ONE_AT_A_TIME
@@ -1826,7 +1910,8 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
             ..Default::default()
         };
         pso_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-        pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
+            D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
         pso_desc.DepthStencilState.DepthEnable = true.into();
         pso_desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
         pso_desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
@@ -1866,7 +1951,10 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
                     DepthOrArraySize: 1,
                     MipLevels: 1,
                     Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                     ..Default::default()
                 };
@@ -1901,10 +1989,19 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
                 )
                 .unwrap();
                 let dsv = dsv.unwrap();
-                dev.CreateRenderTargetView(&rt, None, rtv_heap.GetCPUDescriptorHandleForHeapStart());
-                dev.CreateDepthStencilView(&dsv, None, dsv_heap.GetCPUDescriptorHandleForHeapStart());
+                dev.CreateRenderTargetView(
+                    &rt,
+                    None,
+                    rtv_heap.GetCPUDescriptorHandleForHeapStart(),
+                );
+                dev.CreateDepthStencilView(
+                    &dsv,
+                    None,
+                    dsv_heap.GetCPUDescriptorHandleForHeapStart(),
+                );
 
-                let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                let inc =
+                    dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 let tex_desc = D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                     Width: 1,
@@ -1912,7 +2009,10 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
                     DepthOrArraySize: 1,
                     MipLevels: 1,
                     Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     ..Default::default()
                 };
                 let mut tex: Option<ID3D12Resource> = None;
@@ -1930,7 +2030,10 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
                 let buf = |heap_type, bytes: u64, flags, state| -> ID3D12Resource {
                     let mut r: Option<ID3D12Resource> = None;
                     dev.CreateCommittedResource(
-                        &D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() },
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: heap_type,
+                            ..Default::default()
+                        },
                         D3D12_HEAP_FLAG_NONE,
                         &D3D12_RESOURCE_DESC {
                             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -1938,7 +2041,10 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
                             Height: 1,
                             DepthOrArraySize: 1,
                             MipLevels: 1,
-                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
                             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                             Flags: flags,
                             ..Default::default()
@@ -1951,35 +2057,65 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
                     r.unwrap()
                 };
 
-                let tex_up = buf(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let tex_up = buf(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    256,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
                 let mut p = std::ptr::null_mut();
                 tex_up.Map(0, None, Some(&mut p)).unwrap();
                 std::ptr::copy_nonoverlapping(texel.as_ptr().cast::<u8>(), p.cast(), 16);
                 tex_up.Unmap(0, None);
 
-                let verts = [
-                    -1.0f32, -1.0, z, 1.0,
-                    -1.0, 3.0, z, 1.0,
-                    3.0, -1.0, z, 1.0,
-                ];
-                let vb = buf(D3D12_HEAP_TYPE_UPLOAD, 48, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let verts = [-1.0f32, -1.0, z, 1.0, -1.0, 3.0, z, 1.0, 3.0, -1.0, z, 1.0];
+                let vb = buf(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    48,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
                 vb.Map(0, None, Some(&mut p)).unwrap();
                 std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), p.cast(), 48);
                 vb.Unmap(0, None);
 
-                let ud_buf = buf(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let ud_buf = buf(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    256,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
                 ud_buf.Map(0, None, Some(&mut p)).unwrap();
                 std::ptr::write_bytes(p, 0, 256);
                 ud_buf.Unmap(0, None);
 
-                let marks_buf = buf(D3D12_HEAP_TYPE_UPLOAD, 16, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let marks_buf = buf(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    16,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
                 marks_buf.Map(0, None, Some(&mut p)).unwrap();
-                std::ptr::copy_nonoverlapping([super::VIEW_MARK_NONE; 4].as_ptr().cast::<u8>(), p.cast(), 16);
+                std::ptr::copy_nonoverlapping(
+                    [super::VIEW_MARK_NONE; 4].as_ptr().cast::<u8>(),
+                    p.cast(),
+                    16,
+                );
                 marks_buf.Unmap(0, None);
 
                 let bitmap_bytes = u64::from(words) * 4;
-                let bitmap = buf(D3D12_HEAP_TYPE_DEFAULT, bitmap_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                let readback = buf(D3D12_HEAP_TYPE_READBACK, bitmap_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+                let bitmap = buf(
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    bitmap_bytes,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                );
+                let readback = buf(
+                    D3D12_HEAP_TYPE_READBACK,
+                    bitmap_bytes,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
 
                 // Put texture SRV at heap slot 1 (slot 0 left null).
                 let slot1 = D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -2019,19 +2155,23 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
                 let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: 0,
+                    },
                 };
                 list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
                 let mut tex_bar = D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                     Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                            pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
-                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                            StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
-                            StateAfter: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                        }),
+                        Transition: std::mem::ManuallyDrop::new(
+                            D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                                StateAfter: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            },
+                        ),
                     },
                 };
                 list.ResourceBarrier(&[tex_bar.clone()]);
@@ -2075,12 +2215,14 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                     Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                            pResource: std::mem::ManuallyDrop::new(Some(bitmap.clone())),
-                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                            StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        }),
+                        Transition: std::mem::ManuallyDrop::new(
+                            D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(Some(bitmap.clone())),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            },
+                        ),
                     },
                 };
                 list.ResourceBarrier(&[bm_bar.clone()]);
@@ -2442,7 +2584,14 @@ fn wave_coalesced_marks_equal_per_lane_marks_on_the_gpu() {
         };
         let (coal_root, coal_pso) = host.compute_pipeline(&coal_shader).expect("coal pso");
         let (perl_root, perl_pso) = host.compute_pipeline(&perl_shader).expect("perl pso");
-        for Case { name, base, phase, preset, lane_inputs } in &cases {
+        for Case {
+            name,
+            base,
+            phase,
+            preset,
+            lane_inputs,
+        } in &cases
+        {
             let mut init_bitmap = vec![0u32; bitmap_words];
             for &b in preset {
                 init_bitmap[b / 32] |= 1u32 << (b % 32);
@@ -2625,7 +2774,11 @@ fn wave_coalesced_marks_preserve_active_lane_when_lane0_inactive_in_branch_and_l
             } else {
                 // Active lanes >= 1 mark base+1 (divergent if), base+2 (iter 0),
                 // and base+3 (divergent loop iter 1 with lane 0 inactive).
-                vec![(base + 1) as usize, (base + 2) as usize, (base + 3) as usize]
+                vec![
+                    (base + 1) as usize,
+                    (base + 2) as usize,
+                    (base + 3) as usize,
+                ]
             };
             assert_eq!(
                 got, want,
@@ -2672,7 +2825,8 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
     };
     let vp = ir::build(&vs_native.code, false, vs_native.vgprs).expect("vs ir");
     let vst = structure::structure(&vp).expect("vs structure");
-    let vres = resource::track(&vp, &vs_native.layout, vs_native.stage, Some(&vst)).expect("vs res");
+    let vres =
+        resource::track(&vp, &vs_native.layout, vs_native.stage, Some(&vst)).expect("vs res");
     let vio = io::raise(&vp, &vs_native).expect("vs io");
     let vs_lowered = lower::lower(&lower::Parts {
         halves_rendezvous: false,
@@ -2812,7 +2966,8 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
     let pp = ir::build(&ps_native.code, false, ps_native.vgprs).expect("ps ir");
     let pst = structure::structure(&pp).expect("ps structure");
     assert_eq!(pst.discards.len(), 1, "expected discard in PS");
-    let pres = resource::track(&pp, &ps_native.layout, ps_native.stage, Some(&pst)).expect("ps res");
+    let pres =
+        resource::track(&pp, &ps_native.layout, ps_native.stage, Some(&pst)).expect("ps res");
     let pio = io::raise(&pp, &ps_native).expect("ps io");
     let ps_lowered = lower::lower(&lower::Parts {
         halves_rendezvous: false,
@@ -2863,8 +3018,10 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut vs_shader.dxil.clone()).expect("VS DXIL validation");
-        v.validate(&mut ps_shader.dxil.clone()).expect("PS DXIL validation");
+        v.validate(&mut vs_shader.dxil.clone())
+            .expect("VS DXIL validation");
+        v.validate(&mut ps_shader.dxil.clone())
+            .expect("PS DXIL validation");
     }
 
     let _one = super::valu_tests::ONE_AT_A_TIME
@@ -2880,22 +3037,54 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
         let cx = (px as f32 + 0.5) / 16.0 * 2.0 - 1.0;
         let cy = 1.0 - (py as f32 + 0.5) / 16.0 * 2.0;
         [
-            cx - 0.03, cy - 0.03, 0.0, 1.0,
-            cx + 0.05, cy - 0.03, 0.0, 1.0,
-            cx - 0.03, cy + 0.05, 0.0, 1.0,
+            cx - 0.03,
+            cy - 0.03,
+            0.0,
+            1.0,
+            cx + 0.05,
+            cy - 0.03,
+            0.0,
+            1.0,
+            cx - 0.03,
+            cy + 0.05,
+            0.0,
+            1.0,
         ]
     };
     let diagonal_tri: [f32; 12] = [
-        -1.0, -1.0, 0.0, 1.0,
-        1.0, -1.0, 0.0, 1.0,
-        -1.0, 1.0, 0.0, 1.0,
+        -1.0, -1.0, 0.0, 1.0, 1.0, -1.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0,
     ];
     let cases: [(&str, [f32; 12], u32, Vec<usize>); 6] = [
-        ("quad corner (0,0)", single_pixel_tri(0, 0), 0, vec![write_base as usize, super::VIEW_READS as usize + 1]),
-        ("quad corner (1,0)", single_pixel_tri(1, 0), 0, vec![write_base as usize, super::VIEW_READS as usize + 1]),
-        ("quad corner (0,1)", single_pixel_tri(0, 1), 0, vec![write_base as usize, super::VIEW_READS as usize + 1]),
-        ("quad corner (1,1)", single_pixel_tri(1, 1), 0, vec![write_base as usize, super::VIEW_READS as usize + 1]),
-        ("partial diagonal edge", diagonal_tri, 0, vec![write_base as usize, super::VIEW_READS as usize + 1]),
+        (
+            "quad corner (0,0)",
+            single_pixel_tri(0, 0),
+            0,
+            vec![write_base as usize, super::VIEW_READS as usize + 1],
+        ),
+        (
+            "quad corner (1,0)",
+            single_pixel_tri(1, 0),
+            0,
+            vec![write_base as usize, super::VIEW_READS as usize + 1],
+        ),
+        (
+            "quad corner (0,1)",
+            single_pixel_tri(0, 1),
+            0,
+            vec![write_base as usize, super::VIEW_READS as usize + 1],
+        ),
+        (
+            "quad corner (1,1)",
+            single_pixel_tri(1, 1),
+            0,
+            vec![write_base as usize, super::VIEW_READS as usize + 1],
+        ),
+        (
+            "partial diagonal edge",
+            diagonal_tri,
+            0,
+            vec![write_base as usize, super::VIEW_READS as usize + 1],
+        ),
         ("discarded all-helper wave", diagonal_tri, 1, vec![]),
     ];
 
@@ -2952,7 +3141,8 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
             ..Default::default()
         };
         pso_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-        pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
+            D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
         // SAFETY: valid PSO description.
         let pso: ID3D12PipelineState = unsafe { dev.CreateGraphicsPipelineState(&pso_desc) }
             .unwrap_or_else(|e| panic!("{label}: PSO: {e}"));
@@ -2986,7 +3176,10 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
                     DepthOrArraySize: 1,
                     MipLevels: 1,
                     Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                     ..Default::default()
                 };
@@ -3001,12 +3194,19 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
                 )
                 .unwrap();
                 let rt = rt.unwrap();
-                dev.CreateRenderTargetView(&rt, None, rtv_heap.GetCPUDescriptorHandleForHeapStart());
+                dev.CreateRenderTargetView(
+                    &rt,
+                    None,
+                    rtv_heap.GetCPUDescriptorHandleForHeapStart(),
+                );
 
                 let buf = |heap_type, bytes: u64, flags, state| -> ID3D12Resource {
                     let mut r: Option<ID3D12Resource> = None;
                     dev.CreateCommittedResource(
-                        &D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() },
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: heap_type,
+                            ..Default::default()
+                        },
                         D3D12_HEAP_FLAG_NONE,
                         &D3D12_RESOURCE_DESC {
                             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -3014,7 +3214,10 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
                             Height: 1,
                             DepthOrArraySize: 1,
                             MipLevels: 1,
-                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
                             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                             Flags: flags,
                             ..Default::default()
@@ -3034,7 +3237,10 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
                     DepthOrArraySize: 1,
                     MipLevels: 1,
                     Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     ..Default::default()
                 };
                 let mut tex: Option<ID3D12Resource> = None;
@@ -3049,46 +3255,103 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
                 .unwrap();
                 let tex = tex.unwrap();
 
-                let tex_up = buf(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let tex_up = buf(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    256,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
                 let mut p = std::ptr::null_mut();
                 tex_up.Map(0, None, Some(&mut p)).unwrap();
                 std::ptr::copy_nonoverlapping(texel.as_ptr().cast::<u8>(), p.cast(), 16);
                 tex_up.Unmap(0, None);
 
-                let vb = buf(D3D12_HEAP_TYPE_UPLOAD, 48, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let vb = buf(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    48,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
                 vb.Map(0, None, Some(&mut p)).unwrap();
                 std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), p.cast(), 48);
                 vb.Unmap(0, None);
 
                 // View marks table: slot 0 none, slot 1 none, slot 2 -> (write_base, 0).
                 let marks_data = [
-                    super::VIEW_MARK_NONE, 0,
-                    super::VIEW_MARK_NONE, 0,
-                    write_base, 0,
+                    super::VIEW_MARK_NONE,
+                    0,
+                    super::VIEW_MARK_NONE,
+                    0,
+                    write_base,
+                    0,
                 ];
-                let marks_buf = buf(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let marks_buf = buf(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    256,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
                 marks_buf.Map(0, None, Some(&mut p)).unwrap();
-                std::ptr::copy_nonoverlapping(marks_data.as_ptr().cast::<u8>(), p.cast(), marks_data.len() * 4);
+                std::ptr::copy_nonoverlapping(
+                    marks_data.as_ptr().cast::<u8>(),
+                    p.cast(),
+                    marks_data.len() * 4,
+                );
                 marks_buf.Unmap(0, None);
 
                 let strides_data = [0u32, 0, 4, 0];
-                let strides_buf = buf(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let strides_buf = buf(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    256,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
                 strides_buf.Map(0, None, Some(&mut p)).unwrap();
-                std::ptr::copy_nonoverlapping(strides_data.as_ptr().cast::<u8>(), p.cast(), strides_data.len() * 4);
+                std::ptr::copy_nonoverlapping(
+                    strides_data.as_ptr().cast::<u8>(),
+                    p.cast(),
+                    strides_data.len() * 4,
+                );
                 strides_buf.Unmap(0, None);
 
-                let scratch_uav = buf(D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                let scratch_uav = buf(
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    256,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                );
                 let bitmap_bytes = u64::from(words) * 4;
-                let zero_up = buf(D3D12_HEAP_TYPE_UPLOAD, bitmap_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let zero_up = buf(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    bitmap_bytes,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
                 zero_up.Map(0, None, Some(&mut p)).unwrap();
                 std::ptr::write_bytes(p, 0, bitmap_bytes as usize);
                 zero_up.Unmap(0, None);
-                let bitmap = buf(D3D12_HEAP_TYPE_DEFAULT, bitmap_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-                let readback = buf(D3D12_HEAP_TYPE_READBACK, bitmap_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+                let bitmap = buf(
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    bitmap_bytes,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+                let readback = buf(
+                    D3D12_HEAP_TYPE_READBACK,
+                    bitmap_bytes,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
 
-                let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                let inc = dev
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                    as usize;
                 let base_h = srv_heap.GetCPUDescriptorHandleForHeapStart().ptr;
-                dev.CreateShaderResourceView(&tex, None, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_h + inc });
+                dev.CreateShaderResourceView(
+                    &tex,
+                    None,
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_h + inc },
+                );
                 let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                     Format: DXGI_FORMAT_R32_TYPELESS,
                     ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -3104,7 +3367,9 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
                     &scratch_uav,
                     None,
                     Some(&uav_desc),
-                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_h + 2 * inc },
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: base_h + 2 * inc,
+                    },
                 );
 
                 let queue: ID3D12CommandQueue = dev
@@ -3139,7 +3404,9 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
                 let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: 0,
+                    },
                 };
                 list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
                 list.CopyBufferRegion(&bitmap, 0, &zero_up, 0, bitmap_bytes);
@@ -3148,24 +3415,28 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                         Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
-                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
-                                StateAfter: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                            }),
+                            Transition: std::mem::ManuallyDrop::new(
+                                D3D12_RESOURCE_TRANSITION_BARRIER {
+                                    pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
+                                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                    StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                                    StateAfter: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                },
+                            ),
                         },
                     },
                     D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                         Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(Some(bitmap.clone())),
-                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
-                                StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            }),
+                            Transition: std::mem::ManuallyDrop::new(
+                                D3D12_RESOURCE_TRANSITION_BARRIER {
+                                    pResource: std::mem::ManuallyDrop::new(Some(bitmap.clone())),
+                                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                    StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                                    StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                },
+                            ),
                         },
                     },
                 ];
@@ -3201,11 +3472,20 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
                 list.SetGraphicsRoot32BitConstants(1, ps_ud.len() as u32, ps_ud.as_ptr().cast(), 0);
                 let mut next_param = 2u32;
                 if !ps_shader.root_srvs.is_empty() {
-                    list.SetGraphicsRootShaderResourceView(next_param, strides_buf.GetGPUVirtualAddress());
+                    list.SetGraphicsRootShaderResourceView(
+                        next_param,
+                        strides_buf.GetGPUVirtualAddress(),
+                    );
                     next_param += 1;
                 }
-                list.SetGraphicsRootShaderResourceView(next_param, marks_buf.GetGPUVirtualAddress());
-                list.SetGraphicsRootUnorderedAccessView(next_param + 1, bitmap.GetGPUVirtualAddress());
+                list.SetGraphicsRootShaderResourceView(
+                    next_param,
+                    marks_buf.GetGPUVirtualAddress(),
+                );
+                list.SetGraphicsRootUnorderedAccessView(
+                    next_param + 1,
+                    bitmap.GetGPUVirtualAddress(),
+                );
                 list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 list.IASetVertexBuffers(
                     0,
@@ -3221,12 +3501,14 @@ fn wave_coalesced_pixel_marks_handle_partial_quads_and_all_helper_waves() {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                     Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                            pResource: std::mem::ManuallyDrop::new(Some(bitmap.clone())),
-                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                            StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        }),
+                        Transition: std::mem::ManuallyDrop::new(
+                            D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(Some(bitmap.clone())),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            },
+                        ),
                     },
                 };
                 list.ResourceBarrier(&[bm_bar.clone()]);
@@ -3390,7 +3672,13 @@ fn wave_coalesced_memory_bit_marks_equal_per_lane_on_the_gpu() {
         };
         let (coal_root, coal_pso) = host.compute_pipeline(&coal_shader).expect("coal pso");
         let (perl_root, perl_pso) = host.compute_pipeline(&perl_shader).expect("perl pso");
-        for Case { name, preset, lane_inputs, want } in &cases {
+        for Case {
+            name,
+            preset,
+            lane_inputs,
+            want,
+        } in &cases
+        {
             let mut init_bitmap = vec![0u32; bitmap_dwords];
             for &b in preset {
                 init_bitmap[b / 32] |= 1u32 << (b % 32);
@@ -3438,7 +3726,11 @@ fn wave_coalesced_memory_bit_marks_equal_per_lane_on_the_gpu() {
             let coal_bits = run(&coal_shader, &coal_root, &coal_pso);
             let perl_bits = run(&perl_shader, &perl_root, &perl_pso);
             assert_eq!(coal_bits, perl_bits, "{label} ({name}): parity mismatch");
-            assert_eq!(marked_bits(&coal_bits), *want, "{label} ({name}): expected bits");
+            assert_eq!(
+                marked_bits(&coal_bits),
+                *want,
+                "{label} ({name}): expected bits"
+            );
         }
         ran += 1;
     }

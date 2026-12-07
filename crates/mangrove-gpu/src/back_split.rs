@@ -171,11 +171,32 @@ pub(crate) fn log(frames: f64) {
     let n = COUNT_N.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
     let land = LAND.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
     let pairs = PAIRS.swap(0, Ordering::Relaxed);
-    let us_each = |ns: u64, calls: u64| if calls == 0 { 0.0 } else { ns as f64 / 1e3 / calls as f64 };
-    let pc = |a: u64, b: u64| if b == 0 { 0.0 } else { 100.0 * a as f64 / b as f64 };
+    let us_each = |ns: u64, calls: u64| {
+        if calls == 0 {
+            0.0
+        } else {
+            ns as f64 / 1e3 / calls as f64
+        }
+    };
+    let pc = |a: u64, b: u64| {
+        if b == 0 {
+            0.0
+        } else {
+            100.0 * a as f64 / b as f64
+        }
+    };
     let [read, compare, write, guard] = part;
-    let [read_calls, write_calls, compared, gpu_changed, written, bytes_compared, bytes_written, read_runs, bytes_read] =
-        n;
+    let [
+        read_calls,
+        write_calls,
+        compared,
+        gpu_changed,
+        written,
+        bytes_compared,
+        bytes_written,
+        read_runs,
+        bytes_read,
+    ] = n;
     tracing::info!(
         "copy-back per frame, ms: reading title memory {:.1} ({:.0} calls in {:.0} contiguous runs, {:.1} µs a \
          call, {:.1} MB), comparing and merging {:.1}, writing back {:.1} ({:.0} calls, {:.1} µs a call), opening \

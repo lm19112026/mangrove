@@ -111,7 +111,10 @@ impl SlotKeys {
                 if stripes.bulk.writing() {
                     return None;
                 }
-                let bulk = stripes.bulk.read().unwrap_or_else(|error| error.into_inner());
+                let bulk = stripes
+                    .bulk
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner());
                 let stripe = &stripes.slots[crate::sync_parallel::stripe(index) as usize];
                 let stripe = match stripe.try_lock() {
                     Ok(stripe) => stripe,

@@ -65,7 +65,12 @@ fn lower_marked(
     write_marks: WriteMarks,
 ) -> lower::Lowered {
     // User SGPRs: through the last parameter's, at least 5.
-    let user = layout.iter().map(|p| u32::from(p.user_data) + p.sgprs).max().unwrap_or(0).max(5);
+    let user = layout
+        .iter()
+        .map(|p| u32::from(p.user_data) + p.sgprs)
+        .max()
+        .unwrap_or(0)
+        .max(5);
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
@@ -316,9 +321,26 @@ fn heap_only_write_marks_keep_the_heaps_and_root_views_marks() {
 fn heap_only_write_marks_keep_read_marks() {
     let all = store_through(Through::Table, true, WriteMarks::All);
     let heap_only = store_through(Through::Table, true, WriteMarks::HeapOnly);
-    assert!(all.heap && heap_only.heap, "the texture view comes from the heap itself");
-    assert_eq!(all.shape.atomics.len(), 3, "the read's mark and the store's two: {:?}", all.shape);
+    assert!(
+        all.heap && heap_only.heap,
+        "the texture view comes from the heap itself"
+    );
+    assert_eq!(
+        all.shape.atomics.len(),
+        3,
+        "the read's mark and the store's two: {:?}",
+        all.shape
+    );
     assert!(heap_only.view_marks, "the bitmap for the read mark");
-    assert_eq!(heap_only.shape.atomics.len(), 1, "the read's mark only: {:?}", heap_only.shape);
-    assert!(heap_only.shape.atomics.iter().all(|&b| b != 0), "{:?}", heap_only.shape);
+    assert_eq!(
+        heap_only.shape.atomics.len(),
+        1,
+        "the read's mark only: {:?}",
+        heap_only.shape
+    );
+    assert!(
+        heap_only.shape.atomics.iter().all(|&b| b != 0),
+        "{:?}",
+        heap_only.shape
+    );
 }

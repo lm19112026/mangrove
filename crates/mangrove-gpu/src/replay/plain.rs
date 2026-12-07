@@ -29,10 +29,8 @@ pub(super) fn page_hash(bytes: &[u8]) -> u64 {
             .wrapping_mul(K[i])
             .rotate_left(29);
     }
-    let mut h = lanes[0]
-        ^ lanes[1].rotate_left(17)
-        ^ lanes[2].rotate_left(31)
-        ^ lanes[3].rotate_left(47);
+    let mut h =
+        lanes[0] ^ lanes[1].rotate_left(17) ^ lanes[2].rotate_left(31) ^ lanes[3].rotate_left(47);
     h ^= h >> 33;
     h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
     h ^= h >> 33;
@@ -254,7 +252,11 @@ mod tests {
     fn the_frame_asked_for_is_the_one_captured() {
         // 70 frames after the world's first frame, 1164: frame 1234.
         let at = At::World(70);
-        assert_eq!(due(at, 5000, 0, 9.0), None, "the world's first frame was not seen");
+        assert_eq!(
+            due(at, 5000, 0, 9.0),
+            None,
+            "the world's first frame was not seen"
+        );
         assert_eq!(due(at, 1164, 1164, 9.0), None);
         assert_eq!(due(at, 1234 - LEAD - 1, 1164, 9.0), None);
         let since = 1234 - LEAD;

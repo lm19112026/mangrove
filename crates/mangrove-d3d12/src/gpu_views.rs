@@ -22,11 +22,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use heaps::HeapRun;
-use submit::Batch;
 use mangrove_metal::{
     CmdBase, CmdDispatch, CmdMemoryBarrier, CmdSetBuffer, CmdSetPso, CmdUseResource, Size, compute,
     scope,
 };
+use submit::Batch;
 
 /// A view table's row (64 bytes).
 #[repr(C)]

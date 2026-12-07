@@ -25,7 +25,8 @@ fn on_d3dmetal() -> bool {
     // SAFETY: plain module queries with NUL-terminated names.
     unsafe {
         let module = LoadLibraryA(c"d3d12.dll".as_ptr().cast());
-        module.is_null() || GetProcAddress(module, c"MangrovePresentReadback".as_ptr().cast()).is_none()
+        module.is_null()
+            || GetProcAddress(module, c"MangrovePresentReadback".as_ptr().cast()).is_none()
     }
 }
 

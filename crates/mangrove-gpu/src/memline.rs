@@ -139,8 +139,8 @@ fn derived(private: u64, heap: u64, buffers: u64, sysmem_used: u64) -> (u64, u64
 /// buffers by call site, then the breakdown).
 fn minute() {
     use windows_sys::Win32::System::ProcessStatus::{
-        K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS,
-        PROCESS_MEMORY_COUNTERS_EX,
+        K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
+        PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mb = |v: u64| v >> 20;
@@ -159,7 +159,13 @@ fn minute() {
     };
     // SAFETY: our own process and a sized structure (the extended form, as
     // `cb` says).
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast::<PROCESS_MEMORY_COUNTERS>(), c.cb) };
+    unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&raw mut c).cast::<PROCESS_MEMORY_COUNTERS>(),
+            c.cb,
+        )
+    };
     let mut p = PERFORMANCE_INFORMATION {
         cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
         ..Default::default()
@@ -328,7 +334,11 @@ mod tests {
     #[test]
     fn the_derived_counts_saturate() {
         assert_eq!(derived(1000, 100, 300, 800), (500, 600));
-        assert_eq!(derived(100, 300, 300, 100), (0, 0), "saturating, not wrapping");
+        assert_eq!(
+            derived(100, 300, 300, 100),
+            (0, 0),
+            "saturating, not wrapping"
+        );
         assert_eq!(derived(0, 0, 0, 0), (0, 0));
     }
 }

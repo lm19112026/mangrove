@@ -480,10 +480,11 @@ fn patch(list: &HostList, copier: &Copier, view: &Widened, prepared: Prepared) {
             u64::from(segment.copy_len),
         );
     }
-    let mut barriers: smallvec::SmallVec<[(&ID3D12Resource, BufferState, BufferState); 8]> = sources
-        .iter()
-        .map(|&b| (b, BufferState::CopySource, BufferState::UnorderedAccess))
-        .collect();
+    let mut barriers: smallvec::SmallVec<[(&ID3D12Resource, BufferState, BufferState); 8]> =
+        sources
+            .iter()
+            .map(|&b| (b, BufferState::CopySource, BufferState::UnorderedAccess))
+            .collect();
     barriers.push((
         &prepared.patches,
         BufferState::CopyDest,

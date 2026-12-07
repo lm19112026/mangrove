@@ -54,7 +54,11 @@ const DEFAULT_SLOTS: u32 = 16_384;
 pub(super) fn slots_from(value: Option<&str>) -> u32 {
     match value.map(str::trim) {
         Some("1") | Some("on") => DEFAULT_SLOTS,
-        Some(n) => n.parse::<u32>().ok().filter(|&n| n > 1).map_or(0, |n| n.min(1 << 20)),
+        Some(n) => n
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| n > 1)
+            .map_or(0, |n| n.min(1 << 20)),
         None => 0,
     }
 }
@@ -283,7 +287,12 @@ impl Cache {
     /// The descriptor kept for record `key`, if its stamp still holds for
     /// `view`, copied into `to` (a staging slot of the batch's) under the
     /// cache's lock; what the slot holds beside it.
-    pub(super) fn take(&self, key: u64, view: &View, to: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Hit> {
+    pub(super) fn take(
+        &self,
+        key: u64,
+        view: &View,
+        to: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> Option<Hit> {
         let now = stamp_now(view);
         let mut t = self.table();
         self.sweep(&mut t);
@@ -350,7 +359,17 @@ impl Cache {
             }
         };
         host.copy_descriptors_simple(self.kind, 1, self.cpu(slot), from);
-        t.entries.insert(key, Entry { slot, kept, mark, stride, is_tex, stamp: stamp.clone() });
+        t.entries.insert(
+            key,
+            Entry {
+                slot,
+                kept,
+                mark,
+                stride,
+                is_tex,
+                stamp: stamp.clone(),
+            },
+        );
         t.order.push_back(key);
         stat(KEPT, 1);
     }

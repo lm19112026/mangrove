@@ -343,8 +343,14 @@ mod tests {
                 free16 >> 20,
                 free16_0 >> 20
             );
-            assert!(free32 <= free64, "seed {seed}: 32 MiB heaps {free32} free, 64 MiB {free64}");
-            assert!(free16 <= free64, "seed {seed}: 16 MiB heaps {free16} free, 64 MiB {free64}");
+            assert!(
+                free32 <= free64,
+                "seed {seed}: 32 MiB heaps {free32} free, 64 MiB {free64}"
+            );
+            assert!(
+                free16 <= free64,
+                "seed {seed}: 16 MiB heaps {free16} free, 64 MiB {free64}"
+            );
         }
     }
 

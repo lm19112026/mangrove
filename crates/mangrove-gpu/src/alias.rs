@@ -16,7 +16,7 @@
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::System::Memory::{
-    VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
 };
 
 use crate::backend::HostMemory;
@@ -609,11 +609,18 @@ pub enum Unaliased {
     Failed,
 }
 
-const UNALIASED_REASONS: [&str; 5] = ["aliasing off", "protection", "placeholder", "not whole pages", "remap failed"];
+const UNALIASED_REASONS: [&str; 5] = [
+    "aliasing off",
+    "protection",
+    "placeholder",
+    "not whole pages",
+    "remap failed",
+];
 
 /// Bytes committed for the title and not aliased, by [`Unaliased`], since
 /// the last frame report, and over the run.
-static UNALIASED: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+static UNALIASED: [std::sync::atomic::AtomicU64; 10] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 
 /// The runtime committed `len` bytes for the title without aliasing them.
 pub fn note_unaliased(len: usize, why: Unaliased) {
@@ -635,9 +642,18 @@ pub(crate) fn log_unaliased() {
         .iter()
         .zip(run.iter().zip(&now))
         .filter(|(_, (run, _))| **run != 0)
-        .map(|(why, (run, now))| format!("{why} {:.0} MB (+{:.0})", *run as f64 / 1e6, *now as f64 / 1e6))
+        .map(|(why, (run, now))| {
+            format!(
+                "{why} {:.0} MB (+{:.0})",
+                *run as f64 / 1e6,
+                *now as f64 / 1e6
+            )
+        })
         .collect();
-    tracing::info!("title memory committed without zero-copy aliasing, over the run: {}", parts.join(", "));
+    tracing::info!(
+        "title memory committed without zero-copy aliasing, over the run: {}",
+        parts.join(", ")
+    );
 }
 
 /// A second mapping of title pages (`mach_vm_remap` shares them), so they
@@ -650,7 +666,14 @@ struct KeptPages {
 impl KeptPages {
     fn new(base: usize, len: usize) -> Option<Self> {
         // SAFETY: a fresh reservation, released on drop.
-        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                len,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as usize;
         if at == 0 {
             return None;
         }
@@ -692,7 +715,10 @@ fn nonzero_bytes(x: u64) -> u64 {
 /// `old` and `live` hold `snap.len()` bytes, a multiple of 8; `live` is
 /// 8-byte aligned.
 unsafe fn carry_over_lost_writes(old: *const u8, snap: &[u8], live: *mut u8) -> usize {
-    use std::sync::atomic::{AtomicU64, Ordering::{AcqRel, Acquire}};
+    use std::sync::atomic::{
+        AtomicU64,
+        Ordering::{AcqRel, Acquire},
+    };
     let mut carried = 0;
     for (i, s) in snap.as_chunks::<8>().0.iter().enumerate() {
         let s = u64::from_ne_bytes(*s);
@@ -748,7 +774,11 @@ pub(crate) unsafe fn remap_title_buffer(
     // threads while it moves: a write between the copy and the remap would
     // land in the old pages, which the remap drops. They stay mapped at
     // `kept` until what they took after the snapshot went over.
-    let kept = if preserve_contents { Some(KeptPages::new(base, len)?) } else { None };
+    let kept = if preserve_contents {
+        Some(KeptPages::new(base, len)?)
+    } else {
+        None
+    };
     let snap = kept.as_ref().map(|_| {
         // SAFETY: `base` is a committed `len`-byte mapping.
         unsafe { std::slice::from_raw_parts(base as *const u8, len) }.to_vec()
@@ -880,10 +910,10 @@ pub(crate) mod tests {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows_sys::Win32::System::Diagnostics::Debug::{
-        AddVectoredExceptionHandler, RemoveVectoredExceptionHandler, EXCEPTION_POINTERS,
+        AddVectoredExceptionHandler, EXCEPTION_POINTERS, RemoveVectoredExceptionHandler,
     };
     use windows_sys::Win32::System::Memory::{
-        VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, PAGE_READONLY,
+        MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualProtect, VirtualQuery,
     };
 
     struct AliasedAlloc {
@@ -1291,7 +1321,8 @@ pub(crate) mod tests {
         old[17] = 0xb1; // two bytes of one word: one lost, one newer
         set(&mut live, 18, 0xc2);
         // SAFETY: three 32-byte buffers; `live` is 8-byte aligned.
-        let carried = unsafe { carry_over_lost_writes(old.as_ptr(), &snap, live.as_mut_ptr().cast::<u8>()) };
+        let carried =
+            unsafe { carry_over_lost_writes(old.as_ptr(), &snap, live.as_mut_ptr().cast::<u8>()) };
         assert_eq!(byte(&live, 3), 0xa3);
         assert_eq!(byte(&live, 9), 0xb9, "the write since the remap stays");
         assert_eq!((byte(&live, 17), byte(&live, 18)), (0xb1, 0xc2));
@@ -1309,7 +1340,14 @@ pub(crate) mod tests {
         }
         let len = 16 << 20;
         // SAFETY: a fresh allocation, released below.
-        let p = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        let p = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                len,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as usize;
         assert_ne!(p, 0);
         let words = len / 8;
         let started = std::sync::Arc::new(AtomicBool::new(false));
@@ -1334,8 +1372,10 @@ pub(crate) mod tests {
         assert!(alias_region(p, len, true), "alias_region failed");
         writer.join().unwrap();
         let lost = (0..words)
-            // SAFETY: word `i` of the allocation.
-            .filter(|&i| unsafe { ((p as *const u64).add(i)).read_volatile() } != i as u64 | 1 << 63)
+            .filter(
+                // SAFETY: word `i` of the allocation.
+                |&i| unsafe { ((p as *const u64).add(i)).read_volatile() } != i as u64 | 1 << 63,
+            )
             .count();
         unalias_region(p);
         // SAFETY: our allocation.
@@ -1451,19 +1491,26 @@ pub(crate) mod tests {
         // SAFETY: allocating two independent `2 * PAGE` regions for test.
         let (a, b) = unsafe {
             (
-                VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
-                    .cast::<u8>(),
-                VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
-                    .cast::<u8>(),
+                VirtualAlloc(
+                    std::ptr::null(),
+                    len,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+                .cast::<u8>(),
+                VirtualAlloc(
+                    std::ptr::null(),
+                    len,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+                .cast::<u8>(),
             )
         };
         assert!(!a.is_null() && !b.is_null());
         assert!(alias_region(a as usize, len, true));
         for k in 0..2 {
-            crate::watch::title_memory_aliased(
-                b as usize + k * PAGE,
-                &[a as usize + k * PAGE],
-            );
+            crate::watch::title_memory_aliased(b as usize + k * PAGE, &[a as usize + k * PAGE]);
         }
         assert!(alias_region(b as usize, len, true));
         let sa = crate::shadow::find(a as u64, 64).expect("canonical shadow");

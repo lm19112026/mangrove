@@ -1139,7 +1139,9 @@ impl<'a> Lanes<'a> {
         // still come from the same known mask, in their original order.
         if self.p.wave64 {
             let source = (self.move_source(k.0), self.move_source(k.1));
-            if source != k && let Some(&m) = self.masks.get(&source) {
+            if source != k
+                && let Some(&m) = self.masks.get(&source)
+            {
                 self.masks.insert(k, m);
                 return (m, true);
             }

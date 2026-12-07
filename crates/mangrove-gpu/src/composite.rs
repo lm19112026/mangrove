@@ -50,11 +50,7 @@ pub(crate) fn output_size_for_target(source: (u32, u32), target: (u32, u32)) -> 
     size_for_target(source, target, *cap)
 }
 
-fn size_for_target(
-    source: (u32, u32),
-    target: (u32, u32),
-    cap: Option<(u32, u32)>,
-) -> (u32, u32) {
+fn size_for_target(source: (u32, u32), target: (u32, u32), cap: Option<(u32, u32)>) -> (u32, u32) {
     const MAX: u32 = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
     let limit = cap.map_or((MAX, MAX), |cap| {
         // With an explicit cap, a smaller source also bounds presentation.
@@ -164,7 +160,9 @@ pub(crate) fn grade() -> Option<[f32; 3]> {
                 curve = g[2],
                 "the picture is graded when presented (MANGROVE_GRADE)"
             ),
-            None => tracing::info!("the picture is presented as the title made it (MANGROVE_GRADE neutral or off)"),
+            None => tracing::info!(
+                "the picture is presented as the title made it (MANGROVE_GRADE neutral or off)"
+            ),
         }
         grade
     })
@@ -261,7 +259,10 @@ impl Compositor {
             let slot = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: at.ptr + (i * self.step) as usize,
             };
-            for (i, (texture, format)) in [picture, overlay.unwrap_or(picture)].into_iter().enumerate() {
+            for (i, (texture, format)) in [picture, overlay.unwrap_or(picture)]
+                .into_iter()
+                .enumerate()
+            {
                 let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                     Format: format,
                     ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -444,7 +445,10 @@ mod tests {
     #[test]
     fn generated_and_real_pictures_share_the_active_viewport() {
         let Some(host) = crate::host::host() else {
-            assert!(!crate::switch::on("MANGROVE_TEST_NO_SKIP"), "viewport readback needs D3D12");
+            assert!(
+                !crate::switch::on("MANGROVE_TEST_NO_SKIP"),
+                "viewport readback needs D3D12"
+            );
             return;
         };
         const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -468,7 +472,9 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         });
-        let pictures = frames.each_ref().map(|pixels| texture(W, H, pixels, &upload, &mut keep));
+        let pictures = frames
+            .each_ref()
+            .map(|pixels| texture(W, H, pixels, &upload, &mut keep));
         let mut ui = [[0; 4]; (W * H) as usize];
         ui[1] = [32, 240, 64, 255];
         let overlay = texture(W, H, &ui, &upload, &mut keep);
@@ -495,15 +501,31 @@ mod tests {
             for (picture, expected) in pictures.iter().zip(&frames) {
                 let run = host.new_list().unwrap();
                 let (source, after) = prepare_present_source(
-                    &host.device, &run, (picture, format, READ), READ, Some(&pass),
+                    &host.device,
+                    &run,
+                    (picture, format, READ),
+                    READ,
+                    Some(&pass),
                 );
                 run.copy_texture_region(
-                    &TextureCopyLocation::PlacedFootprint { resource: &readback, footprint },
-                    0, 0, 0,
-                    &TextureCopyLocation::Subresource { resource: &source, index: 0 },
+                    &TextureCopyLocation::PlacedFootprint {
+                        resource: &readback,
+                        footprint,
+                    },
+                    0,
+                    0,
+                    0,
+                    &TextureCopyLocation::Subresource {
+                        resource: &source,
+                        index: 0,
+                    },
                     None,
                 );
-                run.texture_barrier(&source, TextureState::COPY_SOURCE, TextureState(after.0 as u32));
+                run.texture_barrier(
+                    &source,
+                    TextureState::COPY_SOURCE,
+                    TextureState(after.0 as u32),
+                );
                 run.close();
                 host.execute(&[&run]);
                 let mut data = std::ptr::null_mut();
@@ -520,7 +542,8 @@ mod tests {
                             [0, 0, 0, 255]
                         };
                         // SAFETY: x and y are within the mapped footprint.
-                        let actual = unsafe { *data.cast::<[u8; 4]>().add((y * stride / 4 + x) as usize) };
+                        let actual =
+                            unsafe { *data.cast::<[u8; 4]>().add((y * stride / 4 + x) as usize) };
                         assert_eq!(actual, expected, "canvas {width}x{height}, texel {x},{y}");
                     }
                 }
@@ -600,7 +623,9 @@ mod tests {
             upload.Map(0, None, Some(&mut data)).unwrap();
             for y in 0..height {
                 for x in 0..width {
-                    let at = data.cast::<u8>().add((y * (width * 4).next_multiple_of(256) + x * 4) as usize);
+                    let at = data
+                        .cast::<u8>()
+                        .add((y * (width * 4).next_multiple_of(256) + x * 4) as usize);
                     std::ptr::copy_nonoverlapping(texels[(y * width + x) as usize].as_ptr(), at, 4);
                 }
             }
@@ -666,7 +691,9 @@ mod tests {
     }
 
     fn check_presented_pixels((w, h): (u32, u32), (image_w, image_h): (u32, u32)) {
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
         let compositor = Compositor::new(&host.device).unwrap();
         let left = (w - image_w) / 2;
@@ -685,9 +712,20 @@ mod tests {
         for blend in [false, true] {
             let run = host.new_list().unwrap();
             let result = result_texture(&host.device, u64::from(w), h, format).unwrap();
-            compositor.record(&host.device, &run, (&picture, format),
-                blend.then_some((&overlay, format)), &result, format, None);
-            let back = buffer(D3D12_HEAP_TYPE_READBACK, u64::from(stride) * u64::from(h), D3D12_RESOURCE_STATE_COPY_DEST);
+            compositor.record(
+                &host.device,
+                &run,
+                (&picture, format),
+                blend.then_some((&overlay, format)),
+                &result,
+                format,
+                None,
+            );
+            let back = buffer(
+                D3D12_HEAP_TYPE_READBACK,
+                u64::from(stride) * u64::from(h),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
             run.texture_barrier(
                 &result,
                 TextureState::UNORDERED_ACCESS,
@@ -730,15 +768,20 @@ mod tests {
                         };
                     }
                     // SAFETY: x and y are inside the mapped output footprint.
-                    let actual = unsafe { *data.cast::<[u8; 4]>().add((y * stride / 4 + x) as usize) };
-                    assert!(actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
-                        "pixel {x},{y}, overlay {blend}: {actual:?} vs {expected:?}");
+                    let actual =
+                        unsafe { *data.cast::<[u8; 4]>().add((y * stride / 4 + x) as usize) };
+                    assert!(
+                        actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
+                        "pixel {x},{y}, overlay {blend}: {actual:?} vs {expected:?}"
+                    );
                 }
             }
             // SAFETY: this test owns the finished readback.
             unsafe { back.Unmap(0, None) };
         }
-        eprintln!("verified {image_w}x{image_h} image on {w}x{h} output with and without the overlay");
+        eprintln!(
+            "verified {image_w}x{image_h} image on {w}x{h} output with and without the overlay"
+        );
     }
 
     #[test]
@@ -814,11 +857,20 @@ mod tests {
         let texel = |x: usize, y: usize| unsafe { *data.cast::<[u8; 4]>().add(y * 64 + x) };
         // Luma 0.4614: each channel goes 1.5 times as far from it.
         let vivid = texel(1, 0);
-        assert!(vivid.iter().zip([241, 91, 16, 77]).all(|(a, b)| a.abs_diff(b) <= 1),
-            "saturated orange: {vivid:?}");
+        assert!(
+            vivid
+                .iter()
+                .zip([241, 91, 16, 77])
+                .all(|(a, b)| a.abs_diff(b) <= 1),
+            "saturated orange: {vivid:?}"
+        );
         let gray = texel(2, 2);
-        assert!(gray.iter().zip([128, 128, 128, 77]).all(|(a, b)| a.abs_diff(b) <= 1),
-            "a gray stays: {gray:?}");
+        assert!(
+            gray.iter()
+                .zip([128, 128, 128, 77])
+                .all(|(a, b)| a.abs_diff(b) <= 1),
+            "a gray stays: {gray:?}"
+        );
     }
 
     /// A 4x4 red picture under a 2x2 overlay whose top-left texel is opaque
@@ -891,7 +943,12 @@ mod tests {
         );
         assert_eq!(texel(3, 3), [255, 0, 0, 255]);
         let mixed = texel(1, 1);
-        assert!(mixed.iter().zip([88, 143, 24, 255]).all(|(a, b)| a.abs_diff(b) <= 1),
-            "filter the alpha-weighted colors at the boundary with clear texels: {mixed:?}");
+        assert!(
+            mixed
+                .iter()
+                .zip([88, 143, 24, 255])
+                .all(|(a, b)| a.abs_diff(b) <= 1),
+            "filter the alpha-weighted colors at the boundary with clear texels: {mixed:?}"
+        );
     }
 }

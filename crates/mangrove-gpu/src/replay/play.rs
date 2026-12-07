@@ -25,9 +25,9 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
 use super::edit;
-pub use super::look::{find, listing};
-use super::look::hex;
 use super::gpu::{self, Seen, Worker};
+use super::look::hex;
+pub use super::look::{find, listing};
 use super::plain::{self, median};
 use super::snap::read_sub;
 use super::states::{
@@ -435,9 +435,10 @@ impl Report {
                 _ = writeln!(
                     t,
                     "  picture: differs from the presented one, PSNR {db:.1} dB{}",
-                    self.picture_differs.map_or(String::new(), |(n, most)| format!(
-                        ": {n} pixels differ, by {most} of 255 at the most"
-                    ))
+                    self.picture_differs
+                        .map_or(String::new(), |(n, most)| format!(
+                            ": {n} pixels differ, by {most} of 255 at the most"
+                        ))
                 )
             }
             None => {}
@@ -807,7 +808,13 @@ fn differing(a: &[u8], b: &[u8]) -> (usize, u8) {
     for (x, y) in a.as_chunks::<3>().0.iter().zip(b.as_chunks::<3>().0) {
         if x != y {
             n += 1;
-            most = most.max(x.iter().zip(y).map(|(p, q)| p.abs_diff(*q)).max().unwrap_or(0));
+            most = most.max(
+                x.iter()
+                    .zip(y)
+                    .map(|(p, q)| p.abs_diff(*q))
+                    .max()
+                    .unwrap_or(0),
+            );
         }
     }
     (n, most)
@@ -993,7 +1000,10 @@ impl Player {
         // Timestamps around nothing, a copy of 64 MB, and four of them.
         const SIZE: u64 = 64 << 20;
         let make = |kind| gpu::buffer(&self.device, kind, SIZE, D3D12_RESOURCE_FLAG_NONE);
-        let (a, b) = (make(D3D12_HEAP_TYPE_DEFAULT)?.0, make(D3D12_HEAP_TYPE_DEFAULT)?.0);
+        let (a, b) = (
+            make(D3D12_HEAP_TYPE_DEFAULT)?.0,
+            make(D3D12_HEAP_TYPE_DEFAULT)?.0,
+        );
         let (back, data) = gpu::buffer(
             &self.device,
             D3D12_HEAP_TYPE_READBACK,
@@ -1089,15 +1099,21 @@ impl Player {
         match va {
             Va::At { res, offset } if *res == edit::BATCH_TABLE => {
                 // SAFETY: a plain query on a live buffer.
-                self.batch_buffer.as_ref().map_or(0, |b| unsafe { b.0.GetGPUVirtualAddress() } + offset)
+                self.batch_buffer
+                    .as_ref()
+                    .map_or(0, |b| unsafe { b.0.GetGPUVirtualAddress() } + offset)
             }
             Va::At { res, offset } if *res == edit::HOISTED => {
                 // SAFETY: a plain query on a live buffer.
-                self.hoisted.as_ref().map_or(0, |r| unsafe { r.GetGPUVirtualAddress() } + offset)
+                self.hoisted
+                    .as_ref()
+                    .map_or(0, |r| unsafe { r.GetGPUVirtualAddress() } + offset)
             }
             Va::At { res, offset } if *res == edit::RESULTS => {
                 // SAFETY: a plain query on a live buffer.
-                self.results.as_ref().map_or(0, |r| unsafe { r.GetGPUVirtualAddress() } + offset)
+                self.results
+                    .as_ref()
+                    .map_or(0, |r| unsafe { r.GetGPUVirtualAddress() } + offset)
             }
             Va::At { res, offset } => self.objects.get(res).map_or(0, |o| o.va + offset),
             _ => 0,
@@ -1148,7 +1164,10 @@ impl Player {
         let mut uav: HashSet<u32> = HashSet::new();
         let mut formats: HashMap<u32, HashSet<i32>> = HashMap::new();
         let mut note = |s: &wire::Slot| {
-            if s.kind == wire::slot::EMPTY || s.kind == wire::slot::SAMPLER || s.kind == wire::slot::CBV {
+            if s.kind == wire::slot::EMPTY
+                || s.kind == wire::slot::SAMPLER
+                || s.kind == wire::slot::CBV
+            {
                 return;
             }
             if s.kind == wire::slot::UAV {
@@ -1178,7 +1197,27 @@ impl Player {
         let typeless = |f: i32| {
             matches!(
                 f,
-                1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97
+                1 | 5
+                    | 9
+                    | 15
+                    | 19
+                    | 23
+                    | 27
+                    | 33
+                    | 39
+                    | 44
+                    | 48
+                    | 53
+                    | 60
+                    | 70
+                    | 73
+                    | 76
+                    | 79
+                    | 82
+                    | 90
+                    | 92
+                    | 94
+                    | 97
             )
         };
         let (mut no_uav, mut typed, mut uncast) = (0, 0, 0);
@@ -1186,7 +1225,8 @@ impl Player {
             if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
                 continue;
             }
-            let (mut flags, mut format, mut castable) = (r.desc.flags, r.desc.format, r.castable.clone());
+            let (mut flags, mut format, mut castable) =
+                (r.desc.flags, r.desc.format, r.castable.clone());
             let views = formats.get(&r.id);
             if has("list") && r.desc.width * u64::from(r.desc.height) >= 1 << 20 {
                 notes.push(format!(
@@ -1203,8 +1243,14 @@ impl Player {
                         Place::Committed { .. } => "committed",
                         Place::BackBuffer {} => "back buffer",
                     },
-                    views.map(|v| v.iter().copied().collect::<Vec<_>>()).unwrap_or_default(),
-                    if uav.contains(&r.id) { ", written by a view" } else { "" }
+                    views
+                        .map(|v| v.iter().copied().collect::<Vec<_>>())
+                        .unwrap_or_default(),
+                    if uav.contains(&r.id) {
+                        ", written by a view"
+                    } else {
+                        ""
+                    }
                 ));
             }
             if has("no-uav") && flags & 0x4 != 0 && !uav.contains(&r.id) {
@@ -1215,7 +1261,13 @@ impl Player {
                 && v.len() == 1
             {
                 let only = *v.iter().next().expect("one");
-                if has("typed") && typeless(format) && castable.is_empty() && only != 0 && !typeless(only) && flags & 0x2 == 0 {
+                if has("typed")
+                    && typeless(format)
+                    && castable.is_empty()
+                    && only != 0
+                    && !typeless(only)
+                    && flags & 0x2 == 0
+                {
                     format = only;
                     typed += 1;
                 }
@@ -1628,7 +1680,11 @@ impl Player {
                 Cmd::Targets { colors, depth } => {
                     let mut all: Vec<String> =
                         colors.iter().map(|s| self.resource_name(s.res)).collect();
-                    all.extend(depth.iter().map(|s| format!("depth {}", self.resource_name(s.res))));
+                    all.extend(
+                        depth
+                            .iter()
+                            .map(|s| format!("depth {}", self.resource_name(s.res))),
+                    );
                     now = match all.len() {
                         0..=2 => all.join(" + "),
                         n => format!("{} + {} more", all[0], n - 1),
@@ -1646,7 +1702,9 @@ impl Player {
             if !c.works() {
                 continue;
             }
-            *kinds.entry(edit::kind(c, &dispatches, &mesh, bound)).or_default() += 1;
+            *kinds
+                .entry(edit::kind(c, &dispatches, &mesh, bound))
+                .or_default() += 1;
             if c.runs_shaders() {
                 *pipelines.entry(self.group(bound)).or_default() += 1;
                 let draws = !matches!(c, Cmd::Dispatch { .. })
@@ -1927,12 +1985,8 @@ impl Player {
                     let mut filled = 1;
                     while filled < n {
                         let m = filled.min(n - filled).min(1 << 16);
-                        self.device.CopyDescriptorsSimple(
-                            m,
-                            at(first + filled),
-                            at(*first),
-                            kind,
-                        );
+                        self.device
+                            .CopyDescriptorsSimple(m, at(first + filled), at(*first), kind);
                         filled += m;
                     }
                 }
@@ -2895,12 +2949,7 @@ impl Player {
     }
 
     /// The frame's lists, edited: for each submission, its lists' commands.
-    fn edited(
-        &self,
-        o: &Options,
-        report: &mut Report,
-        also: &HashSet<u32>,
-    ) -> Vec<Vec<Vec<Cmd>>> {
+    fn edited(&self, o: &Options, report: &mut Report, also: &HashSet<u32>) -> Vec<Vec<Vec<Cmd>>> {
         let mut skip: HashSet<u32> = self
             .frame
             .pipelines
@@ -2923,7 +2972,10 @@ impl Player {
         let dispatching = self.kinds().1;
         let (mut hoisted, mut hoisted_at) = (0, 0u64);
         let mut batches = (0, 0);
-        self.batch_table.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.batch_table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         if !o.skip_shaders.is_empty() {
             report
                 .notes
@@ -2935,7 +2987,11 @@ impl Player {
             .frame
             .resources
             .iter()
-            .filter(|r| o.skip_copies.iter().any(|s| !s.is_empty() && r.name.contains(s.as_str())))
+            .filter(|r| {
+                o.skip_copies
+                    .iter()
+                    .any(|s| !s.is_empty() && r.name.contains(s.as_str()))
+            })
             .map(|r| r.id)
             .collect();
         let mut copies = 0;
@@ -2979,17 +3035,18 @@ impl Player {
                 }
                 if o.keep_clamps {
                     let (passes, n);
-                    (cmds, passes, n) = edit::skip_clamped(
-                        cmds,
-                        &clamps.0,
-                        &clamps.1,
-                        &mut kept,
-                    );
+                    (cmds, passes, n) = edit::skip_clamped(cmds, &clamps.0, &clamps.1, &mut kept);
                     clamped = (clamped.0 + passes, clamped.1 + n);
                 }
                 if o.hoist_clamps && !o.keep_clamps {
                     let n;
-                    (cmds, n) = edit::hoist_clamps(cmds, &clamps.0, &clamps.1, &dispatching, &mut hoisted_at);
+                    (cmds, n) = edit::hoist_clamps(
+                        cmds,
+                        &clamps.0,
+                        &clamps.1,
+                        &dispatching,
+                        &mut hoisted_at,
+                    );
                     hoisted += n;
                 }
                 if o.batch_clamps && !o.keep_clamps {
@@ -3446,7 +3503,11 @@ impl Player {
                 }
                 _ => None,
             };
-            let version = if waited { None } else { Some(self.version_of.get(i).copied().unwrap_or(0)) };
+            let version = if waited {
+                None
+            } else {
+                Some(self.version_of.get(i).copied().unwrap_or(0))
+            };
             let mut built = Vec::new();
             for cmds in lists {
                 let open = self.open(heap.as_ref(), &mut next)?;
@@ -4126,7 +4187,11 @@ impl Player {
                     for l in &all {
                         let began = Instant::now();
                         // SAFETY: a closed list whose last run has finished.
-                        unsafe { self.worker.queue.ExecuteCommandLists(std::slice::from_ref(l)) };
+                        unsafe {
+                            self.worker
+                                .queue
+                                .ExecuteCommandLists(std::slice::from_ref(l))
+                        };
                         self.worker
                             .idle()
                             .context("the device was lost running the frame")?;
@@ -4151,11 +4216,7 @@ impl Player {
             frame = sum;
             if let Some(resolve) = &s.resolve {
                 // SAFETY: a closed list.
-                unsafe {
-                    self.worker
-                        .queue
-                        .ExecuteCommandLists(&[cast(&resolve.1)?])
-                };
+                unsafe { self.worker.queue.ExecuteCommandLists(&[cast(&resolve.1)?]) };
                 self.worker.idle()?;
             }
         } else {
@@ -4198,11 +4259,7 @@ impl Player {
             frame = began.elapsed();
             if let Some(resolve) = &s.resolve {
                 // SAFETY: a closed list.
-                unsafe {
-                    self.worker
-                        .queue
-                        .ExecuteCommandLists(&[cast(&resolve.1)?])
-                };
+                unsafe { self.worker.queue.ExecuteCommandLists(&[cast(&resolve.1)?]) };
                 self.worker.idle()?;
             }
         }
@@ -4334,10 +4391,16 @@ impl Player {
         }
         let submits = self.edited(o, &mut report, also);
         if o.batch_clamps {
-            let table = std::mem::take(&mut *self.batch_table.lock().unwrap_or_else(|e| e.into_inner()));
+            let table =
+                std::mem::take(&mut *self.batch_table.lock().unwrap_or_else(|e| e.into_inner()));
             let bytes = (table.len() as u64 * 4).max(16);
             if self.batch_buffer.as_ref().is_none_or(|b| b.1 < bytes) {
-                let (made, data) = gpu::buffer(&self.device, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_FLAG_NONE)?;
+                let (made, data) = gpu::buffer(
+                    &self.device,
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    bytes,
+                    D3D12_RESOURCE_FLAG_NONE,
+                )?;
                 self.batch_buffer = Some((made, bytes, data as usize));
             }
             let at = self.batch_buffer.as_ref().expect("made above").2;
@@ -4386,11 +4449,7 @@ impl Player {
     /// does nothing takes. `whole` is the run of the frame whose time the
     /// pieces share out.
     #[allow(clippy::type_complexity)]
-    fn in_pieces(
-        &mut self,
-        s: &Sends,
-        whole: &Ran,
-    ) -> Result<Pieces> {
+    fn in_pieces(&mut self, s: &Sends, whole: &Ran) -> Result<Pieces> {
         let (mesh, dispatches) = self.kinds();
         // By submission: each piece's kind, pipeline, commands and ms.
         let mut all: Vec<Vec<(&'static str, u32, u32, f64)>> = Vec::new();
@@ -4415,9 +4474,7 @@ impl Player {
                         list.Close()
                             .context("a piece of a list could not be recorded")?;
                         let began = Instant::now();
-                        self.worker
-                            .queue
-                            .ExecuteCommandLists(&[Some(list.cast()?)]);
+                        self.worker.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                         self.worker
                             .idle()
                             .context("the device was lost running a piece of the frame")?;
@@ -4472,12 +4529,14 @@ impl Player {
             pieces,
             picture,
         } = p;
-        let ms = |stamps: &[u64], a: u32, b: u32| match (stamps.get(a as usize), stamps.get(b as usize)) {
-            (Some(a), Some(b)) if self.frequency > 0.0 => {
-                b.saturating_sub(*a) as f64 * 1e3 / self.frequency
-            }
-            _ => 0.0,
-        };
+        let ms =
+            |stamps: &[u64], a: u32, b: u32| match (stamps.get(a as usize), stamps.get(b as usize))
+            {
+                (Some(a), Some(b)) if self.frequency > 0.0 => {
+                    b.saturating_sub(*a) as f64 * 1e3 / self.frequency
+                }
+                _ => 0.0,
+            };
         let lists: Vec<&Built> = sends.steps.iter().flat_map(|(_, l)| l).collect();
         let (Some(first), Some(last)) = (lists.first(), lists.last()) else {
             bail!("no lists to run");
@@ -4628,7 +4687,11 @@ impl Player {
     fn by_stamps(&self, built: &Sends, stamps: &[&Vec<u64>], o: &Options, report: &mut Report) {
         let mut kinds: BTreeMap<&str, (Vec<f64>, u32)> = BTreeMap::new();
         let mut shaders: HashMap<u32, (Vec<f64>, u32)> = HashMap::new();
-        let loops = if stamps.len() > 2 { &stamps[1..] } else { stamps };
+        let loops = if stamps.len() > 2 {
+            &stamps[1..]
+        } else {
+            stamps
+        };
         for stamps in loops {
             let mut of_kind: BTreeMap<&str, (f64, u32)> = BTreeMap::new();
             let mut of_shader: HashMap<u32, (f64, u32)> = HashMap::new();
@@ -4677,14 +4740,12 @@ impl Player {
     /// The time by command from runs in pieces: the median of the loops,
     /// without the first where there are others.
     #[allow(clippy::type_complexity)]
-    fn by_pieces(
-        &self,
-        sends: &Sends,
-        pieces: &[Pieces],
-        o: &Options,
-        report: &mut Report,
-    ) {
-        let loops = if pieces.len() > 2 { &pieces[1..] } else { pieces };
+    fn by_pieces(&self, sends: &Sends, pieces: &[Pieces], o: &Options, report: &mut Report) {
+        let loops = if pieces.len() > 2 {
+            &pieces[1..]
+        } else {
+            pieces
+        };
         // The heaviest pieces: the median of each over the loops.
         let (mesh, dispatches) = self.kinds();
         let mut each: Vec<(f64, f64, usize, usize, usize)> = Vec::new();
@@ -4693,7 +4754,12 @@ impl Player {
             for (j, cmds) in lists.iter().enumerate() {
                 for k in 0..edit::pieces(cmds, &dispatches, &mesh).len() {
                     let of = |which: fn(&(f64, f64)) -> f64| {
-                        median(&loops.iter().filter_map(|l| l.2.get(n).map(which)).collect::<Vec<_>>())
+                        median(
+                            &loops
+                                .iter()
+                                .filter_map(|l| l.2.get(n).map(which))
+                                .collect::<Vec<_>>(),
+                        )
                     };
                     each.push((of(|t| t.0), of(|t| t.1), i, j, k));
                     n += 1;
@@ -4806,7 +4872,15 @@ impl Player {
                     1 => self.name_of(g.1[0]),
                     several => format!("{} ({several} pipelines)", self.name_of(g.1[0])),
                 };
-                (if heavy.is_empty() { key(g.2, g.4) } else { weight(&g.1) }, name, g.1.clone())
+                (
+                    if heavy.is_empty() {
+                        key(g.2, g.4)
+                    } else {
+                        weight(&g.1)
+                    },
+                    name,
+                    g.1.clone(),
+                )
             })
             .collect();
         heaviest.sort_by(|a, b| b.0.total_cmp(&a.0));

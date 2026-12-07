@@ -20,7 +20,10 @@ pub(crate) struct Lines {
 
 impl Lines {
     pub(crate) const fn new() -> Self {
-        Self { last: AtomicU64::new(NONE), since: AtomicU64::new(0) }
+        Self {
+            last: AtomicU64::new(NONE),
+            since: AtomicU64::new(0),
+        }
     }
 
     /// A step at `now_ms`: if it writes a line, the steps since the last
@@ -29,7 +32,12 @@ impl Lines {
         self.since.fetch_add(1, Relaxed);
         let last = self.last.load(Relaxed);
         let due = last == NONE || now_ms.saturating_sub(last) >= 1000;
-        if due && self.last.compare_exchange(last, now_ms, Relaxed, Relaxed).is_ok() {
+        if due
+            && self
+                .last
+                .compare_exchange(last, now_ms, Relaxed, Relaxed)
+                .is_ok()
+        {
             Some(self.since.swap(0, Relaxed))
         } else {
             None
@@ -67,7 +75,11 @@ mod tests {
         for t in [5_001, 5_400, 5_999] {
             assert_eq!(lines.step(t), None, "within the second: no line at {t}");
         }
-        assert_eq!(lines.step(6_000), Some(4), "a second later: the three before and this one");
+        assert_eq!(
+            lines.step(6_000),
+            Some(4),
+            "a second later: the three before and this one"
+        );
         assert_eq!(lines.step(6_500), None);
     }
 

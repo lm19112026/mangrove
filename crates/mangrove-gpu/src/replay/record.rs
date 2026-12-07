@@ -950,14 +950,38 @@ fn list_interfaces() -> [(GUID, usize); 9] {
     use hook::methods;
     [
         (ID3D12CommandList::IID, methods::<ID3D12CommandList_Vtbl>()),
-        (ID3D12GraphicsCommandList::IID, methods::<ID3D12GraphicsCommandList_Vtbl>()),
-        (ID3D12GraphicsCommandList1::IID, methods::<ID3D12GraphicsCommandList1_Vtbl>()),
-        (ID3D12GraphicsCommandList2::IID, methods::<ID3D12GraphicsCommandList2_Vtbl>()),
-        (ID3D12GraphicsCommandList3::IID, methods::<ID3D12GraphicsCommandList3_Vtbl>()),
-        (ID3D12GraphicsCommandList4::IID, methods::<ID3D12GraphicsCommandList4_Vtbl>()),
-        (ID3D12GraphicsCommandList5::IID, methods::<ID3D12GraphicsCommandList5_Vtbl>()),
-        (ID3D12GraphicsCommandList6::IID, methods::<ID3D12GraphicsCommandList6_Vtbl>()),
-        (ID3D12GraphicsCommandList7::IID, methods::<ID3D12GraphicsCommandList7_Vtbl>()),
+        (
+            ID3D12GraphicsCommandList::IID,
+            methods::<ID3D12GraphicsCommandList_Vtbl>(),
+        ),
+        (
+            ID3D12GraphicsCommandList1::IID,
+            methods::<ID3D12GraphicsCommandList1_Vtbl>(),
+        ),
+        (
+            ID3D12GraphicsCommandList2::IID,
+            methods::<ID3D12GraphicsCommandList2_Vtbl>(),
+        ),
+        (
+            ID3D12GraphicsCommandList3::IID,
+            methods::<ID3D12GraphicsCommandList3_Vtbl>(),
+        ),
+        (
+            ID3D12GraphicsCommandList4::IID,
+            methods::<ID3D12GraphicsCommandList4_Vtbl>(),
+        ),
+        (
+            ID3D12GraphicsCommandList5::IID,
+            methods::<ID3D12GraphicsCommandList5_Vtbl>(),
+        ),
+        (
+            ID3D12GraphicsCommandList6::IID,
+            methods::<ID3D12GraphicsCommandList6_Vtbl>(),
+        ),
+        (
+            ID3D12GraphicsCommandList7::IID,
+            methods::<ID3D12GraphicsCommandList7_Vtbl>(),
+        ),
     ]
 }
 
@@ -1400,8 +1424,7 @@ unsafe extern "system" fn create_list(
             });
             // Every interface of it we hook, and the one it is submitted
             // as: each pointer with as many methods as its newest interface.
-            let mut all: Vec<(Ptr, usize)> =
-                vec![(p, hook::methods::<ID3D12CommandList_Vtbl>())];
+            let mut all: Vec<(Ptr, usize)> = vec![(p, hook::methods::<ID3D12CommandList_Vtbl>())];
             for (iid, methods) in list_interfaces() {
                 if let Some(q) = query(p, &iid) {
                     match all.iter_mut().find(|a| a.0 == q.as_raw()) {
@@ -1418,12 +1441,7 @@ unsafe extern "system" fn create_list(
             }
             for (q, methods) in all {
                 // The state's address is kept for good, as the table is.
-                hook::install(
-                    q,
-                    Arc::into_raw(state.clone()).cast(),
-                    methods,
-                    list_table,
-                );
+                hook::install(q, Arc::into_raw(state.clone()).cast(), methods, list_table);
                 write(&r.lists).insert(q as usize, state.clone());
                 r.tell_gone(
                     &*borrow::<ID3D12CommandList>(q),

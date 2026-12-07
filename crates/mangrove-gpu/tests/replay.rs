@@ -38,10 +38,20 @@ fn a_frame_recorded_through_the_host_layer_is_replayed() {
     // uses of textures need transitions gets a prelude list just before it,
     // and the capture holds every list the host layer submitted.
     assert!(notes.contains("3 submissions, 5 lists"), "{notes}");
-    for bad in ["not recorded", "not in the capture", "not whole", "lost its hooks", "not seen made"] {
+    for bad in [
+        "not recorded",
+        "not in the capture",
+        "not whole",
+        "lost its hooks",
+        "not seen made",
+    ] {
         assert!(!notes.contains(bad), "{bad}: {notes}");
     }
-    assert!(std::fs::read(capture.join("frame-0.png")).unwrap().starts_with(b"\x89PNG"));
+    assert!(
+        std::fs::read(capture.join("frame-0.png"))
+            .unwrap()
+            .starts_with(b"\x89PNG")
+    );
 
     // As the runtime runs it: each submission waited for.
     let options = Options {
@@ -53,28 +63,60 @@ fn a_frame_recorded_through_the_host_layer_is_replayed() {
     assert_eq!((frame.number, frame.world, frame.partial), (9, 4, false));
     assert_eq!(frame.submits.len(), 3);
     // Each of the frame's lists [1, 2, 1], with the preludes before them.
-    assert_eq!(frame.submits.iter().map(|s| s.lists.len()).collect::<Vec<_>>(), [2, 3, 2]);
+    assert_eq!(
+        frame
+            .submits
+            .iter()
+            .map(|s| s.lists.len())
+            .collect::<Vec<_>>(),
+        [2, 3, 2]
+    );
     // The view made before the second submission and the one replaced
     // before the third, and what the CPU wrote before each.
-    assert_eq!(frame.submits.iter().map(|s| s.views.len()).collect::<Vec<_>>(), [0, 1, 1]);
+    assert_eq!(
+        frame
+            .submits
+            .iter()
+            .map(|s| s.views.len())
+            .collect::<Vec<_>>(),
+        [0, 1, 1]
+    );
     assert!(frame.submits.iter().all(|s| !s.deltas.is_empty()));
     let report = player.run(&options).unwrap();
     println!("{}", report.text("each waited for"));
-    assert_eq!(report.picture, Some((f64::INFINITY, true)), "the picture presented");
+    assert_eq!(
+        report.picture,
+        Some((f64::INFINITY, true)),
+        "the picture presented"
+    );
     assert_eq!(report.frame_ms.len(), 3);
     assert_eq!(report.submits.len(), 3);
-    assert!(report.submits.iter().all(|s| s.1.is_some_and(|ms| ms > 0.0)));
+    assert!(
+        report
+            .submits
+            .iter()
+            .all(|s| s.1.is_some_and(|ms| ms > 0.0))
+    );
     let picture = |player: &mut Player| {
-        let rows = player.contents(player.named(TARGET).unwrap()).unwrap().unwrap();
+        let rows = player
+            .contents(player.named(TARGET).unwrap())
+            .unwrap()
+            .unwrap();
         // The copyable layout of a texture this wide has no padding.
         assert_eq!(rows.len(), (SIZE * SIZE * 4) as usize);
         rows
     };
     let results = |player: &mut Player| {
-        let bytes = player.contents(player.named(RESULTS).unwrap()).unwrap().unwrap();
+        let bytes = player
+            .contents(player.named(RESULTS).unwrap())
+            .unwrap()
+            .unwrap();
         bytes[..made.results.len()].to_vec()
     };
-    assert!(picture(&mut player) == made.picture, "the picture the frame copied out");
+    assert!(
+        picture(&mut player) == made.picture,
+        "the picture the frame copied out"
+    );
     assert_eq!(results(&mut player), made.results);
     // The picture is one of things drawn: not one colour.
     let texels: std::collections::HashSet<&[u8]> = made.picture.chunks(4).collect();
@@ -82,10 +124,16 @@ fn a_frame_recorded_through_the_host_layer_is_replayed() {
 
     // The textures no command names hold what they were given: every
     // format and shape was taken out of the GPU's memory and put back.
-    assert!(made.others.len() >= 20, "{} textures of other formats", made.others.len());
+    assert!(
+        made.others.len() >= 20,
+        "{} textures of other formats",
+        made.others.len()
+    );
     let mut wrong = Vec::new();
     for other in &made.others {
-        let id = player.named(&other.name).unwrap_or_else(|| panic!("{} is in the capture", other.name));
+        let id = player
+            .named(&other.name)
+            .unwrap_or_else(|| panic!("{} is in the capture", other.name));
         assert!(!other.subs.is_empty(), "{}", other.name);
         for (sub, rows) in other.subs.iter().enumerate() {
             let now = player.contents_of(id, sub as u32).unwrap().unwrap();
@@ -95,34 +143,97 @@ fn a_frame_recorded_through_the_host_layer_is_replayed() {
                 let differ: Vec<String> = (0..rows.rows)
                     .flat_map(|y| (0..rows.row / 4).map(move |x| (y, x)))
                     .filter_map(|(y, x)| {
-                        let was = rows.bytes.get(y * rows.row + x * 4..y * rows.row + x * 4 + 4)?;
+                        let was = rows
+                            .bytes
+                            .get(y * rows.row + x * 4..y * rows.row + x * 4 + 4)?;
                         let is = now.get(y * rows.pitch + x * 4..y * rows.pitch + x * 4 + 4)?;
                         (was != is).then(|| format!("({x},{y}) {was:02x?} -> {is:02x?}"))
                     })
                     .take(6)
                     .collect();
-                wrong.push(format!("{} subresource {sub}: {}", other.name, differ.join(", ")));
+                wrong.push(format!(
+                    "{} subresource {sub}: {}",
+                    other.name,
+                    differ.join(", ")
+                ));
             }
             // (What a depth target read back when it was made is not
             // nothing.)
-            assert!(rows.bytes.iter().any(|&b| b != 0), "{} subresource {sub} is all zero", other.name);
+            assert!(
+                rows.bytes.iter().any(|&b| b != 0),
+                "{} subresource {sub} is all zero",
+                other.name
+            );
         }
     }
-    assert!(wrong.is_empty(), "{} subresources differ:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(
+        wrong.is_empty(),
+        "{} subresources differ:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 
     // Sent without waits, as one submission, in pieces, with a timestamp
     // after every command, with an idle gap: the same picture.
     for (what, o) in [
-        ("no waits", Options { waits: Waits::None, loops: 2, ..Default::default() }),
-        ("one submission", Options { waits: Waits::OneSubmit, loops: 2, ..Default::default() }),
-        ("in pieces", Options { detail: Detail::Pieces, loops: 2, ..Default::default() }),
-        ("stamps", Options { detail: Detail::Stamps, loops: 2, ..Default::default() }),
-        ("paced", Options { pace: 2.0, loops: 2, ..Default::default() }),
+        (
+            "no waits",
+            Options {
+                waits: Waits::None,
+                loops: 2,
+                ..Default::default()
+            },
+        ),
+        (
+            "one submission",
+            Options {
+                waits: Waits::OneSubmit,
+                loops: 2,
+                ..Default::default()
+            },
+        ),
+        (
+            "in pieces",
+            Options {
+                detail: Detail::Pieces,
+                loops: 2,
+                ..Default::default()
+            },
+        ),
+        (
+            "stamps",
+            Options {
+                detail: Detail::Stamps,
+                loops: 2,
+                ..Default::default()
+            },
+        ),
+        (
+            "paced",
+            Options {
+                pace: 2.0,
+                loops: 2,
+                ..Default::default()
+            },
+        ),
         // Without the host layer's clamp, its call reading the arguments
         // kept from a run with it; and the frame after it. (The clamp the
         // Windows fork hoists into the list before is not made here.)
-        ("without clamps", Options { keep_clamps: true, loops: 2, ..Default::default() }),
-        ("after it", Options { loops: 2, ..Default::default() }),
+        (
+            "without clamps",
+            Options {
+                keep_clamps: true,
+                loops: 2,
+                ..Default::default()
+            },
+        ),
+        (
+            "after it",
+            Options {
+                loops: 2,
+                ..Default::default()
+            },
+        ),
     ] {
         let report = player.run(&o).unwrap();
         println!("{}", report.text(what));
@@ -131,7 +242,10 @@ fn a_frame_recorded_through_the_host_layer_is_replayed() {
         assert_eq!(results(&mut player), made.results, "{what}");
         if o.keep_clamps {
             assert!(
-                report.notes.iter().any(|n| n.starts_with("1 argument clamps were left out")),
+                report
+                    .notes
+                    .iter()
+                    .any(|n| n.starts_with("1 argument clamps were left out")),
                 "{:?}",
                 report.notes
             );
@@ -144,13 +258,26 @@ fn a_frame_recorded_through_the_host_layer_is_replayed() {
             // One plain and one with indices; the third by its arguments.
             let draws = report.categories.iter().find(|c| c.0 == "draws").unwrap();
             assert_eq!(draws.2, 2, "{what}");
-            assert!(report.shaders.iter().any(|s| s.2.contains("replay test: draw")), "{what}: {:?}", report.shaders);
+            assert!(
+                report
+                    .shaders
+                    .iter()
+                    .any(|s| s.2.contains("replay test: draw")),
+                "{what}: {:?}",
+                report.shaders
+            );
             if o.detail == Detail::Pieces {
                 // The frame's own time is shared out among the pieces: the
                 // shares of a loop add up to its submissions' times.
                 let shared: f64 = report.categories.iter().map(|c| c.3.unwrap()).sum();
-                let (least, most) = report.frame_ms.iter().fold((f64::MAX, 0f64), |m, &f| (m.0.min(f), m.1.max(f)));
-                assert!(shared > least * 0.5 && shared < most * 1.5, "{shared} of {least}..{most}");
+                let (least, most) = report
+                    .frame_ms
+                    .iter()
+                    .fold((f64::MAX, 0f64), |m, &f| (m.0.min(f), m.1.max(f)));
+                assert!(
+                    shared > least * 0.5 && shared < most * 1.5,
+                    "{shared} of {least}..{most}"
+                );
             }
         }
     }
@@ -166,7 +293,14 @@ fn a_frame_recorded_through_the_host_layer_is_replayed() {
     println!("{}", report.text("without the draws"));
     assert!(report.picture.is_some_and(|p| !p.1));
     // Four rectangles drawn with it: plain, indexed, by arguments, clamped.
-    assert!(report.notes.iter().any(|n| n == "--skip-shader left out 4 commands"), "{:?}", report.notes);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n == "--skip-shader left out 4 commands"),
+        "{:?}",
+        report.notes
+    );
     let cleared = picture(&mut player);
     assert!(cleared.chunks(4).all(|t| t == &cleared[..4]), "one colour");
     assert_eq!(results(&mut player), made.results, "the passes still ran");
@@ -194,10 +328,17 @@ fn a_frame_recorded_through_the_host_layer_is_replayed() {
         play::listing(dir.path(), (0, 99), &mut |line| lines.push(line.to_owned())).unwrap();
         lines
     };
-    assert!(listing.iter().any(|l| l.contains("replay test: draw")), "pipelines are named");
+    assert!(
+        listing.iter().any(|l| l.contains("replay test: draw")),
+        "pipelines are named"
+    );
     // The last submission's own list, after its prelude (lists count on
     // through the frame).
-    assert!(listing.iter().any(|l| l.starts_with("list 6 of submission 2")));
+    assert!(
+        listing
+            .iter()
+            .any(|l| l.starts_with("list 6 of submission 2"))
+    );
     let shaders = dir.path().join("empty");
     std::fs::create_dir(&shaders).unwrap();
     let with = play::replay(
@@ -210,7 +351,15 @@ fn a_frame_recorded_through_the_host_layer_is_replayed() {
     )
     .unwrap();
     assert_eq!(with[0].1.picture, Some((f64::INFINITY, true)));
-    assert!(with[0].1.notes.iter().any(|n| n.starts_with("0 of 3 pipelines made with shaders of")), "{:?}", with[0].1.notes);
+    assert!(
+        with[0]
+            .1
+            .notes
+            .iter()
+            .any(|n| n.starts_with("0 of 3 pipelines made with shaders of")),
+        "{:?}",
+        with[0].1.notes
+    );
 
     // The last dispatch of the pass that writes the results: its list and
     // command, as the listing numbers them.

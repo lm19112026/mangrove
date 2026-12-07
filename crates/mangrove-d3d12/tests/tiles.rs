@@ -1831,9 +1831,13 @@ fn pipeline(
         .expect("compiled");
         let code = code.expect("compiled");
         let mut blob: Option<ID3DBlob> = None;
-        mangrove_d3d12::D3D12SerializeVersionedRootSignature(&desc, &mut blob, std::ptr::null_mut())
-            .ok()
-            .expect("a root signature");
+        mangrove_d3d12::D3D12SerializeVersionedRootSignature(
+            &desc,
+            &mut blob,
+            std::ptr::null_mut(),
+        )
+        .ok()
+        .expect("a root signature");
         let blob = blob.expect("a root signature");
         let root: ID3D12RootSignature = device
             .CreateRootSignature(

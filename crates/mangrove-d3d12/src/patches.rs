@@ -29,11 +29,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use super::*;
-use submit::Batch;
 use mangrove_metal::{
     CmdBase, CmdDispatch, CmdMemoryBarrier, CmdSetBuffer, CmdSetPso, CmdUseResource, Size, compute,
     scope,
 };
+use submit::Batch;
 
 /// Whether shader-visible heaps made from now on are written in GPU order
 /// (`MANGROVE_HEAP_PATCHES=1`, or `MANGROVE_GPU_HEAPS=1` or

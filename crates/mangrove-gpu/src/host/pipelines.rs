@@ -134,11 +134,23 @@ fn d3d_stream_pipeline<S, D>(
     }
 
     let mut stream = Stream {
-        root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+        root: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            root.as_raw(),
+        ),
         stages,
-        ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, d3d_bytecode(desc.ps)),
-        blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, d3d_blend(&desc.blend)),
-        mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, desc.sample_mask),
+        ps: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+            d3d_bytecode(desc.ps),
+        ),
+        blend: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,
+            d3d_blend(&desc.blend),
+        ),
+        mask: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK,
+            desc.sample_mask,
+        ),
         raster: Sub(
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
             d3d_rasterizer(&desc.rasterizer),
@@ -250,7 +262,10 @@ impl HostPipelines for Host {
                     let stages = VertexStream {
                         vs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, d3d_bytecode(vs)),
                         gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d3d_bytecode(gs)),
-                        input: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, input_layout),
+                        input: Sub(
+                            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT,
+                            input_layout,
+                        ),
                         strip_cut: Sub(
                             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE,
                             D3D12_INDEX_BUFFER_STRIP_CUT_VALUE(strip_cut),
@@ -372,9 +387,10 @@ void ps() {
             .ok()
             .and(blob)
         };
-        let (Some(vs_blob), Some(ps_blob)) =
-            (compile(s!("vs"), s!("vs_5_1")), compile(s!("ps"), s!("ps_5_1")))
-        else {
+        let (Some(vs_blob), Some(ps_blob)) = (
+            compile(s!("vs"), s!("vs_5_1")),
+            compile(s!("ps"), s!("ps_5_1")),
+        ) else {
             return;
         };
         // SAFETY: compiled blobs own their bytecode slices.

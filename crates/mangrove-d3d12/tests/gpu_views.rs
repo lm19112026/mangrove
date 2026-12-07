@@ -17,8 +17,8 @@
 use std::sync::Mutex;
 
 use mangrove_d3d12::gpu_views::{
-    PlacedKey, ROW_DEAD, ROW_LIVE, MangroveReadHeapEntries, MangroveTranslateViewsAhead,
-    MangroveWriteAhead, ViewRow, ViewTranslate, placed_hash,
+    MangroveReadHeapEntries, MangroveTranslateViewsAhead, MangroveWriteAhead, PlacedKey, ROW_DEAD,
+    ROW_LIVE, ViewRow, ViewTranslate, placed_hash,
 };
 use mangrove_d3d12::heaps::HeapRun;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;

@@ -189,7 +189,9 @@ fn default_dir(env_path: impl Fn(&str) -> Option<PathBuf>, name: &str) -> Result
     let base = env_path("LOCALAPPDATA")
         .or_else(|| env_path("XDG_CACHE_HOME"))
         .or_else(|| env_path("HOME").map(|home| home.join(".cache")))
-        .context("cannot determine a user directory; set MANGROVE_CACHE_DIR and MANGROVE_DATA_DIR")?;
+        .context(
+            "cannot determine a user directory; set MANGROVE_CACHE_DIR and MANGROVE_DATA_DIR",
+        )?;
     Ok(base.join("mangrove").join(name))
 }
 

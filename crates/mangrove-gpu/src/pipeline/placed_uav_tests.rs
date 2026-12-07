@@ -1,12 +1,12 @@
 use super::{PIPELINE_IIDS, Shader, Translated, hand_out, host_pipeline};
 use crate::backend::HostGpu;
 use crate::object::{S_OK, This, guid, slot};
-use std::sync::{Arc, OnceLock};
 use mangrove_shader::native::{ComputeIo, StageIo};
 use mangrove_shader::{
     Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, emit, io,
     ir, resource, structure,
 };
+use std::sync::{Arc, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B4G4R4A4_UNORM, DXGI_FORMAT_B5G5R5A1_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -169,7 +169,13 @@ fn check_placed_store(
 
     let mut pipeline = std::ptr::null();
     assert_eq!(
-        hand_out(vec![store_shader()], None, &[], &PIPELINE_IIDS[0], &mut pipeline),
+        hand_out(
+            vec![store_shader()],
+            None,
+            &[],
+            &PIPELINE_IIDS[0],
+            &mut pipeline
+        ),
         S_OK
     );
     let pipeline = Guest(pipeline);
@@ -237,8 +243,7 @@ fn check_placed_store(
         "dispatch did not record"
     );
     crate::list::ensure_state(&list, placed, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
-    let (readback, footprint) =
-        crate::capture::read_back(&host.device, &list, &texture).unwrap();
+    let (readback, footprint) = crate::capture::read_back(&host.device, &list, &texture).unwrap();
     list.close();
     host.execute(&[&list]);
 

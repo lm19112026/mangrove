@@ -2226,7 +2226,10 @@ mod tests {
     #[test]
     fn a_gamepad_reading_survives_255_changes_and_expires_on_the_next() {
         let (hub, host) = fake();
-        host.lock().unwrap().pads[1] = Some(PadState { left_x: -1.0, ..Default::default() });
+        host.lock().unwrap().pads[1] = Some(PadState {
+            left_x: -1.0,
+            ..Default::default()
+        });
         hub.poll();
         let first = current(hub, GAMEPAD_KIND, 1).unwrap();
 

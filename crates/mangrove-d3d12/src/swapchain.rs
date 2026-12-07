@@ -217,7 +217,10 @@ pub(crate) fn create(
         return Err(invalid());
     }
     let Some((layer_format, _)) = path(desc.Format) else {
-        eprintln!("mangrove-d3d12: no swap chain of {:?} on Metal", desc.Format);
+        eprintln!(
+            "mangrove-d3d12: no swap chain of {:?} on Metal",
+            desc.Format
+        );
         if let (
             DXGI_FORMAT_R8G8B8A8_UNORM
             | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
@@ -368,7 +371,9 @@ fn dumps() -> (u32, Option<std::path::PathBuf>) {
         return (0, None);
     }
     let Ok(dir) = std::env::var("MANGROVE_METAL_DUMP_DIR") else {
-        eprintln!("mangrove-d3d12: MANGROVE_METAL_DUMP_EVERY needs MANGROVE_METAL_DUMP_DIR; no dumps");
+        eprintln!(
+            "mangrove-d3d12: MANGROVE_METAL_DUMP_EVERY needs MANGROVE_METAL_DUMP_DIR; no dumps"
+        );
         return (0, None);
     };
     let dir = if dir.starts_with('/') {
@@ -743,7 +748,10 @@ impl SwapChain {
                 mangrove_metal::CommandBufferStatus::Completed => {
                     // SAFETY: as above.
                     let at = unsafe {
-                        (before.wm.MTLCommandBuffer_property)(before.cmdbuf, mangrove_metal::property::GPU_END_TIME)
+                        (before.wm.MTLCommandBuffer_property)(
+                            before.cmdbuf,
+                            mangrove_metal::property::GPU_END_TIME,
+                        )
                     };
                     if let Pacing::Gpu(cadence) = &mut s.pacing
                         && before.sample
@@ -762,7 +770,12 @@ impl SwapChain {
         // cadence, unless its drawable was late (`pacing`).
         let sample = shown_drawable && gpu_timed && drawable_wait < pacing::DRAWABLE_WAIT;
         if unwaited != 0 {
-            s.pending = Some(PendingPresent { wm: gpu.wm, cmdbuf: unwaited, n, sample });
+            s.pending = Some(PendingPresent {
+                wm: gpu.wm,
+                cmdbuf: unwaited,
+                n,
+                sample,
+            });
         } else if let Pacing::Gpu(cadence) = &mut s.pacing
             && sample
             && end != 0

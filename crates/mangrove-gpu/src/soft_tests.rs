@@ -174,7 +174,10 @@ fn coming_marks_the_pages_bytes_come_into() {
     let seq0 = coming_seq();
     let guard = title_memory_coming(&[(base, 2 * PAGE)]);
     assert!(coming(base, base + 2 * PAGE));
-    assert!(!coming(base + 2 * PAGE, base + 3 * PAGE), "a page beside it");
+    assert!(
+        !coming(base + 2 * PAGE, base + 3 * PAGE),
+        "a page beside it"
+    );
     assert!(coming_seq() > seq0);
     // While it lives, a read of a coming page counts as one.
     soft_counts();
@@ -191,6 +194,9 @@ fn coming_marks_the_pages_bytes_come_into() {
     let guard = title_memory_coming(&[(base, PAGE)]);
     assert!(coming_since(base, base + PAGE, before));
     drop(guard);
-    assert!(coming_since(base, base + PAGE, before), "the ring remembers");
+    assert!(
+        coming_since(base, base + PAGE, before),
+        "the ring remembers"
+    );
     assert!(!coming_since(base + PAGE, base + 2 * PAGE, before));
 }

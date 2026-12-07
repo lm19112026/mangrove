@@ -210,7 +210,11 @@ struct WrapTable {
 
 impl WrapTable {
     const fn new() -> Self {
-        Self { by_key: BTreeMap::new(), small: BTreeMap::new(), large: Vec::new() }
+        Self {
+            by_key: BTreeMap::new(),
+            small: BTreeMap::new(),
+            large: Vec::new(),
+        }
     }
 
     fn insert(&mut self, key: usize, wrap: Wrap) {
@@ -381,7 +385,11 @@ fn wrap(gpu: &Gpu, heap: usize, cpu: usize, len: usize) -> Option<(usize, Handle
 pub(crate) fn unwrap(gpu: &Gpu, key: usize) {
     // The range lock is let go before the buffer books and the buffer's
     // release (VIne 665f4ead5c).
-    let Some(w) = WRAPS.lock().unwrap_or_else(|e| e.into_inner()).give_back(key) else {
+    let Some(w) = WRAPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .give_back(key)
+    else {
         return;
     };
     BUFFERS
@@ -536,19 +544,38 @@ mod wrap_table_tests {
     use super::*;
 
     fn range_of(heap: usize, cpu: usize, len: usize, id: u64) -> Wrap {
-        Wrap { cpu, len, heap, buffer: id as Handle, gpu: id * 0x1000, refs: 1, alias: 0 }
+        Wrap {
+            cpu,
+            len,
+            heap,
+            buffer: id as Handle,
+            gpu: id * 0x1000,
+            refs: 1,
+            alias: 0,
+        }
     }
 
     /// What the scan of every range in order, which the table replaces,
     /// answered: the first covering range of the heap, else whether any
     /// range overlaps.
-    fn scan(wraps: &BTreeMap<usize, Wrap>, heap: usize, cpu: usize, len: usize) -> (Option<usize>, bool) {
-        if let Some((&key, _)) =
-            wraps.iter().find(|(_, w)| w.heap == heap && w.cpu <= cpu && cpu + len <= w.cpu + w.len)
+    fn scan(
+        wraps: &BTreeMap<usize, Wrap>,
+        heap: usize,
+        cpu: usize,
+        len: usize,
+    ) -> (Option<usize>, bool) {
+        if let Some((&key, _)) = wraps
+            .iter()
+            .find(|(_, w)| w.heap == heap && w.cpu <= cpu && cpu + len <= w.cpu + w.len)
         {
             return (Some(key), false);
         }
-        (None, wraps.values().any(|w| w.cpu < cpu + len && cpu < w.cpu + w.len))
+        (
+            None,
+            wraps
+                .values()
+                .any(|w| w.cpu < cpu + len && cpu < w.cpu + w.len),
+        )
     }
 
     /// VIne's cases: small and large ranges, the heap, neighbours, spills,
@@ -563,11 +590,20 @@ mod wrap_table_tests {
         // The same pages of another heap only overlap.
         assert_eq!(t.covering(11, 0x1000_2000, 4096), (None, true));
         // Right after a range: neither.
-        assert_eq!(t.covering(10, 0x1000_0000 + (64 << 10), 4096), (None, false));
-        assert_eq!(t.covering(10, 0x2000_0000 + SMALL_WRAP + 4096, 4096), (None, false));
+        assert_eq!(
+            t.covering(10, 0x1000_0000 + (64 << 10), 4096),
+            (None, false)
+        );
+        assert_eq!(
+            t.covering(10, 0x2000_0000 + SMALL_WRAP + 4096, 4096),
+            (None, false)
+        );
         // Spilling past the end of one: an overlap.
         assert_eq!(t.covering(10, 0x1000_f000, 8192), (None, true));
-        assert_eq!(t.take(1, 0x1000_1000), Some((1, 100 as Handle, 100 * 0x1000 + 0x1000, 0x1000)));
+        assert_eq!(
+            t.take(1, 0x1000_1000),
+            Some((1, 100 as Handle, 100 * 0x1000 + 0x1000, 0x1000))
+        );
         assert!(t.give_back(1).is_none(), "one buffer left");
         assert!(t.give_back(1).is_some());
         assert!(t.give_back(2).is_some());
@@ -583,7 +619,11 @@ mod wrap_table_tests {
         t.insert(9, range_of(1, 0x4008_0000, 1 << 20, 9));
         assert_eq!(t.covering(1, 0x4009_0000, 4096), (Some(5), false));
         t.insert(3, range_of(1, 0x3000_0000, 2 * SMALL_WRAP, 3));
-        assert_eq!(t.covering(1, 0x4009_0000, 4096), (Some(5), false), "a large range elsewhere changes nothing");
+        assert_eq!(
+            t.covering(1, 0x4009_0000, 4096),
+            (Some(5), false),
+            "a large range elsewhere changes nothing"
+        );
         t.insert(4, range_of(1, 0x3ff0_0000, 2 * SMALL_WRAP, 4));
         assert_eq!(t.covering(1, 0x4009_0000, 4096), (Some(4), false));
     }
@@ -616,14 +656,26 @@ mod wrap_table_tests {
                 all.remove(&gone);
                 assert!(t.give_back(gone).is_some());
             } else {
-                let (heap, cpu, len) = ((r >> 60) as usize % 3, (0x1_0000_0000 + ((r >> 2) % SPAN) as usize) & !4095, size(next()));
+                let (heap, cpu, len) = (
+                    (r >> 60) as usize % 3,
+                    (0x1_0000_0000 + ((r >> 2) % SPAN) as usize) & !4095,
+                    size(next()),
+                );
                 all.insert(key, range_of(heap, cpu, len, key as u64));
                 t.insert(key, range_of(heap, cpu, len, key as u64));
             }
             for _ in 0..8 {
                 let q = next();
-                let (heap, cpu, len) = ((q >> 60) as usize % 3, 0x1_0000_0000 + ((q >> 2) % SPAN) as usize, 1 + (q >> 40) as usize % (2 << 20));
-                assert_eq!(t.covering(heap, cpu, len), scan(&all, heap, cpu, len), "heap {heap} {cpu:#x}+{len:#x}");
+                let (heap, cpu, len) = (
+                    (q >> 60) as usize % 3,
+                    0x1_0000_0000 + ((q >> 2) % SPAN) as usize,
+                    1 + (q >> 40) as usize % (2 << 20),
+                );
+                assert_eq!(
+                    t.covering(heap, cpu, len),
+                    scan(&all, heap, cpu, len),
+                    "heap {heap} {cpu:#x}+{len:#x}"
+                );
             }
         }
     }

@@ -323,7 +323,11 @@ pub(crate) fn start_line(
         ),
         None => format!("a constant ambient light of level {level}"),
     };
-    let shaded = if shade[0] > 0.0 { "shaded from depth" } else { "not shaded" };
+    let shaded = if shade[0] > 0.0 {
+        "shaded from depth"
+    } else {
+        "not shaded"
+    };
     let reflections = if keep > 0.0 {
         format!("reflections held to {keep} of it")
     } else {
@@ -340,16 +344,27 @@ pub(crate) fn start_line(
 pub(crate) enum FromFile {
     /// Two, three, six or seven numbers: gain, least, a power if their
     /// count is odd (0.4 otherwise), then the shading's four.
-    Follow { follow: [f32; 3], shade: Option<[f32; 4]> },
+    Follow {
+        follow: [f32; 3],
+        shade: Option<[f32; 4]>,
+    },
     /// `level r g b`, then the shading's four, then the part reflections
     /// are held to, then the least they hold (0 if left out).
-    Constant { level: f32, tint: [f32; 3], shade: Option<[f32; 4]>, reflections: Option<[f32; 2]> },
+    Constant {
+        level: f32,
+        tint: [f32; 3],
+        shade: Option<[f32; 4]>,
+        reflections: Option<[f32; 2]>,
+    },
 }
 
 /// Reads the numbers of `MANGROVE_AMBIENT_FILE`'s text; `None` if they are
 /// too few.
 pub(crate) fn from_file(text: &str) -> Option<FromFile> {
-    let read: Vec<f32> = text.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+    let read: Vec<f32> = text
+        .split_whitespace()
+        .filter_map(|v| v.parse().ok())
+        .collect();
     if let [gain, least, ref rest @ ..] = read[..]
         && matches!(rest.len(), 0 | 1 | 4 | 5)
     {
@@ -361,7 +376,10 @@ pub(crate) fn from_file(text: &str) -> Option<FromFile> {
             [s, r, n, t] => Some([s, r, n, t]),
             _ => None,
         };
-        return Some(FromFile::Follow { follow: [gain, least, power], shade });
+        return Some(FromFile::Follow {
+            follow: [gain, least, power],
+            shade,
+        });
     }
     let [level, r, g, b, ref rest @ ..] = read[..] else {
         return None;
@@ -369,11 +387,17 @@ pub(crate) fn from_file(text: &str) -> Option<FromFile> {
     let (shade, reflections) = match rest[..] {
         [s, r, n, t, ref last @ ..] => (
             Some([s, r, n, t]),
-            last.first().map(|k| [k.max(0.0), last.get(1).map_or(0.0, |f| f.max(0.0))]),
+            last.first()
+                .map(|k| [k.max(0.0), last.get(1).map_or(0.0, |f| f.max(0.0))]),
         ),
         _ => (None, None),
     };
-    Some(FromFile::Constant { level: level.max(0.0), tint: [r, g, b], shade, reflections })
+    Some(FromFile::Constant {
+        level: level.max(0.0),
+        tint: [r, g, b],
+        shade,
+        reflections,
+    })
 }
 
 #[cfg(test)]
@@ -383,7 +407,15 @@ mod tests {
     /// Off unless set to something other than nothing, `0` or `off`.
     #[test]
     fn off_by_default() {
-        for off in [None, Some(""), Some("  "), Some("0"), Some(" 0 "), Some("off"), Some("OFF")] {
+        for off in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("0"),
+            Some(" 0 "),
+            Some("off"),
+            Some("OFF"),
+        ] {
             assert!(!is_on(off), "{off:?}");
         }
         for on in ["1", "on", "yes", "0.6", "2"] {
@@ -425,13 +457,27 @@ mod tests {
             c
         };
         assert_eq!(
-            role_of(&container("CS_ScreenProbes_TemporalResolve_ReflectiveCaustics_a911b49c")),
+            role_of(&container(
+                "CS_ScreenProbes_TemporalResolve_ReflectiveCaustics_a911b49c"
+            )),
             RESOLVES
         );
-        assert_eq!(role_of(&container("CS_ScreenProbes_TemporalResolve_CB_a1c765aa")), RESOLVES);
-        assert_eq!(role_of(&container("CS_UpdateHistory_e877ef6e")), ENDS_REFLECTIONS);
-        assert_eq!(role_of(&container("ps_sky_paraboloid_reflection_c3dfdbd9")), DRAWS_SKY);
-        assert_eq!(role_of(&container("CS_ScreenProbes_ActivateRays_d60186e6")), 0);
+        assert_eq!(
+            role_of(&container("CS_ScreenProbes_TemporalResolve_CB_a1c765aa")),
+            RESOLVES
+        );
+        assert_eq!(
+            role_of(&container("CS_UpdateHistory_e877ef6e")),
+            ENDS_REFLECTIONS
+        );
+        assert_eq!(
+            role_of(&container("ps_sky_paraboloid_reflection_c3dfdbd9")),
+            DRAWS_SKY
+        );
+        assert_eq!(
+            role_of(&container("CS_ScreenProbes_ActivateRays_d60186e6")),
+            0
+        );
         assert_eq!(role_of(&container("CS_ScreenProbes_TemporalResolv")), 0);
         assert_eq!(role_of(b""), 0);
         // A name cut off by the container's end, and one after a false start.
@@ -458,7 +504,9 @@ mod tests {
         let floats: Vec<f32> = c[..13].iter().map(|&w| f32::from_bits(w)).collect();
         assert_eq!(
             floats,
-            [0.6, 1.0, 0.98, 0.94, 1.0, 0.6, 0.1, 0.45, 0.36, 0.05, 0.5, 0.25, 0.4]
+            [
+                0.6, 1.0, 0.98, 0.94, 1.0, 0.6, 0.1, 0.45, 0.36, 0.05, 0.5, 0.25, 0.4
+            ]
         );
         assert_eq!(c[13..], [1920, 1080, 128, 64]);
         // What the shader source declares, one name per dword.
@@ -467,13 +515,18 @@ mod tests {
         assert_eq!(declared[0], "level");
         assert_eq!(declared[10], "held");
         assert_eq!(declared[12], "power");
-        assert_eq!(declared[13..], ["width", "height", "sky_width", "sky_height"]);
+        assert_eq!(
+            declared[13..],
+            ["width", "height", "sky_width", "sky_height"]
+        );
     }
 
     /// The names a shader source's constant buffer declares, in order.
     fn declared(source: &str) -> Vec<String> {
         let buffer = source.split_once("cbuffer").map_or("", |(_, rest)| rest);
-        let body = buffer.split_once('{').and_then(|(_, rest)| rest.split_once('}'));
+        let body = buffer
+            .split_once('{')
+            .and_then(|(_, rest)| rest.split_once('}'));
         body.map_or("", |(body, _)| body)
             .split(';')
             .filter_map(|decl| decl.split_whitespace().nth(1).map(str::to_owned))
@@ -486,10 +539,21 @@ mod tests {
     /// such method; sizes are constants), resource arrays.
     #[test]
     fn the_source_keeps_to_what_wine_compiles() {
-        for refused in ["RootSignature", "GetDimensions", "NonUniformResourceIndex", "[]"] {
+        for refused in [
+            "RootSignature",
+            "GetDimensions",
+            "NonUniformResourceIndex",
+            "[]",
+        ] {
             assert!(!SOURCE.contains(refused), "{refused}");
         }
-        for needed in ["register(b0)", "register(u0)", "register(t0)", "register(t1)", "numthreads(8, 8, 1)"] {
+        for needed in [
+            "register(b0)",
+            "register(u0)",
+            "register(t0)",
+            "register(t1)",
+            "numthreads(8, 8, 1)",
+        ] {
             assert!(SOURCE.contains(needed), "{needed}");
         }
         assert!(SOURCE.is_ascii());
@@ -499,11 +563,19 @@ mod tests {
     fn the_start_line_says_what_is_on() {
         let line = start_line(0.6, [1.0, 0.6, 0.1, 0.45], 0.5, Some([0.36, 0.05, 0.4]));
         assert!(line.starts_with("MANGROVE_AMBIENT: "), "{line}");
-        assert!(line.contains("follows the sky dome (gain 0.36, least 0.05, power 0.4"), "{line}");
-        assert!(line.ends_with("shaded from depth; reflections held to 0.5 of it"), "{line}");
+        assert!(
+            line.contains("follows the sky dome (gain 0.36, least 0.05, power 0.4"),
+            "{line}"
+        );
+        assert!(
+            line.ends_with("shaded from depth; reflections held to 0.5 of it"),
+            "{line}"
+        );
         let plain = start_line(1.4, [0.0, 0.6, 0.1, 0.45], 0.0, None);
         assert!(
-            plain.contains("a constant ambient light of level 1.4, not shaded; reflections left alone"),
+            plain.contains(
+                "a constant ambient light of level 1.4, not shaded; reflections left alone"
+            ),
             "{plain}"
         );
     }
@@ -516,23 +588,40 @@ mod tests {
         assert_eq!(from_file("0.5"), None);
         assert_eq!(
             from_file("0.4 0.02"),
-            Some(FromFile::Follow { follow: [0.4, 0.02, 0.4], shade: None })
+            Some(FromFile::Follow {
+                follow: [0.4, 0.02, 0.4],
+                shade: None
+            })
         );
         assert_eq!(
             from_file("0.4 0.02 0.5\n"),
-            Some(FromFile::Follow { follow: [0.4, 0.02, 0.5], shade: None })
+            Some(FromFile::Follow {
+                follow: [0.4, 0.02, 0.5],
+                shade: None
+            })
         );
         assert_eq!(
             from_file("0.4 0.02 1 0.6 0.1 0.45"),
-            Some(FromFile::Follow { follow: [0.4, 0.02, 0.4], shade: Some([1.0, 0.6, 0.1, 0.45]) })
+            Some(FromFile::Follow {
+                follow: [0.4, 0.02, 0.4],
+                shade: Some([1.0, 0.6, 0.1, 0.45])
+            })
         );
         assert_eq!(
             from_file("0.4 0.02 0.5 1 0.6 0.1 0.45"),
-            Some(FromFile::Follow { follow: [0.4, 0.02, 0.5], shade: Some([1.0, 0.6, 0.1, 0.45]) })
+            Some(FromFile::Follow {
+                follow: [0.4, 0.02, 0.5],
+                shade: Some([1.0, 0.6, 0.1, 0.45])
+            })
         );
         assert_eq!(
             from_file("0.3 1 0.9 0.8"),
-            Some(FromFile::Constant { level: 0.3, tint: [1.0, 0.9, 0.8], shade: None, reflections: None })
+            Some(FromFile::Constant {
+                level: 0.3,
+                tint: [1.0, 0.9, 0.8],
+                shade: None,
+                reflections: None
+            })
         );
         assert_eq!(
             from_file("-1 1 1 1 0 0.6 0.1 0.45 0.7 -3"),

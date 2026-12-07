@@ -43,8 +43,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::*;
-use submit::{Batch, Open};
 use mangrove_metal::render::{self as rm, RenderPassInfo};
+use submit::{Batch, Open};
 
 /// Whether an attachment that nothing reads before its texture is
 /// discarded or cleared stores nothing (`MANGROVE_D3D12_DISCARD_STORES=1`).

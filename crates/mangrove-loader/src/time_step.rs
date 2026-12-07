@@ -46,8 +46,14 @@ const DISP_AT: usize = 4;
 /// update and `vmovss xmm0, [rip + 0x3f33685]` in the caller's inlined copy.
 /// Both read the float at [`STOCK`].
 const SITES: [(u32, [u8; LEN]); 2] = [
-    (0x0222_6045, [0xc5, 0xfa, 0x10, 0x1d, 0x73, 0x3e, 0xf3, 0x03]),
-    (0x0222_6833, [0xc5, 0xfa, 0x10, 0x05, 0x85, 0x36, 0xf3, 0x03]),
+    (
+        0x0222_6045,
+        [0xc5, 0xfa, 0x10, 0x1d, 0x73, 0x3e, 0xf3, 0x03],
+    ),
+    (
+        0x0222_6833,
+        [0xc5, 0xfa, 0x10, 0x05, 0x85, 0x36, 0xf3, 0x03],
+    ),
 ];
 /// The constant the title loads: 1/15 s as the file holds it.
 const STOCK: (u32, [u8; 4]) = (0x0615_9ec0, [0x89, 0x88, 0x88, 0x3d]);
@@ -69,12 +75,19 @@ const LONGER: [(u32, f32); 9] = [
 /// as it is (unset, not a number, not over the title's 1/15 s, or over 2).
 pub fn wanted(value: Option<&str>) -> Option<f32> {
     let stock = f32::from_le_bytes(STOCK.1);
-    value?.trim().parse::<f32>().ok().filter(|s| s.is_finite() && *s > stock && *s <= 2.0)
+    value?
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|s| s.is_finite() && *s > stock && *s <= 2.0)
 }
 
 /// The constant nearest to `seconds`; of two equally near, the shorter.
 fn nearest(seconds: f32) -> (u32, f32) {
-    LONGER.into_iter().min_by(|a, b| (a.1 - seconds).abs().total_cmp(&(b.1 - seconds).abs())).unwrap()
+    LONGER
+        .into_iter()
+        .min_by(|a, b| (a.1 - seconds).abs().total_cmp(&(b.1 - seconds).abs()))
+        .unwrap()
 }
 
 /// The step in seconds that asking for `seconds` gives.
@@ -101,7 +114,9 @@ fn retargeted(
         return Err("not the build it was written for (the loads' constant is not 1/15)");
     }
     if at_target != target.1.to_le_bytes() {
-        return Err("not the build it was written for (the longer constant is not where it was read)");
+        return Err(
+            "not the build it was written for (the longer constant is not where it was read)",
+        );
     }
     let mut out = [SITES[0].1, SITES[1].1];
     for (bytes, (site, _)) in out.iter_mut().zip(SITES) {
@@ -126,7 +141,10 @@ pub fn patch(base: u64, seconds: f32) -> Result<f32, &'static str> {
     // constants are inside its read-only data.
     let bytes = unsafe {
         retargeted(
-            [&*(site(0) as *const [u8; LEN]), &*(site(1) as *const [u8; LEN])],
+            [
+                &*(site(0) as *const [u8; LEN]),
+                &*(site(1) as *const [u8; LEN]),
+            ],
             *float_at(STOCK.0),
             target,
             *float_at(target.0),
@@ -137,7 +155,15 @@ pub fn patch(base: u64, seconds: f32) -> Result<f32, &'static str> {
     let mut old = [0u32; 2];
     for i in 0..2 {
         // SAFETY: the site is the title's code; only its protection changes.
-        if unsafe { VirtualProtect(site(i) as *const _, LEN, PAGE_EXECUTE_READWRITE, &mut old[i]) } == 0 {
+        if unsafe {
+            VirtualProtect(
+                site(i) as *const _,
+                LEN,
+                PAGE_EXECUTE_READWRITE,
+                &mut old[i],
+            )
+        } == 0
+        {
             if i == 1 {
                 // SAFETY: as above; the first site gets its protection back.
                 unsafe { VirtualProtect(site(0) as *const _, LEN, old[0], &mut old[0]) };
@@ -173,8 +199,16 @@ mod tests {
         assert_eq!(wanted(Some(" 0.5 ")), Some(0.5));
         assert_eq!(wanted(Some("2")), Some(2.0));
         assert_eq!(wanted(Some("0.07")), Some(0.07));
-        for off in [None, Some(""), Some("0"), Some("0.0666"), Some("0.06666667"), Some("2.01"), Some("-1"), Some("on")]
-        {
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("0.0666"),
+            Some("0.06666667"),
+            Some("2.01"),
+            Some("-1"),
+            Some("on"),
+        ] {
             assert_eq!(wanted(off), None, "{off:?}");
         }
         for off in ["nan", "inf", "-inf"] {
@@ -186,8 +220,16 @@ mod tests {
     /// leads to the stock constant, which is 1/15.
     #[test]
     fn the_loads_read_the_stock_constant() {
-        assert_eq!(SITES[0].1[..DISP_AT], [0xc5, 0xfa, 0x10, 0x1d], "vmovss xmm3, [rip + disp32]");
-        assert_eq!(SITES[1].1[..DISP_AT], [0xc5, 0xfa, 0x10, 0x05], "vmovss xmm0, [rip + disp32]");
+        assert_eq!(
+            SITES[0].1[..DISP_AT],
+            [0xc5, 0xfa, 0x10, 0x1d],
+            "vmovss xmm3, [rip + disp32]"
+        );
+        assert_eq!(
+            SITES[1].1[..DISP_AT],
+            [0xc5, 0xfa, 0x10, 0x05],
+            "vmovss xmm0, [rip + disp32]"
+        );
         for (site, bytes) in SITES {
             let disp = u32::from_le_bytes(bytes[DISP_AT..].try_into().unwrap());
             assert_eq!(site + LEN as u32 + disp, STOCK.0);
@@ -244,15 +286,31 @@ mod tests {
         let good = target.1.to_le_bytes();
         let mut other = SITES[0].1;
         other[3] = 0x35; // another register
-        assert!(retargeted([&other, GOOD[1]], STOCK.1, target, good).unwrap_err().contains("timer update's load"));
+        assert!(
+            retargeted([&other, GOOD[1]], STOCK.1, target, good)
+                .unwrap_err()
+                .contains("timer update's load")
+        );
         let mut moved = SITES[1].1;
         moved[4] ^= 4; // another constant
-        assert!(retargeted([GOOD[0], &moved], STOCK.1, target, good).unwrap_err().contains("inlined copy's load"));
+        assert!(
+            retargeted([GOOD[0], &moved], STOCK.1, target, good)
+                .unwrap_err()
+                .contains("inlined copy's load")
+        );
         // Already patched: refused, not patched twice.
         let done = retargeted(GOOD, STOCK.1, target, good).unwrap();
         assert!(retargeted([&done[0], &done[1]], STOCK.1, target, good).is_err());
-        assert!(retargeted(GOOD, (1f32 / 30.0).to_le_bytes(), target, good).unwrap_err().contains("not 1/15"));
-        assert!(retargeted(GOOD, STOCK.1, target, 1.5f32.to_le_bytes()).unwrap_err().contains("longer constant"));
+        assert!(
+            retargeted(GOOD, (1f32 / 30.0).to_le_bytes(), target, good)
+                .unwrap_err()
+                .contains("not 1/15")
+        );
+        assert!(
+            retargeted(GOOD, STOCK.1, target, 1.5f32.to_le_bytes())
+                .unwrap_err()
+                .contains("longer constant")
+        );
         assert!(retargeted(GOOD, STOCK.1, target, [0; 4]).is_err());
     }
 }

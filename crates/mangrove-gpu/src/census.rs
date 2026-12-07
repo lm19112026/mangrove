@@ -22,7 +22,10 @@ pub(crate) fn on() -> bool {
 
 fn add(name: &str, i: usize, n: u64, j: usize, m: u64) {
     let mut work = WORK.lock().unwrap_or_else(|e| e.into_inner());
-    let row = work.get_or_insert_with(HashMap::new).entry(name.to_owned()).or_default();
+    let row = work
+        .get_or_insert_with(HashMap::new)
+        .entry(name.to_owned())
+        .or_default();
     row[i] += n;
     row[j] += m;
 }
@@ -48,7 +51,12 @@ pub(crate) fn indirect(name: &str, records: u32) {
 /// The rows, most lanes first (then most indirect records), at most `n`.
 fn top(work: HashMap<String, [u64; 4]>, n: usize) -> Vec<(String, [u64; 4])> {
     let mut rows: Vec<_> = work.into_iter().collect();
-    rows.sort_by(|a, b| b.1[2].cmp(&a.1[2]).then(b.1[3].cmp(&a.1[3])).then(a.0.cmp(&b.0)));
+    rows.sort_by(|a, b| {
+        b.1[2]
+            .cmp(&a.1[2])
+            .then(b.1[3].cmp(&a.1[3]))
+            .then(a.0.cmp(&b.0))
+    });
     rows.truncate(n);
     rows
 }
@@ -59,7 +67,9 @@ pub(crate) fn log(frames: f64) {
         return;
     };
     if !SAID.swap(true, Relaxed) {
-        tracing::info!("dispatch census (MANGROVE_DISPATCH_CENSUS): per frame, by host pipeline, most lanes first");
+        tracing::info!(
+            "dispatch census (MANGROVE_DISPATCH_CENSUS): per frame, by host pipeline, most lanes first"
+        );
     }
     for (name, [n, groups, lanes, records]) in top(work, 20) {
         tracing::info!(

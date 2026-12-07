@@ -604,7 +604,10 @@ fn async_present_binds_each_framegen_snapshot_generation_to_its_own_present() {
     }
 
     assert!(all_shown(), "queued presents with snapshots did not finish");
-    assert!(wait_fence(f, 3, Duration::from_secs(10)), "fence 3 never landed");
+    assert!(
+        wait_fence(f, 3, Duration::from_secs(10)),
+        "fence 3 never landed"
+    );
 
     let got = received.lock().unwrap().clone();
     assert_eq!(got.len(), 3);
@@ -622,7 +625,10 @@ fn async_present_binds_each_framegen_snapshot_generation_to_its_own_present() {
 
     assert_eq!(got[2].0, 2);
     assert_eq!(got[2].1, value(2));
-    assert!(got[2].2.is_none(), "frame 2 had no snapshot and must fall back to None");
+    assert!(
+        got[2].2.is_none(),
+        "frame 2 had no snapshot and must fall back to None"
+    );
 
     // Resetting the title lists releases their clones; ring stays empty.
     reset_title_list(list0, alloc0);

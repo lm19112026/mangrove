@@ -239,6 +239,10 @@ mod hdr {
         assert_eq!(info.min_tone_map_luminance, 0.0);
         assert_eq!(info.max_tone_map_luminance, 100.0);
         assert_eq!(info.max_full_frame_tone_map_luminance, 100.0);
-        assert_eq!(try_enable_hdr(&HDR_OBJECT, 1, std::ptr::null_mut()), 2, "no info asked for");
+        assert_eq!(
+            try_enable_hdr(&HDR_OBJECT, 1, std::ptr::null_mut()),
+            2,
+            "no info asked for"
+        );
     }
 }

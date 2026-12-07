@@ -284,7 +284,9 @@ pub fn use_host_dir(dir: Option<&Path>) {
             return;
         };
         let Some(fx) = MetalFx::get() else {
-            tracing::warn!("MetalFX requested, but winemetal MetalFX exports are unavailable; title DLLs run");
+            tracing::warn!(
+                "MetalFX requested, but winemetal MetalFX exports are unavailable; title DLLs run"
+            );
             return;
         };
         tracing::info!(
@@ -716,18 +718,10 @@ struct MetalDispatchWork {
     props: TemporalScalerProps,
     /// Optional FrameGen depth+motion snapshot packing to run in the same
     /// command buffer before/with the upscaler.
-    fg_pack: Option<(
-        &'static Kernels,
-        Arc<Owned>,
-        Pack,
-    )>,
+    fg_pack: Option<(&'static Kernels, Arc<Owned>, Pack)>,
 }
 
-unsafe extern "system" fn run_metal_dispatch(
-    ctx: *mut c_void,
-    cmdbuf: Handle,
-    fence: Handle,
-) {
+unsafe extern "system" fn run_metal_dispatch(ctx: *mut c_void, cmdbuf: Handle, fence: Handle) {
     // SAFETY: `ctx` is a live `Box<MetalDispatchWork>` until `release_metal_dispatch`.
     let w = unsafe { &*ctx.cast::<MetalDispatchWork>() };
 
@@ -749,15 +743,7 @@ unsafe extern "system" fn run_metal_dispatch(
             // SAFETY: live command buffer (no open encoder), scaler, textures, fence.
             unsafe {
                 (w.fx.MTLCommandBuffer_encodeTemporalScale)(
-                    cmdbuf,
-                    scaler.0,
-                    w.color,
-                    dst,
-                    w.depth,
-                    w.motion,
-                    w.exposure,
-                    fence,
-                    &w.props,
+                    cmdbuf, scaler.0, w.color, dst, w.depth, w.motion, w.exposure, fence, &w.props,
                 );
             }
             if let Some(scratch) = scratch_out {
@@ -818,10 +804,15 @@ unsafe extern "system" fn run_metal_dispatch(
             }
         }
         CachedScaler::BlitFallback => {
-            let size = [w.render[0].min(w.out_size[0]), w.render[1].min(w.out_size[1])];
+            let size = [
+                w.render[0].min(w.out_size[0]),
+                w.render[1].min(w.out_size[1]),
+            ];
             // SAFETY: fallback copy when neither temporal nor spatial scaler built.
             unsafe {
-                mangrove_gpu::external::encode_blit_copy(w.wm, cmdbuf, fence, w.color, w.output, size);
+                mangrove_gpu::external::encode_blit_copy(
+                    w.wm, cmdbuf, fence, w.color, w.output, size,
+                );
             }
         }
     }
@@ -961,9 +952,11 @@ fn dispatch_metalfx(ctx_ptr: *mut *mut c_void, desc: *mut Header) -> u32 {
     {
         match Kernels::get(mctx.wm, color_mt.device) {
             Ok(kernels) => {
-                if let Some(snap_owned) =
-                    mangrove_gpu::external::acquire_framegen_snapshot(mctx.wm, color_mt.device, render)
-                {
+                if let Some(snap_owned) = mangrove_gpu::external::acquire_framegen_snapshot(
+                    mctx.wm,
+                    color_mt.device,
+                    render,
+                ) {
                     let mut fg_args = FgArgs::new(render, out_size);
                     fg_args.motion_scale = [
                         motion_scale[0] / render[0].max(1) as f32,
@@ -1451,7 +1444,11 @@ fn signature_verdict(signature: Option<&CodeSignature>, spatial: bool) -> (bool,
         .executable
         .strip_suffix("/lib/wine/x86_64-unix/wine")
         .map_or_else(|| "<the Wine folder>".to_owned(), str::to_owned);
-    let target = if signature.executable.is_empty() { "<the loader>" } else { &signature.executable };
+    let target = if signature.executable.is_empty() {
+        "<the loader>"
+    } else {
+        &signature.executable
+    };
     let why = format!(
         "MetalFX: this process has no valid code signature (csops status {:#x}, no CS_VALID): {loader} is not signed. \
          The Neural Engine refuses MetalFX's temporal scaler then (Code=26), and its command buffers wait about 4 s \
@@ -1460,9 +1457,19 @@ fn signature_verdict(signature: Option<&CodeSignature>, spatial: bool) -> (bool,
         signature.status
     );
     if spatial {
-        (false, Some(format!("{why}. MANGROVE_METALFX_UNSIGNED=spatial: the spatial scaler instead (a lower quality, as asked)")))
+        (
+            false,
+            Some(format!(
+                "{why}. MANGROVE_METALFX_UNSIGNED=spatial: the spatial scaler instead (a lower quality, as asked)"
+            )),
+        )
     } else {
-        (true, Some(format!("{why}. The temporal scaler is made anyway; MANGROVE_METALFX_UNSIGNED=spatial takes the spatial one instead (a lower quality)")))
+        (
+            true,
+            Some(format!(
+                "{why}. The temporal scaler is made anyway; MANGROVE_METALFX_UNSIGNED=spatial takes the spatial one instead (a lower quality)"
+            )),
+        )
     }
 }
 
@@ -1500,20 +1507,46 @@ mod tests {
         use super::signature_verdict;
         use mangrove_metal::interpolator::CodeSignature;
         let loader = "/Users/x/mangrove/target/wine-tiles/lib/wine/x86_64-unix/wine";
-        let at = |status: u32, executable: &str| CodeSignature { status, executable: executable.into() };
+        let at = |status: u32, executable: &str| CodeSignature {
+            status,
+            executable: executable.into(),
+        };
         assert_eq!(signature_verdict(None, false), (true, None));
         assert_eq!(signature_verdict(None, true), (true, None));
-        assert_eq!(signature_verdict(Some(&at(0x2600_0001, loader)), true), (true, None));
+        assert_eq!(
+            signature_verdict(Some(&at(0x2600_0001, loader)), true),
+            (true, None)
+        );
         let (allowed, said) = signature_verdict(Some(&at(0x2600_0000, loader)), false);
         let said = said.unwrap();
-        assert!(allowed && said.contains("no CS_VALID") && said.contains("made anyway"), "{said}");
-        assert!(said.contains(&format!("Wine's loader {loader} is not signed")), "{said}");
-        assert!(said.contains(&format!("codesign -f -s - {loader}")), "{said}");
-        assert!(said.contains("tools/macos/sign-wine.sh /Users/x/mangrove/target/wine-tiles signs it"), "{said}");
+        assert!(
+            allowed && said.contains("no CS_VALID") && said.contains("made anyway"),
+            "{said}"
+        );
+        assert!(
+            said.contains(&format!("Wine's loader {loader} is not signed")),
+            "{said}"
+        );
+        assert!(
+            said.contains(&format!("codesign -f -s - {loader}")),
+            "{said}"
+        );
+        assert!(
+            said.contains("tools/macos/sign-wine.sh /Users/x/mangrove/target/wine-tiles signs it"),
+            "{said}"
+        );
         let (allowed, said) = signature_verdict(Some(&at(0, "")), true);
         let said = said.unwrap();
-        assert!(!allowed && said.contains("MANGROVE_METALFX_UNSIGNED=spatial: the spatial scaler instead"), "{said}");
-        assert!(said.contains("codesign -f -s - <the loader>") && said.contains("sign-wine.sh <the Wine folder>"), "{said}");
+        assert!(
+            !allowed
+                && said.contains("MANGROVE_METALFX_UNSIGNED=spatial: the spatial scaler instead"),
+            "{said}"
+        );
+        assert!(
+            said.contains("codesign -f -s - <the loader>")
+                && said.contains("sign-wine.sh <the Wine folder>"),
+            "{said}"
+        );
     }
 
     use super::*;

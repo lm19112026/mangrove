@@ -740,9 +740,21 @@ fn solid_pixel(mut a: Asm) -> Vec<u8> {
 #[cfg(test)]
 pub(crate) fn linked_mesh_fixture() -> Vec<u8> {
     const ATTRIBUTES: [&str; 15] = [
-        "TEXCOORD0", "TEXCOORD1", "TEXCOORD2", "TEXCOORD3", "TEXCOORD4",
-        "TEXCOORD5", "TEXCOORD6", "TEXCOORD7", "TEXCOORD8", "TEXCOORD9",
-        "TEXCOORD10", "TEXCOORD11", "TEXCOORD12", "TEXCOORD13", "TEXCOORD14",
+        "TEXCOORD0",
+        "TEXCOORD1",
+        "TEXCOORD2",
+        "TEXCOORD3",
+        "TEXCOORD4",
+        "TEXCOORD5",
+        "TEXCOORD6",
+        "TEXCOORD7",
+        "TEXCOORD8",
+        "TEXCOORD9",
+        "TEXCOORD10",
+        "TEXCOORD11",
+        "TEXCOORD12",
+        "TEXCOORD13",
+        "TEXCOORD14",
     ];
     let mut a = Asm(vec![
         0xD765_0001, // v_mbcnt_lo_u32_b32 v1, -1, 0
@@ -766,13 +778,27 @@ pub(crate) fn linked_mesh_fixture() -> Vec<u8> {
         let mask = if param == 0 { 0x7 } else { 0xf };
         let row = param as u32 + 1;
         elements.push(Element(name, 0, row, mask));
-        a.export(32 + param as u32, u32::from(mask), false, false, [4, 5, 6, 7]);
-        put(&mut stage_data, 0xc8 + 6 * param, &[6, row as u8, param as u8, 0, 0, 0]);
+        a.export(
+            32 + param as u32,
+            u32::from(mask),
+            false,
+            false,
+            [4, 5, 6, 7],
+        );
+        put(
+            &mut stage_data,
+            0xc8 + 6 * param,
+            &[6, row as u8, param as u8, 0, 0, 0],
+        );
     }
     a.export(20, 1, true, false, [9, 0, 0, 0]);
     a.export(12, 15, true, false, [4, 5, 6, 7]);
     a.end();
-    put(&mut stage_data, 0x188, &(ATTRIBUTES.len() as u32).to_le_bytes());
+    put(
+        &mut stage_data,
+        0x188,
+        &(ATTRIBUTES.len() as u32).to_le_bytes(),
+    );
     // 32 threads, 128 max vertices, 128 max primitives, no user SGPRs, triangles.
     put(&mut stage_data, 0x448, &[32, 0, 128, 0, 128, 0, 0, 2]);
     let program = Program {

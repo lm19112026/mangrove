@@ -156,8 +156,8 @@ fn lowered(native: &NativeProgram) -> Result<lower::Lowered, crate::ShaderError>
         mesh_stride: 0,
         atomic_locks: false,
         atomic_lock_rounds: false,
-            atomic_umax: false,
-            racy_minmax: false,
+        atomic_umax: false,
+        racy_minmax: false,
         bias_as_gradients: false,
         host_wave32: false,
         narrow_waves: false,
@@ -900,7 +900,15 @@ fn relative_moves_in_waterfall_loops_reach_each_lane_s_element() {
         View::RawUav(12 * 32),
     ];
     let want: Vec<u32> = (0..12u32)
-        .flat_map(|k| (0..32u32).map(move |lane| if (lane >> 1).min(11) == k { 1 << lane | 0x8000_0000 } else { 0 }))
+        .flat_map(|k| {
+            (0..32u32).map(move |lane| {
+                if (lane >> 1).min(11) == k {
+                    1 << lane | 0x8000_0000
+                } else {
+                    0
+                }
+            })
+        })
         .collect();
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
@@ -1051,8 +1059,8 @@ fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
             mesh_stride: 0,
             atomic_locks: false,
             atomic_lock_rounds: false,
-        atomic_umax: false,
-        racy_minmax: false,
+            atomic_umax: false,
+            racy_minmax: false,
             bias_as_gradients: false,
             narrow_waves: false,
             uav_size_level0: false,
@@ -1469,13 +1477,16 @@ fn a_translated_program_runs_on_metal_with_its_root_signature() {
     let device = wm.default_device().expect("a Metal device");
     // SAFETY: a winemetal call on our device.
     let queue = unsafe { (wm.MTLDevice_newCommandQueue)(device, 4) };
-    let pso = wm.compute_pipeline(device, &converted.metallib, c"main").expect("pipeline");
+    let pso = wm
+        .compute_pipeline(device, &converted.metallib, c"main")
+        .expect("pipeline");
     let shared = |len: u64| wm.new_buffer(device, len, STORAGE_SHARED).expect("buffer");
     let lanes = 32usize;
     let (srv, srv_gpu, srv_cpu) = shared(16 * lanes as u64);
     let (uav, uav_gpu, uav_cpu) = shared(48 * lanes as u64);
-    let records: Vec<[u32; 4]> =
-        (0..lanes as u32).map(|i| [i, i * 3 + 1, i ^ 0x55, 0xdead_0000 | i]).collect();
+    let records: Vec<[u32; 4]> = (0..lanes as u32)
+        .map(|i| [i, i * 3 + 1, i ^ 0x55, 0xdead_0000 | i])
+        .collect();
     // SAFETY: CPU memory of live shared buffers of these sizes.
     unsafe {
         std::ptr::copy_nonoverlapping(records.as_ptr().cast::<u8>(), srv_cpu, 16 * lanes);
@@ -1487,11 +1498,20 @@ fn a_translated_program_runs_on_metal_with_its_root_signature() {
         DescriptorEntry::buffer(uav_gpu, 48 * lanes as u64),
     ];
     let (heap, _, heap_cpu) = shared(size_of_val(&heap_entries) as u64);
-    let args_len = args.iter().map(|(o, s, _)| o + s).max().unwrap_or(16).max(16);
+    let args_len = args
+        .iter()
+        .map(|(o, s, _)| o + s)
+        .max()
+        .unwrap_or(16)
+        .max(16);
     let (top, _, top_cpu) = shared(args_len);
     // SAFETY: as above; the user data is all zeros (the table's base is 0).
     unsafe {
-        std::ptr::copy_nonoverlapping(heap_entries.as_ptr().cast::<u8>(), heap_cpu, size_of_val(&heap_entries));
+        std::ptr::copy_nonoverlapping(
+            heap_entries.as_ptr().cast::<u8>(),
+            heap_cpu,
+            size_of_val(&heap_entries),
+        );
         std::ptr::write_bytes(top_cpu, 0, args_len as usize);
     }
     let status = wm.compute(
@@ -1704,7 +1724,9 @@ fn scalar_fold_and_inverse_bitcast_preserve_special_float_bits_on_metal() {
     let device = wm.default_device().expect("a Metal device");
     // SAFETY: a winemetal call on our device.
     let queue = unsafe { (wm.MTLDevice_newCommandQueue)(device, 4) };
-    let pso = wm.compute_pipeline(device, &converted.metallib, c"main").expect("pipeline");
+    let pso = wm
+        .compute_pipeline(device, &converted.metallib, c"main")
+        .expect("pipeline");
     let shared = |len: u64| wm.new_buffer(device, len, STORAGE_SHARED).expect("buffer");
     let lanes = 32usize;
     let (srv, srv_gpu, srv_cpu) = shared(16 * lanes as u64);
@@ -1727,7 +1749,12 @@ fn scalar_fold_and_inverse_bitcast_preserve_special_float_bits_on_metal() {
         DescriptorEntry::buffer(uav_gpu, 48 * lanes as u64),
     ];
     let (heap, _, heap_cpu) = shared(size_of_val(&heap_entries) as u64);
-    let args_len = args.iter().map(|(o, s, _)| o + s).max().unwrap_or(16).max(16);
+    let args_len = args
+        .iter()
+        .map(|(o, s, _)| o + s)
+        .max()
+        .unwrap_or(16)
+        .max(16);
     let (top, _, top_cpu) = shared(args_len);
     // SAFETY: live shared buffers; user_data table base is 0.
     unsafe {

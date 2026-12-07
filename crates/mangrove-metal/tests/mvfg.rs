@@ -372,12 +372,10 @@ struct Ctx {
 fn context(g: &Gpu, scene: &Scene, count: usize) -> Ctx {
     let rw = texture_usage::SHADER_READ | texture_usage::SHADER_WRITE;
     let pixels = u64::from(scene.render[0]) * u64::from(scene.render[1]);
-    let dilated =
-        framegen::new_texture(g.wm, g.device, format::RGBA16_FLOAT, scene.render, rw)
-            .expect("the dilated motion");
+    let dilated = framegen::new_texture(g.wm, g.device, format::RGBA16_FLOAT, scene.render, rw)
+        .expect("the dilated motion");
     let keys = Owned(
-        g.wm
-            .new_buffer(g.device, pixels * 4, STORAGE_PRIVATE)
+        g.wm.new_buffer(g.device, pixels * 4, STORAGE_PRIVATE)
             .expect("the scatter keys")
             .0,
     );
@@ -406,11 +404,15 @@ fn context(g: &Gpu, scene: &Scene, count: usize) -> Ctx {
         keys,
         levels: {
             let n = levels.len();
-            levels.try_into().unwrap_or_else(|_| panic!("seven levels, got {n}"))
+            levels
+                .try_into()
+                .unwrap_or_else(|_| panic!("seven levels, got {n}"))
         },
         level_size: {
             let n = level_size.len();
-            level_size.try_into().unwrap_or_else(|_| panic!("seven sizes, got {n}"))
+            level_size
+                .try_into()
+                .unwrap_or_else(|_| panic!("seven sizes, got {n}"))
         },
         made,
     }
@@ -457,8 +459,7 @@ fn generate(
         show_b,
     };
     // SAFETY: live textures of the sizes `Generate` asks for.
-    let ms =
-        g.run(|cmdbuf| unsafe { mvfg::encode_generate(g.wm, kernels, cmdbuf, 0, &generated) });
+    let ms = g.run(|cmdbuf| unsafe { mvfg::encode_generate(g.wm, kernels, cmdbuf, 0, &generated) });
     let pics = ctx.made.iter().map(|o| g.read(o.0, scene.out)).collect();
     (pics, ms)
 }
@@ -491,7 +492,12 @@ fn in_between_pictures_follow_the_motion() {
     let rect = [margin, margin, w - margin, h - margin];
     // The UI box, inside its edges, as it is.
     let (ux, uy) = ((0.05 * w as f32) as u32 + 2, (0.8 * h as f32) as u32 + 2);
-    let ui = [ux, uy, (0.25 * w as f32) as u32 - 2, (0.9 * h as f32) as u32 - 2];
+    let ui = [
+        ux,
+        uy,
+        (0.25 * w as f32) as u32 - 2,
+        (0.9 * h as f32) as u32 - 2,
+    ];
 
     let (pics, ms) = generate(&g, &f, &ctx, &scene, 1, false);
     let generated = pics.into_iter().next().expect("one output");
@@ -505,14 +511,7 @@ fn in_between_pictures_follow_the_motion() {
     let e_ui = error(&generated, &truth, w, ui);
     eprintln!(
         "t 0.500 ({ms:.2} ms): mean error (share off by > 0.1): MVFG {:.4} ({:.3}), cross-fade {:.4} ({:.3}), the current frame again {:.4} ({:.3}); UI box {:.4} ({:.3})",
-        e_gen.0,
-        e_gen.1,
-        e_blend.0,
-        e_blend.1,
-        e_repeat.0,
-        e_repeat.1,
-        e_ui.0,
-        e_ui.1
+        e_gen.0, e_gen.1, e_blend.0, e_blend.1, e_repeat.0, e_repeat.1, e_ui.0, e_ui.1
     );
     assert!(
         e_gen.0 < 0.4 * e_blend.0,
@@ -541,7 +540,10 @@ fn without_a_frame_before_the_current_picture_is_shown() {
         .zip(&current)
         .filter(|(x, y)| x != y)
         .count();
-    eprintln!("F_SHOW_B: {off} of {} texels differ from the current picture", generated.len());
+    eprintln!(
+        "F_SHOW_B: {off} of {} texels differ from the current picture",
+        generated.len()
+    );
     assert_eq!(off, 0, "the generated picture is not the current one");
 }
 
@@ -566,11 +568,7 @@ fn three_generated_frames_step_evenly() {
         let e_blend = error(&blend, &truth, w, rect);
         eprintln!(
             "t {t:.3} of 3 ({:.2} ms for all three): mean error (share off by > 0.1): MVFG {:.4} ({:.3}), cross-fade {:.4} ({:.3})",
-            ms,
-            e_gen.0,
-            e_gen.1,
-            e_blend.0,
-            e_blend.1
+            ms, e_gen.0, e_gen.1, e_blend.0, e_blend.1
         );
         assert!(
             e_gen.0 < 0.4 * e_blend.0,

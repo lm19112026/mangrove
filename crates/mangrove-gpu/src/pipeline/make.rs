@@ -107,7 +107,10 @@ fn log_compile_omission(omission: CompileOmission) {
         CompileOmission::RayPassSkipped => 2,
     };
     if LOGGED_COMPILE_OMISSION.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
-        tracing::info!(reason = omission.label(), "runtime pipeline compile omission enabled");
+        tracing::info!(
+            reason = omission.label(),
+            "runtime pipeline compile omission enabled"
+        );
     }
 }
 
@@ -215,9 +218,10 @@ impl Pending {
         self.making_since.get_or_init(Instant::now);
         self.made.get_or_init(|| {
             let (started, cpu) = (Instant::now(), super::thread_cpu());
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), |reason, code| {
-                let _ = self.refusal.set((reason, code));
-            });
+            let made =
+                HostPipeline::new(&self.shaders, self.graphics.as_deref(), |reason, code| {
+                    let _ = self.refusal.set((reason, code));
+                });
             #[cfg(feature = "diagnostics")]
             log_built(&self.key);
             let (user, kernel) = super::thread_cpu_since(cpu);
@@ -244,7 +248,12 @@ pub(crate) fn key(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> 
         key.update(s.stage.as_bytes());
         key.update(s.hash.as_bytes());
     }
-    key.update(graphics.map(|g| g.describe()).unwrap_or_default().as_bytes());
+    key.update(
+        graphics
+            .map(|g| g.describe())
+            .unwrap_or_default()
+            .as_bytes(),
+    );
     key.finalize().to_hex()[..32].to_owned()
 }
 
@@ -288,7 +297,9 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn log_built(key: &str) {
     if let Some((name, loaded)) = super::library::LAST.take() {
-        log("built", key, || format!("{name}\t{}", if loaded { "loaded" } else { "made" }));
+        log("built", key, || {
+            format!("{name}\t{}", if loaded { "loaded" } else { "made" })
+        });
     }
 }
 
@@ -308,9 +319,13 @@ fn log(what: &str, key: &str, rest: impl FnOnce() -> String) {
     };
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
     if log.is_none() {
-        *log = std::fs::File::create(path).ok().map(|f| (f, HashSet::new()));
+        *log = std::fs::File::create(path)
+            .ok()
+            .map(|f| (f, HashSet::new()));
     }
-    let Some((file, seen)) = log.as_mut() else { return };
+    let Some((file, seen)) = log.as_mut() else {
+        return;
+    };
     if seen.insert(format!("{what} {key}")) {
         let _ = writeln!(file, "{what}\t{key}\t{}", rest());
     }
@@ -493,7 +508,10 @@ fn start(p: &Arc<Pending>, now: bool) {
 fn enqueue(p: &Pending, now: bool) -> Option<Lane> {
     let first = !p.queued.swap(true, Ordering::Relaxed);
     if first {
-        PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+        PEAK.fetch_max(
+            WAITING.fetch_add(1, Ordering::Relaxed) + 1,
+            Ordering::Relaxed,
+        );
     }
     let ahead = now && !p.now.swap(true, Ordering::Relaxed);
     (first || ahead && !p.taken.load(Ordering::Relaxed)).then(|| lane_for(ahead, p.compute))
@@ -525,7 +543,11 @@ fn wait(p: &Pending, frame: u64) {
     let outcome = BUDGETS.wait_for(
         frame,
         p.compute,
-        || p.making_since.get().map_or(Duration::ZERO, Instant::elapsed),
+        || {
+            p.making_since
+                .get()
+                .map_or(Duration::ZERO, Instant::elapsed)
+        },
         || p.made.get().is_some(),
         &DONE,
     );
@@ -1025,12 +1047,17 @@ mod tests {
         );
         static_with
             .refusal
-            .set(("the host GPU has no 64-bit atomics on typed heap resources", None))
+            .set((
+                "the host GPU has no 64-bit atomics on typed heap resources",
+                None,
+            ))
             .unwrap();
         assert!(static_with.made.set(None).is_ok());
         assert_eq!(
             missing(&static_with).as_deref(),
-            Some("the host GPU has no 64-bit atomics on typed heap resources [compute abcdef0123456789]")
+            Some(
+                "the host GPU has no 64-bit atomics on typed heap resources [compute abcdef0123456789]"
+            )
         );
 
         let static_empty = Pending::new(
@@ -1121,8 +1148,7 @@ mod tests {
     #[test]
     fn installed_filter_stops_pending_warm_and_direct_host_pipeline() {
         let full_hash = *blake3::hash(b"pipeline filter synthetic unit-test shader").as_bytes();
-        crate::pipeline_filter::install(vec![(full_hash, "TEST_PIPELINE_FILTER".into())])
-            .unwrap();
+        crate::pipeline_filter::install(vec![(full_hash, "TEST_PIPELINE_FILTER".into())]).unwrap();
         let hash = blake3::Hash::from_bytes(full_hash).to_hex()[..16].to_owned();
         let shader = Arc::new(Shader {
             stage: "compute",
@@ -1146,11 +1172,18 @@ mod tests {
         assert!(!pending.queued.load(Ordering::Relaxed));
         assert!(shader.translated.get().is_none());
         assert!(
-            crate::pipeline::host::HostPipeline::new(std::slice::from_ref(&shader), None, |_, _| {})
-                .is_none()
+            crate::pipeline::host::HostPipeline::new(
+                std::slice::from_ref(&shader),
+                None,
+                |_, _| {}
+            )
+            .is_none()
         );
         assert!(shader.translated.get().is_none());
-        assert_eq!(crate::pipeline_filter::reason(&full_hash), Some("TEST_PIPELINE_FILTER"));
+        assert_eq!(
+            crate::pipeline_filter::reason(&full_hash),
+            Some("TEST_PIPELINE_FILTER")
+        );
     }
 
     #[cfg(windows)]

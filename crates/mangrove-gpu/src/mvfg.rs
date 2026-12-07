@@ -20,8 +20,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use mangrove_metal::framegen::{self, Args as FgArgs, DEPTH_INVERTED, Kernels, Owned, format};
-use mangrove_metal::mvfg::{self, Generate, MvfgArgs, MvfgKernels, F_HDR, F_SHOW_B, MOST};
-use mangrove_metal::{Handle, Winemetal, STORAGE_PRIVATE, texture_usage};
+use mangrove_metal::mvfg::{self, F_HDR, F_SHOW_B, Generate, MOST, MvfgArgs, MvfgKernels};
+use mangrove_metal::{Handle, STORAGE_PRIVATE, Winemetal, texture_usage};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
@@ -33,11 +33,16 @@ use crate::framegen::{FramePacer, History, Viewport, create_texture};
 pub(crate) fn count() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
-        let asked = std::env::var("MANGROVE_MVFG_FRAMES").ok().and_then(|v| v.trim().parse().ok());
+        let asked = std::env::var("MANGROVE_MVFG_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok());
         match asked {
             Some(n) if (1..=MOST).contains(&n) => n,
             Some(n) => {
-                tracing::warn!(frames = n, "MANGROVE_MVFG_FRAMES outside 1..={MOST}, clamped");
+                tracing::warn!(
+                    frames = n,
+                    "MANGROVE_MVFG_FRAMES outside 1..={MOST}, clamped"
+                );
                 n.clamp(1, MOST)
             }
             None => 1,
@@ -50,7 +55,9 @@ pub(crate) fn count() -> usize {
 fn off_flags() -> u32 {
     static FLAGS: OnceLock<u32> = OnceLock::new();
     *FLAGS.get_or_init(|| {
-        let Ok(list) = std::env::var("MANGROVE_MVFG_OFF") else { return 0 };
+        let Ok(list) = std::env::var("MANGROVE_MVFG_OFF") else {
+            return 0;
+        };
         let mut flags = 0;
         for name in list.split(',').map(str::trim) {
             flags |= match name {
@@ -65,7 +72,10 @@ fn off_flags() -> u32 {
             };
         }
         if flags != 0 {
-            tracing::info!(flags = format_args!("{flags:#x}"), "MVFG frame generation: rules off by MANGROVE_MVFG_OFF={list}");
+            tracing::info!(
+                flags = format_args!("{flags:#x}"),
+                "MVFG frame generation: rules off by MANGROVE_MVFG_OFF={list}"
+            );
         }
         flags
     })
@@ -132,10 +142,15 @@ impl MvfgPresenter {
         if external::framegen_enabled() {
             static SAID: OnceLock<()> = OnceLock::new();
             if SAID.set(()).is_ok() {
-                tracing::info!("MANGROVE_MVFG and MANGROVE_FRAMEGEN both set: MVFG's own generation takes the pair");
+                tracing::info!(
+                    "MANGROVE_MVFG and MANGROVE_FRAMEGEN both set: MVFG's own generation takes the pair"
+                );
             }
         }
-        tracing::info!(count, "MVFG frame generation ready (the layer's own, no vendor runtime)");
+        tracing::info!(
+            count,
+            "MVFG frame generation ready (the layer's own, no vendor runtime)"
+        );
         Ok(Self {
             kernels,
             mvfg_kernels,
@@ -183,7 +198,8 @@ impl MvfgPresenter {
         }
         let gen_ok = self.gen_out.as_ref().is_some_and(|v| {
             v.len() == self.count
-                && v.iter().all(|&(_, w, h, f)| (w, h, f) == (width, height, format))
+                && v.iter()
+                    .all(|&(_, w, h, f)| (w, h, f) == (width, height, format))
         });
         if !gen_ok {
             let mut made = Vec::with_capacity(self.count);
@@ -203,7 +219,11 @@ impl MvfgPresenter {
         }
         Some((
             self.prev_picture.as_ref()?.0.clone(),
-            self.gen_out.as_ref()?.iter().map(|(t, _, _, _)| t.clone()).collect(),
+            self.gen_out
+                .as_ref()?
+                .iter()
+                .map(|(t, _, _, _)| t.clone())
+                .collect(),
         ))
     }
 
@@ -283,7 +303,12 @@ impl MvfgPresenter {
         });
         if need_rebuild {
             let Some(context) = self.make_context(render, out_size, color_fmt) else {
-                tracing::warn!(?render, ?out_size, color_fmt, "MVFG: failed to allocate the generation's textures");
+                tracing::warn!(
+                    ?render,
+                    ?out_size,
+                    color_fmt,
+                    "MVFG: failed to allocate the generation's textures"
+                );
                 return false;
             };
             tracing::info!(
@@ -313,15 +338,12 @@ impl MvfgPresenter {
             None => (snap.snapshot.clone(), render),
         };
 
-        let (near, far) = if snap.near.is_finite()
-            && snap.far.is_finite()
-            && snap.near > 0.0
-            && snap.far > 0.0
-        {
-            (snap.near.min(snap.far), snap.near.max(snap.far))
-        } else {
-            (0.1, 1000.0)
-        };
+        let (near, far) =
+            if snap.near.is_finite() && snap.far.is_finite() && snap.near > 0.0 && snap.far > 0.0 {
+                (snap.near.min(snap.far), snap.near.max(snap.far))
+            } else {
+                (0.1, 1000.0)
+            };
         let base = MvfgArgs {
             rsz: [render[0].max(1), render[1].max(1)],
             rsz_a: [rsz_a[0].max(1), rsz_a[1].max(1)],
@@ -331,14 +353,22 @@ impl MvfgPresenter {
             t: 0.5,
             level: 0,
             flags: off_flags()
-                | if color_fmt == format::RGBA16_FLOAT { F_HDR } else { 0 }
+                | if color_fmt == format::RGBA16_FLOAT {
+                    F_HDR
+                } else {
+                    0
+                }
                 | if show_b { F_SHOW_B } else { 0 },
             nearp: near,
             farp: far,
             pad0: 0,
         };
         let mut fg_args = FgArgs::new(render, out_size);
-        fg_args.flags = if snap.depth_reversed { DEPTH_INVERTED } else { 0 };
+        fg_args.flags = if snap.depth_reversed {
+            DEPTH_INVERTED
+        } else {
+            0
+        };
 
         let mut keep = vec![current.clone(), previous.clone()];
         keep.extend(gen_out.iter().cloned());
@@ -381,8 +411,13 @@ impl MvfgPresenter {
     ) -> Option<MvfgContext> {
         let rw = texture_usage::SHADER_READ | texture_usage::SHADER_WRITE;
         let pixels = u64::from(render[0]) * u64::from(render[1]);
-        let dilated = framegen::new_texture(self.wm, self.device, format::RGBA16_FLOAT, render, rw)?;
-        let keys = Owned(self.wm.new_buffer(self.device, pixels * 4, STORAGE_PRIVATE)?.0);
+        let dilated =
+            framegen::new_texture(self.wm, self.device, format::RGBA16_FLOAT, render, rw)?;
+        let keys = Owned(
+            self.wm
+                .new_buffer(self.device, pixels * 4, STORAGE_PRIVATE)?
+                .0,
+        );
         let mut levels = Vec::with_capacity(7);
         let mut level_size = Vec::with_capacity(7);
         let mut s = render;
@@ -390,13 +425,25 @@ impl MvfgPresenter {
             if l > 0 {
                 s = [s[0].div_ceil(2).max(1), s[1].div_ceil(2).max(1)];
             }
-            levels.push(framegen::new_texture(self.wm, self.device, format::RGBA16_FLOAT, s, rw)?);
+            levels.push(framegen::new_texture(
+                self.wm,
+                self.device,
+                format::RGBA16_FLOAT,
+                s,
+                rw,
+            )?);
             level_size.push(s);
         }
         let mask = framegen::new_texture(self.wm, self.device, format::R8_UNORM, out_size, rw)?;
         let mut made = Vec::with_capacity(self.count);
         for _ in 0..self.count {
-            made.push(framegen::new_texture(self.wm, self.device, color_fmt, out_size, rw)?);
+            made.push(framegen::new_texture(
+                self.wm,
+                self.device,
+                color_fmt,
+                out_size,
+                rw,
+            )?);
         }
         Some(MvfgContext {
             render,

@@ -429,7 +429,13 @@ pub(crate) fn test_object(release: extern "system" fn(This) -> u32) -> This {
     let table: &'static Table<7> = Box::leak(Box::new(Table(functions)));
     let mut this = std::ptr::null();
     assert_eq!(
-        hand_out(DEVICE, Box::new(Object::new(table)), &[1; 16], &[[1; 16]], &mut this),
+        hand_out(
+            DEVICE,
+            Box::new(Object::new(table)),
+            &[1; 16],
+            &[[1; 16]],
+            &mut this
+        ),
         S_OK
     );
     this

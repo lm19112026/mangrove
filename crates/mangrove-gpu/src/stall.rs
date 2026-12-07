@@ -116,7 +116,10 @@ thread_local! {
 
 fn now_ms() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
 }
 
 fn thread_id() -> u32 {
@@ -162,7 +165,11 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     let Some(s) = slot() else {
         return Noted(None);
     };
-    let before = (s.what.load(Relaxed), s.arg.load(Relaxed), s.since.load(Relaxed));
+    let before = (
+        s.what.load(Relaxed),
+        s.arg.load(Relaxed),
+        s.since.load(Relaxed),
+    );
     s.arg.store(arg, Relaxed);
     s.since.store(coarse(), Relaxed);
     s.what.store(what as u32, Relaxed);
@@ -193,7 +200,12 @@ pub(crate) fn took(which: usize) {
 /// (`MANGROVE_STALL_S`, 0 by default: never, and nothing is noted).
 fn after_s() -> u64 {
     static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *S.get_or_init(|| std::env::var("MANGROVE_STALL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+    *S.get_or_init(|| {
+        std::env::var("MANGROVE_STALL_S")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
 }
 
 /// Starts the thread that watches for stalls, once (`MANGROVE_STALL_S=0`:

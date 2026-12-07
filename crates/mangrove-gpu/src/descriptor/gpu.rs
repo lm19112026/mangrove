@@ -113,10 +113,7 @@ pub(crate) fn enabled() -> bool {
 /// GPU-visible backing of a title descriptor heap's record memory.
 pub(crate) enum RecordsBacking {
     /// Already covered by a zero-copy `ALIASED` shadow (no extra Metal buffer).
-    Aliased {
-        _shadow: Arc<Shadow>,
-        gpu: u64,
-    },
+    Aliased { _shadow: Arc<Shadow>, gpu: u64 },
     /// Wrapped read-only via `OpenExistingHeapFromAddress` + `CreatePlacedResource`.
     Opened {
         _resource: ID3D12Resource,
@@ -135,10 +132,7 @@ impl RecordsBacking {
     /// Wraps title descriptor memory `[start, start + size)` for GPU read-only
     /// access by `heap_translate`.
     pub(crate) fn wrap(start: u64, size: u64) -> Option<Self> {
-        if start == 0
-            || size == 0
-            || !(enabled() || crate::descriptor::gpu_views::enabled())
-        {
+        if start == 0 || size == 0 || !(enabled() || crate::descriptor::gpu_views::enabled()) {
             return None;
         }
         let end = start.checked_add(size)?;
@@ -172,16 +166,17 @@ impl RecordsBacking {
         // SAFETY: `base` is page-aligned and `[base, base + len)` is committed.
         // `heap_translate` only reads `records`, so read-only / write-watched
         // tracking pages are safe to wrap for GPU reads.
-        let heap: ID3D12Heap = unsafe { device3.OpenExistingHeapFromAddress(base as *const c_void) }
-            .inspect_err(|error| {
-                tracing::warn!(
-                    start = format_args!("{start:#x}"),
-                    size,
-                    %error,
-                    "GPU heap translation: OpenExistingHeapFromAddress failed"
-                );
-            })
-            .ok()?;
+        let heap: ID3D12Heap =
+            unsafe { device3.OpenExistingHeapFromAddress(base as *const c_void) }
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        start = format_args!("{start:#x}"),
+                        size,
+                        %error,
+                        "GPU heap translation: OpenExistingHeapFromAddress failed"
+                    );
+                })
+                .ok()?;
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: len as u64,

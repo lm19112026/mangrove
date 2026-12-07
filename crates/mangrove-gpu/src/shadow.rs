@@ -189,7 +189,11 @@ fn diff_span(a: &[u8], b: &[u8]) -> Option<(usize, usize)> {
         .take_while(|(a, b)| a == b)
         .count()
         * BLOCK;
-    let first = prefix + a[prefix..].iter().zip(&b[prefix..]).position(|(a, b)| a != b)?;
+    let first = prefix
+        + a[prefix..]
+            .iter()
+            .zip(&b[prefix..])
+            .position(|(a, b)| a != b)?;
     let suffix = a[first..]
         .as_rchunks::<BLOCK>()
         .1
@@ -217,7 +221,10 @@ fn writeback_diff_spans_cross_block_boundaries() {
         assert_eq!(diff_span(&original[..len], &changed), None);
         for first in [0, len / 2, len - 1] {
             changed[first] = 1;
-            assert_eq!(diff_span(&changed, &original[..len]), Some((first, first + 1)));
+            assert_eq!(
+                diff_span(&changed, &original[..len]),
+                Some((first, first + 1))
+            );
             changed[len - 1] = 1;
             assert_eq!(diff_span(&original[..len], &changed), Some((first, len)));
             changed[first] = 0;
@@ -284,7 +291,11 @@ fn writeback_merge_matches_bytewise_oracle() {
                 .map(|((&gpu, &previous), &cpu)| if gpu == previous { cpu } else { gpu })
                 .collect();
             let first_diff = expected.iter().zip(&title).position(|(a, b)| a != b);
-            let last_diff = expected.iter().zip(&title).rposition(|(a, b)| a != b).map(|i| i + 1);
+            let last_diff = expected
+                .iter()
+                .zip(&title)
+                .rposition(|(a, b)| a != b)
+                .map(|i| i + 1);
             let expected_span = first_diff.zip(last_diff);
             assert_eq!(diff_span(&expected, &title), expected_span);
             let got_span = merge_writeback_span(&mut title, &mut host, &old);
@@ -412,7 +423,10 @@ fn live_widened() -> Vec<Arc<Widened>> {
     if ranges.len().is_power_of_two() {
         ranges.retain(|(_, _, view)| view.strong_count() > 0);
     }
-    ranges.iter().filter_map(|(_, _, view)| view.upgrade()).collect()
+    ranges
+        .iter()
+        .filter_map(|(_, _, view)| view.upgrade())
+        .collect()
 }
 
 /// Every live widened view, for lists tracking which ones caught up with writes.
@@ -526,7 +540,10 @@ fn trim_pools_at(now: Instant) {
     let freed = arena.take_cold_chunk(now);
     drop(arena);
     if let Some(chunk) = freed {
-        tracing::debug!(bytes = chunk.size, "released a cold exact-view arena buffer");
+        tracing::debug!(
+            bytes = chunk.size,
+            "released a cold exact-view arena buffer"
+        );
         crate::host::release_later(Box::new(chunk.buffer));
     }
 }
@@ -564,7 +581,10 @@ impl Shadow {
     /// do (tests).
     #[cfg(test)]
     pub(crate) fn write_host(&self, address: u64, bytes: &[u8]) {
-        let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
+        let _source = self
+            .widened_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let at = (address - self.start) as usize;
         assert!(at + bytes.len() <= self.len as usize);
         // SAFETY: inside the mapping (checked); the GPU is done with it.
@@ -608,15 +628,16 @@ impl Shadow {
         if len == 0 || !len.is_multiple_of(12) {
             return None;
         }
-        let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
+        let _source = self
+            .widened_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let found = || {
             self.widened
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
-                .find(|&&(start, size, fourth, _)| {
-                    start == address && size == len && fourth == w
-                })
+                .find(|&&(start, size, fourth, _)| start == address && size == len && fourth == w)
                 .and_then(|(_, _, _, view)| view.upgrade())
         };
         if let Some(view) = found() {
@@ -649,9 +670,7 @@ impl Shadow {
         // being allocated.
         if let Some(view) = views
             .iter()
-            .find(|&&(start, size, fourth, _)| {
-                start == address && size == len && fourth == w
-            })
+            .find(|&&(start, size, fourth, _)| start == address && size == len && fourth == w)
             .and_then(|(_, _, _, view)| view.upgrade())
         {
             return Some(view);
@@ -735,14 +754,20 @@ impl Shadow {
         }
         if self.aliased {
             if self.has_widened.load(Ordering::Acquire) {
-                let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
+                let _source = self
+                    .widened_source
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 self.refresh_widened(from, to);
             }
             let _own = crate::watch::own_write(crate::watch::Own::CopyBack);
             crate::watch::notify_written(from, to - from);
             return 0;
         }
-        let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
+        let _source = self
+            .widened_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // The normal shadow holds the GPU's bytes even when title memory
         // already matches or cannot be written; widened views still need them.
         if self.has_widened.load(Ordering::Acquire) {
@@ -832,13 +857,17 @@ impl Shadow {
         let frame = crate::queue::presented();
         if self.used.load(Ordering::Relaxed) != frame {
             self.used.store(frame, Ordering::Relaxed);
-            self.used_ms.store(NOW_MS.load(Ordering::Relaxed), Ordering::Relaxed);
+            self.used_ms
+                .store(NOW_MS.load(Ordering::Relaxed), Ordering::Relaxed);
         }
     }
 
     /// When a view or a list last asked for it.
     fn asked(&self) -> Stamp {
-        (self.used_ms.load(Ordering::Relaxed), self.used.load(Ordering::Relaxed))
+        (
+            self.used_ms.load(Ordering::Relaxed),
+            self.used.load(Ordering::Relaxed),
+        )
     }
 
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Arc<Shadow> {
@@ -847,9 +876,18 @@ impl Shadow {
 
     /// [`Shadow::new`] of a copy in a run of a shared buffer (`data` and
     /// `gpu` are the run's).
-    fn new_at(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64, slice: Option<Slice>) -> Arc<Shadow> {
+    fn new_at(
+        buffer: ID3D12Resource,
+        data: *mut u8,
+        gpu: u64,
+        start: u64,
+        len: u64,
+        slice: Option<Slice>,
+    ) -> Arc<Shadow> {
         let tracked = crate::watch::track_copy(start as usize, len as usize, true);
-        let marks = tracked.as_ref().and_then(|_| marks().take(pages(start, len)));
+        let marks = tracked
+            .as_ref()
+            .and_then(|_| marks().take(pages(start, len)));
         let shadow = Arc::new(Shadow {
             buffer,
             data,
@@ -1055,12 +1093,21 @@ impl Shadow {
     /// `marked`: the shaders mark the pages they write through this copy's
     /// views (`mangrove_shader::emit`, "Write marks"): no snapshot then, only
     /// the pages they marked are compared ([`Shadow::copy_back_marked`]).
-    pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, marked: bool) {
+    pub(crate) fn gpu_writes(
+        self: &Arc<Self>,
+        list: &HostList,
+        address: u64,
+        len: u64,
+        marked: bool,
+    ) {
         let len = len.min(self.left(address));
         // A direct write (the span itself, `MANGROVE_DIRECT_MIRROR`): copies
         // over these bytes asked after it read them from the span on the GPU
         // ([`Shadow::refresh`]).
-        if self.aliased && crate::direct::active() && crate::direct::covers(address as usize, len as usize) {
+        if self.aliased
+            && crate::direct::active()
+            && crate::direct::covers(address as usize, len as usize)
+        {
             crate::direct::note_direct_write(address as usize, len as usize);
         }
         // A host copy over direct title memory (`crate::direct`): what
@@ -1212,7 +1259,10 @@ impl Shadow {
             if from < to {
                 let start = self.start as usize;
                 if self.has_widened.load(Ordering::Acquire) {
-                    let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
+                    let _source = self
+                        .widened_source
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     self.refresh_widened(start + from, start + to);
                 }
                 let _own = crate::watch::own_write(crate::watch::Own::CopyBack);
@@ -1220,14 +1270,18 @@ impl Shadow {
             }
             return 0;
         }
-        let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
+        let _source = self
+            .widened_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let mut written = 0;
         let (from, to) = self.inside(address, len);
         let start = self.start as usize;
         if back && from < to && snapshot.covers(from, to) {
             #[cfg(feature = "diagnostics")]
-            let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::CompareUs);
+            let _timed =
+                crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::CompareUs);
             // By 64 KiB piece: the copy compared with its bytes before the
             // submission, title memory read only where the GPU wrote.
             const PIECE: usize = 64 << 10;
@@ -1275,7 +1329,10 @@ impl Shadow {
                     };
                     if let Some((lo, hi)) = merged {
                         crate::back_split::count(crate::back_split::Count::Written, 1);
-                        crate::back_split::count(crate::back_split::Count::BytesWritten, (hi - lo) as u64);
+                        crate::back_split::count(
+                            crate::back_split::Count::BytesWritten,
+                            (hi - lo) as u64,
+                        );
                         let (span_from, span_to) = (start + at + lo, start + at + hi);
                         match writes.last_mut() {
                             Some((_, end)) if *end == span_from => *end = span_to,
@@ -1304,7 +1361,10 @@ impl Shadow {
             // they had (a title write there shows at the next refresh).
             let (first, last) = ((start + from).div_ceil(PAGE), (start + to) / PAGE);
             if let Some(t) = &self.tracked {
-                let whole: Vec<usize> = synced.into_iter().filter(|p| (first..last).contains(p)).collect();
+                let whole: Vec<usize> = synced
+                    .into_iter()
+                    .filter(|p| (first..last).contains(p))
+                    .collect();
                 let _timed = crate::back_split::time(crate::back_split::Part::Guard);
                 t.taken(&whole);
             }
@@ -1360,7 +1420,10 @@ impl Shadow {
             runs.push((from, to - from));
         }
         if runs.len() > start_len && self.has_widened.load(Ordering::Acquire) {
-            let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
+            let _source = self
+                .widened_source
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             for &(from, len) in &runs[start_len..] {
                 self.refresh_widened(from, from + len);
             }
@@ -1377,7 +1440,10 @@ impl Shadow {
             }
             return 0;
         }
-        let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
+        let _source = self
+            .widened_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(t) = &self.tracked else {
             return 0;
         };
@@ -1476,7 +1542,9 @@ impl Shadow {
         if self.aliased {
             return !self.has_widened.load(Ordering::Acquire);
         }
-        self.tracked.as_ref().is_some_and(crate::watch::Tracked::clean)
+        self.tracked
+            .as_ref()
+            .is_some_and(crate::watch::Tracked::clean)
     }
 
     /// Its tracker's bit: `crate::watch::clean_bit` of it is
@@ -1530,7 +1598,10 @@ impl Shadow {
         if self.aliased {
             if self.has_widened.load(Ordering::Acquire) {
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
+                let _source = self
+                    .widened_source
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let views = self.live_widened();
                 for &(from, to) in ranges {
                     let (from, to) = (from.max(start), to.min(end));
@@ -1550,7 +1621,9 @@ impl Shadow {
         }
         let _source = {
             let _t = time_in_refresh(Part::SourceLock);
-            self.widened_source.lock().unwrap_or_else(|e| e.into_inner())
+            self.widened_source
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
         };
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let clipped: Vec<(usize, usize)> = ranges
@@ -1668,7 +1741,10 @@ impl Shadow {
             t.take_split_many(ranges)
         };
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::WatchUs, started.elapsed().as_micros() as u64);
+        crate::copystat::add(
+            crate::copystat::C::WatchUs,
+            started.elapsed().as_micros() as u64,
+        );
         let start = self.start as usize;
         let mut before = busy
             .iter()
@@ -1748,7 +1824,13 @@ impl Shadow {
     /// with title memory, under the guard lock, in the ranges no shader
     /// writes (`busy` false). The copy holds what the title holds there, or
     /// the commit was wrong.
-    fn check_fast(&self, t: &crate::watch::Tracked, ranges: &[(usize, usize)], busy: &[bool], committed: &[usize]) {
+    fn check_fast(
+        &self,
+        t: &crate::watch::Tracked,
+        ranges: &[(usize, usize)],
+        busy: &[bool],
+        committed: &[usize],
+    ) {
         let quiet: Vec<(usize, usize)> = ranges
             .iter()
             .zip(busy)
@@ -1758,7 +1840,11 @@ impl Shadow {
         let mut pages: Vec<usize> = committed
             .iter()
             .copied()
-            .filter(|&p| quiet.iter().any(|&(from, to)| from < (p + 1) * PAGE && p * PAGE < to))
+            .filter(|&p| {
+                quiet
+                    .iter()
+                    .any(|&(from, to)| from < (p + 1) * PAGE && p * PAGE < to)
+            })
             .collect();
         pages.sort_unstable();
         pages.dedup();
@@ -2328,26 +2414,54 @@ pub(crate) fn take_reads_for(max_slots: u32, scan_memory: bool) -> Vec<u32> {
         return Vec::new();
     }
     let tail_rem = clamped_slots % 64;
-    let last_mask = if tail_rem == 0 { u64::MAX } else { (1u64 << tail_rem) - 1 };
+    let last_mask = if tail_rem == 0 {
+        u64::MAX
+    } else {
+        (1u64 << tail_rem) - 1
+    };
     let seen_scan = &mut seen[..scan_words];
     let mut new = Vec::new();
-    match (slice0.as_deref(), if scan_memory { slice1.as_deref() } else { None }) {
+    match (
+        slice0.as_deref(),
+        if scan_memory { slice1.as_deref() } else { None },
+    ) {
         (Some(m0), Some(m1)) => {
-            let full_words = if tail_rem == 0 { scan_words } else { scan_words - 1 };
+            let full_words = if tail_rem == 0 {
+                scan_words
+            } else {
+                scan_words - 1
+            };
             let (s_chunks, s_rem) = seen_scan[..full_words].as_chunks_mut::<4>();
             let (m0_chunks, m0_rem) = m0[..full_words].as_chunks::<4>();
             let (m1_chunks, m1_rem) = m1[..full_words].as_chunks::<4>();
-            for (ci, ((sc, c0), c1)) in s_chunks.iter_mut().zip(m0_chunks).zip(m1_chunks).enumerate() {
+            for (ci, ((sc, c0), c1)) in s_chunks
+                .iter_mut()
+                .zip(m0_chunks)
+                .zip(m1_chunks)
+                .enumerate()
+            {
                 let d0 = (c0[0] | c1[0]) & !sc[0];
                 let d1 = (c0[1] | c1[1]) & !sc[1];
                 let d2 = (c0[2] | c1[2]) & !sc[2];
                 let d3 = (c0[3] | c1[3]) & !sc[3];
                 if (d0 | d1 | d2 | d3) != 0 {
                     let base = (ci * 4) as u32 * 64;
-                    if d0 != 0 { sc[0] |= d0; push_set_bits64(d0, base, &mut new); }
-                    if d1 != 0 { sc[1] |= d1; push_set_bits64(d1, base + 64, &mut new); }
-                    if d2 != 0 { sc[2] |= d2; push_set_bits64(d2, base + 128, &mut new); }
-                    if d3 != 0 { sc[3] |= d3; push_set_bits64(d3, base + 192, &mut new); }
+                    if d0 != 0 {
+                        sc[0] |= d0;
+                        push_set_bits64(d0, base, &mut new);
+                    }
+                    if d1 != 0 {
+                        sc[1] |= d1;
+                        push_set_bits64(d1, base + 64, &mut new);
+                    }
+                    if d2 != 0 {
+                        sc[2] |= d2;
+                        push_set_bits64(d2, base + 128, &mut new);
+                    }
+                    if d3 != 0 {
+                        sc[3] |= d3;
+                        push_set_bits64(d3, base + 192, &mut new);
+                    }
                 }
             }
             let rem_base = s_chunks.len() * 4;
@@ -2368,7 +2482,11 @@ pub(crate) fn take_reads_for(max_slots: u32, scan_memory: bool) -> Vec<u32> {
             }
         }
         (Some(m), None) | (None, Some(m)) => {
-            let full_words = if tail_rem == 0 { scan_words } else { scan_words - 1 };
+            let full_words = if tail_rem == 0 {
+                scan_words
+            } else {
+                scan_words - 1
+            };
             let (s_chunks, s_rem) = seen_scan[..full_words].as_chunks_mut::<4>();
             let (m_chunks, m_rem) = m[..full_words].as_chunks::<4>();
             for (ci, (sc, cm)) in s_chunks.iter_mut().zip(m_chunks).enumerate() {
@@ -2378,10 +2496,22 @@ pub(crate) fn take_reads_for(max_slots: u32, scan_memory: bool) -> Vec<u32> {
                 let d3 = cm[3] & !sc[3];
                 if (d0 | d1 | d2 | d3) != 0 {
                     let base = (ci * 4) as u32 * 64;
-                    if d0 != 0 { sc[0] |= d0; push_set_bits64(d0, base, &mut new); }
-                    if d1 != 0 { sc[1] |= d1; push_set_bits64(d1, base + 64, &mut new); }
-                    if d2 != 0 { sc[2] |= d2; push_set_bits64(d2, base + 128, &mut new); }
-                    if d3 != 0 { sc[3] |= d3; push_set_bits64(d3, base + 192, &mut new); }
+                    if d0 != 0 {
+                        sc[0] |= d0;
+                        push_set_bits64(d0, base, &mut new);
+                    }
+                    if d1 != 0 {
+                        sc[1] |= d1;
+                        push_set_bits64(d1, base + 64, &mut new);
+                    }
+                    if d2 != 0 {
+                        sc[2] |= d2;
+                        push_set_bits64(d2, base + 128, &mut new);
+                    }
+                    if d3 != 0 {
+                        sc[3] |= d3;
+                        push_set_bits64(d3, base + 192, &mut new);
+                    }
                 }
             }
             let rem_base = s_chunks.len() * 4;
@@ -2423,7 +2553,8 @@ pub(crate) fn reads_since() -> Vec<u32> {
     for b in [false, true].into_iter().filter_map(existing_bitmap) {
         debug_assert_eq!(b.data % align_of::<u64>(), 0);
         // SAFETY: the mapped bitmap's read marks (8-byte aligned); no submission runs.
-        let bits = unsafe { std::slice::from_raw_parts_mut((b.data as *mut u64).add(first64), words64) };
+        let bits =
+            unsafe { std::slice::from_raw_parts_mut((b.data as *mut u64).add(first64), words64) };
         let (chunks, rem) = bits.as_chunks_mut::<4>();
         for (ci, chunk) in chunks.iter_mut().enumerate() {
             if (chunk[0] | chunk[1] | chunk[2] | chunk[3]) == 0 {
@@ -2498,7 +2629,9 @@ fn parallel_copies_enabled_value(value: Option<&std::ffi::OsStr>) -> bool {
 
 pub(crate) fn parallel_copies_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parallel_copies_enabled_value(std::env::var_os("MANGROVE_PARALLEL_COPIES").as_deref()))
+    *ON.get_or_init(|| {
+        parallel_copies_enabled_value(std::env::var_os("MANGROVE_PARALLEL_COPIES").as_deref())
+    })
 }
 
 /// Whether `(start, len)` ranges are pairwise disjoint.
@@ -2526,9 +2659,9 @@ pub(crate) fn copy_back_ranges_disjoint(ranges: &[(u64, u64)]) -> bool {
         .filter(|&&(_, len)| len != 0)
         .map(|&(start, len)| (start / page, start.saturating_add(len).div_ceil(page)));
     spans_disjoint(spans.collect())
-        && !ranges.iter().any(|&(start, len)| {
-            len != 0 && crate::watch::aliased(start as usize, len as usize)
-        })
+        && !ranges
+            .iter()
+            .any(|&(start, len)| len != 0 && crate::watch::aliased(start as usize, len as usize))
 }
 
 #[cfg(test)]
@@ -2705,7 +2838,11 @@ pub(crate) fn copy_back_marks_for(
         if (bits[words64 - 1] & (1u64 << 63)) != 0 {
             bits[words64 - 1] &= !(1u64 << 63);
         }
-        let into = if memory && memory_withheld { &mut held } else { &mut marked };
+        let into = if memory && memory_withheld {
+            &mut held
+        } else {
+            &mut marked
+        };
         let (chunks, rem) = bits[..used64].as_chunks_mut::<4>();
         for (ci, chunk) in chunks.iter_mut().enumerate() {
             if (chunk[0] | chunk[1] | chunk[2] | chunk[3]) == 0 {
@@ -2802,9 +2939,14 @@ pub(crate) fn copy_back_marks_for(
         crate::copystat::add(crate::copystat::C::MarkedPages, aliased_pages as u64);
     }
     if !shadow_by_copy.is_empty() {
-        let total_bytes: usize = shadow_by_copy.iter().map(|(_, list)| list.len() * PAGE).sum();
-        let shadow_ranges: Vec<(u64, u64)> =
-            shadow_by_copy.iter().map(|(copy, _)| copy.range()).collect();
+        let total_bytes: usize = shadow_by_copy
+            .iter()
+            .map(|(_, list)| list.len() * PAGE)
+            .sum();
+        let shadow_ranges: Vec<(u64, u64)> = shadow_by_copy
+            .iter()
+            .map(|(copy, _)| copy.range())
+            .collect();
         let parallel = parallel_copies_enabled()
             && shadow_by_copy.len() >= 2
             && total_bytes >= PARALLEL_COPY_BACK_MIN_BYTES
@@ -2920,7 +3062,9 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         let mut map = buffers();
         let removed = map.remove(&(start, resource));
         match &removed {
-            Some(Entry { shadow: Some(_), .. }) => changed(),
+            Some(Entry {
+                shadow: Some(_), ..
+            }) => changed(),
             Some(_) => lookup_changed(),
             None => {}
         }
@@ -2941,7 +3085,12 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// single very long buffer makes many: the lookup walks back until one
 /// reaches `end`, where the old search stopped after 64 entries. It runs
 /// under the buffers' lock on every lookup.
-fn enclosing(map: &BTreeMap<(u64, usize), Entry>, span: u64, address: u64, end: u64) -> Option<(u64, usize)> {
+fn enclosing(
+    map: &BTreeMap<(u64, usize), Entry>,
+    span: u64,
+    address: u64,
+    end: u64,
+) -> Option<(u64, usize)> {
     let lowest = end.saturating_sub(span);
     if lowest > address {
         return None;
@@ -3090,12 +3239,7 @@ fn find_covering_in_map(
         .map(|(_, s)| s)
 }
 
-fn has_overlap_in_map(
-    map: &BTreeMap<u64, Arc<Shadow>>,
-    span: u64,
-    start: u64,
-    end: u64,
-) -> bool {
+fn has_overlap_in_map(map: &BTreeMap<u64, Arc<Shadow>>, span: u64, start: u64, end: u64) -> bool {
     let lowest = start.saturating_sub(span);
     if map
         .range(lowest..=start)
@@ -3255,7 +3399,9 @@ fn lookup_cache_enabled_value(value: Option<&std::ffi::OsStr>) -> bool {
 
 fn lookup_cache_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| lookup_cache_enabled_value(std::env::var_os("MANGROVE_LOOKUP_CACHE").as_deref()))
+    *ON.get_or_init(|| {
+        lookup_cache_enabled_value(std::env::var_os("MANGROVE_LOOKUP_CACHE").as_deref())
+    })
 }
 
 std::thread_local! {
@@ -3296,7 +3442,11 @@ pub(crate) fn census_live() -> Vec<(&'static str, u64, u64)> {
     let mut out = Vec::new();
     {
         let arena = ARENA.lock().unwrap_or_else(|e| e.into_inner());
-        out.push(("views' arena chunks", arena.chunks.len() as u64, arena.chunks.values().map(|c| c.size).sum()));
+        out.push((
+            "views' arena chunks",
+            arena.chunks.len() as u64,
+            arena.chunks.values().map(|c| c.size).sum(),
+        ));
     }
     let bitmaps: Vec<u64> = BITMAPS
         .iter()
@@ -3320,7 +3470,11 @@ pub(crate) fn census_live() -> Vec<(&'static str, u64, u64)> {
         .filter_map(std::sync::Weak::upgrade)
         .map(|s| size(&s.buffer))
         .collect();
-    out.push(("exact copies (may share arena chunks)", exact.len() as u64, exact.iter().sum()));
+    out.push((
+        "exact copies (may share arena chunks)",
+        exact.len() as u64,
+        exact.iter().sum(),
+    ));
     out
 }
 
@@ -3339,12 +3493,7 @@ pub(crate) fn log_held() {
             .filter_map(|e| e.shadow.as_ref().map(size))
             .collect(),
     );
-    let loose = held(
-        loose_read()
-            .values()
-            .map(size)
-            .collect(),
-    );
+    let loose = held(loose_read().values().map(size).collect());
     let aliased = held(
         ALIASED
             .read()
@@ -3370,7 +3519,6 @@ pub(crate) fn log_held() {
 /// User virtual space ends at 2^47 on x86_64 Windows; pages below
 /// [`LOWEST_MAPPED`] are the unmapped null guard region.
 const USER_SPACE_END: u64 = 1 << 47;
-
 
 /// The negative lookups' line (`MANGROVE_NEGATIVE_LOOKUP`), per frame over
 /// `frames`; nothing while off.
@@ -3426,7 +3574,9 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let epoch = lookup_epoch();
     let hit = LOOKUP_CACHE.with(|cell| {
         let mut guard = cell.borrow_mut();
-        guard.as_mut().and_then(|cache| cache.get(epoch, address, end))
+        guard
+            .as_mut()
+            .and_then(|cache| cache.get(epoch, address, end))
     });
     if let Some(shadow) = hit {
         #[cfg(feature = "diagnostics")]
@@ -3613,7 +3763,13 @@ fn loose_write() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, u64), Ar
 
 /// The window made already that holds `[address, end)`, under the read lock.
 fn loose_made(address: u64, end: u64) -> Option<Arc<Shadow>> {
-    enclosing_window(&loose_read(), LOOSE_SPAN.load(Ordering::Relaxed), address, end).cloned()
+    enclosing_window(
+        &loose_read(),
+        LOOSE_SPAN.load(Ordering::Relaxed),
+        address,
+        end,
+    )
+    .cloned()
 }
 
 /// The longest window in `LOOSE`. Changed under its lock.
@@ -3624,7 +3780,12 @@ const LOWEST_MAPPED: u64 = 0x10000;
 
 /// The window copy holding `[address, end)` among `windows` (by start and
 /// length, none longer than `span`), the innermost if several do.
-fn enclosing_window<V>(windows: &BTreeMap<(u64, u64), V>, span: u64, address: u64, end: u64) -> Option<&V> {
+fn enclosing_window<V>(
+    windows: &BTreeMap<(u64, u64), V>,
+    span: u64,
+    address: u64,
+    end: u64,
+) -> Option<&V> {
     let lowest = end.saturating_sub(span);
     if lowest > address {
         return None;
@@ -3652,7 +3813,9 @@ fn loose_checked(address: u64, end: u64) -> Result<Arc<Shadow>, FindMiss> {
     }
     let window = loose_window_bytes();
     let start = address & !(window - 1);
-    let rounded_end = end.checked_next_multiple_of(window).ok_or(FindMiss::Uncacheable)?;
+    let rounded_end = end
+        .checked_next_multiple_of(window)
+        .ok_or(FindMiss::Uncacheable)?;
     if rounded_end > USER_SPACE_END {
         return Err(FindMiss::Uncacheable);
     }
@@ -3991,7 +4154,8 @@ fn take_view_copy_cache() -> (u64, u64) {
 /// Asks for, and copies made of, views off their copy's elements, the
 /// copies' bytes and the largest (diagnostics).
 #[cfg(feature = "diagnostics")]
-static VIEWS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static VIEWS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Logs [`VIEWS`] per frame over `frames`.
 #[cfg(feature = "diagnostics")]
@@ -4032,13 +4196,17 @@ pub(crate) fn log_views(frames: f64) {
 /// new copy of the same bytes took the refreshes). With the size the map
 /// is next pruned of dead entries at.
 #[allow(clippy::type_complexity)]
-static EXACT: Mutex<(usize, BTreeMap<(u64, u64, u64), std::sync::Weak<Shadow>>)> = Mutex::new((0, BTreeMap::new()));
+static EXACT: Mutex<(usize, BTreeMap<(u64, u64, u64), std::sync::Weak<Shadow>>)> =
+    Mutex::new((0, BTreeMap::new()));
 static EXACT_SPAN: AtomicU64 = AtomicU64::new(0);
 
 fn exact(address: u64, len: u64, element: u64) -> Option<Arc<Shadow>> {
     let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
     let (prune_at, map) = &mut *guard;
-    if let Some(shadow) = map.get(&(address, len, element)).and_then(std::sync::Weak::upgrade) {
+    if let Some(shadow) = map
+        .get(&(address, len, element))
+        .and_then(std::sync::Weak::upgrade)
+    {
         return Some(shadow);
     }
     // Ring positions change every frame: entries die by the hundred.
@@ -4163,7 +4331,11 @@ impl Arena {
         if at + n > start + len {
             entry.free.insert(start + len, at + n - start - len);
         }
-        let slice = Slice { chunk, offset: start, len };
+        let slice = Slice {
+            chunk,
+            offset: start,
+            len,
+        };
         Some((
             entry.buffer.clone(),
             (entry.data + start as usize) as *mut u8,
@@ -4203,9 +4375,9 @@ impl Arena {
             .chunks
             .iter()
             .filter(|(_, chunk)| {
-                chunk.empty_since.is_some_and(|at| {
-                    now.saturating_duration_since(at) > crate::recent::WINDOW
-                })
+                chunk
+                    .empty_since
+                    .is_some_and(|at| now.saturating_duration_since(at) > crate::recent::WINDOW)
             })
             .max_by_key(|(_, chunk)| chunk.size)?;
         self.chunks.remove(&id)
@@ -4338,7 +4510,14 @@ fn memory_kind(at: usize) -> String {
     // SAFETY: a plain query into a local.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: `info` is valid for writes of its size.
-    if unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+    if unsafe {
+        VirtualQuery(
+            at as *const _,
+            &mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    } == 0
+    {
         return "unknown".to_owned();
     }
     let kind = match info.Type {
@@ -4360,7 +4539,11 @@ fn memory_kind(at: usize) -> String {
 fn memory_kind_names_private_memory() {
     let mut v = vec![0u8; 1 << 16];
     let at = v.as_mut_ptr() as usize;
-    assert!(memory_kind(at).starts_with("private, protect 0x4"), "{}", memory_kind(at));
+    assert!(
+        memory_kind(at).starts_with("private, protect 0x4"),
+        "{}",
+        memory_kind(at)
+    );
 }
 
 /// The frame report's line: how many copies were refreshed, the bytes of
@@ -4388,7 +4571,11 @@ pub(crate) fn log_refreshed(frames: f64) {
                 "{start:#x}+{:.1} MB{}{} [{}{}] {:.1} MB {:.1} ms",
                 len as f64 / 1e6,
                 if t { "" } else { " (untracked)" },
-                if shown { " (shown at several addresses)" } else { "" },
+                if shown {
+                    " (shown at several addresses)"
+                } else {
+                    ""
+                },
                 memory_kind(start as usize),
                 physical_layout(start as usize, len as usize),
                 mb(bytes),
@@ -4453,7 +4640,10 @@ impl Shadow {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (from, to) = (address.max(start), address.saturating_add(bytes.len()).min(end));
+        let (from, to) = (
+            address.max(start),
+            address.saturating_add(bytes.len()).min(end),
+        );
         if from >= to {
             return true;
         }
@@ -4508,7 +4698,11 @@ fn release_enabled() -> bool {
 fn settled(copy: &Arc<Shadow>, tables: usize) -> bool {
     !copy.aliased
         && Arc::strong_count(copy) <= 1 + tables
-        && copy.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        && copy
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
 }
 
 /// Whether `copy` can go while memory runs low: [`settled`], and no view
@@ -4833,11 +5027,11 @@ mod arena_tests;
 #[cfg(test)]
 mod parallel_copy_tests;
 #[cfg(test)]
-mod view_copy_tests;
+mod refresh_bench;
 #[cfg(test)]
 mod snapshot_bench;
 #[cfg(test)]
-mod refresh_bench;
+mod view_copy_tests;
 #[cfg(test)]
 mod widened_bench;
 
@@ -4901,7 +5095,11 @@ pub(crate) mod tests {
             [PAGE, PAGE]
         );
         assert_eq!(copy.read_host(p as u64, 1), [0x5a5a5a5a]);
-        assert_eq!(copy.read_host((p + PAGE) as u64, 1), [0], "gap is not refreshed");
+        assert_eq!(
+            copy.read_host((p + PAGE) as u64, 1),
+            [0],
+            "gap is not refreshed"
+        );
         assert_eq!(copy.read_host((p + 2 * PAGE) as u64, 1), [0x5a5a5a5a]);
         assert_eq!(copy.update(p + PAGE, PAGE), PAGE, "gap stays dirty");
         unregister(p, p as u64);
@@ -4927,8 +5125,15 @@ pub(crate) mod tests {
         copy.writing(p, len, false);
         // SAFETY: (all title reads and writes below) bytes of our pool.
         unsafe { title(PAGE + 20).write_volatile(0x55) };
-        assert!(copy.update(p + PAGE + 16, 16) > 0, "the title's write is copied");
-        assert_eq!(host(PAGE + 20), 0x55, "the title's constant reaches the copy");
+        assert!(
+            copy.update(p + PAGE + 16, 16) > 0,
+            "the title's write is copied"
+        );
+        assert_eq!(
+            host(PAGE + 20),
+            0x55,
+            "the title's constant reaches the copy"
+        );
         // The shaders run: one byte written. The title writes meanwhile.
         copy.write_host((p + 10) as u64, &[0xaa]);
         // SAFETY: a byte of our pool.
@@ -4936,8 +5141,16 @@ pub(crate) mod tests {
         copy.copy_back(p, len);
         // SAFETY: bytes of our pool.
         unsafe {
-            assert_eq!(title(10).read_volatile(), 0xaa, "the shader's write goes back");
-            assert_eq!(title(PAGE + 20).read_volatile(), 0x66, "the title's later write stays");
+            assert_eq!(
+                title(10).read_volatile(),
+                0xaa,
+                "the shader's write goes back"
+            );
+            assert_eq!(
+                title(PAGE + 20).read_volatile(),
+                0x66,
+                "the title's later write stays"
+            );
         }
         unregister(p, p as u64);
     }
@@ -4962,7 +5175,10 @@ pub(crate) mod tests {
         assert!(!idle(&copy, 1, later), "a list holds it");
         drop(held);
         copy.writing(p, PAGE, false);
-        assert!(!idle(&copy, 1, later), "a submission's writes are still to go back");
+        assert!(
+            !idle(&copy, 1, later),
+            "a submission's writes are still to go back"
+        );
         copy.copy_back(p, PAGE);
         assert!(idle(&copy, 1, later), "settled again");
         copy.used.store(later, Ordering::Relaxed);
@@ -5080,7 +5296,12 @@ pub(crate) mod tests {
         // Private memory without write watching is not the runtime's.
         // SAFETY: a fresh allocation, freed by the test.
         let p = unsafe {
-            VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+            VirtualAlloc(
+                std::ptr::null(),
+                len,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
         } as usize;
         assert!(p != 0);
         register(p, p as u64, len as u64);
@@ -5089,7 +5310,10 @@ pub(crate) mod tests {
             crate::watch::tests::free(p);
             return; // no host GPU here
         };
-        assert!(copy.tracked.is_none(), "plain private memory is not tracked");
+        assert!(
+            copy.tracked.is_none(),
+            "plain private memory is not tracked"
+        );
         let title = |at: usize| (p + at) as *mut u8;
         let host = |at: usize| copy.read_host((p + at) as u64 & !3, 1)[0].to_le_bytes()[at % 4];
         copy.update(p, len);
@@ -5099,8 +5323,16 @@ pub(crate) mod tests {
         copy.writing(p, len, false);
         // SAFETY: (all title reads and writes below) bytes of our allocation.
         unsafe { title(PAGE + 20).write_volatile(0x55) };
-        assert_eq!(copy.update(p + PAGE + 16, 16), 16, "the busy range is copied");
-        assert_eq!(host(PAGE + 20), 0x55, "the title's constant reaches the copy");
+        assert_eq!(
+            copy.update(p + PAGE + 16, 16),
+            16,
+            "the busy range is copied"
+        );
+        assert_eq!(
+            host(PAGE + 20),
+            0x55,
+            "the title's constant reaches the copy"
+        );
         copy.write_host((p + 10) as u64, &[0xaa]);
         // SAFETY: our allocation; the CPU writes again after the refresh.
         unsafe { title(PAGE + 20).write_volatile(0x66) };
@@ -5108,8 +5340,16 @@ pub(crate) mod tests {
         assert_eq!(copy.copy_back(p + PAGE + 18, 4), 0, "no GPU write here");
         // SAFETY: bytes of our allocation.
         unsafe {
-            assert_eq!(title(10).read_volatile(), 0xaa, "the shader's write goes back");
-            assert_eq!(title(PAGE + 20).read_volatile(), 0x66, "the later title write stays");
+            assert_eq!(
+                title(10).read_volatile(),
+                0xaa,
+                "the shader's write goes back"
+            );
+            assert_eq!(
+                title(PAGE + 20).read_volatile(),
+                0x66,
+                "the later title write stays"
+            );
         }
         drop(copy);
         unregister(p, p as u64);
@@ -5125,8 +5365,8 @@ pub(crate) mod tests {
     fn bytes_off_the_runtimes_memory_are_copied_at_each_use() {
         use crate::watch::tests::{MEM_WRITE_WATCH, free};
         use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE,
-            VirtualAlloc, VirtualFree, VirtualQuery,
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY,
+            PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualQuery,
         };
         // A pool page and a plain one right after it, in two pages found free
         // (other tests allocate meanwhile: tried again if taken).
@@ -5135,10 +5375,16 @@ pub(crate) mod tests {
                 // SAFETY: a fresh reservation, released at once; then
                 // allocations where it was, freed below.
                 unsafe {
-                    let p = VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_READWRITE) as usize;
+                    let p = VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_READWRITE)
+                        as usize;
                     VirtualFree(p as *mut _, 0, MEM_RELEASE);
                     let at = |q: usize, kind: u32| {
-                        VirtualAlloc(q as *const _, PAGE, MEM_RESERVE | MEM_COMMIT | kind, PAGE_READWRITE) as usize
+                        VirtualAlloc(
+                            q as *const _,
+                            PAGE,
+                            MEM_RESERVE | MEM_COMMIT | kind,
+                            PAGE_READWRITE,
+                        ) as usize
                     };
                     let (pool, plain) = (at(p, MEM_WRITE_WATCH), at(p + PAGE, 0));
                     if p != 0 && pool == p && plain == p + PAGE {
@@ -5172,9 +5418,17 @@ pub(crate) mod tests {
         // SAFETY: as above.
         unsafe { word.write_volatile(0x5678) };
         copy.update(pool, len);
-        assert_eq!(copy.read_host(word as u64, 1), [0x5678], "the title's change reaches the copy");
+        assert_eq!(
+            copy.read_host(word as u64, 1),
+            [0x5678],
+            "the title's change reaches the copy"
+        );
         assert_eq!(protection(pool), PAGE_READONLY, "the pool is guarded");
-        assert_eq!(protection(plain), PAGE_READWRITE, "the plain allocation is not");
+        assert_eq!(
+            protection(plain),
+            PAGE_READWRITE,
+            "the plain allocation is not"
+        );
         unregister(pool, pool as u64);
         // The pages stay allocated (as the other tests' pools): a copy some
         // page table still holds must not name memory reused meanwhile.
@@ -5247,7 +5501,11 @@ pub(crate) mod tests {
         );
         // SAFETY: as above.
         unsafe { word.write_volatile(0xfedc_ba09) };
-        let expected_widened = if shadow_keep_enabled() { KEEP_PIECE } else { PAGE };
+        let expected_widened = if shadow_keep_enabled() {
+            KEEP_PIECE
+        } else {
+            PAGE
+        };
         assert_eq!(
             copy.update(pool - 16, len + 32),
             expected_widened,
@@ -5276,8 +5534,8 @@ pub(crate) mod tests {
     fn mixed_shadow_copy_back_preserves_cpu_writes_and_untracked_writability() {
         use crate::watch::tests::{MEM_WRITE_WATCH, free};
         use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualAlloc,
-            VirtualFree, VirtualQuery,
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree, VirtualQuery,
         };
         let (pool, plain) = (0..8)
             .find_map(|_| {
@@ -5339,8 +5597,7 @@ pub(crate) mod tests {
         // SAFETY: reading back our plain allocation.
         let cpu_after = unsafe { cpu_word.read_volatile() };
         assert_eq!(
-            cpu_after,
-            0xCAFE_BABE,
+            cpu_after, 0xCAFE_BABE,
             "copy_back_marked must not clobber CPU write on untracked page"
         );
         assert_eq!(
@@ -5365,8 +5622,7 @@ pub(crate) mod tests {
         // SAFETY: reading back our plain allocation.
         let cpu_after = unsafe { cpu_word.read_volatile() };
         assert_eq!(
-            cpu_after,
-            0xCAFE_BABE,
+            cpu_after, 0xCAFE_BABE,
             "copy_back_page must not clobber CPU write on untracked page"
         );
         assert_eq!(
@@ -5453,15 +5709,31 @@ pub(crate) mod tests {
         // The GPU writes inside two ranges.
         copy.write_host((p + 20) as u64, &[1, 2, 3]);
         copy.write_host((p + PAGE + 5) as u64, &[9]);
-        assert_eq!(copy.copy_back(p + 16, 64), 64, "the range's part of the piece");
-        assert_eq!(copy.copy_back(p + PAGE, 2 * PAGE), PAGE, "the piece written");
+        assert_eq!(
+            copy.copy_back(p + 16, 64),
+            64,
+            "the range's part of the piece"
+        );
+        assert_eq!(
+            copy.copy_back(p + PAGE, 2 * PAGE),
+            PAGE,
+            "the piece written"
+        );
         assert_eq!(copy.copy_back(p + PAGE, PAGE), 0, "compared once");
         assert_eq!(copy.copy_back(p + PAGE + 4, 4), 0, "the copied bytes agree");
         assert_eq!(copy.copy_back(p + 3 * PAGE, 100), 0);
         assert_eq!(copy.copy_back(p + 80, 8), 0);
         // SAFETY: our pool.
         let title = |at: usize| unsafe { (at as *const u8).read_volatile() };
-        assert_eq!([title(p + 20), title(p + 21), title(p + 22), title(p + PAGE + 5)], [1, 2, 3, 9]);
+        assert_eq!(
+            [
+                title(p + 20),
+                title(p + 21),
+                title(p + 22),
+                title(p + PAGE + 5)
+            ],
+            [1, 2, 3, 9]
+        );
         assert_eq!(bytes(&copy), 0, "the snapshot goes with the last range");
         unregister(p, p as u64);
     }
@@ -5487,9 +5759,15 @@ pub(crate) mod tests {
         for page in 0..4 {
             // SAFETY: inside our pool page.
             unsafe {
-                assert_eq!(((p + page * PAGE + 128) as *const u8).read_volatile(), 0xA0 + page as u8);
+                assert_eq!(
+                    ((p + page * PAGE + 128) as *const u8).read_volatile(),
+                    0xA0 + page as u8
+                );
                 assert_eq!(((p + page * PAGE + 129) as *const u8).read_volatile(), 0xB0);
-                assert_eq!(((p + page * PAGE + 4096) as *const u8).read_volatile(), 0x50 + page as u8);
+                assert_eq!(
+                    ((p + page * PAGE + 4096) as *const u8).read_volatile(),
+                    0x50 + page as u8
+                );
             }
         }
         unregister(p, p as u64);
@@ -5506,7 +5784,9 @@ pub(crate) mod tests {
         }
         let p = crate::watch::tests::pool(1);
         let len = 4 * 12;
-        let first = [1000u32, 2000, 3000, 1003, 2003, 3003, 1006, 2006, 3006, 1009, 2009, 3009];
+        let first = [
+            1000u32, 2000, 3000, 1003, 2003, 3003, 1006, 2006, 3006, 1009, 2009, 3009,
+        ];
         // SAFETY: 48 bytes of our pool page.
         unsafe { std::ptr::copy_nonoverlapping(first.as_ptr().cast::<u8>(), p as *mut u8, len) };
         register(p, p as u64, len as u64);
@@ -5561,8 +5841,22 @@ pub(crate) mod tests {
         assert_eq!(
             widened.read_host(16),
             [
-                1000, 2000, 3000, 1, 0x1111_1111, 0x2222_2222, 0x3333_3333, 1, 1006, 2006, 3006,
-                1, 1009, 2009, 3009, 1,
+                1000,
+                2000,
+                3000,
+                1,
+                0x1111_1111,
+                0x2222_2222,
+                0x3333_3333,
+                1,
+                1006,
+                2006,
+                3006,
+                1,
+                1009,
+                2009,
+                3009,
+                1,
             ]
         );
         drop((widened, copy));
@@ -5579,7 +5873,9 @@ pub(crate) mod tests {
         }
         let p = crate::watch::tests::pool(1);
         let len = 4 * 12;
-        let first = [1000u32, 2000, 3000, 1003, 2003, 3003, 1006, 2006, 3006, 1009, 2009, 3009];
+        let first = [
+            1000u32, 2000, 3000, 1003, 2003, 3003, 1006, 2006, 3006, 1009, 2009, 3009,
+        ];
         // SAFETY: 48 bytes of our pool page.
         unsafe { std::ptr::copy_nonoverlapping(first.as_ptr().cast::<u8>(), p as *mut u8, len) };
         register(p, p as u64, len as u64);
@@ -5588,7 +5884,9 @@ pub(crate) mod tests {
             return;
         };
         copy.update(p, len);
-        let widened = copy.widened(p as u64, len as u64, 1).expect("a widened view");
+        let widened = copy
+            .widened(p as u64, len as u64, 1)
+            .expect("a widened view");
         let changed = [0x1111_1111, 0x2222_2222, 0x3333_3333];
         // SAFETY: one 12-byte element of the mapped shadow, as a GPU write.
         unsafe {
@@ -5598,8 +5896,22 @@ pub(crate) mod tests {
         assert_eq!(
             widened.read_host(16),
             [
-                1000, 2000, 3000, 1, 0x1111_1111, 0x2222_2222, 0x3333_3333, 1, 1006, 2006, 3006,
-                1, 1009, 2009, 3009, 1,
+                1000,
+                2000,
+                3000,
+                1,
+                0x1111_1111,
+                0x2222_2222,
+                0x3333_3333,
+                1,
+                1006,
+                2006,
+                3006,
+                1,
+                1009,
+                2009,
+                3009,
+                1,
             ]
         );
         let same = [0x4444_4444, 0x5555_5555, 0x6666_6666];
@@ -5613,8 +5925,22 @@ pub(crate) mod tests {
         assert_eq!(
             widened.read_host(16),
             [
-                1000, 2000, 3000, 1, 0x1111_1111, 0x2222_2222, 0x3333_3333, 1, 0x4444_4444,
-                0x5555_5555, 0x6666_6666, 1, 1009, 2009, 3009, 1,
+                1000,
+                2000,
+                3000,
+                1,
+                0x1111_1111,
+                0x2222_2222,
+                0x3333_3333,
+                1,
+                0x4444_4444,
+                0x5555_5555,
+                0x6666_6666,
+                1,
+                1009,
+                2009,
+                3009,
+                1,
             ]
         );
         drop((widened, copy));
@@ -5631,7 +5957,9 @@ pub(crate) mod tests {
         }
         let p = crate::watch::tests::pool(1);
         let len = 4 * 12;
-        let first = [1000u32, 2000, 3000, 1003, 2003, 3003, 1006, 2006, 3006, 1009, 2009, 3009];
+        let first = [
+            1000u32, 2000, 3000, 1003, 2003, 3003, 1006, 2006, 3006, 1009, 2009, 3009,
+        ];
         // SAFETY: 48 bytes of our pool page.
         unsafe { std::ptr::copy_nonoverlapping(first.as_ptr().cast::<u8>(), p as *mut u8, len) };
         register(p, p as u64, len as u64);
@@ -5640,7 +5968,9 @@ pub(crate) mod tests {
             return;
         };
         copy.update(p, len);
-        let widened = copy.widened(p as u64, len as u64, 1).expect("a widened view");
+        let widened = copy
+            .widened(p as u64, len as u64, 1)
+            .expect("a widened view");
         copy.writing(p, len, false);
         let changed = [0x1111_1111, 0x2222_2222, 0x3333_3333];
         // SAFETY: one 12-byte element of the mapped shadow, as a GPU write.
@@ -5651,8 +5981,22 @@ pub(crate) mod tests {
         assert_eq!(
             widened.read_host(16),
             [
-                1000, 2000, 3000, 1, 0x1111_1111, 0x2222_2222, 0x3333_3333, 1, 1006, 2006, 3006,
-                1, 1009, 2009, 3009, 1,
+                1000,
+                2000,
+                3000,
+                1,
+                0x1111_1111,
+                0x2222_2222,
+                0x3333_3333,
+                1,
+                1006,
+                2006,
+                3006,
+                1,
+                1009,
+                2009,
+                3009,
+                1,
             ]
         );
         drop((widened, copy));
@@ -5707,9 +6051,17 @@ pub(crate) mod tests {
         host.execute(&[&list]);
         assert_eq!(
             widened.read_host(8),
-            [0, 0, 0x6665_0100, 1, 0x6a69_6867, 0x6e6d_6c6b, 0x0f0e_0d0c, 1]
+            [
+                0,
+                0,
+                0x6665_0100,
+                1,
+                0x6a69_6867,
+                0x6e6d_6c6b,
+                0x0f0e_0d0c,
+                1
+            ]
         );
-
     }
 
     /// Partial patches through different exact shadows compose across
@@ -5765,7 +6117,10 @@ pub(crate) mod tests {
         assert!(crate::widened::sync(&list, &writes[..1], &writes[1..], &ready).is_some());
         list.close();
         host.execute(&[&list]);
-        assert_eq!(widened.read_host(4), [0x0201_0000, 0x0605_0403, 0x0000_0807, 1]);
+        assert_eq!(
+            widened.read_host(4),
+            [0x0201_0000, 0x0605_0403, 0x0000_0807, 1]
+        );
     }
 
     /// A shadow of `len` bytes at title address `start`, on a buffer of its
@@ -6012,7 +6367,10 @@ void main(uint3 id : SV_DispatchThreadID) {
             return; // no host GPU here
         };
         let base = copy.marks.expect("tracked memory gets mark bits") as usize;
-        assert_eq!(copy.mark_entry(p as u64 + PAGE as u64 + 8), Some((base as u32 + 1, 8)));
+        assert_eq!(
+            copy.mark_entry(p as u64 + PAGE as u64 + 8),
+            Some((base as u32 + 1, 8))
+        );
         // Held as a submission holds it, from the copy taking the pages to
         // their copy-back: the bitmap is shared, and another test's
         // submission refreshes every dirty copy its page tables reach,
@@ -6045,10 +6403,20 @@ void main(uint3 id : SV_DispatchThreadID) {
         // SAFETY: bytes of our pool.
         let read = |at: usize| unsafe { title(at).read_volatile() };
         assert_eq!(read(10), 0xaa, "the shader's byte, page 0");
-        assert_eq!((read(PAGE + 20), read(PAGE + 40)), (0xbb, 0x11), "both writers' bytes, page 1");
-        assert_eq!((read(2 * PAGE + 30), read(2 * PAGE + 50)), (0, 0x22), "page 2 not marked");
+        assert_eq!(
+            (read(PAGE + 20), read(PAGE + 40)),
+            (0xbb, 0x11),
+            "both writers' bytes, page 1"
+        );
+        assert_eq!(
+            (read(2 * PAGE + 30), read(2 * PAGE + 50)),
+            (0, 0x22),
+            "page 2 not marked"
+        );
         // SAFETY: dwords of the mapped bitmap.
-        let left: u32 = (base / 32..=(base + 1) / 32).map(|w| unsafe { *bits.add(w) }).fold(0, |a, w| a | w);
+        let left: u32 = (base / 32..=(base + 1) / 32)
+            .map(|w| unsafe { *bits.add(w) })
+            .fold(0, |a, w| a | w);
         assert_eq!(left, 0, "bits cleared");
         drop(quiet);
         assert_eq!(copy.copy_back(p, len), 0, "nothing kept to compare");
@@ -6100,7 +6468,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         let p = crate::watch::tests::pool(2);
         let len = 2 * PAGE;
         register(p, p as u64, len as u64);
-        let (Some(copy), Some(others), Some(memory)) = (find(p as u64, len as u64), bitmap(false), bitmap(true)) else {
+        let (Some(copy), Some(others), Some(memory)) =
+            (find(p as u64, len as u64), bitmap(false), bitmap(true))
+        else {
             unregister(p, p as u64);
             return; // no host GPU here
         };
@@ -6120,8 +6490,12 @@ void main(uint3 id : SV_DispatchThreadID) {
         // SAFETY: bytes of our pool.
         let read = |at: usize| unsafe { ((p + at) as *const u8).read_volatile() };
         assert_eq!((read(10), read(PAGE + 10)), (0xaa, 0), "page 1 held back");
-        // SAFETY: a dword of the mapped bitmap.
-        assert_eq!(unsafe { *(memory.data as *const u32).add((base + 1) / 32) } & 1 << ((base + 1) % 32), 0, "cleared");
+        assert_eq!(
+            // SAFETY: a dword of the mapped bitmap.
+            unsafe { *(memory.data as *const u32).add((base + 1) / 32) } & 1 << ((base + 1) % 32),
+            0,
+            "cleared"
+        );
         drop(quiet);
         unregister(p, p as u64);
     }
@@ -6141,7 +6515,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         unsafe { ((p + 16) as *mut u8).write_volatile(0x11) };
         register(p, p as u64, len as u64);
         register(p + 1, p as u64, PAGE as u64);
-        let (Some(outer), Some(inner)) = (find(p as u64, len as u64), find(p as u64 + 16, 16)) else {
+        let (Some(outer), Some(inner)) = (find(p as u64, len as u64), find(p as u64 + 16, 16))
+        else {
             unregister(p + 1, p as u64);
             unregister(p, p as u64);
             return; // no host GPU here
@@ -6156,15 +6531,27 @@ void main(uint3 id : SV_DispatchThreadID) {
             c.keep_writes(start as usize, n as usize);
         }
         crate::memory::drop_withheld(p + 16, 4);
-        assert_eq!((byte(&outer), byte(&inner)), (0x22, 0x22), "frame N: the GPU's copies keep it");
+        assert_eq!(
+            (byte(&outer), byte(&inner)),
+            (0x22, 0x22),
+            "frame N: the GPU's copies keep it"
+        );
         crate::memory::log_frame();
         for c in [&outer, &inner] {
             let (start, n) = c.range();
             c.update(start as usize, n as usize);
         }
-        assert_eq!((byte(&outer), byte(&inner)), (0x11, 0x11), "frame N+1: title memory's bytes");
-        // SAFETY: as above.
-        assert_eq!(unsafe { ((p + 16) as *const u8).read_volatile() }, 0x11, "title memory untouched");
+        assert_eq!(
+            (byte(&outer), byte(&inner)),
+            (0x11, 0x11),
+            "frame N+1: title memory's bytes"
+        );
+        assert_eq!(
+            // SAFETY: as above.
+            unsafe { ((p + 16) as *const u8).read_volatile() },
+            0x11,
+            "title memory untouched"
+        );
         unregister(p + 1, p as u64);
         unregister(p, p as u64);
     }
@@ -6341,9 +6728,17 @@ void main(uint3 id : SV_DispatchThreadID) {
         m.give_back(0, 3);
         assert_eq!(m.take(1), Some(0), "first fit");
         m.give_back(3, 2);
-        assert_eq!(m.free.iter().collect::<Vec<_>>(), [(&1, &4)], "3-4 joins the free 1-2");
+        assert_eq!(
+            m.free.iter().collect::<Vec<_>>(),
+            [(&1, &4)],
+            "3-4 joins the free 1-2"
+        );
         m.give_back(0, 1);
-        assert_eq!(m.free.iter().collect::<Vec<_>>(), [(&0, &5)], "and 0 joins them");
+        assert_eq!(
+            m.free.iter().collect::<Vec<_>>(),
+            [(&0, &5)],
+            "and 0 joins them"
+        );
         assert_eq!(m.take(5), Some(0));
         assert_eq!(pages(0x1_fff0, 0x20), 2, "a range across a page boundary");
         assert_eq!(pages(0x2_0000, 0x1_0000), 1);
@@ -6364,7 +6759,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         let mut map = BTreeMap::new();
         map.insert((base, 1), entry(base, 256 * MIB));
         for i in 0..children {
-            map.insert((base + i * 0x10000, 100 + i as usize), entry(base + i * 0x10000, 0x10000));
+            map.insert(
+                (base + i * 0x10000, 100 + i as usize),
+                entry(base + i * 0x10000, 0x10000),
+            );
         }
         map
     }
@@ -6377,14 +6775,24 @@ void main(uint3 id : SV_DispatchThreadID) {
         // Past all 200 children (and the 64 entries looked at before).
         let at = base + 200 * 0x10000 + 0x100;
         assert_eq!(enclosing(&map, span, at, at + 16), Some((base, 1)));
-        let first_64 = map.range(..=(at, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= at + 16);
-        assert!(first_64.is_none(), "the parent is more than 64 entries back");
+        let first_64 = map
+            .range(..=(at, usize::MAX))
+            .rev()
+            .take(64)
+            .find(|(_, e)| e.end >= at + 16);
+        assert!(
+            first_64.is_none(),
+            "the parent is more than 64 entries back"
+        );
         // Near the parent's end.
         let at = base + 256 * MIB - 16;
         assert_eq!(enclosing(&map, span, at, at + 16), Some((base, 1)));
         // Inside a child: the child, the innermost.
         let at = base + 150 * 0x10000 + 8;
-        assert_eq!(enclosing(&map, span, at, at + 8), Some((base + 150 * 0x10000, 250)));
+        assert_eq!(
+            enclosing(&map, span, at, at + 8),
+            Some((base + 150 * 0x10000, 250))
+        );
         // Across two children: only the parent holds it.
         let at = base + 151 * 0x10000 - 8;
         assert_eq!(enclosing(&map, span, at, at + 16), Some((base, 1)));
@@ -6415,7 +6823,12 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         unregister(1, base);
         assert_eq!(found, Some((base, 1)));
-        assert!(buffers().range((base, 0)..=(base + len, usize::MAX)).next().is_none());
+        assert!(
+            buffers()
+                .range((base, 0)..=(base + len, usize::MAX))
+                .next()
+                .is_none()
+        );
     }
 
     #[test]
@@ -6423,16 +6836,38 @@ void main(uint3 id : SV_DispatchThreadID) {
         let gib = 1u64 << 30;
         // Unasked: by the Mac's memory.
         for ram in [8, 16, 18, 24, 32] {
-            assert_eq!(loose_window_size(None, true, Some(ram * gib)), SMALL_WINDOW, "{ram} GiB");
+            assert_eq!(
+                loose_window_size(None, true, Some(ram * gib)),
+                SMALL_WINDOW,
+                "{ram} GiB"
+            );
         }
         for ram in [36, 48, 64, 128] {
-            assert_eq!(loose_window_size(None, true, Some(ram * gib)), LARGE_WINDOW, "{ram} GiB");
+            assert_eq!(
+                loose_window_size(None, true, Some(ram * gib)),
+                LARGE_WINDOW,
+                "{ram} GiB"
+            );
         }
-        assert_eq!(loose_window_size(None, true, None), LARGE_WINDOW, "memory unknown");
-        assert_eq!(loose_window_size(None, false, Some(16 * gib)), LARGE_WINDOW, "not a Mac");
+        assert_eq!(
+            loose_window_size(None, true, None),
+            LARGE_WINDOW,
+            "memory unknown"
+        );
+        assert_eq!(
+            loose_window_size(None, false, Some(16 * gib)),
+            LARGE_WINDOW,
+            "not a Mac"
+        );
         // Asked: as asked, whatever the memory.
-        assert_eq!(loose_window_size(Some(false), true, Some(16 * gib)), LARGE_WINDOW);
-        assert_eq!(loose_window_size(Some(true), false, Some(128 * gib)), SMALL_WINDOW);
+        assert_eq!(
+            loose_window_size(Some(false), true, Some(16 * gib)),
+            LARGE_WINDOW
+        );
+        assert_eq!(
+            loose_window_size(Some(true), false, Some(128 * gib)),
+            SMALL_WINDOW
+        );
         assert_eq!(loose_window_size(Some(true), true, None), SMALL_WINDOW);
     }
 
@@ -6445,7 +6880,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         // A range across the next two windows got one of its own.
         windows.insert((base + w, 2 * w), "spanning");
         let span = 2 * w;
-        let find = |address: u64, len: u64| enclosing_window(&windows, span, address, address + len).copied();
+        let find = |address: u64, len: u64| {
+            enclosing_window(&windows, span, address, address + len).copied()
+        };
         assert_eq!(find(base, 1), Some("first"));
         assert_eq!(find(base + w - 16, 16), Some("first"));
         // Inside the spanning window, also in its second half.
@@ -6468,7 +6905,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// apart, as any two copies of the same bytes are.)
     #[test]
     fn overlapping_windows_agree_through_title_memory() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
         let Some(h) = host() else {
             return;
         };
@@ -6478,24 +6917,41 @@ void main(uint3 id : SV_DispatchThreadID) {
         let _quiet = h.quiet();
         let w = loose_window_bytes() as usize;
         // SAFETY: a fresh allocation, released below.
-        let p = unsafe { VirtualAlloc(std::ptr::null(), 4 * w, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        let p = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4 * w,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as usize;
         assert_ne!(p, 0);
         let b = p.next_multiple_of(w);
         let title = |at: usize| (b + at) as *mut u8;
         // SAFETY: (all title reads and writes below) bytes of our allocation.
         unsafe { title(w - 40).write_volatile(0x11) };
         let first = loose((b + w - 64) as u64, (b + w - 32) as u64).expect("a window");
-        let spanning = loose((b + w - 16) as u64, (b + w + 16) as u64).expect("a window across the boundary");
+        let spanning =
+            loose((b + w - 16) as u64, (b + w + 16) as u64).expect("a window across the boundary");
         assert!(!Arc::ptr_eq(&first, &spanning));
         assert_eq!((first.start, first.len), (b as u64, w as u64));
-        assert_eq!((spanning.start, spanning.len), (b as u64, 2 * w as u64), "the first lies inside it");
-        let byte = |s: &Shadow, at: usize| s.read_host(((b + at) & !3) as u64, 1)[0].to_le_bytes()[(b + at) % 4];
+        assert_eq!(
+            (spanning.start, spanning.len),
+            (b as u64, 2 * w as u64),
+            "the first lies inside it"
+        );
+        let byte = |s: &Shadow, at: usize| {
+            s.read_host(((b + at) & !3) as u64, 1)[0].to_le_bytes()[(b + at) % 4]
+        };
         // The title writes: both copies take it at their refresh.
         // SAFETY: a byte of our allocation.
         unsafe { title(w - 40).write_volatile(0x22) };
         first.update(b + w - 64, 64);
         spanning.update(b + w - 64, 64);
-        assert_eq!((byte(&first, w - 40), byte(&spanning, w - 40)), (0x22, 0x22));
+        assert_eq!(
+            (byte(&first, w - 40), byte(&spanning, w - 40)),
+            (0x22, 0x22)
+        );
         // A shader writes through the spanning copy; it goes back to title
         // memory, and the first copy takes it at its next refresh.
         spanning.writing(b + w - 64, 64, false);
@@ -6517,7 +6973,9 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     #[test]
     fn loose_memory_must_be_committed() {
-        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
         // The null page and its guard area.
         assert!(loose(0, 16).is_none());
         assert!(loose(0x1000, 0x1010).is_none());
@@ -6529,7 +6987,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         let mut held = Vec::new();
         let p = loop {
             // SAFETY: a fresh reservation, released below.
-            let p = unsafe { VirtualAlloc(std::ptr::null(), window, MEM_RESERVE, PAGE_READWRITE) } as u64;
+            let p = unsafe { VirtualAlloc(std::ptr::null(), window, MEM_RESERVE, PAGE_READWRITE) }
+                as u64;
             assert_ne!(p, 0);
             if over(p as usize, p as usize + window).is_empty() {
                 break p;
@@ -6561,7 +7020,8 @@ void main(uint3 id : SV_DispatchThreadID) {
             let mut held = Vec::new();
             let base = loop {
                 // SAFETY: a fresh reservation, released in Drop.
-                let p = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_READWRITE) } as u64;
+                let p = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_READWRITE) }
+                    as u64;
                 assert_ne!(p, 0);
                 let end = p + len as u64;
                 let buffers_clear = {
@@ -6569,7 +7029,10 @@ void main(uint3 id : SV_DispatchThreadID) {
                     let lowest = p.saturating_sub(MAX_SPAN.load(Ordering::Relaxed));
                     !map.range((lowest, 0)..(end, 0)).any(|(_, e)| e.end > p)
                 };
-                if buffers_clear && over(p as usize, p as usize + len).is_empty() && !has_aliased_overlap(p, end) {
+                if buffers_clear
+                    && over(p as usize, p as usize + len).is_empty()
+                    && !has_aliased_overlap(p, end)
+                {
                     break p;
                 }
                 // Other tests' 4 MiB loose windows may cover fresh reservations.
@@ -6605,10 +7068,12 @@ void main(uint3 id : SV_DispatchThreadID) {
         register(pre_id, base + PAGE as u64, PAGE as u64);
         assert!(find(base + 0x100, 64).is_none());
         if host().is_some() {
-            let found = find(base + PAGE as u64 + 0x40, 64).expect("a registered buffer is never shadowed");
+            let found =
+                find(base + PAGE as u64 + 0x40, 64).expect("a registered buffer is never shadowed");
             assert_eq!(found.range(), (base + PAGE as u64, PAGE as u64));
             register(post_id, base, PAGE as u64);
-            let found = find(base + 0x100, 64).expect("a buffer registered after the miss overrides it");
+            let found =
+                find(base + 0x100, 64).expect("a buffer registered after the miss overrides it");
             assert_eq!(found.range(), (base, PAGE as u64));
             unregister(post_id, base);
         }
@@ -6634,12 +7099,19 @@ void main(uint3 id : SV_DispatchThreadID) {
                 break;
             }
         }
-        assert!(warmed, "a repeated miss in a reservation is answered from the cache");
+        assert!(
+            warmed,
+            "a repeated miss in a reservation is answered from the cache"
+        );
         let after = negative::test_queries();
         for offset in [0x100u64, 0x200, PAGE as u64 + 0x40, 3 * PAGE as u64 + 0x80] {
             assert!(find(base + offset, 64).is_none());
         }
-        assert_eq!(negative::test_queries(), after, "sibling addresses ask VirtualQuery no more");
+        assert_eq!(
+            negative::test_queries(),
+            after,
+            "sibling addresses ask VirtualQuery no more"
+        );
         let workers: Vec<_> = (0..4)
             .map(|tid| {
                 std::thread::spawn(move || {
@@ -6694,7 +7166,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         title_memory_committed(base as usize, PAGE);
         let hits = negative::test_exact_hits();
         assert!(find(base + 0x100, 64).is_none());
-        assert_eq!(negative::test_exact_hits(), hits, "a commit invalidates the exact misses");
+        assert_eq!(
+            negative::test_exact_hits(),
+            hits,
+            "a commit invalidates the exact misses"
+        );
     }
 
     /// Off unless asked for: without `MANGROVE_NEGATIVE_LOOKUP=1` every miss
@@ -6720,10 +7196,19 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     #[test]
     fn lookup_cache_hits_and_invalidates_on_register_and_unregister() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
         let len = 0x20000usize;
         // SAFETY: fresh committed range, freed below.
-        let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                len,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as u64;
         assert_ne!(base, 0);
         let outer_id = 0x7001usize;
         let inner_id = 0x7002usize;
@@ -6756,7 +7241,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     #[test]
     fn lookup_cache_invalidates_on_aliased_register_and_unregister() {
         let Some(h) = host() else { return };
-        let Some((buffer, data)) = h.shared_buffer(0x10000) else { return };
+        let Some((buffer, data)) = h.shared_buffer(0x10000) else {
+            return;
+        };
         // SAFETY: live host buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let base = 0x7000_1000_0000u64;
@@ -6791,7 +7278,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         let weak = Arc::downgrade(&shadow);
         drop(shadow);
         unregister(id, base);
-        assert_eq!(weak.strong_count(), 0, "TLS cache must not keep released shadow alive");
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "TLS cache must not keep released shadow alive"
+        );
     }
 
     #[test]
@@ -6830,7 +7321,10 @@ void main(uint3 id : SV_DispatchThreadID) {
 
         for r in readers {
             let seen = r.join().expect("reader thread").expect("final shadow");
-            assert!(Arc::ptr_eq(&expected, &seen), "reader must not hold stale TLS entry");
+            assert!(
+                Arc::ptr_eq(&expected, &seen),
+                "reader must not hold stale TLS entry"
+            );
         }
         unregister(inner_id, base + 0x1000);
         unregister(outer_id, base);
@@ -6862,10 +7356,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             0u64.wrapping_sub(0x80),
             u64::MAX,
         ] {
-            assert!(
-                find(bad, 16).is_none(),
-                "address {bad:#x} must be rejected"
-            );
+            assert!(find(bad, 16).is_none(), "address {bad:#x} must be rejected");
         }
     }
 
@@ -6922,7 +7413,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         // CPU resets word 0 back to the original 0x1111_1111.
         // SAFETY: committed pool page.
         unsafe { (p as *mut u32).write_volatile(0x1111_1111) };
-        assert!(copy.update(p, len) > 0, "CPU reset after copy-back must copy");
+        assert!(
+            copy.update(p, len) > 0,
+            "CPU reset after copy-back must copy"
+        );
         assert_eq!(copy.read_host(p as u64, 1), [0x1111_1111]);
         unregister(p, p as u64);
     }
@@ -6991,12 +7485,17 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert_eq!(mem_shadow.update(p_mem, PAGE), PAGE);
         mem_shadow.write_host(p_mem as u64, &0xCCCC_DDDDu32.to_le_bytes());
 
-        let (buf_a, data_a) = host.shared_buffer(PAGE as u64).expect("aliased test buffer");
+        let (buf_a, data_a) = host
+            .shared_buffer(PAGE as u64)
+            .expect("aliased test buffer");
         // SAFETY: live buffer.
         let gpu_a = unsafe { buf_a.GetGPUVirtualAddress() };
         let aliased = Shadow::new_aliased(buf_a, data_a, gpu_a, p_alias as u64, PAGE as u64, 0);
         let tracker = crate::watch::track_copy(p_alias, PAGE, true).expect("tracked");
-        assert_eq!(tracker.take(p_alias, p_alias + PAGE), [(p_alias, p_alias + PAGE)]);
+        assert_eq!(
+            tracker.take(p_alias, p_alias + PAGE),
+            [(p_alias, p_alias + PAGE)]
+        );
 
         assert!(mark_written_for_test(&shadow, p_shadow as u64));
         assert!(mark_written_for_test(&aliased, p_alias as u64));
@@ -7008,9 +7507,15 @@ void main(uint3 id : SV_DispatchThreadID) {
         // scan_memory = false: processes plain bitmap (shadow + aliased), leaves
         // memory bitmap untouched.
         copy_back_marks_for(&[], false, false);
-        // SAFETY: committed pool pages.
-        assert_eq!(unsafe { (p_shadow as *const u32).read_volatile() }, 0xAAAA_BBBB);
-        assert!(tracker.changed(p_alias / PAGE), "aliased mark notified tracker");
+        assert_eq!(
+            // SAFETY: committed pool pages.
+            unsafe { (p_shadow as *const u32).read_volatile() },
+            0xAAAA_BBBB
+        );
+        assert!(
+            tracker.changed(p_alias / PAGE),
+            "aliased mark notified tracker"
+        );
         assert_eq!(
             // SAFETY: committed pool page.
             unsafe { (p_mem as *const u32).read_volatile() },
@@ -7020,8 +7525,11 @@ void main(uint3 id : SV_DispatchThreadID) {
 
         // scan_memory = true: picks up the pending memory bitmap write-back.
         copy_back_marks_for(&[], false, true);
-        // SAFETY: committed pool page.
-        assert_eq!(unsafe { (p_mem as *const u32).read_volatile() }, 0xCCCC_DDDD);
+        assert_eq!(
+            // SAFETY: committed pool page.
+            unsafe { (p_mem as *const u32).read_volatile() },
+            0xCCCC_DDDD
+        );
     }
 
     /// `copy_back_marks` drops the pages it held back
@@ -7092,7 +7600,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         let shadow = Shadow::new(buf_s, data_s, gpu_s, page as u64, PAGE as u64);
         assert_eq!(shadow.update(page, PAGE), PAGE);
 
-        let (buf_a, data_a) = host.shared_buffer(PAGE as u64).expect("aliased test buffer");
+        let (buf_a, data_a) = host
+            .shared_buffer(PAGE as u64)
+            .expect("aliased test buffer");
         // SAFETY: live buffer.
         let gpu_a = unsafe { buf_a.GetGPUVirtualAddress() };
         let aliased = Shadow::new_aliased(buf_a, data_a, gpu_a, page as u64, PAGE as u64, 0);
@@ -7107,8 +7617,15 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         // Reset shadow tracker clean as if the GPU wrote through the aliased
         // heap directly into physical memory (no CPU write fault).
-        shadow.tracked.as_ref().expect("tracked").taken(&[page / PAGE]);
-        assert!(shadow.clean(), "shadow starts clean before copy_back_marks_for");
+        shadow
+            .tracked
+            .as_ref()
+            .expect("tracked")
+            .taken(&[page / PAGE]);
+        assert!(
+            shadow.clean(),
+            "shadow starts clean before copy_back_marks_for"
+        );
 
         assert!(mark_written_for_test(&shadow, page as u64));
         assert!(mark_written_for_test(&aliased, page as u64));
@@ -7120,8 +7637,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         // SAFETY: committed pool page.
         let word = unsafe { (page as *const u32).read_volatile() };
         assert_eq!(
-            word,
-            0x2222_3333,
+            word, 0x2222_3333,
             "stale non-aliased shadow bytes must not clobber aliased GPU write"
         );
         assert!(

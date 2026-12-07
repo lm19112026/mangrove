@@ -41,7 +41,10 @@ static SITE_NAMES: std::sync::Mutex<Vec<&'static std::panic::Location<'static>>>
 
 fn site_index(site: &'static std::panic::Location<'static>) -> usize {
     let mut names = SITE_NAMES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(at) = names.iter().position(|s| s.file() == site.file() && s.line() == site.line()) {
+    if let Some(at) = names
+        .iter()
+        .position(|s| s.file() == site.file() && s.line() == site.line())
+    {
         return at;
     }
     if names.len() < SITES {
@@ -74,7 +77,12 @@ pub(crate) fn by_site() -> Vec<(String, u64, u64)> {
 /// Counts `resource`, a buffer of `bytes` of `kind`, until D3D12 destroys it.
 /// A resource that cannot tell of its destruction is not counted at all (so
 /// nothing is counted that never goes).
-pub(crate) fn track(resource: &ID3D12Resource, kind: usize, bytes: u64, site: &'static std::panic::Location<'static>) {
+pub(crate) fn track(
+    resource: &ID3D12Resource,
+    kind: usize,
+    bytes: u64,
+    site: &'static std::panic::Location<'static>,
+) {
     let Ok(notifier) = resource.cast::<ID3DDestructionNotifier>() else {
         return;
     };
@@ -89,7 +97,9 @@ pub(crate) fn track(resource: &ID3D12Resource, kind: usize, bytes: u64, site: &'
     SITE_BUFFERS[at].fetch_add(1, Relaxed);
     // SAFETY: a live resource; the callback takes a plain number, not a
     // pointer to anything.
-    if unsafe { notifier.RegisterDestructionCallback(Some(destroyed), data as usize as *const _) }.is_err() {
+    if unsafe { notifier.RegisterDestructionCallback(Some(destroyed), data as usize as *const _) }
+        .is_err()
+    {
         ALIVE[kind].fetch_sub(bytes, Relaxed);
         BUFFERS[kind].fetch_sub(1, Relaxed);
         SITE_ALIVE[at].fetch_sub(bytes, Relaxed);
@@ -135,7 +145,13 @@ mod tests {
             ..Default::default()
         };
         // SAFETY: our own process and a sized structure.
-        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast::<PROCESS_MEMORY_COUNTERS>(), c.cb) };
+        unsafe {
+            K32GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                (&raw mut c).cast::<PROCESS_MEMORY_COUNTERS>(),
+                c.cb,
+            )
+        };
         c.PrivateUsage as u64
     }
 
@@ -162,14 +178,20 @@ mod tests {
         let mb = |v: u64| v as i64 >> 20;
         let start = private();
         let buffer = |heap: D3D12_HEAP_TYPE, bytes: u64| {
-            let heap = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: heap,
+                ..Default::default()
+            };
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
                 Width: bytes,
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                 ..Default::default()
             };
@@ -180,10 +202,23 @@ mod tests {
                 D3D12_RESOURCE_STATE_COMMON
             };
             // SAFETY: plain creation.
-            unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut b).unwrap() };
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        state,
+                        None,
+                        &mut b,
+                    )
+                    .unwrap()
+            };
             b.unwrap()
         };
-        let card: Vec<_> = (0..4).map(|_| buffer(D3D12_HEAP_TYPE_DEFAULT, 512 << 20)).collect();
+        let card: Vec<_> = (0..4)
+            .map(|_| buffer(D3D12_HEAP_TYPE_DEFAULT, 512 << 20))
+            .collect();
         let after_card = private();
         let upload = buffer(D3D12_HEAP_TYPE_UPLOAD, 512 << 20);
         let after_upload = private();
@@ -191,10 +226,12 @@ mod tests {
         for _ in 0..300 {
             // SAFETY: plain creation and recording of a list that is never executed.
             unsafe {
-                let allocator: ID3D12CommandAllocator =
-                    device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
-                let list: ID3D12GraphicsCommandList =
-                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                let allocator: ID3D12CommandAllocator = device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .unwrap();
+                let list: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                    .unwrap();
                 for _ in 0..4000 {
                     list.CopyBufferRegion(&card[0], 0, &card[1], 0, 256);
                 }
@@ -220,22 +257,33 @@ mod tests {
     fn a_tracked_buffer_counts_until_it_is_destroyed() {
         // SAFETY: plain object creation on the software adapter.
         let device = unsafe {
-            let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else { return };
-            let Ok(adapter) = factory.EnumWarpAdapter::<IDXGIAdapter>() else { return };
+            let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            else {
+                return;
+            };
+            let Ok(adapter) = factory.EnumWarpAdapter::<IDXGIAdapter>() else {
+                return;
+            };
             let mut device: Option<ID3D12Device> = None;
             if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
                 return;
             }
             device.unwrap()
         };
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: 100_000,
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             ..Default::default()
         };
@@ -243,7 +291,14 @@ mod tests {
         // SAFETY: plain creation.
         unsafe {
             device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buffer)
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut buffer,
+                )
                 .unwrap()
         };
         let buffer = buffer.unwrap();
@@ -251,12 +306,24 @@ mod tests {
         // readback heaps.
         let before = ALIVE[READBACK].load(Relaxed);
         track(&buffer, READBACK, 100_000, std::panic::Location::caller());
-        assert_eq!(ALIVE[READBACK].load(Relaxed), before + (128 << 10), "rounded up to whole 64 KiB");
+        assert_eq!(
+            ALIVE[READBACK].load(Relaxed),
+            before + (128 << 10),
+            "rounded up to whole 64 KiB"
+        );
         let held = buffer.clone();
         drop(buffer);
-        assert_eq!(ALIVE[READBACK].load(Relaxed), before + (128 << 10), "another reference holds it");
+        assert_eq!(
+            ALIVE[READBACK].load(Relaxed),
+            before + (128 << 10),
+            "another reference holds it"
+        );
         drop(held);
-        assert_eq!(ALIVE[READBACK].load(Relaxed), before, "taken off as D3D12 destroys it");
+        assert_eq!(
+            ALIVE[READBACK].load(Relaxed),
+            before,
+            "taken off as D3D12 destroys it"
+        );
     }
 
     /// [`by_site`] orders largest first and leaves the empty sites out,
@@ -265,6 +332,9 @@ mod tests {
     fn by_site_orders_largest_first_and_leaves_the_empty_out() {
         let sites = by_site();
         assert!(sites.windows(2).all(|w| w[0].1 >= w[1].1), "largest first");
-        assert!(sites.iter().all(|(_, bytes, _)| *bytes > 0), "the empty sites are out");
+        assert!(
+            sites.iter().all(|(_, bytes, _)| *bytes > 0),
+            "the empty sites are out"
+        );
     }
 }

@@ -302,7 +302,10 @@ impl HostList {
         // not settle for them.
         let copy_back = crate::direct::enabled() && d.after_copy_back > 0;
         set(N::Marks, marks || copy_back);
-        set(N::After, d.after.len() > if copy_back { d.after_copy_back } else { 0 });
+        set(
+            N::After,
+            d.after.len() > if copy_back { d.after_copy_back } else { 0 },
+        );
         set(N::BottomOfPipe, !d.writes.is_empty());
         set(
             N::ReadBack,

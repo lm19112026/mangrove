@@ -235,7 +235,12 @@ extern "system" fn product_for_package_async(
     offline(block, "product for a package")
 }
 /// Store ids and packages alike: whether a licence could be acquired.
-extern "system" fn can_acquire_async(_: This, _: Handle, _id: *const c_char, block: *mut AsyncBlock) -> HRESULT {
+extern "system" fn can_acquire_async(
+    _: This,
+    _: Handle,
+    _id: *const c_char,
+    block: *mut AsyncBlock,
+) -> HRESULT {
     offline(block, "licence acquisition check")
 }
 extern "system" fn struct_status(_: This, block: *mut AsyncBlock, _out: *mut c_void) -> HRESULT {
@@ -252,7 +257,12 @@ extern "system" fn addon_license_count(_: This, block: *mut AsyncBlock, out: *mu
         hr => hr,
     }
 }
-extern "system" fn addon_licenses(_: This, block: *mut AsyncBlock, count: u32, _out: *mut c_void) -> HRESULT {
+extern "system" fn addon_licenses(
+    _: This,
+    block: *mut AsyncBlock,
+    count: u32,
+    _out: *mut c_void,
+) -> HRESULT {
     match xasync::XAsyncGetStatus(block, false) {
         S_OK if count == 0 => S_OK,
         S_OK => E_INVALIDARG,
@@ -490,45 +500,94 @@ mod tests {
         let context = handle(&CONTEXT);
         let mut blocks: Vec<AsyncBlock> = (0..6).map(|_| block()).collect();
         type Products = extern "system" fn(
-            This, Handle, u32, *const *const c_char, usize, *const *const c_char, usize, *mut AsyncBlock,
+            This,
+            Handle,
+            u32,
+            *const *const c_char,
+            usize,
+            *const *const c_char,
+            usize,
+            *mut AsyncBlock,
         ) -> HRESULT;
         type ForGame = extern "system" fn(This, Handle, *mut AsyncBlock) -> HRESULT;
-        type ForPackage = extern "system" fn(This, Handle, u32, *const c_char, *mut AsyncBlock) -> HRESULT;
+        type ForPackage =
+            extern "system" fn(This, Handle, u32, *const c_char, *mut AsyncBlock) -> HRESULT;
         type ById = extern "system" fn(This, Handle, *const c_char, *mut AsyncBlock) -> HRESULT;
-        type Download = extern "system" fn(This, Handle, *const *const c_char, usize, *mut AsyncBlock) -> HRESULT;
+        type Download = extern "system" fn(
+            This,
+            Handle,
+            *const *const c_char,
+            usize,
+            *mut AsyncBlock,
+        ) -> HRESULT;
         let ids = [c"9DUMMY".as_ptr()];
-        let [a, b, c, d, e, f] = &mut blocks[..] else { unreachable!() };
+        let [a, b, c, d, e, f] = &mut blocks[..] else {
+            unreachable!()
+        };
         let none = std::ptr::null();
-        assert_eq!(method::<Products>(&OBJECT, 0x38)(this, context, 0x10, ids.as_ptr(), 1, none, 0, a), S_OK);
+        assert_eq!(
+            method::<Products>(&OBJECT, 0x38)(this, context, 0x10, ids.as_ptr(), 1, none, 0, a),
+            S_OK
+        );
         assert_eq!(method::<ForGame>(&OBJECT, 0x58)(this, context, b), S_OK);
-        assert_eq!(method::<ForPackage>(&OBJECT, 0x68)(this, context, 0x10, c"pkg".as_ptr(), c), S_OK);
-        assert_eq!(method::<ById>(&OBJECT, 0xc0)(this, context, c"9DUMMY".as_ptr(), d), S_OK);
-        assert_eq!(method::<ById>(&OBJECT, 0xd0)(this, context, c"pkg".as_ptr(), e), S_OK);
-        assert_eq!(method::<Download>(&OBJECT, 0x1d0)(this, context, ids.as_ptr(), 1, f), S_OK);
+        assert_eq!(
+            method::<ForPackage>(&OBJECT, 0x68)(this, context, 0x10, c"pkg".as_ptr(), c),
+            S_OK
+        );
+        assert_eq!(
+            method::<ById>(&OBJECT, 0xc0)(this, context, c"9DUMMY".as_ptr(), d),
+            S_OK
+        );
+        assert_eq!(
+            method::<ById>(&OBJECT, 0xd0)(this, context, c"pkg".as_ptr(), e),
+            S_OK
+        );
+        assert_eq!(
+            method::<Download>(&OBJECT, 0x1d0)(this, context, ids.as_ptr(), 1, f),
+            S_OK
+        );
         type QueryResult = extern "system" fn(This, *mut AsyncBlock, *mut Handle) -> HRESULT;
         type StructResult = extern "system" fn(This, *mut AsyncBlock, *mut [u8; 16]) -> HRESULT;
         type StatusResult = extern "system" fn(This, *mut AsyncBlock) -> HRESULT;
         for (b, slot) in [(&mut *a, 0x40), (&mut *b, 0x60), (&mut *c, 0x70)] {
             assert_eq!(xasync::XAsyncGetStatus(b, true), NETWORK_ERROR);
             let mut query = std::ptr::null();
-            assert_eq!(method::<QueryResult>(&OBJECT, slot)(this, b, &mut query), NETWORK_ERROR);
+            assert_eq!(
+                method::<QueryResult>(&OBJECT, slot)(this, b, &mut query),
+                NETWORK_ERROR
+            );
         }
         for (b, slot) in [(&mut *d, 0xc8), (&mut *e, 0xd8)] {
             assert_eq!(xasync::XAsyncGetStatus(b, true), NETWORK_ERROR);
-            assert_eq!(method::<StructResult>(&OBJECT, slot)(this, b, &mut [0; 16]), NETWORK_ERROR);
+            assert_eq!(
+                method::<StructResult>(&OBJECT, slot)(this, b, &mut [0; 16]),
+                NETWORK_ERROR
+            );
         }
         assert_eq!(xasync::XAsyncGetStatus(f, true), NETWORK_ERROR);
-        assert_eq!(method::<StatusResult>(&OBJECT, 0x1d8)(this, f), NETWORK_ERROR);
+        assert_eq!(
+            method::<StatusResult>(&OBJECT, 0x1d8)(this, f),
+            NETWORK_ERROR
+        );
 
         type Count = extern "system" fn(This, *mut AsyncBlock, *mut u32) -> HRESULT;
         type Licenses = extern "system" fn(This, *mut AsyncBlock, u32, *mut c_void) -> HRESULT;
         let mut b = block();
-        assert_eq!(method::<ForGame>(&OBJECT, 0xf0)(this, context, &mut b), S_OK);
+        assert_eq!(
+            method::<ForGame>(&OBJECT, 0xf0)(this, context, &mut b),
+            S_OK
+        );
         assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
         let mut count = 7;
-        assert_eq!(method::<Count>(&OBJECT, 0xf8)(this, &mut b, &mut count), S_OK);
+        assert_eq!(
+            method::<Count>(&OBJECT, 0xf8)(this, &mut b, &mut count),
+            S_OK
+        );
         assert_eq!(count, 0);
-        assert_eq!(method::<Licenses>(&OBJECT, 0x100)(this, &mut b, 0, std::ptr::null_mut()), S_OK);
+        assert_eq!(
+            method::<Licenses>(&OBJECT, 0x100)(this, &mut b, 0, std::ptr::null_mut()),
+            S_OK
+        );
     }
 
     #[test]

@@ -404,7 +404,9 @@ pub(crate) fn hang_state() -> String {
     format!(
         "MANGROVE_PREP_OVERLAP: {}; {}; a sync not made ahead arrived since the last kick {}",
         crate::hang::try_state(&GATE, "the gate", |_| String::new()),
-        crate::hang::try_state(&WORK.0, "mangrove-prep-next's kick", |w| format!("asked {w}")),
+        crate::hang::try_state(&WORK.0, "mangrove-prep-next's kick", |w| format!(
+            "asked {w}"
+        )),
         ARRIVED.load(Ordering::Acquire)
     )
 }

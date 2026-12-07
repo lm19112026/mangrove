@@ -18,21 +18,21 @@
 
 #[cfg(windows)]
 mod alias;
-pub mod bench;
+#[cfg(windows)]
+mod ambient;
+#[cfg(windows)]
+mod ambient_estimate;
 #[cfg(windows)]
 mod back_split;
-mod refresh_split;
+#[cfg(windows)]
+mod backend;
+pub mod bench;
 mod mem_census;
 #[cfg(windows)]
 mod memline;
 #[cfg(windows)]
 mod memtel;
-#[cfg(windows)]
-mod backend;
-#[cfg(windows)]
-mod ambient;
-#[cfg(windows)]
-mod ambient_estimate;
+mod refresh_split;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod ambient_estimate_set;
@@ -48,17 +48,17 @@ mod slot_group;
 #[cfg(any(windows, test))]
 mod slot_set;
 // Plain std, so its tests run everywhere.
+#[cfg(all(windows, feature = "diagnostics"))]
+mod capture;
 #[cfg(any(windows, test))]
 mod slot_table;
 #[cfg(windows)]
 mod stall;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod capture;
 // Plain std, so its tests run everywhere.
-#[cfg(any(all(windows, feature = "diagnostics"), test))]
-mod capture_after;
 #[cfg(any(windows, test))]
 mod caption;
+#[cfg(any(all(windows, feature = "diagnostics"), test))]
+mod capture_after;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod census_fast;
@@ -84,9 +84,9 @@ pub mod frame;
 #[cfg(windows)]
 mod framegen;
 // Diagnostics: the frame's host steps on the d3d12 line's clock (`MANGROVE_FLIGHT_TIMELINE`).
+mod mvfg;
 #[cfg(windows)]
 mod timeline;
-mod mvfg;
 // A fork-join pool for the heap sync's parts (`MANGROVE_POOL_WAITS`,
 // `MANGROVE_SYNC_PARTS`); plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
@@ -97,11 +97,11 @@ mod fresh;
 // The word table and counts are plain std, so their tests run everywhere.
 #[cfg(any(windows, test))]
 mod guard_fast;
-#[cfg(windows)]
-mod heap_worker;
+mod hang;
 #[cfg(any(windows, test))]
 mod heap_fit;
-mod hang;
+#[cfg(windows)]
+mod heap_worker;
 pub use hang::add_reporter as add_hang_reporter;
 #[cfg(any(windows, test))]
 mod hdr_probe;
@@ -109,10 +109,10 @@ mod hold;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+mod indirect;
+#[cfg(windows)]
 #[allow(dead_code)]
 pub(crate) mod metal;
-#[cfg(windows)]
-mod indirect;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod land_why;
@@ -129,11 +129,11 @@ pub mod object;
 pub mod pipeline;
 // The title's descriptor record writers mark their slots
 // (`MANGROVE_DESCRIPTOR_STORES`, off by default).
-#[cfg(windows)]
-pub mod port_descriptors;
 pub mod pipeline_filter;
 #[cfg(windows)]
 mod placement;
+#[cfg(windows)]
+pub mod port_descriptors;
 #[cfg(windows)]
 mod primitive;
 pub mod query;
@@ -172,12 +172,12 @@ mod slow_frames;
 // default): the queue's page-mapping copies go into a table of ours, pages
 // mapped when touched (ReVIctory, victory-hle xmem soft).
 #[cfg(windows)]
+mod direct;
+pub mod signature;
+#[cfg(windows)]
 mod soft;
 #[cfg(windows)]
 mod tiled;
-#[cfg(windows)]
-mod direct;
-pub mod signature;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod spec_prep;
@@ -206,9 +206,9 @@ mod title_priority;
 pub mod cores;
 // The Mac's kernel asked from inside the process: its cores by perf level
 // and each thread's time on them (`MANGROVE_CORES`).
-pub mod darwin;
 #[cfg(windows)]
 mod census;
+pub mod darwin;
 // `MANGROVE_PREP_OVERLAP=1`: the next preparation's heap sync beside the rest
 // of this one, and the gate that keeps heap syncs one at a time.
 #[cfg(windows)]
@@ -235,9 +235,11 @@ pub use copystat::CountingAlloc;
 #[global_allocator]
 static TEST_ALLOC: mangrove_alloc::Alloc = mangrove_alloc::Alloc;
 #[cfg(windows)]
-pub use alias::{Unaliased, alias_region, enabled as alias_buffers, note_unaliased, unalias_region};
-#[cfg(windows)]
 pub use alias::{PhysicalHeap, Tile, physical_heap, physical_tiles};
+#[cfg(windows)]
+pub use alias::{
+    Unaliased, alias_region, enabled as alias_buffers, note_unaliased, unalias_region,
+};
 #[cfg(windows)]
 pub use direct::{
     back as direct_back, decommitting as direct_decommitting, foreign as direct_foreign,
@@ -257,23 +259,23 @@ pub use host::{MeshSupport, host_mesh_support, on_failure};
 pub use memline::use_memory_path;
 #[cfg(windows)]
 pub use shadow::on_physical_runs;
+#[cfg(windows)]
+pub use shadow::title_memory_committed;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use shadow::{PhysicalCopyExtent, on_physical_copy_extents};
 #[cfg(windows)]
-pub use shadow::title_memory_committed;
+pub use soft::line as soft_line;
+#[cfg(windows)]
+pub use soft::{
+    Coming, SoftHooks, any as soft_any, fault as soft_fault, soft_counts, soft_pages_level,
+    soft_told, through as soft_through, title_memory_coming, title_memory_soft,
+    title_memory_soft_mapped, use_soft_pages,
+};
 #[cfg(windows)]
 pub use watch::{
     Writing as KernelWrite, fault_tracking, rosetta, stores_need_patching, title_memory_aliased,
     title_memory_remapped, title_memory_unmapping, writing as kernel_will_write,
 };
-#[cfg(windows)]
-pub use soft::{
-    Coming, SoftHooks, any as soft_any, fault as soft_fault, soft_counts, soft_pages_level,
-    soft_told, title_memory_coming, through as soft_through, title_memory_soft,
-    title_memory_soft_mapped, use_soft_pages,
-};
-#[cfg(windows)]
-pub use soft::line as soft_line;
 
 /// [`shader_cache::under_wine`], asked once: it looks `wine_get_version` up
 /// in ntdll, which takes Wine's loader lock, and draws ask it per descriptor,

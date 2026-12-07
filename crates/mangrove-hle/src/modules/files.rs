@@ -569,9 +569,27 @@ fn narrow_host(path: *const c_char) -> Option<Vec<u8>> {
     // SAFETY: sizing call, then a call with room for `n` bytes; `wide` ends
     // in its NUL, which is converted too.
     unsafe {
-        let n = WideCharToMultiByte(CP_ACP, 0, wide.as_ptr(), len, std::ptr::null_mut(), 0, std::ptr::null(), std::ptr::null_mut());
+        let n = WideCharToMultiByte(
+            CP_ACP,
+            0,
+            wide.as_ptr(),
+            len,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        );
         let mut out = vec![0u8; usize::try_from(n).ok()?];
-        WideCharToMultiByte(CP_ACP, 0, wide.as_ptr(), len, out.as_mut_ptr(), n, std::ptr::null(), std::ptr::null_mut());
+        WideCharToMultiByte(
+            CP_ACP,
+            0,
+            wide.as_ptr(),
+            len,
+            out.as_mut_ptr(),
+            n,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        );
         Some(out)
     }
 }
@@ -684,20 +702,24 @@ pub extern "system" fn GetDiskFreeSpaceA(
     let mut p = narrow(root);
     host_volume_root(&mut p);
     match p {
-        Some(p) => host!("kernel32.dll", "GetDiskFreeSpaceW": extern "system" fn(*const u16, *mut u32, *mut u32, *mut u32, *mut u32) -> i32)(
-            p.as_ptr(),
-            sectors_per_cluster,
-            bytes_per_sector,
-            free_clusters,
-            clusters,
-        ),
-        None => host!("kernel32.dll", "GetDiskFreeSpaceA": extern "system" fn(*const c_char, *mut u32, *mut u32, *mut u32, *mut u32) -> i32)(
-            root,
-            sectors_per_cluster,
-            bytes_per_sector,
-            free_clusters,
-            clusters,
-        ),
+        Some(p) => {
+            host!("kernel32.dll", "GetDiskFreeSpaceW": extern "system" fn(*const u16, *mut u32, *mut u32, *mut u32, *mut u32) -> i32)(
+                p.as_ptr(),
+                sectors_per_cluster,
+                bytes_per_sector,
+                free_clusters,
+                clusters,
+            )
+        }
+        None => {
+            host!("kernel32.dll", "GetDiskFreeSpaceA": extern "system" fn(*const c_char, *mut u32, *mut u32, *mut u32, *mut u32) -> i32)(
+                root,
+                sectors_per_cluster,
+                bytes_per_sector,
+                free_clusters,
+                clusters,
+            )
+        }
     }
 }
 
@@ -713,8 +735,12 @@ pub extern "system" fn GetDriveTypeA(root: *const c_char) -> u32 {
     let mut p = narrow(root);
     host_volume_root(&mut p);
     match p {
-        Some(p) => host!("kernel32.dll", "GetDriveTypeW": extern "system" fn(*const u16) -> u32)(p.as_ptr()),
-        None => host!("kernel32.dll", "GetDriveTypeA": extern "system" fn(*const c_char) -> u32)(root),
+        Some(p) => host!("kernel32.dll", "GetDriveTypeW": extern "system" fn(*const u16) -> u32)(
+            p.as_ptr(),
+        ),
+        None => {
+            host!("kernel32.dll", "GetDriveTypeA": extern "system" fn(*const c_char) -> u32)(root)
+        }
     }
 }
 
@@ -914,7 +940,11 @@ pub extern "system" fn CopyFileW(from: *const u16, to: *const u16, fail_if_exist
     )
 }
 
-pub extern "system" fn CopyFileA(from: *const c_char, to: *const c_char, fail_if_exists: i32) -> i32 {
+pub extern "system" fn CopyFileA(
+    from: *const c_char,
+    to: *const c_char,
+    fail_if_exists: i32,
+) -> i32 {
     let (from, to) = (narrow_wide(from), narrow_wide(to));
     host!("kernel32.dll", "CopyFileW": extern "system" fn(*const u16, *const u16, i32) -> i32)(
         wide_ptr(&from),
@@ -997,8 +1027,11 @@ pub extern "system" fn ReplaceFileA(
     exclude: *mut c_void,
     reserved: *mut c_void,
 ) -> i32 {
-    let (replaced, replacement, backup) =
-        (narrow_wide(replaced), narrow_wide(replacement), narrow_wide(backup));
+    let (replaced, replacement, backup) = (
+        narrow_wide(replaced),
+        narrow_wide(replacement),
+        narrow_wide(backup),
+    );
     host!("kernel32.dll", "ReplaceFileW": extern "system" fn(*const u16, *const u16, *const u16, u32, *mut c_void, *mut c_void) -> i32)(
         wide_ptr(&replaced),
         wide_ptr(&replacement),
@@ -1067,7 +1100,11 @@ pub extern "system" fn ReadFile(
     // good (#50). With tracking on, the read is waited for before the
     // destination is guarded again; the title still sees the pending
     // result, and its event or completion port is signalled as before.
-    if done == 0 && error == ERROR_IO_PENDING && !overlapped.is_null() && mangrove_gpu::fault_tracking() {
+    if done == 0
+        && error == ERROR_IO_PENDING
+        && !overlapped.is_null()
+        && mangrove_gpu::fault_tracking()
+    {
         let mut n = 0u32;
         host!("kernel32.dll", "GetOverlappedResult": extern "system" fn(*mut c_void, *mut c_void, *mut u32, i32) -> i32)(
             file, overlapped, &mut n, 1,
@@ -1385,13 +1422,25 @@ mod tests {
         let mut out = vec![0u8; data.len()];
         // An OVERLAPPED (32 bytes), zeroed: a read at offset 0, no event.
         let mut ov = [0u64; 4];
-        let ok = ReadFile(handle, out.as_mut_ptr(), out.len() as u32, std::ptr::null_mut(), (&raw mut ov).cast());
+        let ok = ReadFile(
+            handle,
+            out.as_mut_ptr(),
+            out.len() as u32,
+            std::ptr::null_mut(),
+            (&raw mut ov).cast(),
+        );
         // SAFETY: a plain query of the thread's last error.
         let error = unsafe { GetLastError() };
-        assert!(ok != 0 || error == ERROR_IO_PENDING, "ReadFile gave {ok}, last error {error}");
+        assert!(
+            ok != 0 || error == ERROR_IO_PENDING,
+            "ReadFile gave {ok}, last error {error}"
+        );
         let mut n = 0;
         let waited = host!("kernel32.dll", "GetOverlappedResult": extern "system" fn(*mut c_void, *mut c_void, *mut u32, i32) -> i32)(
-            handle, (&raw mut ov).cast(), &mut n, 1,
+            handle,
+            (&raw mut ov).cast(),
+            &mut n,
+            1,
         );
         assert_ne!(waited, 0);
         assert_eq!(n as usize, data.len());
@@ -1462,16 +1511,34 @@ mod tests {
         assert_ne!(CreateDirectoryA(a(r"\d").as_ptr(), std::ptr::null()), 0);
         assert!(dir.path().join("d").is_dir());
         std::fs::write(dir.path().join("d").join("one.txt"), b"1").unwrap();
-        assert_ne!(CopyFileA(a(r"\d\one.txt").as_ptr(), a(r"\d\two.txt").as_ptr(), 1), 0);
-        assert_ne!(CopyFileW(wv(r"\d\two.txt").as_ptr(), wv(r"\three.txt").as_ptr(), 1), 0);
-        assert_ne!(MoveFileW(wv(r"\three.txt").as_ptr(), wv(r"\four.txt").as_ptr()), 0);
-        assert_ne!(MoveFileExA(a(r"\four.txt").as_ptr(), a(r"\d\four.txt").as_ptr(), 0), 0);
+        assert_ne!(
+            CopyFileA(a(r"\d\one.txt").as_ptr(), a(r"\d\two.txt").as_ptr(), 1),
+            0
+        );
+        assert_ne!(
+            CopyFileW(wv(r"\d\two.txt").as_ptr(), wv(r"\three.txt").as_ptr(), 1),
+            0
+        );
+        assert_ne!(
+            MoveFileW(wv(r"\three.txt").as_ptr(), wv(r"\four.txt").as_ptr()),
+            0
+        );
+        assert_ne!(
+            MoveFileExA(a(r"\four.txt").as_ptr(), a(r"\d\four.txt").as_ptr(), 0),
+            0
+        );
         let names = |d: &Path| {
-            let mut n: Vec<_> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name()).collect();
+            let mut n: Vec<_> = std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
             n.sort();
             n
         };
-        assert_eq!(names(&dir.path().join("d")), ["four.txt", "one.txt", "two.txt"]);
+        assert_eq!(
+            names(&dir.path().join("d")),
+            ["four.txt", "one.txt", "two.txt"]
+        );
         assert_eq!(names(dir.path()), ["d"]);
 
         // Narrow find data comes back narrow.
@@ -1502,9 +1569,16 @@ mod tests {
             0
         );
 
-        assert_eq!(RemoveDirectoryA(a(r"\empty").as_ptr()), 0, "nothing to remove");
+        assert_eq!(
+            RemoveDirectoryA(a(r"\empty").as_ptr()),
+            0,
+            "nothing to remove"
+        );
         // The template is a directory on the virtual drive too.
-        assert_ne!(CreateDirectoryExW(wv(r"\d").as_ptr(), wv(r"\empty").as_ptr(), std::ptr::null()), 0);
+        assert_ne!(
+            CreateDirectoryExW(wv(r"\d").as_ptr(), wv(r"\empty").as_ptr(), std::ptr::null()),
+            0
+        );
         assert_ne!(RemoveDirectoryA(a(r"\empty").as_ptr()), 0);
         assert!(!dir.path().join("empty").exists());
     }

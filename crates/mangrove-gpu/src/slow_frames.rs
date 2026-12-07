@@ -93,7 +93,12 @@ impl Frame {
 
 /// The log line for `frame` (presented frame number `n`), if its preparing
 /// took longer than `threshold_us`.
-pub(crate) fn line(n: u64, frame: &Frame, threshold_us: u64, names: &[&str; PHASES]) -> Option<String> {
+pub(crate) fn line(
+    n: u64,
+    frame: &Frame,
+    threshold_us: u64,
+    names: &[&str; PHASES],
+) -> Option<String> {
     let us = frame.preparing_us();
     if us <= threshold_us {
         return None;
@@ -138,7 +143,16 @@ pub(crate) fn presented(n: u64, names: &[&str; PHASES]) {
 mod tests {
     use super::*;
 
-    const NAMES: [&str; PHASES] = ["evicting", "heap views synced", "uploads", "list steps", "preludes", "refreshes", "landing early", "other"];
+    const NAMES: [&str; PHASES] = [
+        "evicting",
+        "heap views synced",
+        "uploads",
+        "list steps",
+        "preludes",
+        "refreshes",
+        "landing early",
+        "other",
+    ];
 
     #[test]
     fn the_threshold_is_read_in_milliseconds_and_off_when_unset_or_zero() {
@@ -162,7 +176,10 @@ mod tests {
         assert!(l.starts_with("slow frame 7: preparing 290.0 ms"), "{l}");
         assert!(l.contains("heap views synced 40.0, uploads 250.0"), "{l}");
         assert!(!l.contains("other"), "{l}");
-        assert!(l.contains("copies 30.0 ms 8.0 MB, textures 200.0 ms 64.0 MB (79 % of the preparing)"), "{l}");
+        assert!(
+            l.contains("copies 30.0 ms 8.0 MB, textures 200.0 ms 64.0 MB (79 % of the preparing)"),
+            "{l}"
+        );
         assert!(l.ends_with("made again after a give-up 3"), "{l}");
     }
 

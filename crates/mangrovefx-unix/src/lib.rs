@@ -302,4 +302,5 @@ const FUNCS: [unsafe extern "C" fn(*mut c_void) -> u32; CALLS as usize] =
 
 /// Wine's table of this library's calls, by number.
 #[unsafe(no_mangle)]
-pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; CALLS as usize] = FUNCS;
+pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; CALLS as usize] =
+    FUNCS;

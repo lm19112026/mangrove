@@ -100,7 +100,9 @@ fn enabled() -> bool {
             return false;
         }
         if !installed() {
-            tracing::warn!("could not install texture read recovery (MANGROVE_TEXTURE_DIRECT_READ)");
+            tracing::warn!(
+                "could not install texture read recovery (MANGROVE_TEXTURE_DIRECT_READ)"
+            );
             return false;
         }
         tracing::info!("tracked textures use guarded direct reads (MANGROVE_TEXTURE_DIRECT_READ)");

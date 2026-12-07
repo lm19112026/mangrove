@@ -371,7 +371,10 @@ pub(crate) fn coming_since(start: usize, end: usize, before: u64) -> bool {
         return true;
     }
     let recent = COMING_RECENT.lock().unwrap_or_else(|e| e.into_inner());
-    recent.0.iter().any(|&(f, l, seq)| seq > before && f < last && l > first)
+    recent
+        .0
+        .iter()
+        .any(|&(f, l, seq)| seq > before && f < last && l > first)
 }
 
 /// Since the start: uploads of textures that read their memory while bytes
@@ -415,7 +418,15 @@ pub fn line(secs: f64) -> Option<String> {
     if soft_pages_level() == 0 && !ANY.load(Ordering::Acquire) {
         return None;
     }
-    let [read, written, faulted, taken, fault_ns, coming_reads, deferred] = soft_counts();
+    let [
+        read,
+        written,
+        faulted,
+        taken,
+        fault_ns,
+        coming_reads,
+        deferred,
+    ] = soft_counts();
     Some(format!(
         "soft pages: {read} pages read through the table, {written} written through it, \
          {faulted} touched pages mapped, {taken} taken out of it, {:.1} ms mapping touched pages, \

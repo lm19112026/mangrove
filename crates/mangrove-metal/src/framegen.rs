@@ -181,8 +181,9 @@ impl Kernels {
             return wm.library(device, KERNELS).map_err(str::to_owned);
         }
         let _ = (wm, from_source);
-        let msc = crate::Msc::get()
-            .ok_or_else(|| "no mangrovemsc to compile frame generation's Metal kernels".to_owned())?;
+        let msc = crate::Msc::get().ok_or_else(|| {
+            "no mangrovemsc to compile frame generation's Metal kernels".to_owned()
+        })?;
         let source = std::ffi::CStr::from_bytes_with_nul(SOURCE.as_bytes())
             .map_err(|_| "a NUL inside frame generation's Metal source".to_owned())?;
         msc.library_from_source(device, source)

@@ -200,12 +200,7 @@ pub(super) struct CachedRow {
 }
 
 impl CachedRow {
-    fn from_materialized(
-        row_idx: u32,
-        generation: u32,
-        version: u32,
-        m: MaterializedView,
-    ) -> Self {
+    fn from_materialized(row_idx: u32, generation: u32, version: u32, m: MaterializedView) -> Self {
         let held_raw = m
             .kept
             .as_ref()
@@ -226,7 +221,12 @@ impl CachedRow {
         }
     }
 
-    pub(crate) fn view_row(&self, stride: u32, mark: Option<(u32, u32)>, address: [u32; 4]) -> ViewRow {
+    pub(crate) fn view_row(
+        &self,
+        stride: u32,
+        mark: Option<(u32, u32)>,
+        address: [u32; 4],
+    ) -> ViewRow {
         let mark = mark.unwrap_or((mangrove_shader::emit::VIEW_MARK_NONE, 0));
         ViewRow {
             entry: self.entry,
@@ -441,7 +441,9 @@ impl GpuViewTable {
                     &mut resource,
                 )
             }
-            .inspect_err(|error| tracing::warn!(%error, label, "failed to create GPU view table buffer"))
+            .inspect_err(
+                |error| tracing::warn!(%error, label, "failed to create GPU view table buffer"),
+            )
             .ok()?;
             let resource = resource?;
             crate::host::name(&resource, || label.into());
@@ -498,7 +500,11 @@ fn write_ahead_bytes<T>(api: &Api, gpu_va: u64, value: &T) -> bool {
     let hr = unsafe { (api.write_ahead)(gpu_va, ptr, len) };
     if hr < 0 {
         DISABLED_ON_ERROR.store(true, Ordering::Relaxed);
-        tracing::warn!(hr = format_args!("{hr:#x}"), gpu_va = format_args!("{gpu_va:#x}"), "MangroveWriteAhead failed; disabling MANGROVE_GPU_VIEWS");
+        tracing::warn!(
+            hr = format_args!("{hr:#x}"),
+            gpu_va = format_args!("{gpu_va:#x}"),
+            "MangroveWriteAhead failed; disabling MANGROVE_GPU_VIEWS"
+        );
         false
     } else {
         true
@@ -511,7 +517,10 @@ fn read_descriptor_entry(api: &Api, staging_cpu: usize) -> Option<[u64; 3]> {
     let hr = unsafe { (api.descriptor_entry)(staging_cpu, &mut out) };
     if hr < 0 {
         DISABLED_ON_ERROR.store(true, Ordering::Relaxed);
-        tracing::warn!(hr = format_args!("{hr:#x}"), "MangroveDescriptorEntry failed; disabling MANGROVE_GPU_VIEWS");
+        tracing::warn!(
+            hr = format_args!("{hr:#x}"),
+            "MangroveDescriptorEntry failed; disabling MANGROVE_GPU_VIEWS"
+        );
         None
     } else {
         Some(out)
@@ -558,9 +567,7 @@ pub(super) fn resolve_or_publish_batch(
                     && existing.flags == ROW_LIVE
                     && existing.generation == generation
                 {
-                    let epoch_ok = existing
-                        .lookup_epoch
-                        .is_none_or(|e| e == current_epoch);
+                    let epoch_ok = existing.lookup_epoch.is_none_or(|e| e == current_epoch);
                     if epoch_ok {
                         out.push(Some(existing.resolved()));
                         continue;
@@ -663,9 +670,7 @@ pub(super) fn resolve_or_publish_batch(
                 if let Some((existing, _slot)) = table.mirror.placed.get_mut(&payload)
                     && existing.flags == ROW_LIVE
                 {
-                    let epoch_ok = existing
-                        .lookup_epoch
-                        .is_none_or(|e| e == current_epoch);
+                    let epoch_ok = existing.lookup_epoch.is_none_or(|e| e == current_epoch);
                     if epoch_ok {
                         out.push(Some(existing.resolved()));
                         continue;
@@ -882,11 +887,7 @@ pub(crate) fn translate_views_ahead(
             } else {
                 0
             },
-            address_slots: if addresses_gpu != 0 {
-                address_slots
-            } else {
-                0
-            },
+            address_slots: if addresses_gpu != 0 { address_slots } else { 0 },
             misses: 0,
             miss_capacity: 0,
             foreign: 0,
@@ -1005,7 +1006,10 @@ mod tests {
         for &p in &payloads {
             let (slot, inserted) = mirror.find_or_insert_placed_slot(p).expect("slot");
             assert!(inserted);
-            assert_eq!(placed_hash(p, PLACED_HASH_MASK) & PLACED_HASH_MASK, placed_hash(p, PLACED_HASH_MASK));
+            assert_eq!(
+                placed_hash(p, PLACED_HASH_MASK) & PLACED_HASH_MASK,
+                placed_hash(p, PLACED_HASH_MASK)
+            );
             slots.push(slot);
         }
         // Re-probing returns identical slots without re-inserting.

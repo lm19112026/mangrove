@@ -228,7 +228,9 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         return look::summary(&r.folder, &names, r.top, &mut |line| println!("{line}"));
     }
     #[cfg(not(windows))]
-    anyhow::bail!("a frame is run again on a Windows host (on a Mac: tools/macos/replay.sh); --listing and --summary work here");
+    anyhow::bail!(
+        "a frame is run again on a Windows host (on a Mac: tools/macos/replay.sh); --listing and --summary work here"
+    );
     #[cfg(windows)]
     replay(r)
 }
@@ -400,7 +402,13 @@ mod tests {
         assert_eq!(super::range("1..x"), None);
         assert_eq!(
             super::words(r#" --pace 5  --skip-shader "mangrove: clamp" --compare"#),
-            ["--pace", "5", "--skip-shader", "mangrove: clamp", "--compare"]
+            [
+                "--pace",
+                "5",
+                "--skip-shader",
+                "mangrove: clamp",
+                "--compare"
+            ]
         );
         assert!(super::words("  ").is_empty());
         assert_eq!(super::at("12"), Ok((12, None)));
