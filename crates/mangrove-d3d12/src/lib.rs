@@ -661,6 +661,7 @@ mod features;
 mod formats;
 pub mod gpu_views;
 mod graphics;
+pub mod hand;
 pub mod heaps;
 mod indirect;
 mod keeper;
