@@ -22,3 +22,7 @@ game_dir = 'D:\mangrove-data\game'
 # Other Xbox Series titles used to test platform-level code.
 # env: MANGROVE_TEST_TITLES (separated by ';')
 test_titles = []
+
+# The in-game menu (LB+RB+L3+R3, or F10) keeps what it changed in a block it
+# rewrites at the end of this file: an `[overlay_switches]` table of
+# MANGROVE_* values. Environment variables win. See docs/macos.md.

@@ -164,6 +164,56 @@ Listing the adapter in `EnableHidraw` instead, without SDL, does not work. Wine'
 
 To avoid triggering `try_map_free_area` scans across host Metal mappings when running under an unpatched CrossOver build as well, `xmem::low_guards` leaves 2.75 GiB of bottom-up slack below 4 GiB under Wine (keeping the top ~1 GiB below 4 GiB reserved for 32-bit `XMemVirtualAlloc` requests; `MANGROVE_LOW_GUARDS=0` disables the low-address guards), and DirectStorage's whole-section and fallback `xmem` views request addresses at or above 2 TiB via `MapViewOfFile3`.
 
+## The in-game overlay: HUD and menu
+
+Mangrove can draw a HUD with frame statistics, and a settings menu, over the picture it presents. Both are drawn by the present pass at the output's resolution (4K output: 4K text) after the upscaler and frame generation, so the text is never scaled, and they appear on every picture shown, generated ones included. A 5 by 8 bitmap font embedded in `mangrove-core` (drawn for Mangrove) is scaled by a whole factor: 1 below 1440 pixels of output height, 2 from 1440, 3 from 2160, 4 from 2880. A picture the pass cannot sample (multisampled, or a shader-denied texture) gets no overlay. With the HUD off and the menu shut, nothing runs: the present pass is the one it always was.
+
+| Switch | What it does |
+| --- | --- |
+| `MANGROVE_HUD=<off\|compact\|full\|1>` | Off by default. Turns the HUD on at the start: `compact` is one line (rendered and shown fps, ms per rendered frame, frame generation, 1 % low), `full` (and `1`) adds the figures below and a graph. Changeable in the menu, and with F9 (off, compact, full). |
+| `MANGROVE_HUD_SCALE=<auto\|1\|2\|3\|4>` | The whole factor the overlay is drawn at; `auto` (the default) follows the output height as above and shrinks to fit a narrow window. |
+
+The full HUD shows, each with its label:
+
+- **Rendered**: frames the title rendered a second, and ms per rendered frame (green within 33.3 ms, yellow within 66.7 ms, red beyond). **Shown**: pictures shown a second, frame generation's in-between ones included (the counter behind `MANGROVE_TITLE_FG_FPS`).
+- **FG**: what generates pictures (`MVFG`, `MetalFX` or `off`), `xN` how many pictures there are to each rendered frame as set, and the measured generated pictures to each rendered frame.
+- **Avg** and **1% low** over the last 10 seconds: the average is the frames over the time they took; the 1 % low is the frame rate of the mean of the slowest 1 % of the frames (at least one). The worst frame and the frame count are shown too.
+- **Prep**, **GPU**, **Rest**, per rendered frame, from the counters the frame-rate line already keeps (`SUBMISSION_US`): Prep is the host's work preparing submissions before they are sent, GPU is the time from the end of that preparing to the submission's fence, Rest is the frame time minus both and is not measured on its own. They are sums over submissions and can overlap other work, so Rest can be negative. The flight timeline (`MANGROVE_FLIGHT_TIMELINE=1`) stays the tool for host gaps.
+- A graph of the last 240 frame times (one pixel column to a frame at scale 1), 0 to 100 ms, with a line at 33.3 ms.
+- **Render** and **output** size and **upscaler**, as the title's upscale dispatch reports them (the MetalFX or FidelityFX path of `fidelityfx.rs`); `?` and `none seen` until one has run.
+- **Switches**: the `MANGROVE_*` variables set in the environment, without paths.
+- Lines other modules put up with `mangrove_core::overlay::set_line(source, text)` (the multiplayer module's `overlay:` text).
+
+### Menu
+
+Open and close it with **LB + RB + L3 + R3 held together** on a pad, or **F10** on the keyboard. While it is open the title sees no pad and no keyboard input (the pads read neutral, no keys), and keeps seeing none after it closes until every button, key, stick and trigger has been let go. D-pad or arrow keys move and change a value (they repeat when held), **A** or Enter changes the entry, **B**, Esc or Backspace closes. On close, what the menu changed is saved (below). The entries:
+
+| Entry | Variable | When it takes effect |
+| --- | --- | --- |
+| HUD | `MANGROVE_HUD` | at once |
+| HUD size | `MANGROVE_HUD_SCALE` | at once |
+| Frame generation (MVFG) | `MANGROVE_MVFG` | off at once; on only if it was on at the start, else after a restart |
+| MVFG generated per frame | `MANGROVE_MVFG_FRAMES` | lower at once; above the start's value after a restart (the swap chain's buffers were made for the start's) |
+| Frame generation (MetalFX) | `MANGROVE_FRAMEGEN` | as MVFG |
+| Shown fps in the title bar | `MANGROVE_TITLE_FG_FPS` | at once |
+| Blend UI plane in present | `MANGROVE_PRESENT_COMPOSITE` | after a restart |
+
+These settings are held in a registry of atomics (`mangrove_core::overlay::registry`), read from the environment once at the start with the rules each switch had; used without the menu, they never change. A value that waits for a restart shows in orange (`off -> on after restart`). Turning frame generation off and on again starts it from a fresh frame. The game's own graphics settings are not in the menu.
+
+### What the menu saves
+
+The menu keeps what it changed in the config file (`MANGROVE_CONFIG`, else `./mangrove.toml`), between two marker lines it rewrites and nowhere else:
+
+```toml
+# BEGIN mangrove in-game menu (rewritten by the menu; environment variables win)
+[overlay_switches]
+MANGROVE_HUD = "compact"
+MANGROVE_MVFG = "1"
+# END mangrove in-game menu
+```
+
+At the start, each of these the environment does not set is given to the process as if it had been, before anything reads its switches, so a restart-needed change is in force at the next start. An environment variable always wins over the file.
+
 ## Use D3DMetal 4.0 beta 3
 
 On 25 November 2026 two testers ran the same Series X executable (one SHA-256) with the same profile. With CrossOver 26.3's bundled D3DMetal 3.0 on an M5 Pro, the game stopped about seven seconds in at its own assert at `+0x1dac734`, a subsystem checked during start-up (#24). With D3DMetal 4.0 beta 3 on an M3 Max it never hit that assert and reached the game world (#50). D3DMetal 3.0 also names the adapter `VirtualApple @ 2.50GHz` and refuses an empty pipeline library blob (#30). Since #74 asks for an empty library with a null pointer, host pipelines are kept across runs on 3.0 too: mikebuckets171 saw a library written on a first run and loaded back on the second. Use 4.0 beta 3 or newer for the game. It is not the only cause of that assert, though: later the same day us3r40456 hit `+0x1dac734` with D3DMetal 4.0 beta 3 too, on both the Series X and Series S profiles, so something else in their setup also decides it (#24).
