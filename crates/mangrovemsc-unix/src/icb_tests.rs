@@ -7,8 +7,8 @@
 //! `cargo test -p mangrovemsc-unix icb` and with
 //! `--target x86_64-apple-darwin` (as the Wine process runs). Without a Metal
 //! device, or one that refuses an ICB, they are skipped, unless
-//! `MANGROVE_TEST_NO_SKIP=1`. They run a GPU: through
-//! `scratch/alloc/hold.sh`.
+//! `MANGROVE_TEST_NO_SKIP=1`. They run a GPU: one such test process at a
+//! time.
 
 use std::ffi::{CStr, c_char, c_void};
 

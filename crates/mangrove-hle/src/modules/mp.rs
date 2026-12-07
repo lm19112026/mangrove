@@ -2,7 +2,7 @@
 //!
 //! `MANGROVE_MP=<path of mm_client.dll>;<args>` — the args pass through to
 //! `mm_init` verbatim (they may contain `;`, e.g.
-//! `server=192.168.1.20:30120;name=leon`). When the variable is unset,
+//! `server=192.0.2.20:30120;name=player1`). When the variable is unset,
 //! nothing happens and nothing is logged.
 //!
 //! When set, the DLL loads with `LoadLibraryExW`, `mm_init`/`mm_tick`/
@@ -697,19 +697,19 @@ mod tests {
 
     #[test]
     fn splits_at_the_first_semicolon() {
-        let parsed = parse_mp_env(r"Z:\games\mm_client.dll;server=127.0.0.1:30120;name=leon");
+        let parsed = parse_mp_env(r"Z:\games\mm_client.dll;server=127.0.0.1:30120;name=player1");
         assert_eq!(parsed.dll, r"Z:\games\mm_client.dll");
-        assert_eq!(parsed.args, "server=127.0.0.1:30120;name=leon");
+        assert_eq!(parsed.args, "server=127.0.0.1:30120;name=player1");
     }
 
-    /// The exact value game run R1 passed (Windows path, two args).
+    /// A full Windows path as Wine passes it, with two args.
     #[test]
     fn r1_value_splits() {
-        let v = r"Z:\Users\lmarzoll\Developer\mangrove-multiplayer\target\x86_64-pc-windows-gnullvm\release\mm_client.dll;server=127.0.0.1:30120;name=test";
+        let v = r"Z:\Users\me\mangrove-multiplayer\target\x86_64-pc-windows-gnullvm\release\mm_client.dll;server=127.0.0.1:30120;name=test";
         let parsed = parse_mp_env(v);
         assert_eq!(
             parsed.dll,
-            r"Z:\Users\lmarzoll\Developer\mangrove-multiplayer\target\x86_64-pc-windows-gnullvm\release\mm_client.dll"
+            r"Z:\Users\me\mangrove-multiplayer\target\x86_64-pc-windows-gnullvm\release\mm_client.dll"
         );
         assert_eq!(parsed.args, "server=127.0.0.1:30120;name=test");
     }
