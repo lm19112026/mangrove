@@ -21,7 +21,7 @@ use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
-mod defer;
+pub(crate) mod defer;
 #[cfg(windows)]
 use defer::Cmd;
 #[cfg(all(windows, test))]

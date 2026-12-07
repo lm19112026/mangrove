@@ -11303,6 +11303,10 @@ impl Meter {
                 );
                 gpu_copies::log_frame(report_frames);
                 crate::list::log_gpu_uploads(report_frames);
+                // The deferred translation's time by call kind
+                // (MANGROVE_TRANSLATE_PROFILE).
+                #[cfg(windows)]
+                crate::translate_prof::log(report_frames);
             }
             let c = crate::rewritten::take();
             if c.late + c.snapshots + c.left + c.after_shader + c.tables > 0 {

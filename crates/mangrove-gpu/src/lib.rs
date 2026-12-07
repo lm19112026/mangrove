@@ -221,6 +221,10 @@ mod inplace_probe;
 // Which `footprint` rows hold D3DMetal's memory (ignored by default).
 #[cfg(all(windows, test))]
 mod footprint_probe;
+// `MANGROVE_TRANSLATE_PROFILE=1`: the deferred translation's time by call
+// kind, one line per frame (D9 step 1).
+#[cfg(windows)]
+mod translate_prof;
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use copystat::CountingAlloc;
