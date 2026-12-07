@@ -219,3 +219,14 @@ pub unsafe extern "system" fn mangrove_msc_tiles(params: *mut c_void) -> i32 {
 pub unsafe extern "system" fn mangrove_msc_mtl4(params: *mut c_void) -> i32 {
     call(12, params)
 }
+
+/// Indirect command buffers for `ExecuteIndirect`'s dispatches (D8), unix
+/// call 13: `params` is an `IcbParams` (`crates/mangrovemsc-unix`'s `icb`),
+/// whose `op` says what to do. 0 on success.
+///
+/// # Safety
+/// `params` points to an `IcbParams` whose Metal objects are live.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn mangrove_msc_icb(params: *mut c_void) -> i32 {
+    call(13, params)
+}
