@@ -226,6 +226,25 @@ pub(crate) fn segments(this: This) -> Vec<std::sync::Arc<crate::host::HostList>>
     hosts.iter().take(k + 1).cloned().collect()
 }
 
+/// The side-state counts of every host list the title list records into
+/// ([`crate::host::HostList::replay_fingerprint`]), without waiting for a
+/// translation (the translation itself asks, `MANGROVE_LIST_REPLAY=check`).
+#[cfg(windows)]
+pub(crate) fn host_prints(this: This) -> Vec<[u64; 9]> {
+    if this.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the title passes one of our lists.
+    let list = unsafe { &*this.cast::<List>() };
+    let k = list.segment.load(std::sync::atomic::Ordering::Relaxed);
+    let hosts = list.hosts.lock().unwrap_or_else(|e| e.into_inner());
+    hosts
+        .iter()
+        .take(k + 1)
+        .map(|h| h.replay_fingerprint())
+        .collect()
+}
+
 /// Waits recorded after commands: the title list goes on in a new host
 /// list, which runs once the wait holds.
 static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

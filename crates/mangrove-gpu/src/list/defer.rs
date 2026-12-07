@@ -62,23 +62,63 @@ pub(crate) fn on() -> bool {
     }
 }
 
-/// Off, on, not read yet.
+/// Not read yet, off, verdicts, emission, check.
 static REPLAY: AtomicU8 = AtomicU8::new(0);
 
-/// Whether closed lists translate once and replay after
-/// (`MANGROVE_LIST_REPLAY=1`, D9 step 2): a recording whose translation
-/// is kept re-translates only where it differs — the constants and the
-/// addresses are patched into the kept host list instead.
-pub(crate) fn replay_on() -> bool {
+/// `MANGROVE_LIST_REPLAY`: `1` judges every closed recording against the
+/// kept one and counts (verdicts only); `2` is the replay emission, which
+/// is not built (it runs as `1` and says so once); `check` judges, and on
+/// a hit also compares what the fresh translation left in the host lists
+/// with what the kept one left, field by field, and logs every mismatch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReplayMode {
+    Off,
+    Verdicts,
+    Emit,
+    Check,
+}
+
+fn replay_mode_from(value: Option<&str>) -> ReplayMode {
+    match value.map(str::trim) {
+        Some("1") => ReplayMode::Verdicts,
+        Some("2") => ReplayMode::Emit,
+        Some("check") => ReplayMode::Check,
+        _ => ReplayMode::Off,
+    }
+}
+
+fn replay_mode() -> ReplayMode {
     match REPLAY.load(Relaxed) {
-        1 => false,
-        2 => true,
+        1 => ReplayMode::Off,
+        2 => ReplayMode::Verdicts,
+        3 => ReplayMode::Emit,
+        4 => ReplayMode::Check,
         _ => {
-            let on = crate::switch::on("MANGROVE_LIST_REPLAY");
-            REPLAY.store(if on { 2 } else { 1 }, Relaxed);
-            on
+            let mode = replay_mode_from(std::env::var("MANGROVE_LIST_REPLAY").ok().as_deref());
+            REPLAY.store(
+                match mode {
+                    ReplayMode::Off => 1,
+                    ReplayMode::Verdicts => 2,
+                    ReplayMode::Emit => 3,
+                    ReplayMode::Check => 4,
+                },
+                Relaxed,
+            );
+            if mode == ReplayMode::Emit {
+                tracing::warn!(
+                    "MANGROVE_LIST_REPLAY=2: the replay emission is not built; judging only, as =1"
+                );
+            }
+            mode
         }
     }
+}
+
+/// Whether closed lists are judged against the kept ones
+/// (`MANGROVE_LIST_REPLAY` set): a recording whose translation is kept
+/// re-translates only where it differs, once the emission exists.
+pub(crate) fn replay_on() -> bool {
+    replay_mode() != ReplayMode::Off
 }
 
 /// A title call written down: its arguments, those passed by pointer as
@@ -605,6 +645,8 @@ struct Kept {
     cmds: Vec<Cmd>,
     bases: Vec<usize>,
     blocks: Vec<Box<[u64]>>,
+    /// What its translation left in the host lists (`check` mode).
+    prints: Option<Vec<[u64; 9]>>,
 }
 
 // SAFETY: the commands' pointers in a kept recording are only compared
@@ -687,14 +729,27 @@ const R_HITS: usize = 3;
 const R_HIT_CMDS: usize = 4;
 const R_PATCHED: usize = 5;
 const R_NS: usize = 6;
-static REPLAY_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+const R_CHECKED: usize = 7;
+const R_CHECKED_EXACT: usize = 8;
+const R_MISMATCH_EXACT: usize = 9;
+const R_MISMATCH_PATCHED: usize = 10;
+static REPLAY_STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
-/// `MANGROVE_LIST_REPLAY=1`, on a closed recording about to be translated
+/// A closed recording judged before its translation, and what to keep
+/// of it after.
+struct Judged {
+    verdict: Verdict,
+    hash: u64,
+    found: Option<Arc<Kept>>,
+    fresh: Kept,
+}
+
+/// `MANGROVE_LIST_REPLAY` set, on a closed recording about to be translated
 /// (`this`'s arena holds what its commands name): judges it against the
-/// recording kept under its key, counts the verdict, and keeps it for the
-/// next one. The translation itself is the same either way; the verdict
-/// is what a replay would act on (see [`replay_line`]).
-fn judge_and_keep(this: This, cmds: &[Cmd]) -> Verdict {
+/// recording kept under its key and counts the verdict. The translation
+/// itself is the same either way; [`keep_after`] keeps the recording for
+/// the next one.
+fn judge_before(this: This, cmds: &[Cmd]) -> Judged {
     let started = Instant::now();
     // SAFETY: the list is closed; the title's thread does not record into
     // it until its `Reset`, which waits for this translation.
@@ -708,21 +763,6 @@ fn judge_and_keep(this: This, cmds: &[Cmd]) -> Verdict {
         .and_then(|m| m.get(&hash).cloned());
     let verdict = judge(cmds, arena, found.as_deref());
     let (bases, blocks) = arena.snapshot();
-    let fresh = Arc::new(Kept {
-        key: k,
-        cmds: cmds.to_vec(),
-        bases,
-        blocks,
-    });
-    let mut map = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(Default::default);
-    if map.len() >= KEPT_MAX
-        && !map.contains_key(&hash)
-        && let Some(&first) = map.keys().next()
-    {
-        map.remove(&first);
-    }
-    map.insert(hash, fresh);
     REPLAY_STATS[R_LISTS].fetch_add(1, Relaxed);
     REPLAY_STATS[R_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
     match verdict {
@@ -734,7 +774,110 @@ fn judge_and_keep(this: This, cmds: &[Cmd]) -> Verdict {
             REPLAY_STATS[R_PATCHED].fetch_add(u64::from(patched), Relaxed)
         }
     };
-    verdict
+    Judged {
+        verdict,
+        hash,
+        found,
+        fresh: Kept {
+            key: k,
+            cmds: cmds.to_vec(),
+            bases,
+            blocks,
+            prints: None,
+        },
+    }
+}
+
+/// What a translation left in the host lists, from the counts before it
+/// and after: per host list, the counts' differences. Equal for two
+/// translations of one recording into fresh lists.
+fn prints_delta(before: &[[u64; 9]], after: &[[u64; 9]]) -> Vec<[u64; 9]> {
+    after
+        .iter()
+        .enumerate()
+        .map(|(k, a)| {
+            let b = before.get(k).copied().unwrap_or_default();
+            std::array::from_fn(|i| a[i].wrapping_sub(b[i]))
+        })
+        .collect()
+}
+
+/// The first place two sets of counts differ: (host list, field), the
+/// field `usize::MAX` where the lists differ in number.
+fn prints_diff(a: &[[u64; 9]], b: &[[u64; 9]]) -> Option<(usize, usize)> {
+    if a.len() != b.len() {
+        return Some((a.len().min(b.len()), usize::MAX));
+    }
+    a.iter().zip(b).enumerate().find_map(|(k, (x, y))| {
+        x.iter()
+            .zip(y)
+            .position(|(x, y)| x != y)
+            .map(|field| (k, field))
+    })
+}
+
+/// How many mismatches are logged one by one.
+const MISMATCH_LOGGED: u64 = 500;
+
+/// After the translation: in `check` mode, on a hit, compares what it left
+/// in the host lists (`prints`) with what the kept one left; then keeps the
+/// recording (with its prints) for the next one.
+fn keep_after(judged: Judged, prints: Option<Vec<[u64; 9]>>) {
+    let Judged {
+        verdict,
+        hash,
+        found,
+        mut fresh,
+    } = judged;
+    if let (Verdict::Hit { patched }, Some(kept), Some(now)) = (
+        verdict,
+        found.as_deref().and_then(|f| f.prints.as_ref()),
+        &prints,
+    ) {
+        REPLAY_STATS[R_CHECKED].fetch_add(1, Relaxed);
+        if patched == 0 {
+            REPLAY_STATS[R_CHECKED_EXACT].fetch_add(1, Relaxed);
+        }
+        if let Some((list, field)) = prints_diff(kept, now) {
+            REPLAY_STATS[if patched == 0 {
+                R_MISMATCH_EXACT
+            } else {
+                R_MISMATCH_PATCHED
+            }]
+            .fetch_add(1, Relaxed);
+            if REPLAY_STATS[R_MISMATCH_EXACT].load(Relaxed)
+                + REPLAY_STATS[R_MISMATCH_PATCHED].load(Relaxed)
+                <= MISMATCH_LOGGED
+            {
+                tracing::warn!(
+                    key = format_args!("{hash:016x}"),
+                    pipelines = fresh.key.pipelines.len(),
+                    first_pipeline = format_args!(
+                        "{:#x}",
+                        fresh.key.pipelines.first().copied().unwrap_or(std::ptr::null_mut()) as usize
+                    ),
+                    tables = fresh.key.tables.len(),
+                    calls = fresh.cmds.len(),
+                    patched,
+                    list,
+                    field,
+                    kept = ?kept.get(list),
+                    fresh = ?now.get(list),
+                    "list replay check: a hit's fresh translation left other host list state than the kept one"
+                );
+            }
+        }
+    }
+    fresh.prints = prints;
+    let mut map = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(Default::default);
+    if map.len() >= KEPT_MAX
+        && !map.contains_key(&hash)
+        && let Some(&first) = map.keys().next()
+    {
+        map.remove(&first);
+    }
+    map.insert(hash, Arc::new(fresh));
 }
 
 /// The replay line for the frame report (`MANGROVE_LIST_REPLAY=1`): how
@@ -743,22 +886,41 @@ pub(crate) fn replay_line(frames: f64) -> Option<String> {
     if !replay_on() {
         return None;
     }
-    let [lists, cold, shape, hits, hit_cmds, patched, ns] =
-        std::array::from_fn(|i| REPLAY_STATS[i].swap(0, Relaxed));
+    let [
+        lists,
+        cold,
+        shape,
+        hits,
+        hit_cmds,
+        patched,
+        ns,
+        checked,
+        checked_exact,
+        bad_exact,
+        bad_patched,
+    ] = std::array::from_fn(|i| REPLAY_STATS[i].swap(0, Relaxed));
     if lists == 0 {
         return None;
     }
-    Some(format!(
-        "list replay verdicts (MANGROVE_LIST_REPLAY=1), per frame: {:.1} lists: {:.1} hits ({:.0}%, {:.0} calls, {:.0} of them patched), {:.1} differ in a field the translation reads, {:.1} cold; {:.2} ms judging and keeping",
-        lists as f64 / frames,
-        hits as f64 / frames,
-        100.0 * hits as f64 / lists as f64,
-        hit_cmds as f64 / frames,
-        patched as f64 / frames,
-        shape as f64 / frames,
-        cold as f64 / frames,
-        ns as f64 / 1e6 / frames,
-    ))
+    Some(
+        format!(
+            "list replay verdicts (MANGROVE_LIST_REPLAY=1), per frame: {:.1} lists: {:.1} hits ({:.0}%, {:.0} calls, {:.0} of them patched), {:.1} differ in a field the translation reads, {:.1} cold; {:.2} ms judging and keeping",
+            lists as f64 / frames,
+            hits as f64 / frames,
+            100.0 * hits as f64 / lists as f64,
+            hit_cmds as f64 / frames,
+            patched as f64 / frames,
+            shape as f64 / frames,
+            cold as f64 / frames,
+            ns as f64 / 1e6 / frames,
+        ) + &if replay_mode() == ReplayMode::Check {
+            format!(
+                "; check: {checked} hits compared ({checked_exact} with no patch), {bad_exact} of the no-patch ones and {bad_patched} of the patched ones left other host list state (must be 0 for the no-patch ones; each is logged with its key)"
+            )
+        } else {
+            String::new()
+        },
+    )
 }
 
 /// Memory of a list's own for what its calls pass by pointer: blocks that
@@ -1294,10 +1456,13 @@ impl Job {
         let started = Instant::now();
         STATS[WAITED_QUEUED].fetch_add((started - self.closed).as_nanos() as u64, Relaxed);
         let n = work.cmds.len();
-        if replay_on() {
-            judge_and_keep(this, &work.cmds);
-        }
+        let judged = replay_on().then(|| judge_before(this, &work.cmds));
+        let before = (replay_mode() == ReplayMode::Check).then(|| crate::list::host_prints(this));
         translate(this, &work.cmds, &mut work.pins, true);
+        if let Some(judged) = judged {
+            let prints = before.map(|b| prints_delta(&b, &crate::list::host_prints(this)));
+            keep_after(judged, prints);
+        }
         work.cmds.clear();
         let ns = started.elapsed().as_nanos() as u64;
         STATS[LISTS].fetch_add(1, Relaxed);
@@ -2291,6 +2456,7 @@ mod tests {
                 cmds: cmds.to_vec(),
                 bases,
                 blocks,
+                prints: None,
             }
         };
         let (first, arena) = record(1, 0xA0, 0, 8);
@@ -2321,6 +2487,86 @@ mod tests {
         assert_eq!(
             judge(&same, &same_arena, Some(&kept)),
             Verdict::Hit { patched: 0 }
+        );
+    }
+
+    /// The switch's values: `1` verdicts, `2` the emission, `check`.
+    #[test]
+    fn the_replay_switch_reads_its_modes() {
+        assert_eq!(replay_mode_from(None), ReplayMode::Off);
+        assert_eq!(replay_mode_from(Some("0")), ReplayMode::Off);
+        assert_eq!(replay_mode_from(Some("1")), ReplayMode::Verdicts);
+        assert_eq!(replay_mode_from(Some("2")), ReplayMode::Emit);
+        assert_eq!(replay_mode_from(Some("check")), ReplayMode::Check);
+        assert_eq!(replay_mode_from(Some("yes")), ReplayMode::Off);
+    }
+
+    /// The side state a translation left: the counts' differences, per
+    /// host list, and the first place two of them differ.
+    #[test]
+    fn the_side_state_of_two_translations_compares_field_by_field() {
+        let before = [[10, 4, 0, 0, 0, 0, 0, 0, 0]];
+        let after = [[13, 5, 7, 1, 2, 1, 3, 0, 0], [1, 1, 1, 1, 1, 1, 1, 1, 1]];
+        let kept = prints_delta(&before, &after);
+        assert_eq!(kept[0], [3, 1, 7, 1, 2, 1, 3, 0, 0]);
+        // A second list starts from nothing.
+        assert_eq!(kept[1], [1; 9]);
+        // The same recording into a list that started at other epochs.
+        let before2 = [[100, 40, 0, 0, 0, 0, 0, 0, 0]];
+        let after2 = [[103, 41, 7, 1, 2, 1, 3, 0, 0], [1, 1, 1, 1, 1, 1, 1, 1, 1]];
+        assert_eq!(prints_diff(&kept, &prints_delta(&before2, &after2)), None);
+        // One more deferred step: field 2 of list 0.
+        let mut other = prints_delta(&before2, &after2);
+        other[0][2] += 1;
+        assert_eq!(prints_diff(&kept, &other), Some((0, 2)));
+        // A twin in the second list: field 7 of list 1.
+        let mut twin = prints_delta(&before2, &after2);
+        twin[1][7] += 1;
+        assert_eq!(prints_diff(&kept, &twin), Some((1, 7)));
+        // Another number of host lists.
+        assert_eq!(prints_diff(&kept, &kept[..1]), Some((1, usize::MAX)));
+    }
+
+    /// `keep_after` keeps the recording with its prints, so the next hit
+    /// compares against them; a hit with equal prints is not a mismatch.
+    #[test]
+    fn a_kept_recording_carries_its_prints_to_the_next_hit() {
+        let record = |value: u32| {
+            let mut arena = Arena::default();
+            let constants = arena.copy(&[value, 2, 3, 4]);
+            let cmds = vec![
+                Cmd::Pipeline(0x7711 as This),
+                Cmd::Table(true, 9, 0xA0),
+                Cmd::Constants(true, 1, constants, 4, 0),
+                Cmd::Dispatch(3, 1, 1),
+            ];
+            (cmds, arena)
+        };
+        let prints = vec![[1, 1, 2, 0, 1, 1, 0, 0, 0]];
+        let (cmds, arena) = record(1);
+        let hash = key_hash(&key(&cmds));
+        let (bases, blocks) = arena.snapshot();
+        let judged = Judged {
+            verdict: Verdict::Cold,
+            hash,
+            found: None,
+            fresh: Kept {
+                key: key(&cmds),
+                cmds: cmds.clone(),
+                bases,
+                blocks,
+                prints: None,
+            },
+        };
+        keep_after(judged, Some(prints.clone()));
+        let found = KEPT.lock().unwrap().as_ref().unwrap().get(&hash).cloned();
+        let found = found.expect("kept");
+        assert_eq!(found.prints.as_ref(), Some(&prints));
+        // The next recording of it: a hit with one patch.
+        let (next, next_arena) = record(5);
+        assert_eq!(
+            judge(&next, &next_arena, Some(&found)),
+            Verdict::Hit { patched: 1 }
         );
     }
 }
