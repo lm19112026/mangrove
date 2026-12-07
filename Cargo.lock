@@ -451,6 +451,7 @@ dependencies = [
  "mangrove-gpu",
  "mangrove-loader",
  "mangrove-metal",
+ "mangrove-mp-api",
  "mangrove-pe",
  "miniz_oxide",
  "opus-pure",
@@ -482,6 +483,10 @@ version = "0.1.0"
 dependencies = [
  "windows-sys",
 ]
+
+[[package]]
+name = "mangrove-mp-api"
+version = "0.1.0"
 
 [[package]]
 name = "mangrove-pe"

@@ -43,9 +43,9 @@ pub fn run(
     execute: bool,
     console: Console,
 ) -> Result<u32> {
-    use std::sync::Arc;
     use mangrove_hle::{HleResolver, HostPolicy};
     use mangrove_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
+    use std::sync::Arc;
 
     if execute {
         check_cpu_features()?;
@@ -80,7 +80,10 @@ pub fn run(
     }
     // Rosetta cannot resume these when they fault partway (#14, #50).
     let masked = mangrove_loader::masked::masked_stores(&prepared.info, &original);
-    println!("masked stores  {}", mangrove_loader::masked::summary(&masked));
+    println!(
+        "masked stores  {}",
+        mangrove_loader::masked::summary(&masked)
+    );
     // Under Rosetta, tracking is off unless asked for, and the stores it
     // cannot resume are patched when it is on (`mangrove_gpu::fault_tracking`).
     println!(
@@ -105,7 +108,8 @@ pub fn run(
         && requested.is_none()
         && hash.as_str() == "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93"
     {
-        requested = Some("all,1e09b31,1e09b37,259509f,25950a5,1e759f0,1e759f7,1e759fe,1e75a05".into());
+        requested =
+            Some("all,1e09b31,1e09b37,259509f,25950a5,1e759f0,1e759f7,1e759fe,1e75a05".into());
     }
     let patching = mangrove_loader::masked::choice(requested, needs_patch);
     let original = patching.is_some().then_some(original);
@@ -264,7 +268,9 @@ pub fn run(
     let guard_lookup = std::env::var("MANGROVE_GUARD_LOOKUP").as_deref() == Ok("1");
     if guard_lookup {
         match mangrove_loader::probe_guard::patch(image.base() as u64) {
-            Ok(()) => println!("lookup guard   on: the lookup at +0x50eb750 gives up when its key is absent"),
+            Ok(()) => println!(
+                "lookup guard   on: the lookup at +0x50eb750 gives up when its key is absent"
+            ),
             Err(why) => println!("lookup guard   not applied: {why}"),
         }
     }
@@ -314,9 +320,11 @@ pub fn run(
     }
     // The longest step the title's clamped timers take in a
     // frame, made longer (mangrove_loader::time_step); off unless asked for.
-    if let Some(seconds) =
-        mangrove_loader::time_step::wanted(std::env::var(mangrove_loader::time_step::SWITCH).ok().as_deref())
-    {
+    if let Some(seconds) = mangrove_loader::time_step::wanted(
+        std::env::var(mangrove_loader::time_step::SWITCH)
+            .ok()
+            .as_deref(),
+    ) {
         match mangrove_loader::time_step::patch(image.base() as u64, seconds) {
             Ok(step) => println!(
                 "time step      on: the title's clamped timers step up to {step} s a frame (the title's 1/15 s; asked for {seconds})"
@@ -326,8 +334,11 @@ pub fn run(
     }
     // The title's time budget for placing map pieces, made
     // larger (mangrove_loader::map_budget); off unless asked for.
-    if let Some(k) = mangrove_loader::map_budget::wanted(std::env::var(mangrove_loader::map_budget::SWITCH).ok().as_deref())
-    {
+    if let Some(k) = mangrove_loader::map_budget::wanted(
+        std::env::var(mangrove_loader::map_budget::SWITCH)
+            .ok()
+            .as_deref(),
+    ) {
         match mangrove_loader::map_budget::patch(image.base() as u64, k) {
             Ok(()) => println!(
                 "map budget     on: {} to {} us a frame for placing map pieces (the title's limits times {k})",
@@ -435,6 +446,11 @@ pub fn run(
     // are closed and the process exits (run scripts end runs with it).
     #[cfg(windows)]
     mangrove_hle::modules::audio::quit::start();
+    // MANGROVE_MP: hand the API table the title's image base, then load
+    // mm_client.dll when the environment asks for it (T09). Without the
+    // variable nothing happens and nothing is logged.
+    mangrove_hle::modules::mp::set_image_base(u64::try_from(image.base()).unwrap_or(0));
+    mangrove_hle::modules::mp::init();
     // Upstream also writes the pipeline book from a title thread's shutdown
     // (`set_before_thread_shutdown`), which this loader has no hook for. The
     // book is written on a clean exit and on a host GPU failure instead, so a
@@ -450,7 +466,9 @@ pub fn run(
     // would otherwise save no picture and say nothing.
     #[cfg(not(feature = "diagnostics"))]
     if std::env::var_os("MANGROVE_CAPTURE").is_some() {
-        eprintln!("Mangrove: MANGROVE_CAPTURE is set, but this build has no diagnostics feature: nothing is captured");
+        eprintln!(
+            "Mangrove: MANGROVE_CAPTURE is set, but this build has no diagnostics feature: nothing is captured"
+        );
     }
     let late = LateDlls {
         host: resolver.host.clone(),
