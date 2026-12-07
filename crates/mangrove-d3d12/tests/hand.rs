@@ -360,6 +360,21 @@ impl Wires {
     }
 }
 
+/// The crash bisect's probe: the interface's raw pointer, the word at it
+/// (its method table) and that table's first slot, printed where the cast
+/// in `CreateComputePipelineState` faults. A raw pointer of ours is an
+/// object whose first word is its table; the probe shows which level the
+/// cast walks.
+fn probe(root: &ID3D12RootSignature, when: &str) {
+    // SAFETY: the interface's pointer and, while it is live, its table.
+    unsafe {
+        let raw: *mut std::ffi::c_void = std::mem::transmute_copy(root);
+        let table = *(raw as *const *const std::ffi::c_void);
+        let slot0 = *(table as *const usize);
+        eprintln!("hand: probe {when}: raw={raw:p} table={table:p} slot0={slot0:#x}");
+    }
+}
+
 /// The compute pipeline of the DXIL container `input` under `root`.
 fn pso(device: &ID3D12Device, root: &ID3D12RootSignature, input: &[u8]) -> ID3D12PipelineState {
     // SAFETY: plain D3D12 calls; the description, the root and the bytecode
@@ -395,21 +410,10 @@ fn hand_matches_converter() {
             .unwrap_or_else(|why| panic!("reading {digest}.in: {why}"));
         let root = root(&device);
         eprintln!("hand: {digest}: root made, input {} bytes", input.len());
-        // SAFETY: the raw pointer chain out of the fresh wrapper, for the
-        // trace.
-        unsafe {
-            let raw = windows::core::Interface::as_raw(&root);
-            let tbl = *(raw as *mut *mut core::ffi::c_void);
-            let first = *(tbl as *mut *mut core::ffi::c_void);
-            eprintln!(
-                "trace: harness root raw={raw:p} tbl={tbl:p} slot0={first:p}",
-                raw = raw,
-                tbl = tbl,
-                first = first
-            );
-        }
+        probe(&root, "root made");
         let wires = Wires::new(&device, digest);
         eprintln!("hand: {digest}: wires made");
+        probe(&root, "wires made");
         // The hand switch, which `hand::pipeline` reads per call: one
         // process makes both pipelines. SAFETY: nothing else reads the
         // environment while these calls run.
@@ -426,10 +430,7 @@ fn hand_matches_converter() {
         set_hand(true);
         let hand = pso(&device, &root, &input);
         set_hand(false);
-        eprintln!(
-            "hand: {digest}: hand pipeline made, hand::made = {}",
-            mangrove_d3d12::hand::made(digest)
-        );
+        eprintln!("hand: {digest}: hand pipeline made, hand::made = {}", mangrove_d3d12::hand::made(digest));
         if !mangrove_d3d12::hand::made(digest) {
             println!("{digest}: the hand kernel fell back to the converter");
             continue;

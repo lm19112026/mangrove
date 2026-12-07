@@ -593,8 +593,6 @@ kernel void view_translate_all(device const HeapTrans *heaps [[buffer(0)]],
         if (hit) {
             HeapRange g = ranges[lo - 1u];
             hit = address >= g.start && address + size <= g.end;
-            // The placement's write stays inside the hit: `g` is the
-            // range it names, and nothing outside this block can see it.
             if (hit) {
                 device ulong *out = (device ulong *)h.heap + ulong(i) * 3ul;
                 out[0] = g.gpu + (address - g.start);
