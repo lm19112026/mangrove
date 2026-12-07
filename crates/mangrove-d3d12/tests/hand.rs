@@ -384,15 +384,32 @@ fn hand_matches_converter() {
         println!("hand: skipped (no device)");
         return;
     };
+    eprintln!("hand: device up");
     let Some(dir) = dump_dir() else {
         println!("hand: skipped (no dump folder)");
         return;
     };
+    eprintln!("hand: dump dir {:?}", dir);
     for (digest, gx, gy, gz) in PROGRAMS {
         let input = std::fs::read(dir.join(format!("{digest}.in")))
             .unwrap_or_else(|why| panic!("reading {digest}.in: {why}"));
         let root = root(&device);
+        eprintln!("hand: {digest}: root made, input {} bytes", input.len());
+        // SAFETY: the raw pointer chain out of the fresh wrapper, for the
+        // trace.
+        unsafe {
+            let raw = windows::core::Interface::as_raw(&root);
+            let tbl = *(raw as *mut *mut core::ffi::c_void);
+            let first = *(tbl as *mut *mut core::ffi::c_void);
+            eprintln!(
+                "trace: harness root raw={raw:p} tbl={tbl:p} slot0={first:p}",
+                raw = raw,
+                tbl = tbl,
+                first = first
+            );
+        }
         let wires = Wires::new(&device, digest);
+        eprintln!("hand: {digest}: wires made");
         // The hand switch, which `hand::pipeline` reads per call: one
         // process makes both pipelines. SAFETY: nothing else reads the
         // environment while these calls run.
@@ -405,9 +422,14 @@ fn hand_matches_converter() {
         };
         set_hand(false);
         let converted = pso(&device, &root, &input);
+        eprintln!("hand: {digest}: converter pipeline made");
         set_hand(true);
         let hand = pso(&device, &root, &input);
         set_hand(false);
+        eprintln!(
+            "hand: {digest}: hand pipeline made, hand::made = {}",
+            mangrove_d3d12::hand::made(digest)
+        );
         if !mangrove_d3d12::hand::made(digest) {
             println!("{digest}: the hand kernel fell back to the converter");
             continue;
