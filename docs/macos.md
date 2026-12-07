@@ -200,6 +200,20 @@ Open and close it with **LB + RB + L3 + R3 held together** on a pad, or **F10** 
 
 These settings are held in a registry of atomics (`mangrove_core::overlay::registry`), read from the environment once at the start with the rules each switch had; used without the menu, they never change. A value that waits for a restart shows in orange (`off -> on after restart`). Turning frame generation off and on again starts it from a fresh frame. The game's own graphics settings are not in the menu.
 
+### The log console
+
+A panel with the last 200 lines of the log, drawn like the HUD (semi-transparent, up to half the output, below the HUD, newest line at the bottom, long lines wrapped). **F8** or the menu's "Log console panel" shows and hides it; PgUp and PgDn scroll it, or choose "Console: D-pad scrolls it" in the menu and the D-pad scrolls it until B returns. A tracing layer in `mangrove-core` fills it; with capture off the layer costs one atomic load per event (nothing is formatted or allocated, tested by counting allocations).
+
+| Switch | What it does |
+| --- | --- |
+| `MANGROVE_CONSOLE=1` | Off by default. Captures from the start (errors and warnings; see the level). Showing the panel also turns capture on. |
+| `MANGROVE_CONSOLE_SHOW=1` | Shows the panel at the start. |
+| `MANGROVE_CONSOLE_LEVEL=<error\|warn\|info>` | `warn` by default. `error`: errors only; `warn`: errors and warnings; `info`: also `info` lines of the selected target. |
+| `MANGROVE_CONSOLE_TARGET=<all\|mm\|gpu\|d3d12\|hle\|loader>` | `all` by default. Whose `info` lines are kept at level `info` (`mm`, or the `mangrove_gpu`, `mangrove_d3d12`, `mangrove_hle`, `mangrove_loader` targets). Errors and warnings are kept from every target. |
+| `MANGROVE_CONSOLE_PAUSE=1` | Stops adding lines (resume in the menu). |
+
+Only events the log filter lets through reach the console (`MANGROVE_LOG`, `info` by default); `debug` and `trace` are never kept. The level and target filters apply when a line arrives, so changing them does not bring back lines that were dropped. The menu's "Console: save to ~/Library/Logs" writes the whole buffer to `~/Library/Logs/mangrove-console-<YYYYMMDD-HHMMSS UTC>.txt` (under Wine through drive Z, else the home or current folder) and shows where.
+
 ### What the menu saves
 
 The menu keeps what it changed in the config file (`MANGROVE_CONFIG`, else `./mangrove.toml`), between two marker lines it rewrites and nowhere else:

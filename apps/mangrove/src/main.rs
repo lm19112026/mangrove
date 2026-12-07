@@ -199,10 +199,14 @@ static ALLOC: mangrove_gpu::CountingAlloc = mangrove_gpu::CountingAlloc;
 static ALLOC: mangrove_alloc::Alloc = mangrove_alloc::Alloc;
 
 fn main() -> Result<()> {
-    mangrove_core::logging::init("info");
     // Switches the in-game menu saved in the config file (environment
-    // variables win); first, while the process has one thread.
-    mangrove_core::settings::apply_to_env();
+    // variables win); first, while the process has one thread, and before
+    // logging, whose console reads them.
+    let from_file = mangrove_core::settings::apply_to_env();
+    mangrove_core::logging::init("info");
+    for (switch, value) in from_file {
+        tracing::info!(%switch, %value, "switch from the config file");
+    }
     // The Rust heap's live bytes for the memory minute
     // (`mangrove_core::heapcount`: striped, a cache line per thread).
     // `MANGROVE_HEAP_COUNT=0`: not counted.

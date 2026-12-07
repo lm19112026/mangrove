@@ -5,6 +5,7 @@
 //! * [`screen`]: what is drawn (a grid of cells and a bar graph), and the
 //!   same drawing on the CPU.
 //! * [`stats`]: the frame statistics.
+//! * [`console`]: the log console: a tracing layer and its ring of lines.
 //! * [`hud`]: the HUD's lines.
 //! * [`registry`]: the settings the menu changes, as atomics read from the
 //!   environment.
@@ -16,6 +17,7 @@
 //!
 //! Other modules put a line of text in the HUD with [`set_line`].
 
+pub mod console;
 pub mod font;
 pub mod hud;
 pub mod menu;
@@ -127,7 +129,9 @@ pub fn registry() -> &'static Registry {
 /// anything. Two atomic loads; everything else in this module waits on it.
 pub fn visible() -> bool {
     let o = overlay();
-    o.menu_open.load(Ordering::Relaxed) || o.registry.get(Id::Hud) != 0
+    o.menu_open.load(Ordering::Relaxed)
+        || o.registry.get(Id::Hud) != 0
+        || o.registry.get(Id::ConsoleShow) != 0
 }
 
 /// Whether the menu is open.
@@ -310,13 +314,31 @@ pub fn drawing(width: u32, height: u32) -> Option<Drawing> {
     if s.screen.is_none() {
         rebuild(o, &mut s);
     }
-    let screen = s.screen.as_ref()?;
+    let console_on = o.registry.get(Id::ConsoleShow) != 0;
+    let base = s.screen.as_ref();
     let mut scale = screen::scale_for(height, o.registry.get(Id::HudScale));
     // Never wider than the output: shrink the scale until it fits.
-    while scale > 1 && screen.panel_size(scale).0 + 8 * scale > width {
+    while scale > 1 && base.map_or(0, |b| b.panel_size(scale).0) + 8 * scale > width {
         scale -= 1;
     }
     let margin = 8 * scale;
+    let combined;
+    let screen = if console_on {
+        // The console takes up to half the output, below what is above it.
+        let cell = (font::CELL_W * scale, font::CELL_H * scale);
+        let cols = ((width / 2).saturating_sub(2 * margin) / cell.0).clamp(24, 110) as u16;
+        let fits = (height.saturating_sub(2 * margin) / cell.1).saturating_sub(2);
+        let above = base.map_or(0, |b| u32::from(b.rows));
+        let rows = ((height / 2 / cell.1).min(fits.saturating_sub(above))).max(3) as u16;
+        let console = console::screen(cols, rows);
+        combined = match base {
+            Some(b) => b.stack_below(&console),
+            None => console,
+        };
+        &combined
+    } else {
+        base?
+    };
     Some(Drawing {
         words: screen.words((margin, margin), scale),
         panel: screen.panel_size(scale),
@@ -354,17 +376,25 @@ pub fn input(held: &Held) -> bool {
             Event::CycleHud => {
                 o.registry.step(Id::Hud, 1);
             }
-            Event::Press(key) => {
-                if s.menu.press(&o.registry, key) == Effect::Closed {
+            Event::ToggleConsole => {
+                o.registry.step(Id::ConsoleShow, 1);
+            }
+            Event::Scroll(rows) => console::scroll(rows),
+            Event::Press(key) => match s.menu.press(&o.registry, key) {
+                Effect::Closed => {
                     s.nav.set_shield(held);
                     finish_menu(o);
                     hide = true;
                 }
-            }
+                Effect::Scroll(rows) => console::scroll(rows),
+                Effect::SaveConsole => console::save(),
+                Effect::Changed(..) | Effect::Nothing => {}
+            },
         }
     }
     changed |= s.menu.open;
     if changed {
+        console::sync();
         rebuild(o, &mut s);
     }
     hide

@@ -104,6 +104,44 @@ pub const DEFS: &[Def] = &[
         kind: Kind::Bool { default_on: true },
         scope: Scope::Restart,
     },
+    Def {
+        env: "MANGROVE_CONSOLE",
+        label: "Log console capture",
+        kind: Kind::Bool { default_on: false },
+        scope: Scope::Live,
+    },
+    Def {
+        env: "MANGROVE_CONSOLE_SHOW",
+        label: "Log console panel (F8)",
+        kind: Kind::Bool { default_on: false },
+        scope: Scope::Live,
+    },
+    Def {
+        env: "MANGROVE_CONSOLE_LEVEL",
+        label: "Console level",
+        kind: Kind::Choice {
+            names: &["error", "warn", "info"],
+            aliases: &[],
+            default: 1,
+        },
+        scope: Scope::Live,
+    },
+    Def {
+        env: "MANGROVE_CONSOLE_TARGET",
+        label: "Console info lines from",
+        kind: Kind::Choice {
+            names: &["all", "mm", "gpu", "d3d12", "hle", "loader"],
+            aliases: &[],
+            default: 0,
+        },
+        scope: Scope::Live,
+    },
+    Def {
+        env: "MANGROVE_CONSOLE_PAUSE",
+        label: "Console paused",
+        kind: Kind::Bool { default_on: false },
+        scope: Scope::Live,
+    },
 ];
 
 /// The settings, indexing [`DEFS`].
@@ -117,6 +155,11 @@ pub enum Id {
     Framegen,
     TitleFgFps,
     PresentComposite,
+    ConsoleCapture,
+    ConsoleShow,
+    ConsoleLevel,
+    ConsoleTarget,
+    ConsolePause,
 }
 
 /// What a change did.
@@ -325,7 +368,11 @@ mod tests {
             DEFS[Id::PresentComposite as usize].env,
             "MANGROVE_PRESENT_COMPOSITE"
         );
-        assert_eq!(Id::PresentComposite as usize, DEFS.len() - 1);
+        assert_eq!(Id::ConsolePause as usize, DEFS.len() - 1);
+        assert_eq!(
+            DEFS[Id::PresentComposite as usize].env,
+            "MANGROVE_PRESENT_COMPOSITE"
+        );
         let mut names: Vec<_> = DEFS.iter().map(|d| d.env).collect();
         names.sort_unstable();
         names.dedup();

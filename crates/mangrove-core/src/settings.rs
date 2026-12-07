@@ -110,18 +110,20 @@ pub fn save(changes: &[(&str, String)]) {
     }
 }
 
-/// Gives the process the saved switches its environment lacks. Call first
-/// in `main`, before any other thread runs.
-pub fn apply_to_env() {
-    let path = config_path();
-    for (k, v) in load(&path) {
+/// Gives the process the saved switches its environment lacks and returns
+/// them (`name`, `value`) for the caller to log. Call first in `main`, before
+/// logging starts and before any other thread runs.
+pub fn apply_to_env() -> Vec<(String, String)> {
+    let mut applied = Vec::new();
+    for (k, v) in load(&config_path()) {
         if std::env::var_os(&k).is_none() {
             // SAFETY: called at the start of `main`, while the process has a
             // single thread.
             unsafe { std::env::set_var(&k, &v) };
-            tracing::info!(switch = %k, value = %v, file = %path.display().to_string(), "switch from the config file");
+            applied.push((k, v));
         }
     }
+    applied
 }
 
 #[cfg(test)]
