@@ -513,7 +513,7 @@ fn decode_written(bytes: &[u8], used: usize) -> Option<(Vec<bool>, bool)> {
 /// table_offset_dwords)` descriptor; any store whose target cannot be resolved
 /// to a known root or table descriptor (or goes through the dynamic resource
 /// heap) sets `write_unknown` so all table UAVs keep writeback.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(crate) fn written_used(
     program: &mangrove_shader::NativeProgram,
     used: &[mangrove_shader::UsedResource],

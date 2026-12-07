@@ -2348,11 +2348,18 @@ pub(crate) fn view(handle: u64) -> Option<ViewPin> {
 pub(crate) fn uav_host_copy_state() -> Option<bool> {
     let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     let mut seen = false;
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut any = false;
     for (view, _) in views.list.iter() {
         if let View::Unordered(resource, _, _) = view {
             seen = true;
-            any |= crate::resource::host_copy(*resource as crate::object::This).is_some();
+            #[cfg(windows)]
+            {
+                any |= crate::resource::host_copy(*resource as crate::object::This).is_some();
+            }
+            // Host copies exist only on Windows; the host unit tests see none.
+            #[cfg(not(windows))]
+            let _ = resource;
         }
     }
     seen.then_some(any)
