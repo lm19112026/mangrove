@@ -328,3 +328,76 @@ fn a_texture_tracker_over_the_pages_lands_the_flight_first_only_without_the_swit
     crate::direct::TEST_DIRECT.with(|c| c.set(None));
     crate::watch::tests::free(at);
 }
+
+/// The second host queue under direct title memory (D7 step 1,
+/// `MANGROVE_ASYNC_COMPUTE_DIRECT=1`): with `MANGROVE_ASYNC_COMPUTE=1`, a
+/// compute queue's piece flies whole on the second host queue with its own
+/// fence, the arena's changes taken at its hand-off (`direct::launching`
+/// takes the queue), and the ordering between the queues comes from the
+/// title's own fences. Without the switch the exclusion stands and the same
+/// flight stays on the host queue.
+fn async_flight_under_direct_memory(repair: bool) {
+    let Some(host) = host() else {
+        return;
+    };
+    let Some(_span) = Span::new(2) else {
+        return;
+    };
+    let _mode = ModeGuard::with_prep_ranges();
+    crate::host::with_async_compute(true, || {
+        crate::host::with_async_compute_direct(repair, || {
+            let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+            let value = if repair { 0xAAAA_0001 } else { 0xBBBB_0002 };
+            let async_before = host.async_submitted.load(Ordering::Acquire);
+            host.execute_flight1_on(vec![quiet_copy(host, value, &out)], vec![], true, &[]);
+            if repair {
+                assert_eq!(
+                    host.async_submitted.load(Ordering::Acquire),
+                    async_before + 1,
+                    "the flight flew on the second host queue under direct title memory"
+                );
+                let async_fence = host.async_fence().expect("async fence");
+                let target = async_before + 1;
+                let deadline = Instant::now() + Duration::from_secs(20);
+                // SAFETY: plain fence completion query.
+                while unsafe { async_fence.GetCompletedValue() } < target
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                // SAFETY: the async fence completed; the flight's write landed.
+                assert_eq!(
+                    // SAFETY: a mapped buffer's word, written by the flight.
+                    unsafe { out_ptr.cast::<u32>().read_volatile() },
+                    value,
+                    "the flight on the second host queue ran and wrote its value"
+                );
+            } else {
+                assert_eq!(
+                    host.async_submitted.load(Ordering::Acquire),
+                    async_before,
+                    "without the switch the flight stays on the host queue"
+                );
+                host.finish_flight_now();
+                // SAFETY: the flight landed; its write is there.
+                assert_eq!(
+                    // SAFETY: a mapped buffer's word, written by the flight.
+                    unsafe { out_ptr.cast::<u32>().read_volatile() },
+                    value,
+                    "the flight on the host queue ran and wrote its value"
+                );
+            }
+            host.finish_flight_now();
+        });
+    });
+}
+
+#[test]
+fn an_async_compute_flight_flies_whole_under_direct_title_memory() {
+    async_flight_under_direct_memory(true);
+}
+
+#[test]
+fn the_same_flight_stays_on_the_host_queue_without_the_second_queue_switch() {
+    async_flight_under_direct_memory(false);
+}

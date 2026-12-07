@@ -120,6 +120,45 @@ pub(crate) fn with_async_compute<R>(on: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+#[cfg(test)]
+static TEST_ASYNC_COMPUTE_DIRECT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether `MANGROVE_ASYNC_COMPUTE=1` sends a piece of the title's compute
+/// queues to the second host queue under direct title memory too (D7 step 1,
+/// `MANGROVE_ASYNC_COMPUTE_DIRECT=1`, off by default): the exclusion came
+/// from the arena's changes being made on the host queue, but
+/// [`crate::direct::launching`] takes the queue, the batch waits on the host
+/// fence's value (`apply`), and the ordering between the two queues comes
+/// from the title's own fences (Signal/Wait), as on D3D12. The flight then
+/// flies whole on the second host queue with its own fence; the flight cut
+/// (`host::flight::split`, `MANGROVE_ASYNC_QUEUE=1`) stays for the mixed
+/// pieces, which such a piece never is.
+pub(crate) fn async_compute_direct() -> bool {
+    #[cfg(test)]
+    match TEST_ASYNC_COMPUTE_DIRECT.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::switch::value_is_on(std::env::var_os("MANGROVE_ASYNC_COMPUTE_DIRECT").as_deref())
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_async_compute_direct<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(u8);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_ASYNC_COMPUTE_DIRECT.store(self.0, Ordering::Release);
+        }
+    }
+    let prev = TEST_ASYNC_COMPUTE_DIRECT.swap(if on { 2 } else { 1 }, Ordering::AcqRel);
+    let _restore = Restore(prev);
+    f()
+}
+
 /// Submissions held off ([`HostGpu::quiet`]).
 pub(crate) struct Quiet<'a> {
     holding: Option<Holding>,

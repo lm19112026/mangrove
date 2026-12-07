@@ -2193,6 +2193,11 @@ static BLOCKED: [AtomicU64; Blocked::Unknown as usize + UNKNOWNS + Early::Settle
     [const { AtomicU64::new(0) };
         Blocked::Unknown as usize + UNKNOWNS + Early::Settle as usize + 1];
 
+/// Flights launched on the second host queue (`MANGROVE_ASYNC_COMPUTE=1`):
+/// this frame's, and since the start.
+static ASYNC_LAUNCHED: AtomicU64 = AtomicU64::new(0);
+static ASYNC_THIS_FRAME: AtomicU64 = AtomicU64::new(0);
+
 fn note_blocked(slot: usize) {
     BLOCKED[slot].fetch_add(1, Ordering::Relaxed);
 }
@@ -2291,6 +2296,21 @@ pub(crate) fn log_frame(frames: f64) {
     }
     if let Some(line) = crate::title_priority::line(frames) {
         tracing::info!("{line}");
+    }
+    if crate::host::async_compute_enabled() {
+        let per =
+            ASYNC_THIS_FRAME.swap(0, Ordering::Relaxed) as f64 / frames.max(f64::MIN_POSITIVE);
+        let total = ASYNC_LAUNCHED.load(Ordering::Relaxed);
+        let (suffix, direct) = if crate::host::async_compute_direct() {
+            ("_DIRECT", " under direct title memory")
+        } else {
+            ("", "")
+        };
+        tracing::info!(
+            "flights on the second host queue per frame {per:.1}{direct} \
+             (MANGROVE_ASYNC_COMPUTE{suffix}), on the async fence; {total} \
+             since the start"
+        );
     }
     crate::mem_census::log();
     crate::guard_fast::log(frames);
@@ -2906,7 +2926,12 @@ impl Host {
         // `MANGROVE_ASYNC_QUEUE=1` under direct title memory: its title
         // compute queues' segments go to the second host queue (`split`),
         // launched here in calls of their own, never split at preludes.
-        let splitting = split::applies() && segments.iter().any(|s| split::is_compute(s));
+        // An all-compute piece flies whole on the second host queue instead
+        // (`MANGROVE_ASYNC_COMPUTE_DIRECT=1`, D7): the cut is for mixed
+        // pieces, which such a piece never is.
+        let splitting = split::applies()
+            && segments.iter().any(|s| split::is_compute(s))
+            && !(use_async_queue && crate::host::async_compute_direct());
         let in_place_marks = marks_behind_enabled().then(|| marks_in_place(&segments, &prep.heaps));
         let mut hold = false;
         if let Some(in_place) = in_place_marks.filter(|_| behind && self.has_in_flight()) {
@@ -3005,13 +3030,21 @@ impl Host {
         };
         let held = holding.then(|| Arc::new(super::held::HeldLaunch::default()));
         // Direct title memory's arena changes are in the host queue's
-        // order: all its work stays on that queue (`crate::direct`).
+        // order: all its work stays on that queue (`crate::direct`) —
+        // unless `MANGROVE_ASYNC_COMPUTE_DIRECT=1` (D7 step 1):
+        // `crate::direct::launching` takes the queue, the batch waits on
+        // the host fence's value (`apply`), and the ordering between the
+        // two queues comes from the title's own fences (Signal/Wait).
         let is_async = use_async_queue
             && !splitting
             && crate::host::async_compute_enabled()
-            && !crate::direct::active()
+            && (!crate::direct::active() || crate::host::async_compute_direct())
             && self.async_queue().is_some()
             && self.async_fence().is_some();
+        if is_async {
+            ASYNC_LAUNCHED.fetch_add(1, Ordering::Relaxed);
+            ASYNC_THIS_FRAME.fetch_add(1, Ordering::Relaxed);
+        }
         let queue = if is_async {
             self.async_queue().expect("checked")
         } else {
@@ -5759,75 +5792,82 @@ void main() {
         };
         let _mode = ModeGuard::with_prep_ranges();
         crate::host::with_async_compute(true, || {
-            let (out_a, out_a_ptr) = host.mapped_buffer(64, true).expect("out_a");
-            let (out_b, out_b_ptr) = host.mapped_buffer(64, true).expect("out_b");
+            // The repair's switch is on for this test whatever the suite's
+            // direct-memory spans left `direct::active()` at: the async
+            // flight flies on the second host queue either way (D7 step 1),
+            // and without it the flight would stay on the host queue behind
+            // the gate once any test's span has started the arena.
+            crate::host::with_async_compute_direct(true, || {
+                let (out_a, out_a_ptr) = host.mapped_buffer(64, true).expect("out_a");
+                let (out_b, out_b_ptr) = host.mapped_buffer(64, true).expect("out_b");
 
-            // Our D3D12 with `MANGROVE_ASYNC_QUEUE=1`: the async host queue
-            // is a compute queue on a Metal queue of its own, and the direct
-            // queue is held on the GPU for a gate the async queue signalled
-            // first. Without the switch our D3D12 runs both host queues on
-            // one Metal queue and holds neither.
-            let held = crate::host::gpu_copies::async_queue();
-            let mut gate = if held {
-                Gate::hold_after(host, host.async_queue().as_ref())
-            } else {
-                Gate::hold(host)
-            };
-            host.execute_flight1_on(
-                vec![quiet_copy(host, 0x1111_0001, &out_a)],
-                vec![],
-                false,
-                &[],
-            );
-
-            let async_before = host.async_submitted.load(Ordering::Acquire);
-            host.execute_flight1_on(
-                vec![quiet_copy(host, 0x7777_0007, &out_b)],
-                vec![],
-                true,
-                &[],
-            );
-            let async_target = async_before + 1;
-            let async_fence = host.async_fence().expect("async fence");
-
-            let deadline = Instant::now() + Duration::from_secs(1);
-            // SAFETY: plain fence completion query while Direct queue is gated.
-            while unsafe { async_fence.GetCompletedValue() } < async_target
-                && Instant::now() < deadline
-            {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            // SAFETY: plain fence completion query + readback after completion.
-            let async_done_while_direct_gated =
-                unsafe { async_fence.GetCompletedValue() } >= async_target;
-            assert!(
-                async_done_while_direct_gated,
-                "async compute queue must finish independently while direct queue is gated"
-            );
-            assert_eq!(
-                // SAFETY: async_target fence completed, so out_b is written.
-                unsafe { out_b_ptr.cast::<u32>().read_volatile() },
-                0x7777_0007
-            );
-            if held {
-                // SAFETY: a plain read of our mapped buffer.
-                let direct = unsafe { out_a_ptr.cast::<u32>().read_volatile() };
-                assert_ne!(
-                    direct, 0x1111_0001,
-                    "the direct queue's flight stays behind the gate while the async queue's runs"
+                // Our D3D12 with `MANGROVE_ASYNC_QUEUE=1`: the async host queue
+                // is a compute queue on a Metal queue of its own, and the direct
+                // queue is held on the GPU for a gate the async queue signalled
+                // first. Without the switch our D3D12 runs both host queues on
+                // one Metal queue and holds neither.
+                let held = crate::host::gpu_copies::async_queue();
+                let mut gate = if held {
+                    Gate::hold_after(host, host.async_queue().as_ref())
+                } else {
+                    Gate::hold(host)
+                };
+                host.execute_flight1_on(
+                    vec![quiet_copy(host, 0x1111_0001, &out_a)],
+                    vec![],
+                    false,
+                    &[],
                 );
-            }
-            eprintln!(
-                "async compute host queue ran beside the gated direct queue (held on our D3D12's first Metal queue: {held})"
-            );
 
-            gate.open();
-            host.finish_flight_now();
-            assert_eq!(
-                // SAFETY: both flights landed.
-                unsafe { out_a_ptr.cast::<u32>().read_volatile() },
-                0x1111_0001
-            );
+                let async_before = host.async_submitted.load(Ordering::Acquire);
+                host.execute_flight1_on(
+                    vec![quiet_copy(host, 0x7777_0007, &out_b)],
+                    vec![],
+                    true,
+                    &[],
+                );
+                let async_target = async_before + 1;
+                let async_fence = host.async_fence().expect("async fence");
+
+                let deadline = Instant::now() + Duration::from_secs(1);
+                // SAFETY: plain fence completion query while Direct queue is gated.
+                while unsafe { async_fence.GetCompletedValue() } < async_target
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                // SAFETY: plain fence completion query + readback after completion.
+                let async_done_while_direct_gated =
+                    unsafe { async_fence.GetCompletedValue() } >= async_target;
+                assert!(
+                    async_done_while_direct_gated,
+                    "async compute queue must finish independently while direct queue is gated"
+                );
+                assert_eq!(
+                    // SAFETY: async_target fence completed, so out_b is written.
+                    unsafe { out_b_ptr.cast::<u32>().read_volatile() },
+                    0x7777_0007
+                );
+                if held {
+                    // SAFETY: a plain read of our mapped buffer.
+                    let direct = unsafe { out_a_ptr.cast::<u32>().read_volatile() };
+                    assert_ne!(
+                        direct, 0x1111_0001,
+                        "the direct queue's flight stays behind the gate while the async queue's runs"
+                    );
+                }
+                eprintln!(
+                    "async compute host queue ran beside the gated direct queue (held on our D3D12's first Metal queue: {held})"
+                );
+
+                gate.open();
+                host.finish_flight_now();
+                assert_eq!(
+                    // SAFETY: both flights landed.
+                    unsafe { out_a_ptr.cast::<u32>().read_volatile() },
+                    0x1111_0001
+                );
+            });
         });
     }
 
