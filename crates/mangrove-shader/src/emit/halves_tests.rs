@@ -9348,3 +9348,86 @@ fn half_add_reduction_grouped_exchange_matches_console_bits_on_gpu() {
 
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
+
+/// The plan's first condition pinned (D2 step 3 (c)): a wave64 program that
+/// reads no lane but its own translates in halves with no rendezvous — no
+/// group barrier for an exchange (a cross-half exchange has two), no wave
+/// operation, no half mask — in the per-lane form at every group size and,
+/// in the literal halves form the game takes, wherever the group is more
+/// than one console wave. The mt772 census (2,576 programs, each one's
+/// final AIR): 956 programs read no lane but their own, and the top four's
+/// GPU time carries none of the machinery — their only cross-lane ops are
+/// the write marks. At exactly one console wave the literal form coordinates
+/// the split of its two host waves once instead (one barrier, one wave
+/// operation; the top two and four's groups are such), and a group of one
+/// host wave or fewer needs no coordination at all.
+#[test]
+fn a_wave64_program_without_cross_lane_ops_emits_no_rendezvous() {
+    let plain = {
+        let mut w = PROLOGUE.to_vec();
+        w.extend(store(0, 0));
+        w.push(S_ENDPGM);
+        w
+    };
+    for threads in [64, 96, 128] {
+        let l = lowered(&native(&plain, true, threads, 0), true)
+            .unwrap_or_else(|e| panic!("{threads} threads: {e}"));
+        assert_eq!(
+            l.barriers, 0,
+            "{threads} threads: an exchange has two barriers"
+        );
+        assert!(!l.wave_ops, "{threads} threads: no wave op is written");
+        assert!(!l.has_half_wave_mask, "{threads} threads: no half mask");
+    }
+    let literal = lower_halves_limited(&native(&plain, true, 128, 0), true, false, true, false)
+        .expect("halves");
+    assert_eq!(literal.barriers, 0, "128 threads: the literal form");
+    assert!(!literal.wave_ops);
+    assert!(!literal.has_half_wave_mask);
+    // One console wave split between two host waves: the literal form's
+    // single coordination, pinned so the cost stays known (its barrier is
+    // one of the top two and four's three).
+    let coord = lower_halves_limited(&native(&plain, true, 64, 0), true, false, true, false)
+        .expect("halves");
+    assert_eq!(coord.barriers, 1, "one console wave: one coordination");
+    assert!(coord.wave_ops, "the coordination's ballot");
+    // A group of one host wave or fewer has no lane in the upper half: even
+    // a divergent ballot needs no one (mask_dword's single-half path takes
+    // the high dword as zero).
+    for words in [
+        ballot_in_an_if(Side::Even, 50),
+        ballot_in_an_if(Side::Below(20), 64),
+    ] {
+        let l = lower_halves_limited(&native(&words, true, 32, 0), true, false, true, false)
+            .expect("halves");
+        assert_eq!(l.barriers, 0, "32 threads: one host wave");
+    }
+}
+
+/// The census's known cost, pinned until the proof grows: a divergent
+/// region whose lanes are all in one 32-lane half still meets between the
+/// halves today — the same three barriers as a region spanning both —
+/// because the meet layout does not know a region's lanes. A first-lane
+/// read of a per-lane value in a single-half region (`8_9`, `40_41`) pays
+/// the same as one spanning both (`12_44`).
+#[test]
+fn a_divergent_region_in_one_half_still_meets_between_halves() {
+    for threads in [64, 128] {
+        for (name, words) in [
+            ("ballot below 20", ballot_in_an_if(Side::Below(20), 64)),
+            ("mac read 8_9", mac_read_in_a_region(&MASK_LANES_8_9, true)),
+            (
+                "mac read 40_41",
+                mac_read_in_a_region(&MASK_LANES_40_41, true),
+            ),
+            (
+                "mac read 12_44",
+                mac_read_in_a_region(&MASK_LANES_12_44, true),
+            ),
+        ] {
+            let l = lowered(&native(&words, true, threads, 0), true)
+                .unwrap_or_else(|e| panic!("{name} {threads} threads: {e}"));
+            assert_eq!(l.barriers, 3, "{name} {threads} threads: the halves meet");
+        }
+    }
+}
