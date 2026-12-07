@@ -90,7 +90,7 @@ impl Rig {
             );
             assert!(!library.is_null(), "the work kernel compiles");
             let function = send!(library, c"newFunctionWithName:", nsstring(c"work") => Id; -> Id);
-            let work = icb_pipeline(device, function).expect("an ICB pipeline");
+            let work = icb_pipeline(device, function, 0).expect("an ICB pipeline");
             Some(Rig {
                 device,
                 queue,

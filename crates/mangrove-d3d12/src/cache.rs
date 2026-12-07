@@ -135,6 +135,12 @@ fn key_with(parts: &[&[u8]], env: &dyn Fn(&str) -> Option<String>) -> u128 {
             eat(value.as_bytes());
         }
     }
+    // The threadgroup-size hint (`MANGROVE_TG_HINT=1`) changes the pipelines
+    // made of a conversion: on and off keep their own entries. Off, and
+    // `check` (which changes nothing), add nothing.
+    if env("MANGROVE_TG_HINT").is_some_and(|v| v == "1") {
+        eat(b"MANGROVE_TG_HINT=1");
+    }
     for p in parts {
         eat(&(p.len() as u64).to_le_bytes());
         eat(p);
@@ -264,5 +270,21 @@ mod key_tests {
         assert_ne!(none, a, "a target changes the key");
         assert_ne!(a, b, "another target is another key");
         assert_eq!(none, key_with(&parts, &|_| None), "unset stays as it was");
+    }
+
+    #[test]
+    fn the_threadgroup_hint_is_part_of_the_key_only_when_on() {
+        let parts: [&[u8]; 2] = [b"dxil", b"main"];
+        let off = key_with(&parts, &|_| None);
+        let on = key_with(&parts, &|n| (n == "MANGROVE_TG_HINT").then(|| "1".into()));
+        let check = key_with(&parts, &|n| {
+            (n == "MANGROVE_TG_HINT").then(|| "check".into())
+        });
+        assert_ne!(off, on, "on and off do not share entries");
+        assert_eq!(off, check, "check changes nothing");
+        assert_eq!(
+            off,
+            key_with(&parts, &|n| (n == "MANGROVE_TG_HINT").then(|| "0".into()))
+        );
     }
 }

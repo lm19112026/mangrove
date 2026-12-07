@@ -95,7 +95,8 @@ const _: () = assert!(size_of::<ArchiveParams>() == 912);
 /// (`mangrove_metal::ArchivedParams`): unix call 10.
 #[repr(C)]
 pub struct ArchivedParams {
-    /// In: 0 a compute pipeline of `function`, 1 the render pipeline
+    /// In: 0 a compute pipeline of `function`, 2 the same with the
+    /// threadgroup size `max_threads` (`threadgroup_hint`), 1 the render pipeline
     /// `render` describes (`pipeline::PipelineParams`, whose `pso` and
     /// `error` are set as call 2 sets them).
     pub kind: u32,
@@ -106,11 +107,14 @@ pub struct ArchivedParams {
     pub render: *mut crate::pipeline::PipelineParams,
     /// Out (kind 0): `id<MTLComputePipelineState>`, owned by the caller.
     pub pso: u64,
-    /// Out (kind 0): why it failed, NUL-terminated.
+    /// Out (kind 0, 2): why it failed, NUL-terminated.
     pub error: [u8; 256],
+    /// In (kind 2): `maxTotalThreadsPerThreadgroup` of the compute pipeline.
+    pub max_threads: u32,
+    pub reserved: u32,
 }
 
-const _: () = assert!(size_of::<ArchivedParams>() == 296);
+const _: () = assert!(size_of::<ArchivedParams>() == 304);
 
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
@@ -388,9 +392,10 @@ unsafe fn open(device: u64, dir: &Path, budget: u64) -> Result<Archive, String> 
     let name = unsafe { device_name(device as Id) };
     // A converter target (`MANGROVE_MSC_TARGET`) makes other libraries: a folder of its own.
     let folder = dir.join(format!(
-        "{name}-{}-v{FORMAT}{}",
+        "{name}-{}-v{FORMAT}{}{}",
         os_build(),
-        mangrove_shader::msc::target_tag()
+        mangrove_shader::msc::target_tag(),
+        hint_tag()
     ));
     std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let mut shards: Vec<(String, u64)> = Vec::new();
@@ -791,12 +796,53 @@ pub(crate) unsafe extern "C" fn call(args: *mut c_void) -> u32 {
     }
 }
 
+/// Whether a threadgroup of `max_threads` threads is a whole number of SIMD
+/// groups (`threadGroupSizeIsMultipleOfThreadExecutionWidth`).
+pub(crate) fn whole_simd_groups(max_threads: u32) -> bool {
+    max_threads != 0 && max_threads.is_multiple_of(32)
+}
+
+/// Sets the threadgroup size on the compute pipeline descriptor `desc`:
+/// `maxTotalThreadsPerThreadgroup` and, for a whole number of SIMD groups,
+/// the multiple-of-width flag. Nothing for 0.
+///
+/// # Safety
+/// `desc` is a live `MTLComputePipelineDescriptor`.
+pub(crate) unsafe fn threadgroup_hint(desc: Id, max_threads: u32) {
+    if max_threads == 0 {
+        return;
+    }
+    // SAFETY: Objective-C messages with their methods' signatures.
+    unsafe {
+        send!(desc, c"setMaxTotalThreadsPerThreadgroup:", u64::from(max_threads) => u64; -> ());
+        send!(
+            desc,
+            c"setThreadGroupSizeIsMultipleOfThreadExecutionWidth:",
+            whole_simd_groups(max_threads) => bool;
+            -> ()
+        );
+    }
+}
+
+/// The folder suffix of the threadgroup-size hint (`MANGROVE_TG_HINT=1`):
+/// pipelines made with it are not the ones made without. Empty when off.
+pub(crate) fn hint_tag() -> &'static str {
+    hint_tag_of(std::env::var("MANGROVE_TG_HINT").ok().as_deref())
+}
+
+fn hint_tag_of(value: Option<&str>) -> &'static str {
+    if value == Some("1") { "-tghint" } else { "" }
+}
+
 /// A compute pipeline of `function` on `device`, looked up in the archive
 /// and else compiled (and added); whether it was found.
 ///
+/// With `max_threads` not 0 the descriptor carries the threadgroup size
+/// (`threadgroup_hint`).
+///
 /// # Safety
 /// `device` and `function` are live Metal objects.
-unsafe fn compute(device: Id, function: Id) -> Result<(Id, bool), String> {
+unsafe fn compute(device: Id, function: Id, max_threads: u32) -> Result<(Id, bool), String> {
     // SAFETY: Objective-C messages with their methods' signatures; the
     // descriptor is made and released here, the rest goes with the pool.
     unsafe {
@@ -805,6 +851,7 @@ unsafe fn compute(device: Id, function: Id) -> Result<(Id, bool), String> {
         let desc = send!(send!(class, c"alloc"; -> Id), c"init"; -> Id);
         // As winemetal's `MTLDevice_newComputePipelineState` describes it.
         send!(desc, c"setComputeFunction:", function => Id; -> ());
+        threadgroup_hint(desc, max_threads);
         let archive = get().filter(|a| a.device != 0);
         let make = |options: u64, error: &mut Id| {
             send!(
@@ -874,13 +921,14 @@ pub(crate) unsafe extern "C" fn pipeline(args: *mut c_void) -> u32 {
 /// `p`'s Metal objects are live for the call.
 unsafe fn make(p: &mut ArchivedParams) -> u32 {
     match p.kind {
-        0 => {
+        0 | 2 => {
             if p.device == 0 || p.function == 0 {
                 write_error(&mut p.error, "no device or no function");
                 return crate::FAILED;
             }
+            let max_threads = if p.kind == 2 { p.max_threads } else { 0 };
             // SAFETY: the caller's live device and function.
-            match unsafe { compute(p.device as Id, p.function as Id) } {
+            match unsafe { compute(p.device as Id, p.function as Id, max_threads) } {
                 Ok((pso, hit)) => {
                     p.pso = pso as u64;
                     p.hit = u32::from(hit);
@@ -915,6 +963,16 @@ unsafe fn make(p: &mut ArchivedParams) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hint_has_its_own_archive_folder_and_a_whole_simd_flag() {
+        assert_eq!(hint_tag_of(None), "");
+        assert_eq!(hint_tag_of(Some("check")), "");
+        assert_eq!(hint_tag_of(Some("0")), "");
+        assert_ne!(hint_tag_of(Some("1")), "");
+        assert!(whole_simd_groups(64) && whole_simd_groups(1024));
+        assert!(!whole_simd_groups(0) && !whole_simd_groups(48) && !whole_simd_groups(1));
+    }
 
     /// The digest is the same however the bytes are fed, and sees one
     /// changed bit or one byte more.

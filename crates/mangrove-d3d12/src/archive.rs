@@ -216,12 +216,13 @@ pub(crate) fn compute(
     gpu: &Gpu,
     bytes: &[u8],
     entry: &std::ffi::CStr,
+    hint: Option<mangrove_metal::tghint::Hint>,
 ) -> Result<Handle, String> {
     let f = gpu.wm.function(gpu.device, bytes, entry)?;
     // SAFETY: our live device and function; the pipeline keeps what it
     // needs of the function, released here as winemetal's call releases it.
     unsafe {
-        let made = msc.archived_compute(gpu.device, f);
+        let made = msc.archived_compute(gpu.device, f, hint);
         (gpu.wm.NSObject_release)(f);
         made.map(|(pso, _)| pso)
     }
