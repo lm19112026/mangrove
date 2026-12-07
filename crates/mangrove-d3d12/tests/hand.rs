@@ -599,6 +599,23 @@ fn hand_matches_converter() {
                 ),
             }
         }
+        // Wall time per dispatch (execute to fence over a list of 64, best of
+        // 3; includes the memory barrier the layer puts between dispatches).
+        let best = |pso: &ID3D12PipelineState| {
+            (0..3)
+                .map(|_| {
+                    wires
+                        .dispatch_reps(&device, &root, pso, digest, (gx, gy, gz), all[0], 64)
+                        .1
+                        / 64.0
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        println!(
+            "{digest}: us per dispatch: converter {:.1}, hand {:.1}",
+            best(&converted),
+            best(&hand)
+        );
         println!(
             "{digest}: {proven} of {} seedings made the converter's program write",
             all.len()
