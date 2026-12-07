@@ -197,6 +197,10 @@ mod timing_cuts;
 // Counting only (MANGROVE_TITLE_SPLIT=1); its hooks are in Windows-only code.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod title_split;
+// The title's threads on the fast cores (MANGROVE_TITLE_PRIORITY=n, D5
+// step 3); its hooks are in title_split and the queue's execute.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod title_priority;
 // Which kinds of core our busy threads run on, from the Mac's kernel, and
 // the submit worker raised onto the fastest (`MANGROVE_CORES`).
 pub mod cores;

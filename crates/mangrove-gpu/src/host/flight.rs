@@ -2289,6 +2289,9 @@ pub(crate) fn log_frame(frames: f64) {
     if let Some(line) = marks_behind_line(frames) {
         tracing::info!("{line}");
     }
+    if let Some(line) = crate::title_priority::line(frames) {
+        tracing::info!("{line}");
+    }
     crate::mem_census::log();
     crate::guard_fast::log(frames);
     if flights == 0 {

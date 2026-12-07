@@ -220,7 +220,7 @@ thread_local! {
 }
 
 /// Whether a thread of this name is ours.
-fn ours(name: Option<&str>) -> bool {
+pub(crate) fn ours(name: Option<&str>) -> bool {
     name.is_some_and(|n| n.starts_with("mangrove") || n.starts_with("dstorage"))
 }
 
@@ -266,6 +266,9 @@ impl Span {
 #[inline]
 #[track_caller]
 pub(crate) fn enter(kind: Kind) -> Span {
+    // A title thread of ours, raised the first time it enters
+    // (`MANGROVE_TITLE_PRIORITY`).
+    crate::title_priority::seen();
     if !on() {
         return Span::NONE;
     }
@@ -422,6 +425,9 @@ fn in_heap(at: u64) -> bool {
 
 /// The title presents on this thread (`crate::queue`).
 pub(crate) fn presented() {
+    // The presenting thread is a title thread like any other
+    // (`MANGROVE_TITLE_PRIORITY`).
+    crate::title_priority::seen();
     if !on() {
         return;
     }
