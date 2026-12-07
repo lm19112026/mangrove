@@ -260,6 +260,7 @@ pub fn use_host_dir(dir: Option<&Path>) {
         match load(dir) {
             Ok((host, versions)) => {
                 tracing::info!(folder = %dir.display(), versions, "FidelityFX: the host's upscaler serves the title's");
+                mangrove_core::overlay::set_upscaler("FidelityFX (host DLL)");
                 let _ = BACKEND.set(ActiveBackend::HostDll(host));
                 return;
             }
@@ -294,10 +295,12 @@ pub fn use_host_dir(dir: Option<&Path>) {
             framegen = mangrove_gpu::external::framegen_enabled(),
             "FidelityFX: Apple MetalFX serves amd_fidelityfx_loader_xbox.dll"
         );
+        mangrove_core::overlay::set_upscaler(&format!("MetalFX {mode:?}"));
         let _ = BACKEND.set(ActiveBackend::MetalFx { mode, fx, wm });
         return;
     }
 
+    mangrove_core::overlay::set_upscaler("the title's own FidelityFX");
     if dir.is_none() {
         tracing::info!(
             "no FidelityFX folder (MANGROVE_FIDELITYFX_DIR) and MANGROVE_METALFX off: a title's own FidelityFX DLLs run"
@@ -907,6 +910,8 @@ fn dispatch_metalfx(ctx_ptr: *mut *mut c_void, desc: *mut Header) -> u32 {
         if r[6] > 0 { r[6] } else { out_mt.width }.min(out_mt.width),
         if r[7] > 0 { r[7] } else { out_mt.height }.min(out_mt.height),
     ];
+    // The in-game overlay's render and output sizes (two stores).
+    mangrove_core::overlay::note_resolution((render[0], render[1]), (out_size[0], out_size[1]));
     let frame_ms = f32::from_bits(r[10]);
     let pre_exposure = f32::from_bits(r[11]);
     let reset = (r[12] & 0xff) != 0;

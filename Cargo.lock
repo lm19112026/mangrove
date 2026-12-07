@@ -450,6 +450,7 @@ dependencies = [
 name = "mangrove-hle"
 version = "0.1.0"
 dependencies = [
+ "mangrove-core",
  "mangrove-formats",
  "mangrove-gpu",
  "mangrove-loader",

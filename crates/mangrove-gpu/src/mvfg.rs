@@ -105,6 +105,13 @@ struct MvfgContext {
     made: Vec<Owned>,
 }
 
+/// The frames generated now: the in-game menu's value, never above the
+/// start's [`count`] (the swap chain's buffers were made for that many).
+pub(crate) fn count_live() -> usize {
+    let menu = mangrove_core::overlay::registry().get(mangrove_core::overlay::Id::MvfgFrames);
+    (menu.max(1) as usize).min(count())
+}
+
 /// Per-presenter MVFG state held by `host::Presenter`.
 pub(crate) struct MvfgPresenter {
     /// The interpolator's kernels: the mask and the UI composite over a
@@ -175,6 +182,8 @@ impl MvfgPresenter {
         device: &ID3D12Device,
         viewport: Viewport,
     ) -> Option<(ID3D12Resource, Vec<ID3D12Resource>)> {
+        // The menu may have changed how many are generated.
+        self.count = count_live();
         if self.history.update(viewport) {
             self.reset_pacing();
         }
@@ -299,7 +308,10 @@ impl MvfgPresenter {
         let render = snap.render;
 
         let need_rebuild = !self.pipeline.as_ref().is_some_and(|p| {
-            p.render == render && p.out_size == out_size && p.color_fmt == color_fmt
+            p.render == render
+                && p.out_size == out_size
+                && p.color_fmt == color_fmt
+                && p.made.len() == self.count
         });
         if need_rebuild {
             let Some(context) = self.make_context(render, out_size, color_fmt) else {

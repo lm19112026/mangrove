@@ -413,6 +413,25 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
+/// Like [`SUBMISSION_US`] but never reset, kept only while the in-game overlay
+/// is visible: what the HUD's host preparing and GPU figures are taken from.
+static HUD_SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// What generates pictures between the title's own, for the HUD: its name and
+/// how many it makes to each frame.
+fn hud_frame_generation() -> (&'static str, u32) {
+    if crate::external::mvfg_active() {
+        ("MVFG", crate::mvfg::count_live() as u32)
+    } else if crate::external::framegen_active() {
+        ("MetalFX", 1)
+    } else {
+        ("off", 0)
+    }
+}
+
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
@@ -3617,6 +3636,11 @@ impl Host {
     ) {
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        if mangrove_core::overlay::visible() {
+            HUD_SUBMISSION_US[0]
+                .fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
+            HUD_SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        }
         // The host resets a device whose submission runs for about 2 s.
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines = pipeline_names(runs.iter().map(|l| {
@@ -9593,6 +9617,8 @@ struct Presenter {
     compositor: Option<std::result::Result<crate::composite::Compositor, ()>>,
     /// The texture the blend pass writes.
     blended: Option<ID3D12Resource>,
+    /// The in-game overlay's words, once it was on and the buffers made.
+    hud: Option<std::result::Result<crate::composite::HudUpload, ()>>,
     /// Secondary command list for real-frame presentation after an interpolated
     /// frame (`MANGROVE_FRAMEGEN=1`).
     copy_real: Option<HostList>,
@@ -9675,6 +9701,17 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "mangrove_gpu::frame", token = crate::frame::current(), "present");
         self.frames += 1;
+        // The in-game overlay's statistics: one frame the title rendered.
+        if mangrove_core::overlay::visible() {
+            let (fg_mode, fg_per_frame) = hud_frame_generation();
+            mangrove_core::overlay::note_frame(&mangrove_core::overlay::FrameFacts {
+                generated: crate::external::framegen_generated(),
+                prepare_us: HUD_SUBMISSION_US[0].load(Ordering::Relaxed),
+                gpu_us: HUD_SUBMISSION_US[1].load(Ordering::Relaxed),
+                fg_mode,
+                fg_per_frame,
+            });
+        }
         crate::caption::presented(hwnd);
         crate::memory::log_frame();
         crate::rewritten::frame();
@@ -10186,8 +10223,12 @@ impl Host {
         // The grade works on what a UNORM view reads (`swap_format`).
         let grade =
             crate::composite::grade().filter(|_| crate::composite::gradable(picture_format));
-        let use_pass =
-            !test_pattern && can_sample && (overlay.is_some() || size != native || grade.is_some());
+        // The in-game overlay (HUD or menu) draws in the pass, over the
+        // final picture; with it off nothing here runs.
+        let hud_on = !test_pattern && can_sample && mangrove_core::overlay::visible();
+        let use_pass = !test_pattern
+            && can_sample
+            && (overlay.is_some() || size != native || grade.is_some() || hud_on);
         let (width, height) = if use_pass { size } else { native };
         let format = if use_pass {
             crate::composite::result_format(picture_format)
@@ -10218,12 +10259,27 @@ impl Host {
                     .ok();
                 }
                 if let Some(result) = &p.blended {
+                    // The overlay's words for this picture, when it is on.
+                    let hud = if hud_on {
+                        if p.hud.is_none() {
+                            p.hud = Some(crate::composite::HudUpload::new(&self.device).map_err(|e| {
+                                tracing::warn!(error = %e, "the overlay's buffers could not be created");
+                            }));
+                        }
+                        match (&mut p.hud, mangrove_core::overlay::drawing(width, height)) {
+                            (Some(Ok(upload)), Some(drawing)) => upload.write(&drawing.words),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
                     blended = Some(crate::composite::PresentPass {
                         compositor,
                         target: result.clone(),
                         format,
                         overlay,
                         grade,
+                        hud,
                     });
                 }
             }
@@ -10330,7 +10386,21 @@ impl Host {
             let mut mark_fg_present = false;
             let fg_source_compatible =
                 can_sample && desc.MipLevels == 1 && desc.DepthOrArraySize == 1;
-            if crate::external::mvfg_enabled() && fg_source_compatible {
+            // Frame generation the menu turned off: the next generation starts
+            // from a fresh frame, not from the picture before it was off.
+            if crate::external::mvfg_enabled()
+                && !crate::external::mvfg_active()
+                && let Some(Ok(mv)) = &mut p.mvfg
+            {
+                mv.reset_pacing();
+            }
+            if crate::external::framegen_enabled()
+                && !crate::external::framegen_active()
+                && let Some(Ok(fg)) = &mut p.framegen
+            {
+                fg.reset_pacing();
+            }
+            if crate::external::mvfg_active() && fg_source_compatible {
                 if p.mvfg.is_none()
                     && let Some(mt) = crate::external::metal_texture(texture)
                 {
@@ -10500,7 +10570,7 @@ impl Host {
                     mark_fg_present = true;
                     crate::external::note_framegen_presented(false);
                 }
-            } else if crate::external::framegen_enabled() && fg_source_compatible {
+            } else if crate::external::framegen_active() && fg_source_compatible {
                 if p.framegen.is_none()
                     && let Some(mt) = crate::external::metal_texture(texture)
                 {
@@ -10794,6 +10864,7 @@ impl Host {
                 meter: Meter::new(),
                 compositor: None,
                 blended: None,
+                hud: None,
                 copy_real: None,
                 framegen: None,
                 mvfg: None,
