@@ -377,6 +377,23 @@ impl Wires {
         groups: (u32, u32, u32),
         variant: Variant,
     ) -> (Vec<u32>, Vec<u32>) {
+        self.dispatch_reps(device, root, pso, digest, groups, variant, 1).0
+    }
+
+    /// `reps` dispatches in one list; the output, the initial words and the
+    /// wall time of the submission (execute to fence) in microseconds.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_reps(
+        &self,
+        device: &ID3D12Device,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        digest: &str,
+        groups: (u32, u32, u32),
+        variant: Variant,
+        reps: u32,
+    ) -> ((Vec<u32>, Vec<u32>), f64) {
+        let micros;
         let initial = self.initial(digest, variant);
         {
             // SAFETY: our buffers are shared memory, mappable.
@@ -415,8 +432,11 @@ impl Wires {
             list.SetComputeRootShaderResourceView(1, self.srv0.GetGPUVirtualAddress());
             list.SetComputeRootShaderResourceView(2, self.srv1.GetGPUVirtualAddress());
             list.SetComputeRootUnorderedAccessView(3, self.uav.GetGPUVirtualAddress());
-            list.Dispatch(groups.0, groups.1, groups.2);
+            for _ in 0..reps {
+                list.Dispatch(groups.0, groups.1, groups.2);
+            }
             list.Close().expect("closed");
+            let submitted = std::time::Instant::now();
             queue.ExecuteCommandLists(&[Some(list.cast().expect("a command list"))]);
             let fence: ID3D12Fence = device
                 .CreateFence(0, D3D12_FENCE_FLAG_NONE)
@@ -425,8 +445,9 @@ impl Wires {
             let began = std::time::Instant::now();
             while fence.GetCompletedValue() < 1 {
                 assert!(began.elapsed().as_secs() < 60, "the work is done");
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                std::thread::sleep(std::time::Duration::from_micros(50));
             }
+            micros = submitted.elapsed().as_secs_f64() * 1e6;
         }
         // SAFETY: our buffers are shared memory, mappable.
         unsafe {
@@ -440,7 +461,7 @@ impl Wires {
             out.extend_from_slice(std::slice::from_raw_parts(p.cast::<u32>(), INPUT_WORDS));
             self.srv1.Map(0, None, Some(&mut p)).expect("mapped");
             out.extend_from_slice(std::slice::from_raw_parts(p.cast::<u32>(), INPUT_WORDS));
-            (out, initial)
+            ((out, initial), micros)
         }
     }
 }
