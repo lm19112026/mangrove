@@ -329,6 +329,9 @@ pub(crate) struct Batch {
     /// Where GPU work is labelled: the labels and notes of its encoders,
     /// for the report of a command buffer that fails.
     notes: Vec<String>,
+    /// The names of the open encoder and command buffer
+    /// (`MANGROVE_ENCODER_LABELS=1`, [`labels`]).
+    pub(crate) names: labels::Names,
     /// What the command buffer ran, where [`profile`]: its GPU time is put
     /// down to it.
     pub what: Option<String>,
@@ -480,6 +483,7 @@ impl Batch {
             work: 0,
             committed: 0,
             notes: Vec::new(),
+            names: labels::Names::default(),
             what: None,
             helper_wrote: false,
             args: [None; 2],
@@ -550,6 +554,7 @@ impl Batch {
             work: 0,
             committed: 0,
             notes: Vec::new(),
+            names: labels::Names::default(),
             what: None,
             helper_wrote: false,
             args: [None; 2],
@@ -636,6 +641,25 @@ impl Batch {
         crate::lanes::chain(self.gpu, self.lane)
     }
 
+    /// `MANGROVE_ENCODER_LABELS=1`: `name` ran in the open `encoder`: its
+    /// label and its command buffer's list what they ran, under the title's
+    /// open PIX event. Nothing is built or sent with the switch off.
+    pub(crate) fn name_work(&mut self, encoder: Handle, name: impl FnOnce() -> String) {
+        if !labels::on() {
+            return;
+        }
+        let Some(m) = self.gpu.msc else {
+            return;
+        };
+        let (on_encoder, on_buffer) = self.names.work(&name());
+        if let Some(label) = on_encoder.filter(|_| encoder != 0 && !self.mtl4_is(encoder)) {
+            m.label(encoder, &label);
+        }
+        if let Some(label) = on_buffer.filter(|_| self.cmdbuf != 0) {
+            m.label(self.cmdbuf, &label);
+        }
+    }
+
     fn cmdbuf(&mut self) -> Handle {
         if self.cmdbuf == 0 {
             self.commit_run_first();
@@ -656,6 +680,9 @@ impl Batch {
             phase(Phase::Encoding);
             if let Some(m) = msc {
                 m.label(self.cmdbuf, &format!("command buffer {}", debug::next()));
+            }
+            if labels::on() {
+                self.names.begin_buffer(debug::next());
             }
             add(S::CommandBuffers, 1);
         }
@@ -835,6 +862,9 @@ impl Batch {
             let label = format!("compute {}", debug::next());
             m.label(encoder, &label);
             self.notes.push(label);
+        }
+        if labels::on() {
+            self.names.begin_encoder("compute", debug::next());
         }
         add(S::ComputeEncoders, 1);
         self.compute_bound = [None; 3];
@@ -1154,6 +1184,9 @@ impl Batch {
                     m.label(encoder, &label);
                     self.notes.push(label);
                 }
+                if labels::on() {
+                    self.names.begin_encoder("copies", debug::next());
+                }
                 add(S::BlitEncoders, 1);
             }
             self.open = Open::Blit {
@@ -1182,6 +1215,7 @@ impl Batch {
         if profile() {
             self.what = Some(format!("copy {}", label()));
         }
+        self.name_work(encoder, || format!("copy {}", label()));
         if self.batching_encoders() && !each {
             self.blit_pending.push(c);
             if self.blit_pending.len() >= BATCHED {
@@ -1695,6 +1729,17 @@ impl Batch {
                         pass.targets(),
                         pass.first.as_deref().unwrap_or("(no draw)")
                     ));
+                }
+                // The encoder is named by its targets and first pipeline
+                // (as the profile keeps it) before it ends.
+                if pass.encoder != 0 {
+                    self.name_work(pass.encoder, || {
+                        format!(
+                            "{}, first {}",
+                            pass.targets(),
+                            pass.first.as_deref().unwrap_or("(no draw)")
+                        )
+                    });
                 }
                 if let Some(label) = pass.label {
                     self.notes.push(if pass.notes.is_empty() {

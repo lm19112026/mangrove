@@ -534,6 +534,9 @@ fn open(
         encoder
     };
     batch.note_pass(colors, depth, clear.is_some());
+    if labels::on() {
+        batch.names.begin_encoder("pass", debug::next());
+    }
     let label = debug::msc(gpu).map(|m| {
         let target = |t: &views::Target| {
             format!(
@@ -1697,7 +1700,7 @@ pub(crate) fn draw(
         }
     }
     pass.draws += 1;
-    if pass.first.is_none() && submit::profile() {
+    if pass.first.is_none() && (submit::profile() || labels::on()) {
         pass.first = Some(p.name.clone());
     }
     let msc = debug::msc(gpu).filter(|_| pass.label.is_some());

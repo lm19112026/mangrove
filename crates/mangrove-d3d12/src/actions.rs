@@ -374,6 +374,7 @@ fn next_overwrite(c: &Cursor, from: (usize, usize), a: &Att) -> Option<Why> {
                 | Cmd::Barrier { .. }
                 | Cmd::Translate(_)
                 | Cmd::Queue(_)
+                | Cmd::Event(_)
                 | Cmd::CopyBuffer { .. }
                 | Cmd::BufferToTexture { .. } => {}
                 Cmd::TextureToBuffer { src, .. } | Cmd::TextureToTexture { src, .. } => {
