@@ -17,6 +17,9 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
     // Source patches applied to the Wine Mangrove runs on (tools/macos/patches).
     "patch",
+    // Hand-written Metal kernels (crates/mangrove-d3d12/src/hand): our own
+    // source, named by the recorded program's id, never the title's shaders.
+    "metal",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
