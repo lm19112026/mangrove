@@ -9,8 +9,8 @@
 //! `mm_shutdown` resolve with `GetProcAddress`, one static
 //! [`MangroveMpApi`] is built, and `mm_init` runs. [`wrap`] then puts the
 //! per-frame tick and the pad injection on the title's input poll (T10);
-//! the overlay text goes to the HUD one line per source (`hud_line`; a log
-//! line until the HUD is merged, then `mangrove_core::overlay::set_line`).
+//! the overlay text goes to the HUD one line per source (`hud_line`, through
+//! `mangrove_core::overlay::set_line`).
 //!
 //! The title runs on Windows (under Wine on the Mac), so the loader and the
 //! `VirtualQuery`-based `read`/`write` are `cfg(windows)`; the wrapper's
@@ -438,14 +438,16 @@ pub fn overlay_sources(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Puts one overlay line on the screen (T11). THE WIRING POINT: the body
-/// is the fallback (a log line per changed, non-empty line); with the HUD
-/// merged it becomes `mangrove_core::overlay::set_line(source, line)`,
-/// nothing else changes. An empty `line` removes the source.
+/// Puts one overlay line on the screen (T11): the HUD's text API
+/// (`mangrove_core::overlay::set_line`) shows it below the HUD's own lines
+/// (nothing is drawn while `MANGROVE_HUD=off`). An empty `line` removes the
+/// source. A changed, non-empty line is logged as well.
+#[cfg(windows)]
 fn hud_line(source: &str, line: &str) {
     if !line.is_empty() {
         tracing::info!(target: "mm", "overlay {source}: {line}");
     }
+    mangrove_core::overlay::set_line(source, line);
 }
 
 /// The client's `overlay_text` entry (T11): the text goes to the HUD one
