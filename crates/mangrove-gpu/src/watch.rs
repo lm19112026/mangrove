@@ -3259,6 +3259,8 @@ pub(crate) mod tests {
             )
         } as usize;
         assert!(p != 0 && p.is_multiple_of(PAGE));
+        // An earlier test's copies over this reused address are not ours.
+        crate::shadow::drop_copies_over_for_test(p, p + pages * PAGE);
         p
     }
 

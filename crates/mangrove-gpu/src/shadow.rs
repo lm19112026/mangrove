@@ -4886,6 +4886,19 @@ pub(crate) fn drop_copy(copy: &Arc<Shadow>) -> bool {
     gone
 }
 
+/// Tests: gives up every copy of title memory over `[from, to)`. A test
+/// that frees its allocation leaves the copies a lookup made of it (a loose
+/// window, a buffer's copy) registered, and the next test that is given
+/// the same address (Windows reuses freed ranges at once) would find them
+/// over its fresh memory: a loose window of 4 MiB found instead of the
+/// aliased one the test asked for.
+#[cfg(test)]
+pub(crate) fn drop_copies_over_for_test(from: usize, to: usize) {
+    for copy in over(from, to) {
+        drop_copy(&copy);
+    }
+}
+
 /// Remembers where the copies `gone` were, to count those made again, and
 /// returns how many there are and their bytes.
 fn note_released(gone: &[Arc<Shadow>]) -> (usize, u64, u64) {

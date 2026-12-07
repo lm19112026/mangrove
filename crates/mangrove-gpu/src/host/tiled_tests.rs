@@ -452,6 +452,8 @@ fn loose_window_on_partial_physical_pages_is_wrapped_in_place() {
         )
     } as usize;
     assert_ne!(raw, 0);
+    // An earlier test's copies over this reused address are not ours.
+    crate::shadow::drop_copies_over_for_test(raw, raw + 8 * PAGE);
     let window = raw.next_multiple_of(4 * PAGE);
     // Map only pages 0..3 as physical tiles `[2, 0, 3]` (page 3 stays non-physical).
     for (k, tile) in [2usize, 0, 3].into_iter().enumerate() {
