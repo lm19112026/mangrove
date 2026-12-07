@@ -2956,13 +2956,21 @@ pub(crate) mod tests {
         let mut srv = [0u32; 10];
         srv[..6].copy_from_slice(&[28, 4, 0x1688, 0, 0, 1]);
         let view = View::Shader(tex as usize, Some(srv));
+        // Off the syncs' list: another test's sync would make the slots from
+        // the records beside this test (the same keys, at its own pace), and
+        // the test asks what this test's record calls alone did. Back on
+        // before the release.
+        {
+            let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+            unregister_heap(&mut heaps, h as usize);
+        }
         // The head on: the row is queued and the title's thread takes no slot.
         gpu_views::TEST_HEAD.store(true, std::sync::atomic::Ordering::Release);
-        let before = gpu_views::pending_rows_for_test().len();
+        let queued = gpu_views::rows_queued_count_for_test();
         record((base + step) as u64, view.clone());
         assert_eq!(
-            gpu_views::pending_rows_for_test().len(),
-            before + 1,
+            gpu_views::rows_queued_count_for_test(),
+            queued + 1,
             "the new view's row is queued for mangrove-prep-next"
         );
         assert_eq!(
@@ -2976,18 +2984,35 @@ pub(crate) mod tests {
             "the drain took the queue"
         );
         // Without the switch the title's thread makes the slot, as before:
-        // the view is known by then, the common case of a view call.
+        // the view is known by then, the common case of a view call. The
+        // heap is off the syncs' list, so `record`'s own mirror finds no
+        // heap to mirror to; the title's thread makes the slot directly,
+        // as the mirror would.
         gpu_views::TEST_HEAD.store(false, std::sync::atomic::Ordering::Release);
-        record((base + 2 * step) as u64, view);
+        let second = (base + 2 * step) as u64;
+        record(second, view);
+        assert!(
+            host.mirror(2, second, false).is_some(),
+            "the title's thread makes the slot"
+        );
         assert_ne!(
             host.made_key(2),
             host.made_key(1),
             "the title's thread makes the slot"
         );
-        assert!(
-            gpu_views::pending_rows_for_test().is_empty(),
+        assert_eq!(
+            gpu_views::rows_queued_count_for_test(),
+            queued + 1,
             "no row queued without the head"
         );
+        {
+            let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+            register_heap(
+                &mut heaps,
+                (base as u64, base as u64 + 64 * step as u64),
+                h as usize,
+            );
+        }
         // The heap's release.
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         assert_ne!(
@@ -4510,6 +4535,56 @@ pub(crate) mod tests {
             assert!(
                 checked,
                 "mangrove-prep-next synced again after a kick (at most {most} syncs in a round)"
+            );
+        }
+
+        /// The lift's ordering on `mangrove-prep-next`, with the overlap and
+        /// the head both on: one kick's round syncs for the next preparation
+        /// first and publishes the new views' rows after them (the drain is
+        /// the round's last act), so a row queued at a view call is on its
+        /// way to the head before the next round's translations read it.
+        #[test]
+        fn the_prep_thread_syncs_first_and_publishes_the_rows_after() {
+            let _serial = crate::prep_overlap::test_serial();
+            let _gate = crate::prep_overlap::test_gate();
+            let _going = crate::prep_overlap::test_keep_going();
+            struct Off;
+            impl Drop for Off {
+                fn drop(&mut self) {
+                    crate::prep_overlap::TEST_OVERLAP.store(false, Ordering::Release);
+                    crate::descriptor::gpu_views::TEST_HEAD.store(false, Ordering::Release);
+                }
+            }
+            crate::prep_overlap::TEST_OVERLAP.store(true, Ordering::Release);
+            crate::descriptor::gpu_views::TEST_HEAD.store(true, Ordering::Release);
+            let _off = Off;
+            // A row queued at a view call: any key, published or not (Wine's
+            // dll exports no Mangrove names, so the drain publishes none).
+            let key = 0x1234_5678_9abc_def0;
+            crate::descriptor::gpu_views::queue_pending_row(key);
+            let _ = crate::prep_overlap::take_for_test();
+            crate::prep_overlap::kick();
+            // The thread syncs (the gate keeps them one at a time, past the
+            // worker's arrivals) and then takes the queue; a round of
+            // another test may have taken the key first — the queue empties
+            // either way.
+            let started = Instant::now();
+            while !crate::descriptor::gpu_views::pending_rows_for_test().is_empty()
+                && started.elapsed() < Duration::from_secs(3)
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(
+                crate::descriptor::gpu_views::pending_rows_for_test().is_empty(),
+                "the prep thread took the rows' queue"
+            );
+            // The round's syncs counted before its drain: the counts stand
+            // for the round that emptied the queue.
+            let stats = crate::prep_overlap::take_for_test();
+            const SYNCS: usize = 2;
+            assert!(
+                stats[SYNCS] >= 1,
+                "the prep thread synced before the rows: {stats:?}"
             );
         }
 

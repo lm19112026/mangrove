@@ -35,24 +35,35 @@
 //! and for the title's own view calls, which make slots while the worker
 //! prepares.
 //!
-//! **Not with `MANGROVE_GPU_VIEWS` or `MANGROVE_GPU_HEAPS`** ([`allowed`]):
-//! there a sync writes view rows ahead (`MangroveWriteAhead`) and queues the
-//! translations that read them, and our D3D12 takes the rows, then the
-//! translations, at the head of each submission. A sync on this thread can
-//! run while the launch thread takes a head, so its rows could land a head
-//! after the translations that read them. On the worker that cannot happen:
-//! it syncs before it launches, and waits for the head of the launch before
-//! (`host::wait_until_head_drained`). With either switch the overlap stays
-//! off, and the log says so.
+//! **Not with `MANGROVE_GPU_HEAPS`, nor with `MANGROVE_GPU_VIEWS` unless
+//! the head is on** ([`allowed`]): there a sync writes view rows ahead
+//! (`MangroveWriteAhead`) and queues the translations that read them, and
+//! our D3D12 takes the rows, then the translations, at the head of each
+//! submission. A sync on this thread can run while the launch thread takes
+//! a head, so its rows could land a head after the translations that read
+//! them. With `MANGROVE_GPU_VIEWS_HEAD=1` every row goes through
+//! `MangroveWriteAhead` — applied at the head before its translations, in
+//! queue order — the syncs wait for one in progress at the gate, and the
+//! worker's launch follows its sync, so the ordering holds and the overlap
+//! runs. On the worker that cannot happen: it syncs before it launches, and
+//! waits for the head of the launch before (`host::wait_until_head_drained`).
+//! With `MANGROVE_GPU_HEAPS` (without the head) the overlap stays off, and
+//! the log says so.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Whether the overlap may run with these switches: not with views or
-/// constants translated on the GPU at a submission's head.
-fn allowed(asked: bool, gpu_views: bool, gpu_heaps: bool) -> bool {
-    asked && !gpu_views && !gpu_heaps
+/// Whether the overlap may run with these switches: not with constants
+/// translated on the GPU at a submission's head, and not with views unless
+/// the head is on — with it, every row goes through `MangroveWriteAhead`
+/// (applied at the head of the next submission, before its translations),
+/// the syncs wait for the gate one at a time, and the worker's launch
+/// follows its sync, so a row published beside the worker's preparation
+/// reaches the same head as the translations that read it (or the next
+/// one's, as a miss the ring makes one submission late).
+fn allowed(asked: bool, gpu_views: bool, gpu_heaps: bool, head: bool) -> bool {
+    asked && (!gpu_views || head) && !gpu_heaps
 }
 
 /// `MANGROVE_PREP_OVERLAP=1` (and [`allowed`]).
@@ -68,7 +79,8 @@ pub(crate) fn on() -> bool {
             crate::switch::on("MANGROVE_GPU_VIEWS"),
             crate::switch::on("MANGROVE_GPU_HEAPS"),
         );
-        let on = allowed(asked, views, heaps);
+        let head = views && crate::descriptor::gpu_views::head_enabled();
+        let on = allowed(asked, views, heaps, head);
         if on {
             tracing::info!(
                 again_ms = again_every().map_or(0, |d| d.as_millis() as u64),
@@ -77,9 +89,9 @@ pub(crate) fn on() -> bool {
             );
         } else if asked {
             tracing::warn!(
-                "MANGROVE_PREP_OVERLAP is left off: with MANGROVE_GPU_VIEWS or MANGROVE_GPU_HEAPS a heap sync's \
-                 rows and translations must reach the same submission's head, which a sync beside a launch \
-                 cannot promise"
+                "MANGROVE_PREP_OVERLAP is left off: with MANGROVE_GPU_VIEWS without the head, or \
+                 MANGROVE_GPU_HEAPS, a heap sync's rows and translations must reach the same \
+                 submission's head, which a sync beside a launch cannot promise"
             );
         }
         on
@@ -501,14 +513,34 @@ pub(crate) fn test_serial() -> MutexGuard<'static, ()> {
 mod tests {
     use super::*;
 
-    /// Views or constants translated on the GPU at a submission's head turn
-    /// the overlap off.
+    /// Views without the head, or constants translated on the GPU at a
+    /// submission's head, turn the overlap off.
     #[test]
     fn the_overlap_stays_off_with_gpu_views_or_heaps() {
-        assert!(allowed(true, false, false));
-        assert!(!allowed(false, false, false));
-        assert!(!allowed(true, true, false), "MANGROVE_GPU_VIEWS");
-        assert!(!allowed(true, false, true), "MANGROVE_GPU_HEAPS");
-        assert!(!allowed(true, true, true));
+        assert!(allowed(true, false, false, false));
+        assert!(!allowed(false, false, false, false));
+        assert!(!allowed(true, true, false, false), "MANGROVE_GPU_VIEWS");
+        assert!(!allowed(true, false, true, false), "MANGROVE_GPU_HEAPS");
+        assert!(!allowed(true, true, true, false));
+        assert!(
+            !allowed(true, false, true, true),
+            "constants, even with the head"
+        );
+    }
+
+    /// The exclusion lifts with `MANGROVE_GPU_VIEWS_HEAD=1`: every row goes
+    /// through `MangroveWriteAhead`, ordered at the head before the
+    /// translations that read them, so a sync beside the worker's
+    /// preparation cannot strand a row one head late.
+    #[test]
+    fn the_overlap_runs_with_gpu_views_when_the_head_orders_the_rows() {
+        assert!(
+            allowed(true, true, false, true),
+            "views with the head: the overlap runs"
+        );
+        assert!(
+            !allowed(true, true, true, true),
+            "constants still exclude, head or not"
+        );
     }
 }

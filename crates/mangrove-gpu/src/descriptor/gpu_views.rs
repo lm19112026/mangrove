@@ -1106,8 +1106,21 @@ pub(crate) fn queue_pending_row(key: u64) {
         return;
     }
     HEAD_STATS[7].fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    QUEUED_FOR_TEST.fetch_add(1, Ordering::Relaxed);
     let mut queue = PENDING_ROWS.lock().unwrap_or_else(|e| e.into_inner());
     queue.push(key);
+}
+
+/// Tests: the rows queued since the start, whatever the drains took — the
+/// frame line's counter swapped per frame, this one only grows.
+#[cfg(test)]
+static QUEUED_FOR_TEST: AtomicU64 = AtomicU64::new(0);
+
+/// Tests: the rows queued since the start ([`QUEUED_FOR_TEST`]).
+#[cfg(test)]
+pub(crate) fn rows_queued_count_for_test() -> u64 {
+    QUEUED_FOR_TEST.load(Ordering::Relaxed)
 }
 
 /// Tests: the queued keys, most recent last, without taking them.
