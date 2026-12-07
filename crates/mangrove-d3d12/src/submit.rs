@@ -679,7 +679,7 @@ impl Batch {
     /// Whether this batch's compute and copy work can fly on a Metal 4 run
     /// (`mtl4`, D6): the switch is on, the converter has the Metal 4 call,
     /// no render pass has been seen and no run failed.
-    fn mtl4_ok(&self) -> bool {
+    pub(crate) fn mtl4_ok(&self) -> bool {
         mtl4::enabled()
             && !self.mtl4_off
             && !self.saw_render
@@ -2760,6 +2760,10 @@ fn finish(gpu: &Gpu, done: Done, report: bool) -> Option<(CommandBufferStatus, S
     }
     draw::recycle(gpu, done.chunks);
     for h in done.keep {
+        // An indirect command buffer goes back to the pool (`icb`).
+        if crate::icb::give_back(h) {
+            continue;
+        }
         // SAFETY: an object the command buffer held on to, released once.
         unsafe { (wm.NSObject_release)(h) };
     }
@@ -3130,6 +3134,10 @@ pub(crate) enum S {
     Parallel,
     Parts,
     PartUs,
+    /// `ExecuteIndirect` runs taken as an indirect command buffer
+    /// (`MANGROVE_D3D12_ICB=1`, D8), and their records.
+    IcbRuns,
+    IcbRecords,
     Errors,
 }
 
@@ -3396,6 +3404,17 @@ pub(crate) fn report() {
     } else {
         String::new()
     };
+    // The indirect command buffer runs (`MANGROVE_D3D12_ICB`, D8).
+    let icb = if g(S::IcbRuns) > 0 {
+        format!(
+            "; ExecuteIndirect runs as indirect command buffers {:.1} ({:.1} records, D8: one encode kernel and one \
+             execute for each)",
+            n(S::IcbRuns),
+            n(S::IcbRecords)
+        )
+    } else {
+        String::new()
+    };
     // Holds (`MangroveExecuteHeld`).
     let held = if g(S::Holds) > 0 || g(S::HoldWaits) > 0 || g(S::HoldsTimedOut) > 0 {
         format!(
@@ -3418,7 +3437,7 @@ pub(crate) fn report() {
          ms: in ExecuteCommandLists {:.1}, GPU busy {:.1} (command buffers end to end {:.1}); CPU waits \
          for the GPU: {}; pipelines made at a draw {:.1} ({:.1} ms), made {:.1} ({:.1} ms: conversions {:.1}, \
          Metal functions {:.1}, Metal pipeline states {:.1}), shaders converted \
-         {:.1} and read from the cache {:.1}; {} failed{parted}{paced}{held}{patched}{buffers}{mtl4}",
+         {:.1} and read from the cache {:.1}; {} failed{parted}{paced}{held}{patched}{buffers}{mtl4}{icb}",
         n(S::Submissions),
         n(S::Lists),
         n(S::CommandBuffers),

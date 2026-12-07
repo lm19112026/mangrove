@@ -53,6 +53,7 @@ pub(crate) fn compute(
     // candidates the library has (`main` for our translations).
     let archived = archive::on(gpu);
     let mut made: Result<Handle, String> = Err("no entry point".to_string());
+    let mut made_as = None;
     for name in entry::candidates(dxil) {
         made = match archived {
             Some(msc) => archive::compute(msc, gpu, &converted.metallib, &name),
@@ -62,6 +63,7 @@ pub(crate) fn compute(
                 .map_err(str::to_string),
         };
         if made.is_ok() {
+            made_as = Some(name);
             break;
         }
     }
@@ -80,9 +82,15 @@ pub(crate) fn compute(
     if debug::on() {
         eprintln!("mangrove-d3d12: pipeline {name}");
     }
+    // `MANGROVE_D3D12_ICB=1`: the twin an indirect command buffer's commands
+    // may run.
+    let icb_pso = made_as
+        .filter(|_| icb::enabled(gpu))
+        .map_or(0, |name| icb::pipeline(gpu, &converted.metallib, &name));
     Ok(Pipeline {
         device,
         pso,
+        icb_pso,
         threads: converted.threads().unwrap_or([1, 1, 1]),
         args,
         args_len,

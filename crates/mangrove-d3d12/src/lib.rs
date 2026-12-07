@@ -506,6 +506,11 @@ pub(crate) enum Cmd {
         /// and `MANGROVE_D3D12_DISPATCHES_AHEAD=2`; empty otherwise (a
         /// barrier of everything), and without either switch.
         transitions: Vec<order::Transition>,
+        /// Whether every barrier of the call names a buffer (a transition
+        /// of one or an unordered-access barrier of one), whole or not, and
+        /// the call is no aliasing barrier nor one of everything: it orders
+        /// nothing about a texture (`MANGROVE_D3D12_DISPATCHES_AHEAD=3`).
+        buffers_only: bool,
     },
     /// `DiscardResource` of a whole texture (its own Metal texture): what it
     /// holds is undefined until written again (`MANGROVE_D3D12_DISCARDS`,
@@ -618,6 +623,9 @@ pub struct RootSignature {
 pub struct Pipeline {
     pub(crate) device: ID3D12Device2,
     pub(crate) pso: Handle,
+    /// A compute pipeline's twin that an indirect command buffer's commands
+    /// may run (`MANGROVE_D3D12_ICB=1`, `icb`); 0 where there is none.
+    pub(crate) icb_pso: Handle,
     pub(crate) threads: [u64; 3],
     /// The top-level argument buffer's entries, one per root parameter in
     /// order: (byte offset, size).
@@ -663,6 +671,7 @@ pub mod gpu_views;
 mod graphics;
 pub mod hand;
 pub mod heaps;
+mod icb;
 mod indirect;
 mod keeper;
 mod kernels;
@@ -975,6 +984,23 @@ pub fn test_pass_counts() -> [u64; 6] {
 #[doc(hidden)]
 pub fn test_stores_unneeded() -> (u64, u64) {
     actions::totals()
+}
+
+/// Tests: `ExecuteIndirect` runs so far taken as an indirect command buffer
+/// and their records (`MANGROVE_D3D12_ICB=1`).
+#[doc(hidden)]
+pub fn test_icb_runs() -> (u64, u64) {
+    (
+        submit::ever(submit::S::IcbRuns),
+        submit::ever(submit::S::IcbRecords),
+    )
+}
+
+/// Tests: dispatches so far encoded ahead of the pass they stood in
+/// (`MANGROVE_D3D12_DISPATCHES_AHEAD`).
+#[doc(hidden)]
+pub fn test_dispatches_hoisted() -> u64 {
+    submit::ever(submit::S::DispatchesHoisted)
 }
 
 /// Tests: attachments so far that were memoryless candidates and, of them,

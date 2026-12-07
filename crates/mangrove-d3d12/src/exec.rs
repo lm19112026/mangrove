@@ -1077,6 +1077,24 @@ fn indirect_on_gpu(
             s.barrier_why |= why::INDIRECT;
         }
     }
+    // `MANGROVE_D3D12_ICB=1`: the records as one indirect command buffer
+    // (`crate::icb`) where the dispatch's pipeline has its twin.
+    if sig.op == indirect::Op::Dispatch
+        && n >= crate::icb::MIN_RECORDS
+        && stride.is_multiple_of(4)
+        && crate::icb::enabled(gpu)
+        && let Some(threads) = s
+            .pipeline
+            .as_ref()
+            .and_then(|p| p.cast_object_ref::<Pipeline>().ok())
+            .filter(|p| p.graphics.is_none() && p.icb_pso != 0)
+            .map(|p| p.threads)
+        && let Some(icb) = crate::icb::encode(batch, (buffer, at), n, (stride / 4) as u32, threads)
+    {
+        dispatch_with(gpu, batch, s, [0; 3], None, Some((icb, n)));
+        submit::add(submit::S::IndirectGpu, n);
+        return true;
+    }
     let fast_rest = n > 1 && sig.op != indirect::Op::Dispatch && geometry.is_none();
     let count_loop = if fast_rest { 1 } else { n };
     for i in 0..count_loop {
@@ -1257,9 +1275,40 @@ pub(crate) fn dispatches_ahead_level() -> u8 {
         || match std::env::var("MANGROVE_D3D12_DISPATCHES_AHEAD").as_deref() {
             Ok("1") => 1,
             Ok("2") => 2,
+            Ok("3") => 3,
             _ => 0,
         },
     )
+}
+
+/// `MANGROVE_D3D12_DISPATCHES_AHEAD=3` (D4 step 3): as `2`, and the look
+/// ahead goes on past barriers that name buffers only (`Cmd::Barrier::
+/// buffers_only`), where the buffers a barrier orders unordered writes of
+/// ([`Cmd::Barrier::named`]: transitions out of or into `UNORDERED_ACCESS`
+/// or `COMMON` and unordered-access barriers) are reached by shaders only
+/// through root views (no descriptor ever named them, [`crate::maybe_viewed`])
+/// and no root view the dispatch has set lies in one of them
+/// ([`roots_in`]). What such a barrier orders a dispatch after is a draw's or
+/// dispatch's write of a buffer the dispatch does not reach (no table, no
+/// root view of it), so the dispatch may run before the pass's draws; what
+/// it orders after the dispatch (a reader of the dispatch's own writes) is
+/// behind it still. A barrier of everything, an aliasing one and one that
+/// names a texture end the look ahead as before.
+pub(crate) fn dispatches_past_buffers() -> bool {
+    dispatches_ahead_level() >= 3
+}
+
+/// Whether a root view in `roots` lies in one of the address ranges `[from,
+/// to)` (a root parameter holding a table's handle is a value in none of a
+/// buffer's addresses, or it is a view of the buffer and counts).
+pub(crate) fn roots_in(roots: &Roots, ranges: &[(u64, u64, Handle)]) -> bool {
+    let mut hit = false;
+    roots.for_each(|_, r| {
+        if let RootRef::Va(va) = r {
+            hit |= ranges.iter().any(|&(from, to, _)| va >= from && va < to);
+        }
+    });
+    hit
 }
 
 /// Whether the transitions `t` (none: a barrier of everything) leave the
@@ -1295,6 +1344,10 @@ fn hoist_dispatches(
     hoisted: &mut Vec<usize>,
 ) {
     let mut found = Vec::new();
+    // `=3`: the buffers barriers passed order writes of, and the compute
+    // roots as the commands since the pass's opening set them.
+    let mut passed: Vec<(u64, u64, Handle)> = Vec::new();
+    let mut roots = dispatches_past_buffers().then(|| s.roots.clone());
     for (i, cmd) in cmds.iter().enumerate().skip(from) {
         match cmd {
             Cmd::Draw { .. } | Cmd::DrawIndexed { .. } | Cmd::DispatchMesh(_) => {}
@@ -1313,6 +1366,30 @@ fn hoist_dispatches(
                     break;
                 }
             }
+            Cmd::Constants {
+                graphics: false,
+                param,
+                offset,
+                values,
+            } => {
+                if let Some(r) = &mut roots {
+                    r.set_constants(*param, *offset, values);
+                }
+            }
+            Cmd::Table {
+                graphics: false,
+                param,
+                gpu: va,
+            }
+            | Cmd::RootView {
+                graphics: false,
+                param,
+                va,
+            } => {
+                if let Some(r) = &mut roots {
+                    r.set_va(*param, *va);
+                }
+            }
             Cmd::Pipeline(_)
             | Cmd::Constants { .. }
             | Cmd::Table { .. }
@@ -1325,10 +1402,28 @@ fn hoist_dispatches(
             | Cmd::IndexBuffer(_)
             | Cmd::BlendFactor(_)
             | Cmd::StencilRef(_) => {}
-            Cmd::Dispatch(groups) => found.push((i, *groups)),
+            Cmd::Dispatch(groups) => {
+                // Behind buffers barriers (`=3`): not where it has a root
+                // view in a buffer one of them orders writes of.
+                if roots.as_ref().is_some_and(|r| roots_in(r, &passed)) {
+                    break;
+                }
+                found.push((i, *groups));
+            }
             Cmd::Barrier { transitions, .. }
                 if dispatches_ahead_level() >= 2
                     && transitions_beside(transitions, &s.gfx.colors, s.gfx.depth.as_ref()) => {}
+            Cmd::Barrier {
+                named,
+                buffers_only: true,
+                aliasing: false,
+                every: false,
+                ..
+            } if dispatches_past_buffers()
+                && named.iter().all(|n| n.2 != 0 && !crate::maybe_viewed(n.2)) =>
+            {
+                passed.extend(named.iter().copied());
+            }
             // A barrier, a copy, a clear, a heap translation, Metal work.
             _ => break,
         }
@@ -1381,11 +1476,22 @@ fn hoist_dispatches(
                 sim.roots_generation = batch.next_generation();
                 sim.roots.set_va(*param, *va);
             }
+            // `=3`: a barrier the look ahead passed stands between the
+            // hoisted dispatches as it stood among the list's (they may
+            // reach what the one before wrote).
+            Cmd::Barrier { .. } if dispatches_past_buffers() => {
+                if crate::exact::barriers() {
+                    sim.exact.pending = true;
+                } else {
+                    sim.barrier = true;
+                    sim.barrier_why |= why::BARRIER;
+                }
+            }
             Cmd::Dispatch(_) if next.peek().is_some_and(|f| f.0 == i) => {
                 let (_, groups) = next.next().copied().unwrap_or((i, [0; 3]));
                 dispatch(gpu, batch, &mut sim, groups, None);
                 hoisted.push(i);
-                submit::add(submit::S::DispatchesHoisted, 1);
+                submit::add_kept(submit::S::DispatchesHoisted, 1);
             }
             _ => {}
         }
@@ -1782,6 +1888,20 @@ fn dispatch(
     groups: [u32; 3],
     indirect: Option<(Handle, u64)>,
 ) {
+    dispatch_with(gpu, batch, s, groups, indirect, None);
+}
+
+/// [`dispatch`], or with `icb` (an indirect command buffer and its records
+/// encoded, `crate::icb`) the first records of it run instead of the one
+/// dispatch: the pipeline's ICB twin and the same bindings.
+fn dispatch_with(
+    gpu: &Gpu,
+    batch: &mut Batch,
+    s: &mut State,
+    groups: [u32; 3],
+    indirect: Option<(Handle, u64)>,
+    icb: Option<(Handle, u64)>,
+) {
     let Some(p) = s
         .pipeline
         .as_ref()
@@ -1930,7 +2050,7 @@ fn dispatch(
     }
     chain.push(CmdSetPso {
         base: CmdBase::new(compute::SET_PSO),
-        pso: p.pso,
+        pso: if icb.is_some() { p.icb_pso } else { p.pso },
         threadgroup_size: size(p.threads),
     });
     let bound = &mut batch.compute_bound;
@@ -1993,6 +2113,8 @@ fn dispatch(
     }
     let groups = groups.map(u64::from);
     match indirect {
+        // An indirect command buffer's records run after the chain, below.
+        _ if icb.is_some() => {}
         Some((buffer, offset)) => chain.push(CmdDispatchIndirect {
             base: CmdBase::new(compute::DISPATCH_INDIRECT),
             buffer,
@@ -2053,6 +2175,11 @@ fn dispatch(
                 }
             }
         }
+    }
+    // `MANGROVE_D3D12_ICB=1`: the records, behind everything the chain set.
+    if let Some((icb, n)) = icb {
+        batch.flush_compute(encoder);
+        crate::icb::execute(gpu, encoder, icb, n);
     }
     if let Some(m) = msc {
         m.pop_group(encoder);
