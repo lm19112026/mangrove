@@ -240,6 +240,19 @@ pub fn mvfg_enabled() -> bool {
     })
 }
 
+/// Whether MVFG generates pictures now: it was enabled at the start and the
+/// in-game menu has not turned it off.
+pub fn mvfg_active() -> bool {
+    mvfg_enabled() && mangrove_core::overlay::registry().get_bool(mangrove_core::overlay::Id::Mvfg)
+}
+
+/// Whether MetalFX Frame Generation generates pictures now: enabled at the
+/// start and not turned off in the menu.
+pub fn framegen_active() -> bool {
+    framegen_enabled()
+        && mangrove_core::overlay::registry().get_bool(mangrove_core::overlay::Id::Framegen)
+}
+
 /// Whether MetalFX Frame Generation (`MANGROVE_FRAMEGEN=1`) is requested and
 /// supported by the active Metal host.
 pub fn framegen_enabled() -> bool {

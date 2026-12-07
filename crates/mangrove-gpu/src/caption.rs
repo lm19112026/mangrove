@@ -34,14 +34,17 @@ pub(crate) struct Switches {
 }
 
 impl Switches {
-    /// As the environment sets them, read once.
+    /// As the environment sets them, `fg_fps` as the in-game menu has it now
+    /// (the registry starts from the same variable).
     #[cfg(windows)]
     pub(crate) fn get() -> Switches {
-        static SWITCHES: std::sync::OnceLock<Switches> = std::sync::OnceLock::new();
-        *SWITCHES.get_or_init(|| Switches {
-            load_status: crate::switch::on_by_default("MANGROVE_LOAD_TITLE"),
-            fg_fps: crate::switch::on_by_default("MANGROVE_TITLE_FG_FPS"),
-        })
+        static LOAD_STATUS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        Switches {
+            load_status: *LOAD_STATUS
+                .get_or_init(|| crate::switch::on_by_default("MANGROVE_LOAD_TITLE")),
+            fg_fps: mangrove_core::overlay::registry()
+                .get_bool(mangrove_core::overlay::Id::TitleFgFps),
+        }
     }
 }
 
