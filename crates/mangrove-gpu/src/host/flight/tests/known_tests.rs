@@ -385,7 +385,8 @@ fn copy_backs_over_direct_memory_are_known_writes() {
     a.note_memory_program(true);
     a.close();
     let mut w = Writes::default();
-    a.ahead_writes(&mut w, false).expect("known with direct memory");
+    a.ahead_writes(&mut w, false)
+        .expect("known with direct memory");
     let w = w.behind();
     assert!(w.tables, "the page tables go with it");
     // The copies the page tables name go whole. The view heap's table of

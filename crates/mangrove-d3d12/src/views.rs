@@ -75,7 +75,10 @@ fn buffer_view(
         element(format)
     };
     let count = within(r, first, count, size);
-    (DescriptorEntry::buffer(r.gpu + first * size, count * size), r.buffer)
+    (
+        DescriptorEntry::buffer(r.gpu + first * size, count * size),
+        r.buffer,
+    )
 }
 
 /// How many of `count` elements of `elem` bytes from element `first` lie

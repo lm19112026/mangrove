@@ -82,8 +82,8 @@ fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
         mesh_stride: 0,
         atomic_locks: false,
         atomic_lock_rounds: false,
-            atomic_umax: false,
-            racy_minmax: false,
+        atomic_umax: false,
+        racy_minmax: false,
         bias_as_gradients: false,
         host_wave32: false,
         narrow_waves: false,
@@ -228,16 +228,11 @@ fn vop3_conversion_modifiers_affect_the_lowering() {
         (0x0B, 1 << 8, 0, "abs"),
         (0x0B, 0, 1 << 29, "neg"),
     ] {
-        let vop1 = lower_valu(&[0x7E00_0000 | op << 9 | 0x101])
-            .unwrap()
-            .dxil;
+        let vop1 = lower_valu(&[0x7E00_0000 | op << 9 | 0x101]).unwrap().dxil;
         let vop3 = |first: u32, second: u32| {
-            lower_valu(&[
-                0xD400_0000 | (0x180 + op) << 16 | first,
-                0x101 | second,
-            ])
-            .unwrap()
-            .dxil
+            lower_valu(&[0xD400_0000 | (0x180 + op) << 16 | first, 0x101 | second])
+                .unwrap()
+                .dxil
         };
         assert_eq!(vop1, vop3(0, 0), "VOP1/VOP3 control for op {op:#x}");
         assert_ne!(
@@ -355,8 +350,14 @@ fn native_halves_change_only_half_multiply_adds_to_nearest_even() {
 fn buffer_cache_invalidations_lower_as_no_ops() {
     // MUBUF opcode 0x071/0x072 with no data operand: the title asks the
     // host to invalidate its cached view of a buffer.
-    assert!(lowers(&[0xE1C4_0000, 0, S_ENDPGM], 0).is_ok(), "buffer_gl0_inv");
-    assert!(lowers(&[0xE1C8_0000, 0, S_ENDPGM], 0).is_ok(), "buffer_gl1_inv");
+    assert!(
+        lowers(&[0xE1C4_0000, 0, S_ENDPGM], 0).is_ok(),
+        "buffer_gl0_inv"
+    );
+    assert!(
+        lowers(&[0xE1C8_0000, 0, S_ENDPGM], 0).is_ok(),
+        "buffer_gl1_inv"
+    );
 }
 
 /// A full typed store to element `s0` through the table at `s1`, with
@@ -458,11 +459,11 @@ fn v_cndmask_accepts_uniform_and_constant_masks() {
         0xBF06_8000u32, // s_cmp_eq_u32 s0, 0
         0x8500_80C1,    // s_cselect_b32 s0, -1, 0
         0xD501_0001,
-        0x0001_0080,    // v_cndmask_b32 v1, 0, 1, s0
+        0x0001_0080, // v_cndmask_b32 v1, 0, 1, s0
         0xD501_0002,
-        0x0201_02C1,    // v_cndmask_b32 v2, 1, v1, -1
+        0x0201_02C1, // v_cndmask_b32 v2, 1, v1, -1
         0xD834_0000,
-        0x0000_0200,    // ds_write_b32 v0, v2
+        0x0000_0200, // ds_write_b32 v0, v2
         S_ENDPGM,
     ];
     lowers(&words, 0x8001).unwrap();
@@ -1192,7 +1193,7 @@ fn guarded_or_modified_v_mov_b32_is_not_folded_as_constant() {
     // matching the compare after the join so s6 is live.
     let mut negated = [
         0xF490_0180,
-        0,           // s_memtime s[6:7]
+        0, // s_memtime s[6:7]
         0xD581_0001,
         0x2000_00F2, // v_mov_b32_e64 v1, -(1.0)
         0xBF06_8000, // s_cmp_eq_u32 s0, 0
@@ -1851,12 +1852,15 @@ fn a_literal_wave_branch_with_two_loop_back_edges_translates() {
         rpo[b] = n;
     }
     assert!(
-        p.blocks.iter().enumerate().any(|(b, block)| match block.exit {
-            ir::Exit::Branch { taken, not_taken } => {
-                taken != not_taken && rpo[taken] <= rpo[b] && rpo[not_taken] <= rpo[b]
-            }
-            _ => false,
-        }),
+        p.blocks
+            .iter()
+            .enumerate()
+            .any(|(b, block)| match block.exit {
+                ir::Exit::Branch { taken, not_taken } => {
+                    taken != not_taken && rpo[taken] <= rpo[b] && rpo[not_taken] <= rpo[b]
+                }
+                _ => false,
+            }),
         "{:#?}",
         p.blocks
     );
@@ -2154,7 +2158,10 @@ fn an_exchange_in_a_loop_whose_counter_a_divergent_back_edge_shares_is_refused()
         }
     }
     assert_eq!(unconditional, 1, "one capped unconditional back edge");
-    assert_eq!(conditional, 1, "one conditional back edge to the same header");
+    assert_eq!(
+        conditional, 1,
+        "one conditional back edge to the same header"
+    );
     assert_eq!(
         p.blocks
             .iter()
@@ -2235,7 +2242,7 @@ fn an_exchange_on_the_sibling_of_a_closed_capped_self_loop_is_refused() {
 fn closed_self_loop_next_to_an_s_barrier() -> Vec<u32> {
     vec![
         0x7D88_00FF,
-        40,          // v_cmp_gt_u32 vcc, 40, v0 (vcc = v0 < 40)
+        40, // v_cmp_gt_u32 vcc, 40, v0 (vcc = v0 < 40)
         0xD760_000C,
         0x0001_5100, // v_readlane_b32 s12, v0, 40 (unused; activates halves)
         0xBF87_0001, // s_cbranch_vccnz -> the self-loop (word 6)
@@ -2518,14 +2525,11 @@ fn an_s_barrier_after_a_uniform_capped_loop_translates() {
     // And as one wave64, where the barrier is the program's own.
     let whole = lowered(&w, 64, false);
     assert_eq!(whole.wave_size, Some(64));
-    assert!(
-        whole.barriers > 0,
-        "no dx.op.barrier written as one wave64"
-    );
+    assert!(whole.barriers > 0, "no dx.op.barrier written as one wave64");
     // The explicit s_barrier is one barrier beyond the same program without
     // it (the fixture itself, whose word 13 is the s_nop).
-    let without = lowered_halves(&capped_back_edge_in_a_uniform_loop(), 64)
-        .expect("translated in halves");
+    let without =
+        lowered_halves(&capped_back_edge_in_a_uniform_loop(), 64).expect("translated in halves");
     assert_eq!(
         l.barriers,
         without.barriers + 1,
@@ -2584,8 +2588,8 @@ fn ds_bpermute_wave64_preserves_32_lane_half() {
             mesh_stride: 0,
             atomic_locks: false,
             atomic_lock_rounds: false,
-        atomic_umax: false,
-        racy_minmax: false,
+            atomic_umax: false,
+            racy_minmax: false,
             bias_as_gradients: false,
             narrow_waves: false,
             uav_size_level0: false,
@@ -2953,7 +2957,10 @@ fn a_box32_nodes_tail_reuses_its_heads_lookup() {
     let head = table[1];
     assert!(head > 0 && table[2] == head, "{table:?}");
     let again = table[3];
-    assert!(again > head && table[4] == again && at(again) == 2, "{loads:?} {table:?}");
+    assert!(
+        again > head && table[4] == again && at(again) == 2,
+        "{loads:?} {table:?}"
+    );
     // Excluding the 2 page-table loads in `head`, the 4 head node loads and
     // 3 non-crossing tail node loads all reuse `head`'s lookup.
     let through_head = loads.iter().filter(|&&b| b >= head && b < again).count() - 2;
@@ -3079,7 +3086,11 @@ fn the_vcc_scratch_programs_are_what_their_comments_say() {
         assert!(n.contains(&want), "{want} missing from {n:?}");
     }
     let p = wave64(&vcc_hi_branch(&[0x87EA_047E]));
-    let and = p.blocks[0].insts.iter().find(|i| i.name() == "s_and_b64").unwrap();
+    let and = p.blocks[0]
+        .insts
+        .iter()
+        .find(|i| i.name() == "s_and_b64")
+        .unwrap();
     assert!(and.reads.iter().any(|r| r.0 == ir::Reg::S(ir::EXEC)));
     assert!(and.writes.iter().any(|w| w.0 == ir::Reg::S(ir::VCC + 1)));
 }
@@ -3406,13 +3417,27 @@ fn scalar_buffer_loads_read_four_dwords_a_load() {
     );
     let [blocks, table] = &memory.raw_loads;
     let (first, crossing) = (table[1], table[3]);
-    assert!(first == table[2] && crossing == table[4] && crossing != first, "{table:?}");
-    let run = blocks.iter().position(|&b| b != first && b != crossing).expect("the run's loads");
+    assert!(
+        first == table[2] && crossing == table[4] && crossing != first,
+        "{table:?}"
+    );
+    let run = blocks
+        .iter()
+        .position(|&b| b != first && b != crossing)
+        .expect("the run's loads");
     let wraps = *blocks.last().expect("loads");
     assert!(wraps != blocks[run], "{blocks:?}");
     // Four loads of four with four of one each, then sixteen pairs of one.
-    assert_eq!(blocks.iter().filter(|&&b| b == blocks[run]).count(), 4 * 5, "{blocks:?}");
-    assert_eq!(blocks.iter().filter(|&&b| b == wraps).count(), 16 * 2, "{blocks:?}");
+    assert_eq!(
+        blocks.iter().filter(|&&b| b == blocks[run]).count(),
+        4 * 5,
+        "{blocks:?}"
+    );
+    assert_eq!(
+        blocks.iter().filter(|&&b| b == wraps).count(),
+        16 * 2,
+        "{blocks:?}"
+    );
     let at_wraps = blocks.len() - 32;
     assert_eq!(memory.raw_load_args[at_wraps..], [(None, Some(1)); 32]);
 }
@@ -3814,8 +3839,9 @@ fn a_buffer_load_aliased_by_a_buffer_atomic_keeps_the_first_lane_refusal() {
     // lane-uniform and its first-lane read needs no cross-half exchange.
     let mut w = Vec::from(head);
     divergent_read(&mut w, 0x7E0C_0502, 0xBF07_8006); // v_readfirstlane_b32 s6, v2; s_cmp_lg_u32 s6, 0
-    let l = lower_halves_with(&w, vec![uav], vec![buffer])
-        .expect("a buffer load with a proven root descriptor and no aliasing atomic lowers in halves");
+    let l = lower_halves_with(&w, vec![uav], vec![buffer]).expect(
+        "a buffer load with a proven root descriptor and no aliasing atomic lowers in halves",
+    );
     assert_eq!(l.wave_size, Some(32), "the console wave ran as two halves");
     assert_eq!(
         l.shape.barriers, 0,
@@ -3884,8 +3910,9 @@ fn a_buffer_load_with_an_s_load_soffset_keeps_the_first_lane_refusal() {
         0x0400_0201, // buffer_load_dword v2, v1, s[0:3], s4 offen
     ]);
     divergent_read(&mut w, 0x7E0C_0502, 0xBF07_8006); // v_readfirstlane_b32 s6, v2; s_cmp_lg_u32 s6, 0
-    let l = lower_halves_with(&w, vec![srv, constants], vec![buffer])
-        .expect("a buffer load with a proven root descriptor and root-constant soffset lowers in halves");
+    let l = lower_halves_with(&w, vec![srv, constants], vec![buffer]).expect(
+        "a buffer load with a proven root descriptor and root-constant soffset lowers in halves",
+    );
     assert_eq!(l.wave_size, Some(32), "the console wave ran as two halves");
     assert_eq!(
         l.shape.barriers, 0,
@@ -4092,7 +4119,8 @@ fn a_global_load_from_the_code_table_stays_uniform_with_a_store_present() {
     w.extend(global_store(2, 1, 2, 0)); // global_store_dword v2, v1, s[2:3], 0
     w.extend(global(0x0C, 3, 1, 0, 0x40)); // global_load_dword v3, v1, s[0:1], 0x40 (the code table)
     divergent_read(&mut w, 0x7E0E_0503, 0xBF07_8007); // v_readfirstlane_b32 s7, v3; s_cmp_lg_u32 s7, 0
-    let l = lower_halves(&w).expect("a load from the code's table stays lane-uniform with a store present");
+    let l = lower_halves(&w)
+        .expect("a load from the code's table stays lane-uniform with a store present");
     assert_eq!(l.wave_size, Some(32));
     assert_eq!(
         l.shape.barriers, 0,
@@ -4490,8 +4518,8 @@ fn a_cndmask_with_a_per_lane_mask_bit_keeps_the_first_lane_refusal() {
     // An all-ones mask selects the same source in every lane: no refusal.
     let mut w = Vec::new();
     tail(&mut w, cndmask(193)); // inline constant -1
-    let l = lower_halves(&w)
-        .expect("an all-ones select mask stays lane-uniform with a store present");
+    let l =
+        lower_halves(&w).expect("an all-ones select mask stays lane-uniform with a store present");
     assert_eq!(l.wave_size, Some(32), "the console wave ran as two halves");
     assert_eq!(
         l.shape.barriers, 0,
@@ -4509,8 +4537,7 @@ fn a_cndmask_with_a_per_lane_mask_bit_keeps_the_first_lane_refusal() {
     ];
     w.extend(global(0x0C, 2, 3, 0, 0)); // global_load_dword v2, v3, s[0:1], 0
     divergent_read(&mut w, 0x7E0C_0502, 0xBF07_8006); // v_readfirstlane_b32 s6, v2; s_cmp_lg_u32 s6, 0
-    let l = lower_halves(&w)
-        .expect("a VOP2 cndmask on an alike compare's VCC stays lane-uniform");
+    let l = lower_halves(&w).expect("a VOP2 cndmask on an alike compare's VCC stays lane-uniform");
     assert_eq!(l.wave_size, Some(32), "the console wave ran as two halves");
     assert_eq!(
         l.shape.barriers, 0,
@@ -4560,8 +4587,7 @@ fn a_dot4c_with_a_lane_varying_accumulator_keeps_the_first_lane_refusal() {
     ];
     w.extend(global(0x0C, 5, 1, 0, 0)); // global_load_dword v5, v1, s[0:1], 0
     divergent_read(&mut w, 0x7E12_0505, 0xBF07_8009); // v_readfirstlane_b32 s9, v5; s_cmp_lg_u32 s9, 0
-    let l = lower_halves(&w)
-        .expect("a v_dot4c_i32_i8 over a uniform accumulator lowers in halves");
+    let l = lower_halves(&w).expect("a v_dot4c_i32_i8 over a uniform accumulator lowers in halves");
     assert_eq!(l.wave_size, Some(32), "the console wave ran as two halves");
     assert_eq!(
         l.shape.barriers, 0,
@@ -4580,12 +4606,15 @@ fn a_dot4c_with_a_lane_varying_accumulator_keeps_the_first_lane_refusal() {
 fn an_scc_from_an_aliasing_s_load_keeps_the_first_lane_refusal() {
     // s[0:3]: root constants (s[0:1] the s_load's and the store's base).
     let mut w = vec![
-        0xF400_0080, 0xFA00_0040, // s_load_dword s2, s[0:1], 0x40 (can alias the store)
-        0xBF8C_0000,              // s_waitcnt lgkmcnt(0)
-        0xBF06_8002,              // s_cmp_eq_u32 s2, 0 (writes SCC from the load)
-        0x7E02_02FD,              // v_mov_b32 v1, scc
-        0x7E04_02FF, 0x0000_0000, // v_mov_b32 v2, 0 (the store's address)
-        0x7E06_02FF, 0x0000_0777, // v_mov_b32 v3, 0x777 (the store's data)
+        0xF400_0080,
+        0xFA00_0040, // s_load_dword s2, s[0:1], 0x40 (can alias the store)
+        0xBF8C_0000, // s_waitcnt lgkmcnt(0)
+        0xBF06_8002, // s_cmp_eq_u32 s2, 0 (writes SCC from the load)
+        0x7E02_02FD, // v_mov_b32 v1, scc
+        0x7E04_02FF,
+        0x0000_0000, // v_mov_b32 v2, 0 (the store's address)
+        0x7E06_02FF,
+        0x0000_0777, // v_mov_b32 v3, 0x777 (the store's data)
     ];
     w.extend(global_store(3, 2, 0, 0x40)); // global_store_dword v3, v2, s[0:1], 0x40 (aliases the load)
     divergent_read(&mut w, 0x7E0C_0501, 0xBF07_8006); // v_readfirstlane_b32 s6, v1; s_cmp_lg_u32 s6, 0
@@ -4603,13 +4632,18 @@ fn an_scc_from_an_aliasing_s_load_keeps_the_first_lane_refusal() {
 #[test]
 fn a_cndmask_on_a_vcc_from_an_aliasing_s_load_keeps_the_first_lane_refusal() {
     let mut w = vec![
-        0xF400_0080, 0xFA00_0040, // s_load_dword s2, s[0:1], 0x40 (can alias the store)
-        0xBF8C_0000,              // s_waitcnt lgkmcnt(0)
-        0x7E04_02FF, 0x0000_0000, // v_mov_b32 v2, 0 (the store's address)
-        0x7E0A_02FF, 0x0000_0040, // v_mov_b32 v5, 0x40
-        0x7E0C_02FF, 0x0000_0000, // v_mov_b32 v6, 0
-        0x7D84_0C02,              // v_cmp_eq_u32 vcc, s2, v6 (the unproven scalar)
-        0xD501_0003, 128 | 192 << 9 | 106 << 18, // v_cndmask_b32 v3, 0, 0x40, vcc
+        0xF400_0080,
+        0xFA00_0040, // s_load_dword s2, s[0:1], 0x40 (can alias the store)
+        0xBF8C_0000, // s_waitcnt lgkmcnt(0)
+        0x7E04_02FF,
+        0x0000_0000, // v_mov_b32 v2, 0 (the store's address)
+        0x7E0A_02FF,
+        0x0000_0040, // v_mov_b32 v5, 0x40
+        0x7E0C_02FF,
+        0x0000_0000, // v_mov_b32 v6, 0
+        0x7D84_0C02, // v_cmp_eq_u32 vcc, s2, v6 (the unproven scalar)
+        0xD501_0003,
+        128 | 192 << 9 | 106 << 18, // v_cndmask_b32 v3, 0, 0x40, vcc
     ];
     w.extend(global_store(2, 2, 0, 0x40)); // global_store_dword v2, v2, s[0:1], 0x40 (aliases the load)
     divergent_read(&mut w, 0x7E0E_0503, 0xBF07_8007); // v_readfirstlane_b32 s7, v3; s_cmp_lg_u32 s7, 0

@@ -470,7 +470,12 @@ fn ttl_ms_from_env(enabled: Option<&OsStr>, ms: Option<&OsStr>) -> Option<u64> {
     }
     match ms.and_then(|v| v.to_str()).map(str::trim) {
         Some("0") => None,
-        Some(s) => Some(s.parse::<u64>().ok().filter(|&n| n > 0).unwrap_or(DEFAULT_TTL_MS)),
+        Some(s) => Some(
+            s.parse::<u64>()
+                .ok()
+                .filter(|&n| n > 0)
+                .unwrap_or(DEFAULT_TTL_MS),
+        ),
         None => Some(DEFAULT_TTL_MS),
     }
 }
@@ -545,7 +550,13 @@ pub(super) fn exact_insert(
         let mut guard = cell.borrow_mut();
         let cache =
             guard.get_or_insert_with(|| ExactMissCache::new(lookup_epoch_before, neg_epoch_before));
-        cache.insert(lookup_epoch_before, neg_epoch_before, address, end, expires_ms);
+        cache.insert(
+            lookup_epoch_before,
+            neg_epoch_before,
+            address,
+            end,
+            expires_ms,
+        );
     });
 }
 
@@ -729,7 +740,10 @@ mod tests {
         assert_eq!(ttl_ms_from_env(on, Some(OsStr::new("0"))), None);
         assert_eq!(ttl_ms_from_env(on, Some(OsStr::new("25"))), Some(25));
         assert_eq!(ttl_ms_from_env(on, Some(OsStr::new(" 32 "))), Some(32));
-        assert_eq!(ttl_ms_from_env(on, Some(OsStr::new("bogus"))), Some(DEFAULT_TTL_MS));
+        assert_eq!(
+            ttl_ms_from_env(on, Some(OsStr::new("bogus"))),
+            Some(DEFAULT_TTL_MS)
+        );
     }
 
     #[test]
@@ -753,7 +767,11 @@ mod tests {
         let _ = map.insert(0x3000, 0x6000, 115, 16);
         assert_eq!(map.regions.len(), 2);
         assert_eq!(map.contains(0x2000, 120), Some((0x1000, 0x3000, 121)));
-        assert_eq!(map.contains(0x2000, 121), None, "unverified left tail expired on time");
+        assert_eq!(
+            map.contains(0x2000, 121),
+            None,
+            "unverified left tail expired on time"
+        );
         assert_eq!(map.contains(0x3000, 121), Some((0x3000, 0x6000, 131)));
 
         // Splitting the middle out of [0x3000, 0x6000) leaves [0x3000, 0x4000) and [0x5000, 0x6000).
@@ -790,7 +808,10 @@ mod tests {
         }
         assert_eq!(big.regions.len(), MAX_REGIONS);
         let (_, cleared) = big.insert(0x1_0000_0000, 0x1_0000_1000, 100, 16);
-        assert!(cleared, "live map at MAX_REGIONS must clear before inserting");
+        assert!(
+            cleared,
+            "live map at MAX_REGIONS must clear before inserting"
+        );
         assert_eq!(big.regions.len(), 1);
     }
 
@@ -800,9 +821,20 @@ mod tests {
         tls.insert(1, 0x10_0000, 0x20_0000, 116);
         tls.insert(1, 0x30_0000, 0x40_0000, 116);
         assert_eq!(tls.contains(1, 0x15_0000, 110), Some(116));
-        assert_eq!(tls.entries[0].start, 0x10_0000, "hit promoted to MRU slot 0");
-        assert_eq!(tls.contains(1, 0x15_0000, 116), None, "expired entry evicted");
-        assert_eq!(tls.contains(2, 0x35_0000, 110), None, "epoch bump clears TLS cache");
+        assert_eq!(
+            tls.entries[0].start, 0x10_0000,
+            "hit promoted to MRU slot 0"
+        );
+        assert_eq!(
+            tls.contains(1, 0x15_0000, 116),
+            None,
+            "expired entry evicted"
+        );
+        assert_eq!(
+            tls.contains(2, 0x35_0000, 110),
+            None,
+            "epoch bump clears TLS cache"
+        );
     }
 
     #[test]
@@ -830,7 +862,8 @@ mod tests {
         let _ttl = TtlGuard::set(Some(5_000));
         let len = 4 * crate::watch::PAGE;
         // SAFETY: fresh reservation freed before returning.
-        let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_READWRITE) } as u64;
+        let base =
+            unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_READWRITE) } as u64;
         assert_ne!(base, 0);
         // Clear any prior test's cached `MEM_FREE` span covering this address.
         invalidate_memory(base, base + len as u64);
@@ -884,7 +917,11 @@ mod tests {
 
         assert_eq!(check_loose_committed(page2 + 0x40), LooseCommit::Committed);
         let after_page2 = test_queries();
-        assert_eq!(after_page2, after_warm + 1, "invalidated page re-queries and sees commit");
+        assert_eq!(
+            after_page2,
+            after_warm + 1,
+            "invalidated page re-queries and sees commit"
+        );
 
         // Page 3 was outside the committed range and still lives in the global split region.
         assert!(matches!(
@@ -981,7 +1018,8 @@ mod tests {
         let _off = TtlGuard::set(None);
         let len = crate::watch::PAGE;
         // SAFETY: fresh reservation freed below.
-        let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_READWRITE) } as u64;
+        let base =
+            unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_READWRITE) } as u64;
         assert_ne!(base, 0);
         let before = test_queries();
         assert_eq!(

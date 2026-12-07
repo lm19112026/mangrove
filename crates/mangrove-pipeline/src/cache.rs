@@ -47,16 +47,26 @@ struct Flight {
 impl Flight {
     fn acquire(path: &Path) -> Self {
         let mut entries = gates().lock().unwrap_or_else(|e| e.into_inner());
-        let gate = entries.get(path).and_then(Weak::upgrade).unwrap_or_else(|| {
-            let gate = Arc::new(Mutex::new(()));
-            entries.insert(path.to_owned(), Arc::downgrade(&gate));
-            gate
-        });
-        Self { path: path.to_owned(), gate: Some(gate) }
+        let gate = entries
+            .get(path)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let gate = Arc::new(Mutex::new(()));
+                entries.insert(path.to_owned(), Arc::downgrade(&gate));
+                gate
+            });
+        Self {
+            path: path.to_owned(),
+            gate: Some(gate),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.gate.as_ref().expect("live lease").lock().unwrap_or_else(|e| e.into_inner())
+        self.gate
+            .as_ref()
+            .expect("live lease")
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -67,7 +77,10 @@ impl Drop for Flight {
         // leave a dead entry behind.
         let mut entries = gates().lock().unwrap_or_else(|e| e.into_inner());
         drop(self.gate.take());
-        if entries.get(&self.path).is_some_and(|gate| gate.strong_count() == 0) {
+        if entries
+            .get(&self.path)
+            .is_some_and(|gate| gate.strong_count() == 0)
+        {
             entries.remove(&self.path);
         }
     }
@@ -120,8 +133,10 @@ impl Cache {
         // Hash-identical misses in the same cache share one conversion.
         // Canonicalize the existing root so independent Cache instances and
         // root aliases converge, without changing the returned path.
-        let gate_path = std::fs::canonicalize(&self.root)?
-            .join(path.strip_prefix(&self.root).expect("cache key is under root"));
+        let gate_path = std::fs::canonicalize(&self.root)?.join(
+            path.strip_prefix(&self.root)
+                .expect("cache key is under root"),
+        );
         let flight = Flight::acquire(&gate_path);
         let _guard = flight.lock();
         // A preceding converter may have published while we were waiting.
@@ -309,8 +324,12 @@ mod tests {
     fn concurrent_identical_misses_share_one_conversion() {
         struct SlowUpper(AtomicUsize);
         impl Converter for SlowUpper {
-            fn id(&self) -> &'static str { "test.slow-upper" }
-            fn version(&self) -> u32 { 1 }
+            fn id(&self) -> &'static str {
+                "test.slow-upper"
+            }
+            fn version(&self) -> u32 {
+                1
+            }
             fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
                 self.0.fetch_add(1, Ordering::Relaxed);
                 std::thread::sleep(std::time::Duration::from_millis(40));
@@ -325,20 +344,24 @@ mod tests {
         const WORKERS: usize = 32;
         let start = std::sync::Barrier::new(WORKERS);
         std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..WORKERS).map(|_| {
-                let cache = Cache::open(&root).unwrap();
-                let (start, converter, input) = (&start, &converter, &input);
-                scope.spawn(move || {
-                    start.wait();
-                    cache.get_or_convert(converter, input).unwrap()
+            let workers: Vec<_> = (0..WORKERS)
+                .map(|_| {
+                    let cache = Cache::open(&root).unwrap();
+                    let (start, converter, input) = (&start, &converter, &input);
+                    scope.spawn(move || {
+                        start.wait();
+                        cache.get_or_convert(converter, input).unwrap()
+                    })
                 })
-            }).collect();
+                .collect();
             let expected = cache.path_for(&CacheKey::new(&converter, &input));
             for worker in workers {
                 assert_eq!(worker.join().unwrap(), expected);
             }
             assert_eq!(std::fs::read(&expected).unwrap(), vec![b'A'; input.len()]);
-            let gate_path = std::fs::canonicalize(&root).unwrap().join(expected.strip_prefix(&root).unwrap());
+            let gate_path = std::fs::canonicalize(&root)
+                .unwrap()
+                .join(expected.strip_prefix(&root).unwrap());
             assert!(!gates().lock().unwrap().contains_key(&gate_path));
         });
         assert_eq!(converter.0.load(Ordering::Relaxed), 1);
@@ -352,8 +375,14 @@ mod tests {
         let first = Flight::acquire(&a);
         let same = Flight::acquire(&a);
         let other = Flight::acquire(&b);
-        assert!(Arc::ptr_eq(first.gate.as_ref().unwrap(), same.gate.as_ref().unwrap()));
-        assert!(!Arc::ptr_eq(first.gate.as_ref().unwrap(), other.gate.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(
+            first.gate.as_ref().unwrap(),
+            same.gate.as_ref().unwrap()
+        ));
+        assert!(!Arc::ptr_eq(
+            first.gate.as_ref().unwrap(),
+            other.gate.as_ref().unwrap()
+        ));
         let held = first.lock();
         assert!(other.gate.as_ref().unwrap().try_lock().is_ok());
         assert!(same.gate.as_ref().unwrap().try_lock().is_err());
@@ -370,8 +399,12 @@ mod tests {
     fn failed_conversion_releases_gate_for_retry() {
         struct Retry(AtomicUsize);
         impl Converter for Retry {
-            fn id(&self) -> &'static str { "test.retry" }
-            fn version(&self) -> u32 { 1 }
+            fn id(&self) -> &'static str {
+                "test.retry"
+            }
+            fn version(&self) -> u32 {
+                1
+            }
             fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
                 if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
                     anyhow::bail!("first conversion failed");

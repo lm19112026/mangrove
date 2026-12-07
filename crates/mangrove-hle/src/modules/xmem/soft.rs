@@ -630,7 +630,8 @@ fn before_kernel(at: usize, len: usize, counted: usize) {
 /// default follows [`level`], which the tests put of their own.)
 fn writes_pages() -> bool {
     static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let override_ = ENV.get_or_init(|| std::env::var_os("MANGROVE_SOFT_WRITE_PAGES").map(|v| v != "0"));
+    let override_ =
+        ENV.get_or_init(|| std::env::var_os("MANGROVE_SOFT_WRITE_PAGES").map(|v| v != "0"));
     override_.unwrap_or(level() > 0)
 }
 
@@ -657,7 +658,13 @@ fn behind_now(at: usize, len: usize) -> Option<Behind> {
     let table = table();
     let mut slices = Vec::with_capacity(end.div_ceil(PAGE) - first / PAGE);
     for page in (first..end).step_by(PAGE) {
-        slices.push(table.get(&page).filter(|e| !e.mapped && !e.busy)?.slice.clone());
+        slices.push(
+            table
+                .get(&page)
+                .filter(|e| !e.mapped && !e.busy)?
+                .slice
+                .clone(),
+        );
     }
     Some(Behind {
         at,
@@ -677,11 +684,9 @@ impl Behind {
         let first = self.at - self.within;
         let table = table();
         let same = self.slices.iter().enumerate().all(|(k, slice)| {
-            table
-                .get(&(first + k * PAGE))
-                .is_some_and(|e| {
-                    Arc::ptr_eq(&e.slice.section, &slice.section) && e.slice.index == slice.index
-                })
+            table.get(&(first + k * PAGE)).is_some_and(|e| {
+                Arc::ptr_eq(&e.slice.section, &slice.section) && e.slice.index == slice.index
+            })
         });
         drop(table);
         if !same {
@@ -1319,12 +1324,14 @@ mod tests {
         let pages = behind(dest as usize, 2 * PAGE).expect("the table shows them");
         assert!(pages.still());
         let filled = pages
-            .write(|out| -> Result<usize, crate::modules::xgameruntime::HRESULT> {
-                assert_eq!(out.len(), 2 * PAGE);
-                out[0] = 5;
-                out[PAGE] = 6;
-                Ok(out.len())
-            })
+            .write(
+                |out| -> Result<usize, crate::modules::xgameruntime::HRESULT> {
+                    assert_eq!(out.len(), 2 * PAGE);
+                    out[0] = 5;
+                    out[PAGE] = 6;
+                    Ok(out.len())
+                },
+            )
             .expect("the pages were written");
         assert!(filled.is_ok());
         assert!(pages.still());
@@ -1333,7 +1340,12 @@ mod tests {
         let mut out = [0u8; PAGE];
         assert!(read_write(dest as usize, out.as_mut_ptr(), PAGE, false));
         assert_eq!(out[0], 5);
-        assert!(read_write(dest as usize + PAGE, out.as_mut_ptr(), PAGE, false));
+        assert!(read_write(
+            dest as usize + PAGE,
+            out.as_mut_ptr(),
+            PAGE,
+            false
+        ));
         assert_eq!(out[0], 6);
         // Consecutive slices of one section are one run (the in-place path).
         let first = slice_at(dest as usize).expect("shown");
@@ -1375,20 +1387,30 @@ mod tests {
         assert_eq!(XMemMapPhysicalPages(pool, 1, [a].as_ptr()), pool);
         assert_eq!(XMemMapPhysicalPages(pool2, 1, [b].as_ptr()), pool2);
         assert_eq!(copies(dest as usize, pool as usize, PAGE), Some(true));
-        assert_eq!(copies(dest as usize + PAGE, pool2 as usize, PAGE), Some(true));
+        assert_eq!(
+            copies(dest as usize + PAGE, pool2 as usize, PAGE),
+            Some(true)
+        );
         let behind = behind(dest as usize, 2 * PAGE).expect("the table shows them");
         let filled = behind
-            .write(|out| -> Result<usize, crate::modules::xgameruntime::HRESULT> {
-                out[0] = 5;
-                out[PAGE] = 6;
-                Ok(out.len())
-            })
+            .write(
+                |out| -> Result<usize, crate::modules::xgameruntime::HRESULT> {
+                    out[0] = 5;
+                    out[PAGE] = 6;
+                    Ok(out.len())
+                },
+            )
             .expect("the runs were written");
         assert!(filled.is_ok());
         let mut out = [0u8; PAGE];
         assert!(read_write(dest as usize, out.as_mut_ptr(), PAGE, false));
         assert_eq!(out[0], 5);
-        assert!(read_write(dest as usize + PAGE, out.as_mut_ptr(), PAGE, false));
+        assert!(read_write(
+            dest as usize + PAGE,
+            out.as_mut_ptr(),
+            PAGE,
+            false
+        ));
         assert_eq!(out[0], 6);
     }
 
@@ -1403,10 +1425,12 @@ mod tests {
         assert!(coming_into(&pages, 0, PAGE).is_some());
         let behind = behind(dest as usize, PAGE).expect("the table shows it");
         let filled = behind
-            .write(|out| -> Result<usize, crate::modules::xgameruntime::HRESULT> {
-                out[0] = 1;
-                Ok(out.len())
-            })
+            .write(
+                |out| -> Result<usize, crate::modules::xgameruntime::HRESULT> {
+                    out[0] = 1;
+                    Ok(out.len())
+                },
+            )
             .expect("written");
         assert!(filled.is_ok());
         // The write told the addresses that show them: a read there is not

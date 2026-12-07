@@ -12,7 +12,12 @@ impl<'a> Lower<'a> {
     pub(super) fn signed_overflow(&mut self, c: usize, a: V, b: V, r: V, sub: bool) -> V {
         let m = &mut self.s.m;
         let first = m.bin(c, Bin::Xor, if sub { b } else { r }, a);
-        let second = m.bin(c, Bin::Xor, if sub { r } else { b }, if sub { a } else { r });
+        let second = m.bin(
+            c,
+            Bin::Xor,
+            if sub { r } else { b },
+            if sub { a } else { r },
+        );
         let signs = m.bin(c, Bin::And, first, second);
         let zero = m.i32(0);
         m.cmp(c, pred::SLT, signs, zero)

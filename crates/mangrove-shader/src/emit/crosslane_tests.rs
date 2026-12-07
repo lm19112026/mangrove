@@ -1073,11 +1073,31 @@ fn ref_permute_next(exec: u32) -> [u32; 32] {
 #[test]
 fn ds_permute_b32_sends_forward_on_gpu() {
     let specs: &[(&str, MaskPattern, Divergence)] = &[
-        ("ds_permute_b32 (all lanes)", MaskPattern::All, Divergence::Full),
-        ("ds_permute_b32 (guarded, 0x55555555)", MaskPattern::Even, Divergence::Guarded),
-        ("ds_permute_b32 (branched, 0x55555555)", MaskPattern::Even, Divergence::Branched),
-        ("ds_permute_b32 (guarded, 0x77777777)", MaskPattern::ThreeOfFour, Divergence::Guarded),
-        ("ds_permute_b32 (branched, 0x77777777)", MaskPattern::ThreeOfFour, Divergence::Branched),
+        (
+            "ds_permute_b32 (all lanes)",
+            MaskPattern::All,
+            Divergence::Full,
+        ),
+        (
+            "ds_permute_b32 (guarded, 0x55555555)",
+            MaskPattern::Even,
+            Divergence::Guarded,
+        ),
+        (
+            "ds_permute_b32 (branched, 0x55555555)",
+            MaskPattern::Even,
+            Divergence::Branched,
+        ),
+        (
+            "ds_permute_b32 (guarded, 0x77777777)",
+            MaskPattern::ThreeOfFour,
+            Divergence::Guarded,
+        ),
+        (
+            "ds_permute_b32 (branched, 0x77777777)",
+            MaskPattern::ThreeOfFour,
+            Divergence::Branched,
+        ),
         (
             "ds_permute_b32 (nested branch+guard, 0x07070707)",
             MaskPattern::Nested0707,
@@ -1089,7 +1109,11 @@ fn ds_permute_b32_sends_forward_on_gpu() {
     let items: Vec<_> = specs
         .iter()
         .map(|&(label, pattern, div)| {
-            (label, build_wave32_cs(pattern, div, &words), ref_permute_next(pattern.mask()))
+            (
+                label,
+                build_wave32_cs(pattern, div, &words),
+                ref_permute_next(pattern.mask()),
+            )
         })
         .collect();
     check_cases("ds_permute_b32", &items);
@@ -1305,10 +1329,13 @@ fn ds_permute_b32_rotation_gathers_in_one_read_and_matches_scatter_on_gpu() {
             // non-convergent block: must fall back to the 64-read scatter so
             // backend if-conversion cannot hoist the inner ballot past the
             // outer branch.
-            (MaskPattern::Nested0707, Divergence::NestedBranchAndGuard, 64),
+            (
+                MaskPattern::Nested0707,
+                Divergence::NestedBranchAndGuard,
+                64,
+            ),
         ] {
-            let (reads, shader) =
-                build_wave32_cs_with(pattern, div, &pre, &op, [32, 1, 1]);
+            let (reads, shader) = build_wave32_cs_with(pattern, div, &pre, &op, [32, 1, 1]);
             assert_eq!(
                 reads, expected_reads,
                 "{label} ({pattern:?}, {div:?}) waveReadLaneAt count"
@@ -1366,10 +1393,7 @@ fn ds_permute_b32_rotation_gathers_in_one_read_and_matches_scatter_on_gpu() {
     let op = ds_permute_b32(2, 5, 1, 4);
     let (reads_2d, _) =
         build_wave32_cs_with(MaskPattern::All, Divergence::Full, &pre, &op, [16, 2, 1]);
-    assert_eq!(
-        reads_2d, 64,
-        "2D group must fall back to 64-read scatter"
-    );
+    assert_eq!(reads_2d, 64, "2D group must fall back to 64-read scatter");
 
     // 2c) Partial wave32 group [24, 1, 1]: must fall back.
     let (reads_partial, _) =

@@ -35,7 +35,9 @@ pub fn skip_copies(cmds: Vec<Cmd>, of: impl Fn(u32) -> bool) -> (Vec<Cmd>, u32) 
         .filter(|c| {
             let drop = match c {
                 Cmd::CopyTexture { dst, src, .. } => of(side(dst)) || of(side(src)),
-                Cmd::CopyBuffer { dst, src, .. } | Cmd::CopyResource { dst, src } => of(*dst) || of(*src),
+                Cmd::CopyBuffer { dst, src, .. } | Cmd::CopyResource { dst, src } => {
+                    of(*dst) || of(*src)
+                }
                 _ => false,
             };
             dropped += u32::from(drop);
@@ -315,14 +317,19 @@ pub fn hoist_clamps(
         before,
         after,
     };
-    let wait = Barrier::Uav { flags: 0, res: NONE };
+    let wait = Barrier::Uav {
+        flags: 0,
+        res: NONE,
+    };
     // The clamps first, one after another, as the host layer's hoisted
     // ones run; then the buffer becomes one of arguments.
     let mut out: Vec<Cmd> = vec![Cmd::Barriers {
         all: vec![transition(0, 8)],
     }];
     for m in &moved {
-        out.push(Cmd::Barriers { all: vec![wait.clone()] });
+        out.push(Cmd::Barriers {
+            all: vec![wait.clone()],
+        });
         for c in &cmds[m.from..=m.to] {
             out.push(match c {
                 Cmd::RootView {
@@ -353,7 +360,8 @@ pub fn hoist_clamps(
     for m in &moved {
         skip[m.from..=m.to].iter_mut().for_each(|s| *s = true);
     }
-    let calls: std::collections::HashMap<usize, u64> = moved.iter().map(|m| (m.call, m.place)).collect();
+    let calls: std::collections::HashMap<usize, u64> =
+        moved.iter().map(|m| (m.call, m.place)).collect();
     // Whether a barrier command stands next to a moved clamp or call.
     let near: HashSet<usize> = moved
         .iter()
@@ -429,13 +437,15 @@ pub fn batch_clamps(
     use super::wire::{Va, slot};
     use crate::batch::{BATCH_SOURCES, Entry};
     let wait = |c: &Cmd| matches!(c, Cmd::Barriers { all } if all.iter().all(|b| matches!(b, Barrier::Uav { res: NONE, .. })));
-    let writable = |c: &Cmd| {
-        matches!(c, Cmd::Barriers { all } if all.iter().all(|b| matches!(b, Barrier::Uav { res: NONE, .. } | Barrier::Transition { before: 0, after: 8, .. })))
-    };
+    let writable = |c: &Cmd| matches!(c, Cmd::Barriers { all } if all.iter().all(|b| matches!(b, Barrier::Uav { res: NONE, .. } | Barrier::Transition { before: 0, after: 8, .. })));
     // A clamp at `i` (its root signature): what it is, and the command
     // after its dispatch.
     let block = |i: usize| -> Option<(Hoisted, usize)> {
-        let Cmd::RootSignature { graphics: false, root } = cmds.get(i)? else {
+        let Cmd::RootSignature {
+            graphics: false,
+            root,
+        } = cmds.get(i)?
+        else {
             return None;
         };
         if !roots.contains(root) {
@@ -455,17 +465,30 @@ pub fn batch_clamps(
         for (k, c) in cmds.iter().enumerate().skip(i + 1) {
             match c {
                 Cmd::Pipeline { pso } => piped = clamps.contains(pso),
-                Cmd::Constants { graphics: false, param: CONSTANTS, offset: 0, values } if values.len() == 4 => {
-                    (h.kind, h.stride, h.records, h.flags) = (values[0], values[1], values[2], values[3]);
+                Cmd::Constants {
+                    graphics: false,
+                    param: CONSTANTS,
+                    offset: 0,
+                    values,
+                } if values.len() == 4 => {
+                    (h.kind, h.stride, h.records, h.flags) =
+                        (values[0], values[1], values[2], values[3]);
                 }
-                Cmd::RootView { graphics: false, param, va: Va::At { res, offset }, .. } => match param {
+                Cmd::RootView {
+                    graphics: false,
+                    param,
+                    va: Va::At { res, offset },
+                    ..
+                } => match param {
                     1 => h.args = (*res, *offset),
                     2 | 5 => h.budget = *res,
                     3 => h.dest = (*res, *offset),
                     4 => h.count = (*res, *offset),
                     _ => return None,
                 },
-                Cmd::Dispatch { .. } if piped && h.args.0 != NONE && h.dest.0 != NONE && h.budget != NONE => {
+                Cmd::Dispatch { .. }
+                    if piped && h.args.0 != NONE && h.dest.0 != NONE && h.budget != NONE =>
+                {
                     return Some((h, k + 1));
                 }
                 _ => return None,
@@ -484,11 +507,15 @@ pub fn batch_clamps(
         loop {
             let mut k = at;
             let mut skipped = Vec::new();
-            while k < cmds.len() && writable(&cmds[k]) && !(wait(&cmds[k]) && block(k + 1).is_some()) {
+            while k < cmds.len()
+                && writable(&cmds[k])
+                && !(wait(&cmds[k]) && block(k + 1).is_some())
+            {
                 skipped.push(cmds[k].clone());
                 k += 1;
             }
-            if k < cmds.len() && wait(&cmds[k])
+            if k < cmds.len()
+                && wait(&cmds[k])
                 && let Some((h, next)) = block(k + 1)
             {
                 before.extend(skipped);
@@ -499,7 +526,11 @@ pub fn batch_clamps(
             break;
         }
         let fits = |v: u64| u32::try_from(v).is_ok();
-        if run.len() < 2 || !run.iter().all(|h| fits(h.args.1) && fits(h.count.1) && fits(h.dest.1)) {
+        if run.len() < 2
+            || !run
+                .iter()
+                .all(|h| fits(h.args.1) && fits(h.count.1) && fits(h.dest.1))
+        {
             out.push(cmds[i].clone());
             i += 1;
             continue;
@@ -513,12 +544,22 @@ pub fn batch_clamps(
             let mut n = 0;
             for h in rest {
                 let mut wanted = sources.clone();
-                for res in [h.args.0, if h.flags & 1 != 0 { h.count.0 } else { h.args.0 }] {
+                for res in [
+                    h.args.0,
+                    if h.flags & 1 != 0 {
+                        h.count.0
+                    } else {
+                        h.args.0
+                    },
+                ] {
                     if !wanted.contains(&res) {
                         wanted.push(res);
                     }
                 }
-                if wanted.len() > BATCH_SOURCES || h.dest.0 != rest[0].dest.0 || h.budget != rest[0].budget {
+                if wanted.len() > BATCH_SOURCES
+                    || h.dest.0 != rest[0].dest.0
+                    || h.budget != rest[0].budget
+                {
                     break;
                 }
                 sources = wanted;
@@ -536,23 +577,81 @@ pub fn batch_clamps(
                     records: h.records,
                     flags: h.flags,
                     from: (slot(h.args.0), h.args.1 as u32),
-                    count: if counted { (slot(h.count.0), h.count.1 as u32) } else { (slot(h.args.0), 0) },
+                    count: if counted {
+                        (slot(h.count.0), h.count.1 as u32)
+                    } else {
+                        (slot(h.args.0), 0)
+                    },
                     to: h.dest.1 as u32,
                 };
                 table.extend(e.words());
             }
-            out.push(Cmd::Barriers { all: vec![Barrier::Uav { flags: 0, res: NONE }] });
-            out.push(Cmd::RootSignature { graphics: false, root: BATCH_ROOT });
+            out.push(Cmd::Barriers {
+                all: vec![Barrier::Uav {
+                    flags: 0,
+                    res: NONE,
+                }],
+            });
+            out.push(Cmd::RootSignature {
+                graphics: false,
+                root: BATCH_ROOT,
+            });
             out.push(Cmd::Pipeline { pso: BATCH_PSO });
-            out.push(Cmd::Constants { graphics: false, param: 0, offset: 0, values: vec![now.len() as u32] });
+            out.push(Cmd::Constants {
+                graphics: false,
+                param: 0,
+                offset: 0,
+                values: vec![now.len() as u32],
+            });
             for k in 0..BATCH_SOURCES {
-                let res = sources.get(k).or(sources.first()).copied().unwrap_or(now[0].args.0);
-                out.push(Cmd::RootView { graphics: false, kind: slot::SRV, param: 1 + k as u32, va: Va::At { res, offset: 0 } });
+                let res = sources
+                    .get(k)
+                    .or(sources.first())
+                    .copied()
+                    .unwrap_or(now[0].args.0);
+                out.push(Cmd::RootView {
+                    graphics: false,
+                    kind: slot::SRV,
+                    param: 1 + k as u32,
+                    va: Va::At { res, offset: 0 },
+                });
             }
-            out.push(Cmd::RootView { graphics: false, kind: slot::SRV, param: 5, va: Va::At { res: BATCH_TABLE, offset: first } });
-            out.push(Cmd::RootView { graphics: false, kind: slot::UAV, param: 6, va: Va::At { res: now[0].dest.0, offset: 0 } });
-            out.push(Cmd::RootView { graphics: false, kind: slot::UAV, param: 7, va: Va::At { res: now[0].budget, offset: 0 } });
-            out.push(Cmd::RootView { graphics: false, kind: slot::UAV, param: 8, va: Va::At { res: now[0].budget, offset: 0 } });
+            out.push(Cmd::RootView {
+                graphics: false,
+                kind: slot::SRV,
+                param: 5,
+                va: Va::At {
+                    res: BATCH_TABLE,
+                    offset: first,
+                },
+            });
+            out.push(Cmd::RootView {
+                graphics: false,
+                kind: slot::UAV,
+                param: 6,
+                va: Va::At {
+                    res: now[0].dest.0,
+                    offset: 0,
+                },
+            });
+            out.push(Cmd::RootView {
+                graphics: false,
+                kind: slot::UAV,
+                param: 7,
+                va: Va::At {
+                    res: now[0].budget,
+                    offset: 0,
+                },
+            });
+            out.push(Cmd::RootView {
+                graphics: false,
+                kind: slot::UAV,
+                param: 8,
+                va: Va::At {
+                    res: now[0].budget,
+                    offset: 0,
+                },
+            });
             out.push(Cmd::Dispatch { groups: [1, 1, 1] });
             batches += 1;
             batched += now.len() as u32;
@@ -600,9 +699,10 @@ pub fn skip_clamped(
             Cmd::Barriers { all } => {
                 // The barriers of a clamp's buffer, and the wait for all
                 // unordered access that came with one.
-                if all.iter().any(
-                    |b| matches!(b, Barrier::Transition { res, .. } if buffers.contains(res)),
-                ) {
+                if all
+                    .iter()
+                    .any(|b| matches!(b, Barrier::Transition { res, .. } if buffers.contains(res)))
+                {
                     let left: Vec<Barrier> = all
                         .iter()
                         .filter(|b| match b {
@@ -651,7 +751,10 @@ pub fn one_texel(cmds: Vec<Cmd>) -> Vec<Cmd> {
     cmds.into_iter()
         .map(|c| match c {
             Cmd::Scissors { all } => Cmd::Scissors {
-                all: all.iter().map(|r| [r[0], r[1], r[0] + 1, r[1] + 1]).collect(),
+                all: all
+                    .iter()
+                    .map(|r| [r[0], r[1], r[0] + 1, r[1] + 1])
+                    .collect(),
             },
             c => c,
         })
@@ -723,10 +826,9 @@ impl Bound {
             | (Cmd::DepthBounds { .. }, Cmd::DepthBounds { .. })
             | (Cmd::IndexBuffer { .. }, Cmd::IndexBuffer { .. })
             | (Cmd::Targets { .. }, Cmd::Targets { .. }) => true,
-            (
-                Cmd::RootSignature { graphics: a, .. },
-                Cmd::RootSignature { graphics: b, .. },
-            ) => a == b,
+            (Cmd::RootSignature { graphics: a, .. }, Cmd::RootSignature { graphics: b, .. }) => {
+                a == b
+            }
             (
                 Cmd::Table {
                     graphics: a,
@@ -942,7 +1044,14 @@ mod tests {
         assert_eq!(dropped, 2);
         assert_eq!(
             left,
-            [pipeline(1), draw(3), pipeline(2), copy, pipeline(1), draw(5)]
+            [
+                pipeline(1),
+                draw(3),
+                pipeline(2),
+                copy,
+                pipeline(1),
+                draw(5)
+            ]
         );
     }
 
@@ -992,7 +1101,11 @@ mod tests {
         };
         let cmds = vec![
             Cmd::Barriers {
-                all: vec![transition(1), transition(2), Barrier::Uav { flags: 0, res: 1 }],
+                all: vec![
+                    transition(1),
+                    transition(2),
+                    Barrier::Uav { flags: 0, res: 1 },
+                ],
             },
             draw(3),
             barrier(1),
@@ -1037,7 +1150,10 @@ mod tests {
         };
         let transition = |res, before, after| Cmd::Barriers {
             all: vec![
-                Barrier::Uav { flags: 0, res: NONE },
+                Barrier::Uav {
+                    flags: 0,
+                    res: NONE,
+                },
                 Barrier::Transition {
                     flags: 0,
                     res,
@@ -1159,7 +1275,10 @@ mod tests {
         };
         let barrier = |res, before, after, wait: bool| Cmd::Barriers {
             all: wait
-                .then_some(Barrier::Uav { flags: 0, res: NONE })
+                .then_some(Barrier::Uav {
+                    flags: 0,
+                    res: NONE,
+                })
                 .into_iter()
                 .chain([Barrier::Transition {
                     flags: 0,
@@ -1205,30 +1324,100 @@ mod tests {
         cmds.extend(in_place(dispatches.iter().copied().next().unwrap(), 62));
         cmds.extend(in_place(draws, 63));
         let mut next = 32;
-        let (out, n) = hoist_clamps(cmds.clone(), &HashSet::from([clamp]), &HashSet::from([clamp_root]), &dispatches, &mut next);
+        let (out, n) = hoist_clamps(
+            cmds.clone(),
+            &HashSet::from([clamp]),
+            &HashSet::from([clamp_root]),
+            &dispatches,
+            &mut next,
+        );
         assert_eq!((n, next), (2, 64));
         // The two clamps first, writing to their places.
-        let hoisted = |at| Va::At { res: HOISTED, offset: at };
-        let views: Vec<&Cmd> = out.iter().filter(|c| matches!(c, Cmd::RootView { param: 3, .. })).collect();
-        assert_eq!(views[0], &Cmd::RootView { graphics: false, kind: slot::UAV, param: 3, va: hoisted(32) });
-        assert_eq!(views[1], &Cmd::RootView { graphics: false, kind: slot::UAV, param: 3, va: hoisted(48) });
+        let hoisted = |at| Va::At {
+            res: HOISTED,
+            offset: at,
+        };
+        let views: Vec<&Cmd> = out
+            .iter()
+            .filter(|c| matches!(c, Cmd::RootView { param: 3, .. }))
+            .collect();
+        assert_eq!(
+            views[0],
+            &Cmd::RootView {
+                graphics: false,
+                kind: slot::UAV,
+                param: 3,
+                va: hoisted(32)
+            }
+        );
+        assert_eq!(
+            views[1],
+            &Cmd::RootView {
+                graphics: false,
+                kind: slot::UAV,
+                param: 3,
+                va: hoisted(48)
+            }
+        );
         assert_eq!(views[2..], [&view(3, 50, 0), &view(3, 50, 0)]);
         let first_draw = out.iter().position(|c| c == &draw(3)).unwrap();
-        let dispatched = out.iter().filter(|c| matches!(c, Cmd::Dispatch { .. })).count();
+        let dispatched = out
+            .iter()
+            .filter(|c| matches!(c, Cmd::Dispatch { .. }))
+            .count();
         assert_eq!(dispatched, 4);
-        assert!(out[..first_draw].iter().filter(|c| matches!(c, Cmd::Dispatch { .. })).count() == 2);
+        assert!(
+            out[..first_draw]
+                .iter()
+                .filter(|c| matches!(c, Cmd::Dispatch { .. }))
+                .count()
+                == 2
+        );
         // Their calls read there, with no barrier of theirs between the draws.
-        let calls: Vec<&Cmd> = out.iter().filter(|c| matches!(c, Cmd::Indirect { .. })).collect();
-        assert_eq!(calls, [&call(draws, HOISTED, 32), &call(draws, HOISTED, 48), &call(6, 50, 0), &call(draws, 50, 0)]);
+        let calls: Vec<&Cmd> = out
+            .iter()
+            .filter(|c| matches!(c, Cmd::Indirect { .. }))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                &call(draws, HOISTED, 32),
+                &call(draws, HOISTED, 48),
+                &call(6, 50, 0),
+                &call(draws, 50, 0)
+            ]
+        );
         let between = &out[first_draw..out.iter().position(|c| c == calls[1]).unwrap()];
-        assert!(!between.iter().any(|c| matches!(c, Cmd::Barriers { .. } | Cmd::Dispatch { .. })), "{between:?}");
+        assert!(
+            !between
+                .iter()
+                .any(|c| matches!(c, Cmd::Barriers { .. } | Cmd::Dispatch { .. })),
+            "{between:?}"
+        );
         // The buffer is common at the list's end.
-        assert_eq!(out.last(), Some(&Cmd::Barriers { all: vec![Barrier::Transition { flags: 0, res: HOISTED, sub: u32::MAX, before: 0x200, after: 0 }] }));
+        assert_eq!(
+            out.last(),
+            Some(&Cmd::Barriers {
+                all: vec![Barrier::Transition {
+                    flags: 0,
+                    res: HOISTED,
+                    sub: u32::MAX,
+                    before: 0x200,
+                    after: 0
+                }]
+            })
+        );
         // Nothing moves where the list wrote first.
         let mut wrote = vec![Cmd::Dispatch { groups: [1, 1, 1] }];
         wrote.extend(in_place(draws, 60));
         let mut next = 0;
-        let (same, n) = hoist_clamps(wrote.clone(), &HashSet::from([clamp]), &HashSet::from([clamp_root]), &dispatches, &mut next);
+        let (same, n) = hoist_clamps(
+            wrote.clone(),
+            &HashSet::from([clamp]),
+            &HashSet::from([clamp_root]),
+            &dispatches,
+            &mut next,
+        );
         assert_eq!((n, next), (0, 0));
         assert_eq!(same, wrote);
     }
@@ -1243,7 +1432,10 @@ mod tests {
             va: Va::At { res, offset },
         };
         let wait = Cmd::Barriers {
-            all: vec![Barrier::Uav { flags: 0, res: NONE }],
+            all: vec![Barrier::Uav {
+                flags: 0,
+                res: NONE,
+            }],
         };
         // A hoisted clamp of records at `src`, into the run's buffer 70 at
         // `to`, counted (by the word at 61:8) or not.
@@ -1261,7 +1453,12 @@ mod tests {
                 view(slot::SRV, 1, src.0, src.1),
                 view(slot::UAV, 2, 50, 0),
                 view(slot::UAV, 3, 70, to),
-                view(slot::SRV, 4, if counted { 61 } else { src.0 }, if counted { 8 } else { src.1 }),
+                view(
+                    slot::SRV,
+                    4,
+                    if counted { 61 } else { src.0 },
+                    if counted { 8 } else { src.1 },
+                ),
                 view(slot::UAV, 5, 50, 0),
                 Cmd::Dispatch { groups: [1, 1, 1] },
             ]
@@ -1270,7 +1467,13 @@ mod tests {
         cmds.extend(hoisted((60, 0), 0, false));
         // The destination made writable between two clamps.
         cmds.push(Cmd::Barriers {
-            all: vec![Barrier::Transition { flags: 0, res: 70, sub: u32::MAX, before: 0, after: 8 }],
+            all: vec![Barrier::Transition {
+                flags: 0,
+                res: 70,
+                sub: u32::MAX,
+                before: 0,
+                after: 8,
+            }],
         });
         cmds.extend(hoisted((60, 32), 48, true));
         // Four sources more: the fifth starts a second batch.
@@ -1282,20 +1485,39 @@ mod tests {
         let single = hoisted((60, 64), 400, false);
         cmds.extend(single.clone());
         let mut table = vec![7; 3];
-        let (out, batches, batched) = batch_clamps(cmds.clone(), &HashSet::from([clamp]), &HashSet::from([clamp_root]), &mut table);
+        let (out, batches, batched) = batch_clamps(
+            cmds.clone(),
+            &HashSet::from([clamp]),
+            &HashSet::from([clamp_root]),
+            &mut table,
+        );
         assert_eq!((batches, batched), (2, 5));
         // Sources 60, 61 (the count), 62, 63 in the first; 64 in the second.
         assert_eq!(table.len(), 3 + 5 * crate::batch::ENTRY);
-        let entry = |i: usize| &table[3 + i * crate::batch::ENTRY..3 + (i + 1) * crate::batch::ENTRY];
+        let entry =
+            |i: usize| &table[3 + i * crate::batch::ENTRY..3 + (i + 1) * crate::batch::ENTRY];
         assert_eq!(entry(0), [10, 12, 3, 2, 0, 0, 0, 0, 0, 0]);
         assert_eq!(entry(1), [10, 12, 3, 3, 0, 32, 1, 8, 48, 0]);
         assert_eq!(entry(2), [10, 12, 3, 2, 2, 0, 2, 0, 96, 0]);
         assert_eq!(entry(3), [10, 12, 3, 2, 3, 0, 3, 0, 144, 0]);
         assert_eq!(entry(4), [10, 12, 3, 2, 0, 0, 0, 0, 192, 0]);
-        let dispatches: Vec<usize> = out.iter().enumerate().filter(|c| matches!(c.1, Cmd::Dispatch { .. })).map(|c| c.0).collect();
+        let dispatches: Vec<usize> = out
+            .iter()
+            .enumerate()
+            .filter(|c| matches!(c.1, Cmd::Dispatch { .. }))
+            .map(|c| c.0)
+            .collect();
         assert_eq!(dispatches.len(), 3);
         assert_eq!(out[dispatches[0] - 4], view(slot::SRV, 5, BATCH_TABLE, 12));
-        assert_eq!(out[dispatches[1] - 4], view(slot::SRV, 5, BATCH_TABLE, 12 + 4 * 4 * crate::batch::ENTRY as u64));
+        assert_eq!(
+            out[dispatches[1] - 4],
+            view(
+                slot::SRV,
+                5,
+                BATCH_TABLE,
+                12 + 4 * 4 * crate::batch::ENTRY as u64
+            )
+        );
         assert_eq!(out[dispatches[0] - 3], view(slot::UAV, 6, 70, 0));
         assert_eq!(out[dispatches[0] - 2], view(slot::UAV, 7, 50, 0));
         assert_eq!(out[dispatches[0] - 1], view(slot::UAV, 8, 50, 0));

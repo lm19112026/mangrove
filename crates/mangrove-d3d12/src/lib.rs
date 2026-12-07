@@ -645,11 +645,10 @@ impl ID3DBlob_Impl for Blob_Impl {
     }
 }
 
+mod actions;
 mod alias;
 pub mod archive;
-mod actions;
 mod cache;
-pub mod queues;
 mod cmds;
 mod debug;
 mod draw;
@@ -669,12 +668,14 @@ mod kernels;
 mod lanes;
 mod memheap;
 mod msvc;
+mod mtl4;
 mod order;
 mod parallel;
 pub mod patches;
 mod pipeline;
 mod private;
 mod prof;
+pub mod queues;
 mod recycle;
 mod repeat;
 mod residency;

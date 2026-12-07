@@ -883,7 +883,10 @@ fn inplace_probe_6_remap_cpu_visible_tiles() {
     // (`MANGROVE_D3D12_TILES=1`) maps a null tile to a tile of zeros of its
     // own, as Metal's unmap is not reliable (`mangrove-d3d12`'s `tiles` test).
     let bytes = rig.fetch(&reserved, 0, K64).unwrap();
-    assert!(bytes.iter().all(|&byte| byte == 0), "null tile reads as zeros");
+    assert!(
+        bytes.iter().all(|&byte| byte == 0),
+        "null tile reads as zeros"
+    );
     // SAFETY: null-mapping the GPU view leaves the CPU heap tile alive.
     unsafe {
         assert_eq!(data.read(), 0x77);
@@ -912,11 +915,18 @@ fn inplace_probe_6_remap_cpu_visible_tiles() {
             assert!(tile.iter().all(|&byte| byte == 0x6a), "guest view to GPU");
             rig.store(&reserved, (2 * K64) as u64, &vec![0x43; K64])
                 .unwrap();
-            assert!(std::slice::from_raw_parts(alias, K64).iter().all(|&byte| byte == 0x43));
+            assert!(
+                std::slice::from_raw_parts(alias, K64)
+                    .iter()
+                    .all(|&byte| byte == 0x43)
+            );
             assert_ne!(mem::UnmapViewOfFile(view), 0);
             windows_sys::Win32::Foundation::CloseHandle(section);
             let tile = rig.fetch(&reserved, (2 * K64) as u64, K64).unwrap();
-            assert!(tile.iter().all(|&byte| byte == 0x43), "GPU after guest unmap");
+            assert!(
+                tile.iter().all(|&byte| byte == 0x43),
+                "GPU after guest unmap"
+            );
         }
     }
 }

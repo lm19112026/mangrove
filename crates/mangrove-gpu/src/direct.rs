@@ -1424,7 +1424,10 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     // Held heaps are let go at a later batch, empty if need be.
     PENDING.store(
         state.book.has_pending()
-            || !REFRESHES.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || !REFRESHES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
             || WROTE_SHARED.load(Ordering::Acquire) > WAITED.load(Ordering::Acquire)
             || !state.let_go.is_empty()
             || !state.let_go_buffers.is_empty()
@@ -1802,7 +1805,9 @@ fn refresh_on_gpu(
 ) {
     use crate::backend::HostGpu;
     use windows::core::Interface;
-    let Some(host) = crate::host::host() else { return };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
     let Ok(list) = host.new_list() else { return };
     let mut n = 0u64;
     let mut seen = std::collections::HashSet::new();
@@ -1812,16 +1817,20 @@ fn refresh_on_gpu(
             continue;
         }
         let (a, end) = (*at as u64, (*at + *len) as u64);
-        let Some(span) = crate::shadow::find_aliased_covering(a, end)
-            .filter(|s| s.is_aliased())
+        let Some(span) = crate::shadow::find_aliased_covering(a, end).filter(|s| s.is_aliased())
         else {
             continue;
         };
         let len = (*len as u64).min(copy.left(a));
         // SAFETY: an open list; live buffers holding both ranges.
         unsafe {
-            list.list
-                .CopyBufferRegion(&copy.buffer, copy.offset(a), &span.buffer, span.offset(a), len);
+            list.list.CopyBufferRegion(
+                &copy.buffer,
+                copy.offset(a),
+                &span.buffer,
+                span.offset(a),
+                len,
+            );
         }
         list.keep(&copy.buffer);
         list.keep(&span.buffer);
@@ -2835,8 +2844,7 @@ pub(crate) fn take(value: u64) -> Option<Batch> {
         }
     });
     let mut batch = batch;
-    batch.refreshes =
-        std::mem::take(&mut *REFRESHES.lock().unwrap_or_else(|e| e.into_inner()));
+    batch.refreshes = std::mem::take(&mut *REFRESHES.lock().unwrap_or_else(|e| e.into_inner()));
     Some(batch)
 }
 
@@ -3223,7 +3231,10 @@ mod tests {
         assert!(!decide(Some("0"), Some(128 * GIB)));
         assert!(decide(Some("1"), Some(128 * GIB)));
         assert!(decide(Some("1"), Some(32 * GIB)));
-        assert!(decide(Some("1"), Some(32 * GIB - 4096)), "a 32 GB Mac under Wine");
+        assert!(
+            decide(Some("1"), Some(32 * GIB - 4096)),
+            "a 32 GB Mac under Wine"
+        );
         assert!(
             !decide(Some("1"), Some(24 * GIB)),
             "24 GB Macs: GTA's 11.7 GB of heaps are wired"

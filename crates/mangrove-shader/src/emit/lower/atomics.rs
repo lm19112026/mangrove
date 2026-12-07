@@ -152,7 +152,9 @@ impl<'a> Lower<'a> {
             // Done from the start: a helper lane, and a lane the umax
             // reduction reduced to a representative's member.
             let start = if self.s.pixel {
-                let helper = self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, i1, 221, &[]);
+                let helper = self
+                    .s
+                    .op(c, "isHelperLane.i1", Attr::ReadOnly, i1, 221, &[]);
                 self.s.m.bin(c, Bin::Or, helper, not_rep)
             } else {
                 not_rep
@@ -263,7 +265,10 @@ impl<'a> Lower<'a> {
         let tries = self.s.m.phi(spin, i32t);
         let more = self.s.m.bin(spin, Bin::Add, tries, one);
         self.s.m.set_phi(tries, vec![(zero, head), (more, spin)]);
-        let limit = k(self, crate::emit::shader::atomic_lock_spins(self.x.native.stage));
+        let limit = k(
+            self,
+            crate::emit::shader::atomic_lock_spins(self.x.native.stage),
+        );
         let out = self.s.m.cmp(spin, pred::IUGE, more, limit);
         let leave = self.s.m.bin(spin, Bin::Or, won, out);
         self.s.m.terminate(spin, Term::CondBr(leave, held, spin));

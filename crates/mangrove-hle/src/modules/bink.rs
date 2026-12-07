@@ -279,7 +279,19 @@ wrapper!(goto, 8, 0);
 /// so either goes through whole. A callee reads only the arguments it has
 /// and the caller frees the stack (the x64 convention), so slots beyond a
 /// call's are never a problem.
-type Copy = extern "system" fn(*mut Movie, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
+type Copy = extern "system" fn(
+    *mut Movie,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+) -> usize;
 
 /// A frame of a skipped movie is never decoded: none is copied to the
 /// title's memory (which keeps what it held, not the frame buffers' leftovers),
@@ -460,9 +472,21 @@ mod tests {
         let mut logo = movie(90, 0);
         let logo_ptr: *mut Movie = &mut *logo;
         assert_eq!(wait(logo_ptr, 0, 0, 0), 0);
-        assert_eq!((PAUSES.load(Ordering::Relaxed), PAUSED.load(Ordering::Relaxed)), (1, 1));
+        assert_eq!(
+            (
+                PAUSES.load(Ordering::Relaxed),
+                PAUSED.load(Ordering::Relaxed)
+            ),
+            (1, 1)
+        );
         pause(logo_ptr, 0, 0, 0);
-        assert_eq!((PAUSES.load(Ordering::Relaxed), PAUSED.load(Ordering::Relaxed)), (2, 1));
+        assert_eq!(
+            (
+                PAUSES.load(Ordering::Relaxed),
+                PAUSED.load(Ordering::Relaxed)
+            ),
+            (2, 1)
+        );
         close(logo_ptr, 0, 0, 0);
 
         // A structure that does not read as a movie is not written to.
@@ -476,7 +500,12 @@ mod tests {
 
         // Copies: a skipped movie's frame is not copied; another movie's
         // copy gets all eleven argument slots.
-        let address = wrap_with(Mode::NotLooping, dll, "BinkCopyToBufferRect", dll_copy as *const () as usize);
+        let address = wrap_with(
+            Mode::NotLooping,
+            dll,
+            "BinkCopyToBufferRect",
+            dll_copy as *const () as usize,
+        );
         // SAFETY: the wrapper has `Copy`'s shape.
         let copy = unsafe { std::mem::transmute::<usize, Copy>(address) };
         let mut intro = movie(300, 0);

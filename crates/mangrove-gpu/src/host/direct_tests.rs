@@ -906,8 +906,8 @@ fn what_a_copy_over_direct_memory_is_written_reaches_direct_readers_after_it() {
     let (src, mid, out) = (m.page(0), m.page(0) + 0x1000, m.page(1));
     write(src, |k| 0x4000 + k as u32);
     // A host copy of its own over `mid` (as a typed view gets one).
-    let (copy, own) = crate::shadow::for_view(mid as u64 + 4, BYTES as u64, 16)
-        .expect("a copy of its own");
+    let (copy, own) =
+        crate::shadow::for_view(mid as u64 + 4, BYTES as u64, 16).expect("a copy of its own");
     assert!(own && !copy.is_aliased());
     let list = host.new_list().unwrap();
     // `copy[mid..] = src + 1`, written through the copy.

@@ -73,7 +73,13 @@ fn to_qpc(now_qpc: f64, now: Instant, t: Instant) -> f64 {
 }
 
 /// A title submission (`queue::execute`), from its `Instant`s.
-pub(crate) fn title(lists: u32, arrived: Instant, settled: Instant, locked: Instant, held: Instant) {
+pub(crate) fn title(
+    lists: u32,
+    arrived: Instant,
+    settled: Instant,
+    locked: Instant,
+    held: Instant,
+) {
     let (q, now) = (qpc_ms_now(), Instant::now());
     let e = Event::Title {
         lists,
@@ -127,14 +133,28 @@ pub(crate) fn report(frame: u64) {
     let parts: Vec<String> = events
         .iter()
         .map(|e| match *e {
-            Event::Title { lists, arrived, settled, locked, held } => format!(
+            Event::Title {
+                lists,
+                arrived,
+                settled,
+                locked,
+                held,
+            } => format!(
                 "T{lists} {:.1}>{:.1}>{:.1}>{:.1}",
                 r(arrived),
                 r(settled),
                 r(locked),
                 r(held)
             ),
-            Event::Flight { fence, segments, second_queue, asked, landed, prepared, sent } => format!(
+            Event::Flight {
+                fence,
+                segments,
+                second_queue,
+                asked,
+                landed,
+                prepared,
+                sent,
+            } => format!(
                 "F{fence}{}x{segments} {:.1}>{:.1}>{:.1}>{:.1}",
                 if second_queue { "c" } else { "" },
                 r(asked),

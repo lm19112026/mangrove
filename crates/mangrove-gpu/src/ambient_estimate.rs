@@ -219,7 +219,16 @@ pub(crate) fn announce() {
     if let Some(share) = share() {
         tracing::info!(
             "{}",
-            set::start_line(share, shade(), left(), air_bound(), settle(), reflect_part(), mix(), floor_share())
+            set::start_line(
+                share,
+                shade(),
+                left(),
+                air_bound(),
+                settle(),
+                reflect_part(),
+                mix(),
+                floor_share()
+            )
         );
     }
 }
@@ -269,7 +278,10 @@ fn stage(pass: &str, name: PCSTR) -> windows::core::Result<Stage> {
     use crate::compute::{Param, srv, uav};
     let ranges = [uav(0, 1), srv(0, 2)];
     let params = [
-        Param::Constants { register: 0, count: set::CONSTANTS as u32 },
+        Param::Constants {
+            register: 0,
+            count: set::CONSTANTS as u32,
+        },
         Param::Table(&ranges),
         Param::Uav { register: 1 },
         Param::Uav { register: 2 },
@@ -291,7 +303,9 @@ fn make(host: &Host) -> windows::core::Result<Pass> {
     // Buffers the CPU sees too (`log` reads them), all zero to begin with:
     // nothing kept, no light.
     let buffer = |bytes: u64, what: &'static str| {
-        let (buffer, data) = host.shared_buffer(bytes).ok_or_else(windows::core::Error::empty)?;
+        let (buffer, data) = host
+            .shared_buffer(bytes)
+            .ok_or_else(windows::core::Error::empty)?;
         // SAFETY: the mapping holds the whole buffer.
         unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
         crate::host::name(&buffer, || what.into());
@@ -327,7 +341,9 @@ fn pass(host: &Host) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         make(host)
-            .inspect_err(|e| tracing::warn!(error = %e, "no ambient estimate: its passes were not made"))
+            .inspect_err(
+                |e| tracing::warn!(error = %e, "no ambient estimate: its passes were not made"),
+            )
             .ok()
     })
     .as_ref()
@@ -370,10 +386,19 @@ impl Pass {
                 self.views.GetGPUDescriptorHandleForHeapStart(),
             )
         };
-        let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + (slot * self.step) as usize };
+        let at = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: cpu.ptr + (slot * self.step) as usize,
+        };
         let uav_view = match written.map(|w| w.slices).filter(|&slices| slices > 0) {
-            Some(slices) => UavView::Texture3D { mip_slice: 0, first_w_slice: 0, w_size: slices },
-            None => UavView::Texture2D { mip_slice: 0, plane_slice: 0 },
+            Some(slices) => UavView::Texture3D {
+                mip_slice: 0,
+                first_w_slice: 0,
+                w_size: slices,
+            },
+            None => UavView::Texture2D {
+                mip_slice: 0,
+                plane_slice: 0,
+            },
         };
         host.create_uav(
             written.map(|w| w.image),
@@ -383,7 +408,9 @@ impl Pass {
             }),
             at,
         );
-        let beside = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at.ptr + self.step as usize };
+        let beside = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: at.ptr + self.step as usize,
+        };
         host.create_srv(
             read.map(|r| r.image),
             Some(&SrvDesc {
@@ -398,7 +425,9 @@ impl Pass {
             }),
             beside,
         );
-        let third = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at.ptr + 2 * self.step as usize };
+        let third = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: at.ptr + 2 * self.step as usize,
+        };
         host.create_srv(
             sky.map(|s| s.image),
             Some(&SrvDesc {
@@ -416,7 +445,9 @@ impl Pass {
             third,
         );
         list.set_descriptor_heaps(&[&self.views]);
-        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + u64::from(slot * self.step) }
+        D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: gpu.ptr + u64::from(slot * self.step),
+        }
     }
 
     /// Records one pass: its root signature and pipeline, the constants,
@@ -434,14 +465,26 @@ impl Pass {
         // The pass is named among the list's pipelines (the slow
         // submission line, the device-removed report), and noted as a
         // command of its own in diagnostics builds.
-        host_list.bind_pipeline(&format!("[ambient estimate: {name}]"), &stage.pso, &stage.root);
+        host_list.bind_pipeline(
+            &format!("[ambient estimate: {name}]"),
+            &stage.pso,
+            &stage.root,
+        );
         #[cfg(feature = "diagnostics")]
-        host_list.note_op(|| format!("estimate [ambient estimate: {name}] {}x{}x{}", groups[0], groups[1], groups[2]));
+        host_list.note_op(|| {
+            format!(
+                "estimate [ambient estimate: {name}] {}x{}x{}",
+                groups[0], groups[1], groups[2]
+            )
+        });
         host_list.set_compute_root_signature(&stage.root);
         host_list.set_pipeline_state(&stage.pso);
         host_list.set_compute_constants(0, constants, 0);
         host_list.set_compute_descriptor_table(1, &table);
-        for (parameter, buffer) in [&self.cells, &self.cells, &self.points, &self.points].into_iter().enumerate() {
+        for (parameter, buffer) in [&self.cells, &self.cells, &self.points, &self.points]
+            .into_iter()
+            .enumerate()
+        {
             // SAFETY: live buffers owned by `Pass`.
             let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
             host_list.set_compute_uav(2 + parameter as u32, gpu_va);
@@ -468,7 +511,14 @@ impl Pass {
         let constants = set::constants(&set::Pass { size, ..*given });
         list.uav_barrier();
         let table = self.table(host, list, None, Some(radiance), sky);
-        self.run(list, "keep", &self.keep, &constants, table, [set::CX / 8, set::CY / 4, 1]);
+        self.run(
+            list,
+            "keep",
+            &self.keep,
+            &constants,
+            table,
+            [set::CX / 8, set::CY / 4, 1],
+        );
         self.run(list, "mean", &self.mean, &constants, table, [1, 1, 1]);
     }
 
@@ -488,15 +538,40 @@ impl Pass {
         list.keep(&self.cells);
         list.keep(&self.points);
         list.keep(&self.views);
-        let constants = set::constants(&set::Pass { size, flat: depth.is_none(), ..*given });
+        let constants = set::constants(&set::Pass {
+            size,
+            flat: depth.is_none(),
+            ..*given
+        });
         list.uav_barrier();
         let table = self.table(host, list, Some(light), depth, None);
         // (The probe may leave the gather out: the points stay.)
         if depth.is_some() && left_out() & set::NO_GATHER == 0 {
-            self.run(list, "place", &self.place, &constants, table, [set::CX / 8, set::CY / 4, 1]);
-            self.run(list, "gather", &self.gather, &constants, table, [set::PX / 8, set::PY / 2, 1]);
+            self.run(
+                list,
+                "place",
+                &self.place,
+                &constants,
+                table,
+                [set::CX / 8, set::CY / 4, 1],
+            );
+            self.run(
+                list,
+                "gather",
+                &self.gather,
+                &constants,
+                table,
+                [set::PX / 8, set::PY / 2, 1],
+            );
         }
-        self.run(list, "raise", &self.raise, &constants, table, [size[0].div_ceil(8), size[1].div_ceil(8), 1]);
+        self.run(
+            list,
+            "raise",
+            &self.raise,
+            &constants,
+            table,
+            [size[0].div_ceil(8), size[1].div_ceil(8), 1],
+        );
     }
 }
 
@@ -504,14 +579,29 @@ impl Pass {
     /// The air's bound: the volume `scattered` (of `size` texels and
     /// `slices` slices, in the unordered-access state in `list` now) holds
     /// no more than a multiple of the light around.
-    fn air(&self, host: &Host, list: &HostList, scattered: Image, size: [u32; 2], given: &set::Pass) {
+    fn air(
+        &self,
+        host: &Host,
+        list: &HostList,
+        scattered: Image,
+        size: [u32; 2],
+        given: &set::Pass,
+    ) {
         list.keep(&self.cells);
         list.keep(&self.points);
         list.keep(&self.views);
-        let constants = set::constants(&set::Pass { size, slices: scattered.slices, ..*given });
+        let constants = set::constants(&set::Pass {
+            size,
+            slices: scattered.slices,
+            ..*given
+        });
         list.uav_barrier();
         let table = self.table(host, list, Some(scattered), None, None);
-        let groups = [size[0].div_ceil(8), size[1].div_ceil(8), scattered.slices.div_ceil(2)];
+        let groups = [
+            size[0].div_ceil(8),
+            size[1].div_ceil(8),
+            scattered.slices.div_ceil(2),
+        ];
         self.run(list, "air", &self.air, &constants, table, groups);
     }
 
@@ -525,7 +615,14 @@ impl Pass {
         let constants = set::constants(&set::Pass { size, ..*given });
         list.uav_barrier();
         let table = self.table(host, list, Some(image), None, None);
-        self.run(list, "hold", &self.hold, &constants, table, [size[0].div_ceil(8), size[1].div_ceil(8), 1]);
+        self.run(
+            list,
+            "hold",
+            &self.hold,
+            &constants,
+            table,
+            [size[0].div_ceil(8), size[1].div_ceil(8), 1],
+        );
     }
 }
 
@@ -549,25 +646,41 @@ pub(crate) fn log(frames: f64) {
     let Some(share) = share() else {
         return;
     };
-    let per_frame = [0, 1, 2, 3].map(|i| RECORDED[i].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
-    let made = KEPT.load(Ordering::Relaxed).then(|| host().and_then(pass)).flatten();
+    let per_frame =
+        [0, 1, 2, 3].map(|i| RECORDED[i].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    let made = KEPT
+        .load(Ordering::Relaxed)
+        .then(|| host().and_then(pass))
+        .flatten();
     let seen = made.map(|pass| {
         // SAFETY: inside the buffers' mappings, which live as the passes do.
-        let float4 = |at: usize, index: u32| unsafe { ((at + index as usize * 16) as *const [f32; 4]).read_volatile() };
+        let float4 = |at: usize, index: u32| unsafe {
+            ((at + index as usize * 16) as *const [f32; 4]).read_volatile()
+        };
         let rgb = |index: u32| {
             let v = float4(pass.cells_at, index);
             [v[0], v[1], v[2]]
         };
         let (mean, floor) = (rgb(set::CELLS), rgb(set::FLOOR_AT));
         let luminance = floor[0] * 0.2126 + floor[1] * 0.7152 + floor[2] * 0.0722;
-        let points = (0..set::PX * set::PY).map(|i| [0, 1, 2].map(|colour| float4(pass.points_at, i * 3 + colour)[3]));
+        let points = (0..set::PX * set::PY)
+            .map(|i| [0, 1, 2].map(|colour| float4(pass.points_at, i * 3 + colour)[3]));
         let (points, written, under) = set::over_the_picture(points, share, luminance);
-        set::Seen { mean, floor, points, written, under }
+        set::Seen {
+            mean,
+            floor,
+            points,
+            written,
+            under,
+        }
     });
     // The probe: the frames of the line above were recorded with the step
     // that is on now; the next lines' with the next, if this one is over.
     let step = probe().map(|each| set::probe_step(LINES.fetch_add(1, Ordering::Relaxed), each));
-    tracing::info!("{}", set::frame_line(share, floor_share(), seen, per_frame, step));
+    tracing::info!(
+        "{}",
+        set::frame_line(share, floor_share(), seen, per_frame, step)
+    );
 }
 
 /// What the passes are given now.
@@ -645,7 +758,11 @@ pub(crate) fn keep(list: &HostList, radiance: This) -> bool {
     ) {
         list.texture_barrier(&copy.texture, before, after);
     }
-    let radiance = Image { image: &copy.texture, format, slices: 0 };
+    let radiance = Image {
+        image: &copy.texture,
+        format,
+        slices: 0,
+    };
     // The floor: a share of the constant stand-in's light as it is now,
     // from the sky dome if that light follows it and the title has drawn
     // it (read in the format its program draws it in).
@@ -664,7 +781,8 @@ pub(crate) fn keep(list: &HostList, radiance: This) -> bool {
         let d = unsafe { dome.texture.GetDesc() };
         sky_size = [d.Width as u32, d.Height];
         list.keep(&dome.texture);
-        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0;
+        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0;
         if let Some((before, after)) = list.move_texture_states(dome, TextureState(read as u32)) {
             list.texture_barrier(&dome.texture, before, after);
         }
@@ -681,7 +799,11 @@ pub(crate) fn keep(list: &HostList, radiance: This) -> bool {
             );
         });
     }
-    let dome = dome.as_ref().map(|dome| Image { image: &dome.texture, format: DXGI_FORMAT_R16G16B16A16_FLOAT, slices: 0 });
+    let dome = dome.as_ref().map(|dome| Image {
+        image: &dome.texture,
+        format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+        slices: 0,
+    });
     // The slow mean goes on by the time since the last keeping.
     let ms = frame_ms();
     let given = set::Pass {
@@ -692,7 +814,14 @@ pub(crate) fn keep(list: &HostList, radiance: This) -> bool {
         sky_size,
         ..settings(share)
     };
-    pass.keep(host, list, radiance, [d.Width as u32, d.Height], dome, &given);
+    pass.keep(
+        host,
+        list,
+        radiance,
+        [d.Width as u32, d.Height],
+        dome,
+        &given,
+    );
     // And back to the state its program left it in: whatever comes after
     // us, in this list or the next, finds the image as it does without the
     // estimate.
@@ -726,7 +855,8 @@ pub(crate) fn raise(list: &HostList, light: This, depth: Option<This>) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { light.texture.GetDesc() };
     if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        || !(d.Format == DXGI_FORMAT_R32_TYPELESS || viewed_as(&light, d.Format, DXGI_FORMAT_R32_UINT))
+        || !(d.Format == DXGI_FORMAT_R32_TYPELESS
+            || viewed_as(&light, d.Format, DXGI_FORMAT_R32_UINT))
     {
         static REFUSED: std::sync::Once = std::sync::Once::new();
         REFUSED.call_once(|| {
@@ -768,9 +898,24 @@ pub(crate) fn raise(list: &HostList, light: This, depth: Option<This>) -> bool {
     if let Some(depth) = &depth {
         list.keep(depth);
     }
-    let image = Image { image: &light.texture, format: DXGI_FORMAT_R32_UINT, slices: 0 };
-    let depth = depth.as_ref().map(|d| Image { image: d, format: DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, slices: 0 });
-    pass.raise(host, list, image, depth, [d.Width as u32, d.Height], &settings(share));
+    let image = Image {
+        image: &light.texture,
+        format: DXGI_FORMAT_R32_UINT,
+        slices: 0,
+    };
+    let depth = depth.as_ref().map(|d| Image {
+        image: d,
+        format: DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+        slices: 0,
+    });
+    pass.raise(
+        host,
+        list,
+        image,
+        depth,
+        [d.Width as u32, d.Height],
+        &settings(share),
+    );
     RECORDED[1].fetch_add(1, Ordering::Relaxed);
     if depth.is_some() {
         RAISED.fetch_add(1, Ordering::Relaxed);
@@ -823,8 +968,18 @@ pub(crate) fn air(list: &HostList, scattered: This) -> bool {
         );
     });
     list.keep(&copy.texture);
-    let scattered = Image { image: &copy.texture, format, slices };
-    pass.air(host, list, scattered, [d.Width as u32, d.Height], &settings(share));
+    let scattered = Image {
+        image: &copy.texture,
+        format,
+        slices,
+    };
+    pass.air(
+        host,
+        list,
+        scattered,
+        [d.Width as u32, d.Height],
+        &settings(share),
+    );
     RECORDED[2].fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -839,7 +994,10 @@ pub(crate) fn hold(list: &HostList, image: This) -> bool {
         return false;
     };
     // The points' light is of the last raising: none before one.
-    if reflect_part() <= 0.0 || RAISED.load(Ordering::Relaxed) == 0 || left_out() & set::NO_HOLD != 0 {
+    if reflect_part() <= 0.0
+        || RAISED.load(Ordering::Relaxed) == 0
+        || left_out() & set::NO_HOLD != 0
+    {
         return false;
     }
     let Some(copy) = crate::resource::host_copy(image) else {
@@ -848,7 +1006,8 @@ pub(crate) fn hold(list: &HostList, image: This) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { copy.texture.GetDesc() };
     if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        || !(d.Format == DXGI_FORMAT_R32_TYPELESS || viewed_as(&copy, d.Format, DXGI_FORMAT_R32_UINT))
+        || !(d.Format == DXGI_FORMAT_R32_TYPELESS
+            || viewed_as(&copy, d.Format, DXGI_FORMAT_R32_UINT))
     {
         return false;
     }
@@ -865,8 +1024,18 @@ pub(crate) fn hold(list: &HostList, image: This) -> bool {
         );
     });
     list.keep(&copy.texture);
-    let reflections = Image { image: &copy.texture, format: DXGI_FORMAT_R32_UINT, slices: 0 };
-    pass.hold(host, list, reflections, [d.Width as u32, d.Height], &settings(share));
+    let reflections = Image {
+        image: &copy.texture,
+        format: DXGI_FORMAT_R32_UINT,
+        slices: 0,
+    };
+    pass.hold(
+        host,
+        list,
+        reflections,
+        [d.Width as u32, d.Height],
+        &settings(share),
+    );
     RECORDED[3].fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -910,11 +1079,26 @@ mod tests {
         state: TextureState,
         keep: &mut Vec<ID3D12Resource>,
     ) -> ID3D12Resource {
-        let texture = crate::composite::result_texture(&host.device, size[0].into(), size[1], format).unwrap();
-        let (upload, data) = host.upload_buffer(u64::from(pitch) * u64::from(size[1])).unwrap();
+        let texture =
+            crate::composite::result_texture(&host.device, size[0].into(), size[1], format)
+                .unwrap();
+        let (upload, data) = host
+            .upload_buffer(u64::from(pitch) * u64::from(size[1]))
+            .unwrap();
         fill(data);
-        list.texture_barrier(&texture, TextureState::UNORDERED_ACCESS, TextureState::COPY_DEST);
-        list.copy_texture_region(&whole(&texture), 0, 0, 0, &rows(&upload, format, size, 1, pitch), None);
+        list.texture_barrier(
+            &texture,
+            TextureState::UNORDERED_ACCESS,
+            TextureState::COPY_DEST,
+        );
+        list.copy_texture_region(
+            &whole(&texture),
+            0,
+            0,
+            0,
+            &rows(&upload, format, size, 1, pitch),
+            None,
+        );
         list.texture_barrier(&texture, TextureState::COPY_DEST, state);
         keep.push(upload);
         texture
@@ -941,7 +1125,11 @@ mod tests {
                 unsafe {
                     for y in 0..size[1] {
                         let row = &words[(y * size[0]) as usize..((y + 1) * size[0]) as usize];
-                        std::ptr::copy_nonoverlapping(row.as_ptr().cast::<u8>(), data.add((y * pitch) as usize), row.len() * 4);
+                        std::ptr::copy_nonoverlapping(
+                            row.as_ptr().cast::<u8>(),
+                            data.add((y * pitch) as usize),
+                            row.len() * 4,
+                        );
                     }
                 }
             },
@@ -977,7 +1165,9 @@ mod tests {
     /// The `float4`s of a buffer of ours the CPU sees, from `first` on.
     fn floats(at: usize, first: u32, count: u32) -> Vec<V4> {
         // SAFETY: inside the buffer's mapping; the submission has run.
-        (0..count).map(|i| unsafe { ((at + ((first + i) * 16) as usize) as *const V4).read_volatile() }).collect()
+        (0..count)
+            .map(|i| unsafe { ((at + ((first + i) * 16) as usize) as *const V4).read_volatile() })
+            .collect()
     }
 
     fn near(a: f32, b: f32, part: f32) -> bool {
@@ -993,7 +1183,11 @@ mod tests {
 
     fn depth_at(_: u32, y: u32) -> f32 {
         let down = ((y as f32 + 0.5) / LIGHT[1] as f32 * 2.0 - 1.0) * 0.45;
-        0.1 / if down > 0.0 { (0.6 / down).min(3.0) } else { 3.0 }
+        0.1 / if down > 0.0 {
+            (0.6 / down).min(3.0)
+        } else {
+            3.0
+        }
     }
 
     fn radiance_at(x: u32, y: u32) -> V3 {
@@ -1012,16 +1206,31 @@ mod tests {
     /// image holding `was` before: the cells' light, the slow mean, the
     /// cells' places, the points and the light image after.
     #[allow(clippy::type_complexity)]
-    fn run(host: &Host, pass: &Pass, given: &set::Pass, was: V3, depth: bool) -> (Vec<V4>, V4, Vec<V4>, Vec<V4>, Vec<u32>, V4) {
+    fn run(
+        host: &Host,
+        pass: &Pass,
+        given: &set::Pass,
+        was: V3,
+        depth: bool,
+    ) -> (Vec<V4>, V4, Vec<V4>, Vec<V4>, Vec<u32>, V4) {
         let run = host.new_list().unwrap();
         let mut keep = Vec::new();
         // The sky dome, where the floor follows it.
-        let given = &set::Pass { sky_size: SKY, ..*given };
+        let given = &set::Pass {
+            sky_size: SKY,
+            ..*given
+        };
         let dome = (given.sky[0] > 0.0).then(|| sky_texture(host, &run, &mut keep));
-        let dome = dome.as_ref().map(|dome| Image { image: dome, format: DXGI_FORMAT_R16G16B16A16_FLOAT, slices: 0 });
+        let dome = dome.as_ref().map(|dome| Image {
+            image: dome,
+            format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            slices: 0,
+        });
         let read = TextureState::NON_PIXEL_SHADER_RESOURCE;
         let texels = |size: [u32; 2], at: &dyn Fn(u32, u32) -> u32| -> Vec<u32> {
-            (0..size[0] * size[1]).map(|i| at(i % size[0], i / size[0])).collect()
+            (0..size[0] * size[1])
+                .map(|i| at(i % size[0], i / size[0]))
+                .collect()
         };
         let radiance = texture(
             host,
@@ -1050,23 +1259,59 @@ mod tests {
             TextureState::UNORDERED_ACCESS,
             &mut keep,
         );
-        pass.keep(host, &run, Image { image: &radiance, format: DXGI_FORMAT_R11G11B10_FLOAT, slices: 0 }, RADIANCE, dome, given);
+        pass.keep(
+            host,
+            &run,
+            Image {
+                image: &radiance,
+                format: DXGI_FORMAT_R11G11B10_FLOAT,
+                slices: 0,
+            },
+            RADIANCE,
+            dome,
+            given,
+        );
         pass.raise(
             host,
             &run,
-            Image { image: &light, format: DXGI_FORMAT_R32_UINT, slices: 0 },
-            depth.then_some(Image { image: &scene_depth, format: DXGI_FORMAT_R32_FLOAT, slices: 0 }),
+            Image {
+                image: &light,
+                format: DXGI_FORMAT_R32_UINT,
+                slices: 0,
+            },
+            depth.then_some(Image {
+                image: &scene_depth,
+                format: DXGI_FORMAT_R32_FLOAT,
+                slices: 0,
+            }),
             LIGHT,
             given,
         );
         let pitch = (LIGHT[0] * 4).next_multiple_of(256);
-        let (back, data) = host.readback_buffer(u64::from(pitch) * u64::from(LIGHT[1])).unwrap();
-        run.texture_barrier(&light, TextureState::UNORDERED_ACCESS, TextureState::COPY_SOURCE);
-        run.copy_texture_region(&rows(&back, DXGI_FORMAT_R32_UINT, LIGHT, 1, pitch), 0, 0, 0, &whole(&light), None);
+        let (back, data) = host
+            .readback_buffer(u64::from(pitch) * u64::from(LIGHT[1]))
+            .unwrap();
+        run.texture_barrier(
+            &light,
+            TextureState::UNORDERED_ACCESS,
+            TextureState::COPY_SOURCE,
+        );
+        run.copy_texture_region(
+            &rows(&back, DXGI_FORMAT_R32_UINT, LIGHT, 1, pitch),
+            0,
+            0,
+            0,
+            &whole(&light),
+            None,
+        );
         run.close();
         host.execute(&[&run]);
         // SAFETY: the copy has run; inside the mapped buffer.
-        let written = texels(LIGHT, &|x, y| unsafe { data.add((y * pitch + x * 4) as usize).cast::<u32>().read_volatile() });
+        let written = texels(LIGHT, &|x, y| unsafe {
+            data.add((y * pitch + x * 4) as usize)
+                .cast::<u32>()
+                .read_volatile()
+        });
         let cells = floats(pass.cells_at, 0, set::CELLS);
         let mean = floats(pass.cells_at, set::CELLS, 1)[0];
         let places = floats(pass.cells_at, set::CELLS + 1, set::CELLS);
@@ -1099,7 +1344,11 @@ mod tests {
     const SKY: [u32; 2] = [16, 8];
 
     fn sky_at(x: u32, y: u32) -> V3 {
-        if x < 8 { [2.0, 4.0, if y == 3 { 32.0 } else { 6.0 }] } else { [0.5, 0.25, 0.125] }
+        if x < 8 {
+            [2.0, 4.0, if y == 3 { 32.0 } else { 6.0 }]
+        } else {
+            [0.5, 0.25, 0.125]
+        }
     }
 
     /// A value as a 16-bit float; exact for the values used here.
@@ -1130,7 +1379,9 @@ mod tests {
                     for y in 0..SKY[1] {
                         for x in 0..SKY[0] {
                             let [r, g, b] = sky_at(x, y).map(half);
-                            data.add((y * pitch + x * 8) as usize).cast::<[u16; 4]>().write_unaligned([r, g, b, half(1.0)]);
+                            data.add((y * pitch + x * 8) as usize)
+                                .cast::<[u16; 4]>()
+                                .write_unaligned([r, g, b, half(1.0)]);
                         }
                     }
                 }
@@ -1164,7 +1415,12 @@ mod tests {
             return;
         };
         let pass = make(host).expect("the passes");
-        let scene = Scene { depth: &depth_at, size: LIGHT, near: 0.1, tan_y: 0.45 };
+        let scene = Scene {
+            depth: &depth_at,
+            size: LIGHT,
+            near: 0.1,
+            tan_y: 0.45,
+        };
         let base = BASE;
         let want_cells = reference::keep(&radiance_at, RADIANCE);
         let want_places = scene.place();
@@ -1172,47 +1428,118 @@ mod tests {
         let mut slow = [0.0f32; 4];
         for (given, was, depth) in [
             (base, [9.0, 0.0, 9.0], true),
-            (set::Pass { most: 4.0, shade: [0.0, 0.6, 0.1, 0.45], ..base }, [9.0, 0.0, 9.0], true),
+            (
+                set::Pass {
+                    most: 4.0,
+                    shade: [0.0, 0.6, 0.1, 0.45],
+                    ..base
+                },
+                [9.0, 0.0, 9.0],
+                true,
+            ),
             // 0.5 s after a jump of 2 fresh seconds: what was left counts
             // for 1.75 times the estimate.
-            (set::Pass { most: 4.0, fresh: 2.0, jump: 3.0, ..base }, [9.0, 0.0, 9.0], true),
+            (
+                set::Pass {
+                    most: 4.0,
+                    fresh: 2.0,
+                    jump: 3.0,
+                    ..base
+                },
+                [9.0, 0.0, 9.0],
+                true,
+            ),
             // Another mix: half the slow mean, no turn, narrower bounds.
-            (set::Pass { mix: [0.5, 0.0, 0.5, 1.5], ..base }, [0.0; 3], true),
+            (
+                set::Pass {
+                    mix: [0.5, 0.0, 0.5, 1.5],
+                    ..base
+                },
+                [0.0; 3],
+                true,
+            ),
             // A floor of a constant light, and one that follows the sky
             // dome (also with what the resolve left, and without depth).
-            (set::Pass { floor: [0.4, 0.3, 0.2], ..base }, [0.0; 3], true),
-            (set::Pass { sky: [0.108, 0.05, 0.4], ..base }, [0.0; 3], true),
-            (set::Pass { sky: [0.36, 0.05, 0.4], most: 4.0, ..base }, [9.0, 0.0, 9.0], true),
-            (set::Pass { sky: [0.36, 0.05, 0.4], ..base }, [0.0; 3], false),
+            (
+                set::Pass {
+                    floor: [0.4, 0.3, 0.2],
+                    ..base
+                },
+                [0.0; 3],
+                true,
+            ),
+            (
+                set::Pass {
+                    sky: [0.108, 0.05, 0.4],
+                    ..base
+                },
+                [0.0; 3],
+                true,
+            ),
+            (
+                set::Pass {
+                    sky: [0.36, 0.05, 0.4],
+                    most: 4.0,
+                    ..base
+                },
+                [9.0, 0.0, 9.0],
+                true,
+            ),
+            (
+                set::Pass {
+                    sky: [0.36, 0.05, 0.4],
+                    ..base
+                },
+                [0.0; 3],
+                false,
+            ),
             (base, [0.0; 3], false),
         ] {
-            let (cells, mean, places, points, written, floor) = run(host, &pass, &given, was, depth);
+            let (cells, mean, places, points, written, floor) =
+                run(host, &pass, &given, was, depth);
             // The floor's light: the constant one, or from the dome.
             let least = reference::floor_light(&given, sky_mean());
-            assert!((0..3).all(|k| near(floor[k], least[k], 2e-3)), "floor: {floor:?} {least:?}");
+            assert!(
+                (0..3).all(|k| near(floor[k], least[k], 2e-3)),
+                "floor: {floor:?} {least:?}"
+            );
             for (i, (got, want)) in cells.iter().zip(&want_cells).enumerate() {
-                assert!((0..3).all(|k| near(got[k], want[k], 1e-3)), "cell {i}: {got:?} {want:?}");
+                assert!(
+                    (0..3).all(|k| near(got[k], want[k], 1e-3)),
+                    "cell {i}: {got:?} {want:?}"
+                );
             }
             // The second keeping goes a share of the way from the first.
             slow = reference::mean(&want_cells, slow, given.follow, given.jump, given.dt);
-            assert!((0..4).all(|k| near(mean[k], slow[k], 1e-3)) && mean[3] > 0.0, "{mean:?} {slow:?}");
+            assert!(
+                (0..4).all(|k| near(mean[k], slow[k], 1e-3)) && mean[3] > 0.0,
+                "{mean:?} {slow:?}"
+            );
             if !depth {
                 // The slow mean alone, everywhere, or the floor where that
                 // is more.
-                let flat = reference::pack([0, 1, 2].map(|k| (slow[k] * given.level).max(least[k])));
-                let odd = written.iter().filter(|&&w| !close(reference::unpack(w), reference::unpack(flat))).count();
+                let flat =
+                    reference::pack([0, 1, 2].map(|k| (slow[k] * given.level).max(least[k])));
+                let odd = written
+                    .iter()
+                    .filter(|&&w| !close(reference::unpack(w), reference::unpack(flat)))
+                    .count();
                 assert_eq!(odd, 0, "texels that are not the slow mean");
                 continue;
             }
             for (i, (got, want)) in places.iter().zip(&want_places).enumerate() {
-                assert!((0..4).all(|k| near(got[k], want[k], 1e-3)), "place {i}: {got:?} {want:?}");
+                assert!(
+                    (0..4).all(|k| near(got[k], want[k], 1e-3)),
+                    "place {i}: {got:?} {want:?}"
+                );
             }
             for (i, want) in want_points.iter().enumerate() {
                 for (colour, want) in want.iter().enumerate() {
                     let got = points[i * 3 + colour];
                     // Directions are differences of sums: to a part of the mean.
                     assert!(
-                        near(got[3], want[3], 2e-3) && (0..3).all(|k| (got[k] - want[k]).abs() <= 2e-3 * want[3] + 1e-5),
+                        near(got[3], want[3], 2e-3)
+                            && (0..3).all(|k| (got[k] - want[k]).abs() <= 2e-3 * want[3] + 1e-5),
                         "point {i} colour {colour}: {got:?} {want:?}"
                     );
                 }
@@ -1221,7 +1548,14 @@ mod tests {
             let mut odd = 0;
             for y in 0..LIGHT[1] {
                 for x in 0..LIGHT[0] {
-                    let want = scene.raise_over([x as i32, y as i32], &want_points, slow, &given, reference::unpack(reference::pack(was)), least);
+                    let want = scene.raise_over(
+                        [x as i32, y as i32],
+                        &want_points,
+                        slow,
+                        &given,
+                        reference::unpack(reference::pack(was)),
+                        least,
+                    );
                     let got = reference::unpack(written[(y * LIGHT[0] + x) as usize]);
                     if !close(got, reference::unpack(reference::pack(want))) {
                         odd += 1;
@@ -1231,7 +1565,11 @@ mod tests {
             // A texel at the edge of two points' cells, or with a shade
             // sample on a depth edge, may round the other way on the GPU.
             let most = LIGHT[0] * LIGHT[1] / 100;
-            assert!(odd <= most, "{odd} texels differ (most {most}), shade {}", given.shade[0]);
+            assert!(
+                odd <= most,
+                "{odd} texels differ (most {most}), shade {}",
+                given.shade[0]
+            );
         }
     }
 
@@ -1260,7 +1598,10 @@ mod tests {
         unsafe {
             host.device
                 .CreateCommittedResource(
-                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
                     D3D12_HEAP_FLAG_NONE,
                     &D3D12_RESOURCE_DESC {
                         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
@@ -1269,7 +1610,10 @@ mod tests {
                         DepthOrArraySize: size[2] as u16,
                         MipLevels: 1,
                         Format: DXGI_FORMAT_R11G11B10_FLOAT,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
                         Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         ..Default::default()
                     },
@@ -1300,7 +1644,9 @@ mod tests {
             for z in 0..size[2] {
                 for y in 0..size[1] {
                     for x in 0..size[0] {
-                        data.add(at(x, y, z)).cast::<u32>().write(r11g11b10(scattered_at(x, y, z)));
+                        data.add(at(x, y, z))
+                            .cast::<u32>()
+                            .write(r11g11b10(scattered_at(x, y, z)));
                     }
                 }
             }
@@ -1310,15 +1656,33 @@ mod tests {
             0,
             0,
             0,
-            &TextureCopyLocation::PlacedFootprint { resource: &upload, footprint },
+            &TextureCopyLocation::PlacedFootprint {
+                resource: &upload,
+                footprint,
+            },
             None,
         );
-        list.texture_barrier(&volume, TextureState::COPY_DEST, TextureState::UNORDERED_ACCESS);
-        let scattered = Image { image: &volume, format: DXGI_FORMAT_R11G11B10_FLOAT, slices: size[2] };
+        list.texture_barrier(
+            &volume,
+            TextureState::COPY_DEST,
+            TextureState::UNORDERED_ACCESS,
+        );
+        let scattered = Image {
+            image: &volume,
+            format: DXGI_FORMAT_R11G11B10_FLOAT,
+            slices: size[2],
+        };
         pass.air(host, &list, scattered, [size[0], size[1]], &given);
-        list.texture_barrier(&volume, TextureState::UNORDERED_ACCESS, TextureState::COPY_SOURCE);
+        list.texture_barrier(
+            &volume,
+            TextureState::UNORDERED_ACCESS,
+            TextureState::COPY_SOURCE,
+        );
         list.copy_texture_region(
-            &TextureCopyLocation::PlacedFootprint { resource: &back, footprint },
+            &TextureCopyLocation::PlacedFootprint {
+                resource: &back,
+                footprint,
+            },
             0,
             0,
             0,
@@ -1330,7 +1694,11 @@ mod tests {
         let part = |word: u32, shift: u32, bits: u32| {
             let v = word >> shift & ((1 << (5 + bits)) - 1);
             let (e, m) = (v >> bits, v & ((1 << bits) - 1));
-            if e == 0 { m as f32 / (1 << bits) as f32 * 2f32.powi(-14) } else { (1.0 + m as f32 / (1 << bits) as f32) * 2f32.powi(e as i32 - 15) }
+            if e == 0 {
+                m as f32 / (1 << bits) as f32 * 2f32.powi(-14)
+            } else {
+                (1.0 + m as f32 / (1 << bits) as f32) * 2f32.powi(e as i32 - 15)
+            }
         };
         let (mut bounded, mut kept) = (0, 0);
         for z in 0..size[2] {
@@ -1340,14 +1708,25 @@ mod tests {
                     let word = unsafe { read.add(at(x, y, z)).cast::<u32>().read_volatile() };
                     let got = [part(word, 0, 6), part(word, 11, 6), part(word, 22, 5)];
                     let q = [0, 1].map(|k| {
-                        (((([x, y][k] as f32 + 0.5) / size[k] as f32) * [set::PX, set::PY][k] as f32) as u32).min([set::PX, set::PY][k] - 1)
+                        (((([x, y][k] as f32 + 0.5) / size[k] as f32)
+                            * [set::PX, set::PY][k] as f32) as u32)
+                            .min([set::PX, set::PY][k] - 1)
                     });
                     let point = ((q[1] * set::PX + q[0]) * 3) as usize;
                     let seen_there = [points[point][3], points[point + 1][3], points[point + 2][3]];
                     let was = scattered_at(x, y, z);
-                    let want = reference::bound_air(was, 3.0, [mean[0], mean[1], mean[2]], seen_there, z as f32 / size[2] as f32);
+                    let want = reference::bound_air(
+                        was,
+                        3.0,
+                        [mean[0], mean[1], mean[2]],
+                        seen_there,
+                        z as f32 / size[2] as f32,
+                    );
                     // (6 and 5 bits of each part are kept.)
-                    assert!((0..3).all(|k| near(got[k], want[k], 0.04)), "air at {x},{y},{z}: {got:?} {want:?} (was {was:?})");
+                    assert!(
+                        (0..3).all(|k| near(got[k], want[k], 0.04)),
+                        "air at {x},{y},{z}: {got:?} {want:?} (was {was:?})"
+                    );
                     if want == was { kept += 1 } else { bounded += 1 }
                 }
             }
@@ -1375,28 +1754,70 @@ mod tests {
         };
         let list = host.new_list().unwrap();
         let mut keep = Vec::new();
-        let words: Vec<u32> = (0..size[0] * size[1]).map(|i| reference::pack(there_at(i % size[0], i / size[0]))).collect();
-        let image = texture(host, &list, DXGI_FORMAT_R32_UINT, size, &words, TextureState::UNORDERED_ACCESS, &mut keep);
-        pass.hold(host, &list, Image { image: &image, format: DXGI_FORMAT_R32_UINT, slices: 0 }, size, &BASE);
+        let words: Vec<u32> = (0..size[0] * size[1])
+            .map(|i| reference::pack(there_at(i % size[0], i / size[0])))
+            .collect();
+        let image = texture(
+            host,
+            &list,
+            DXGI_FORMAT_R32_UINT,
+            size,
+            &words,
+            TextureState::UNORDERED_ACCESS,
+            &mut keep,
+        );
+        pass.hold(
+            host,
+            &list,
+            Image {
+                image: &image,
+                format: DXGI_FORMAT_R32_UINT,
+                slices: 0,
+            },
+            size,
+            &BASE,
+        );
         let pitch = (size[0] * 4).next_multiple_of(256);
-        let (back, data) = host.readback_buffer(u64::from(pitch) * u64::from(size[1])).unwrap();
-        list.texture_barrier(&image, TextureState::UNORDERED_ACCESS, TextureState::COPY_SOURCE);
-        list.copy_texture_region(&rows(&back, DXGI_FORMAT_R32_UINT, size, 1, pitch), 0, 0, 0, &whole(&image), None);
+        let (back, data) = host
+            .readback_buffer(u64::from(pitch) * u64::from(size[1]))
+            .unwrap();
+        list.texture_barrier(
+            &image,
+            TextureState::UNORDERED_ACCESS,
+            TextureState::COPY_SOURCE,
+        );
+        list.copy_texture_region(
+            &rows(&back, DXGI_FORMAT_R32_UINT, size, 1, pitch),
+            0,
+            0,
+            0,
+            &whole(&image),
+            None,
+        );
         list.close();
         host.execute(&[&list]);
         let (mut held, mut kept) = (0, 0);
         for y in 0..size[1] {
             for x in 0..size[0] {
                 // SAFETY: the copy has run; inside the mapped buffer.
-                let got = reference::unpack(unsafe { data.add((y * pitch + x * 4) as usize).cast::<u32>().read_volatile() });
+                let got = reference::unpack(unsafe {
+                    data.add((y * pitch + x * 4) as usize)
+                        .cast::<u32>()
+                        .read_volatile()
+                });
                 let q = [0, 1].map(|k| {
-                    (((([x, y][k] as f32 + 0.5) / size[k] as f32) * [set::PX, set::PY][k] as f32) as u32).min([set::PX, set::PY][k] - 1)
+                    (((([x, y][k] as f32 + 0.5) / size[k] as f32) * [set::PX, set::PY][k] as f32)
+                        as u32)
+                        .min([set::PX, set::PY][k] - 1)
                 });
                 let point = ((q[1] * set::PX + q[0]) * 3) as usize;
                 let seen_there = [points[point][3], points[point + 1][3], points[point + 2][3]];
                 let was = reference::unpack(reference::pack(there_at(x, y)));
                 let want = reference::hold(was, &BASE, [mean[0], mean[1], mean[2]], seen_there);
-                assert!(close(got, reference::unpack(reference::pack(want))), "reflection at {x},{y}: {got:?} {want:?} (was {was:?})");
+                assert!(
+                    close(got, reference::unpack(reference::pack(want))),
+                    "reflection at {x},{y}: {got:?} {want:?} (was {was:?})"
+                );
                 if want == was { kept += 1 } else { held += 1 }
             }
         }
@@ -1420,21 +1841,68 @@ mod tests {
         let read = TextureState::NON_PIXEL_SHADER_RESOURCE;
         let depth_at = |_: u32, y: u32| {
             let down = ((y as f32 + 0.5) / SIZE[1] as f32 * 2.0 - 1.0) * 0.45;
-            (0.1 / if down > 0.0 { (0.6 / down).min(3.0) } else { 3.0 }).to_bits()
+            (0.1 / if down > 0.0 {
+                (0.6 / down).min(3.0)
+            } else {
+                3.0
+            })
+            .to_bits()
         };
         let texels = |size: [u32; 2], at: &dyn Fn(u32, u32) -> u32| -> Vec<u32> {
-            (0..size[0] * size[1]).map(|i| at(i % size[0], i / size[0])).collect()
+            (0..size[0] * size[1])
+                .map(|i| at(i % size[0], i / size[0]))
+                .collect()
         };
         let mut keep = Vec::new();
         let setup = host.new_list().unwrap();
-        let depth = texture(host, &setup, DXGI_FORMAT_R32_FLOAT, SIZE, &texels(SIZE, &depth_at), read, &mut keep);
-        let light = texture(host, &setup, DXGI_FORMAT_R32_UINT, SIZE, &texels(SIZE, &|_, _| 0), TextureState::UNORDERED_ACCESS, &mut keep);
-        let dark = texture(host, &setup, DXGI_FORMAT_R11G11B10_FLOAT, HALF, &texels(HALF, &|_, _| r11g11b10([0.001953125; 3])), read, &mut keep);
-        let bright = texture(host, &setup, DXGI_FORMAT_R11G11B10_FLOAT, HALF, &texels(HALF, &|x, y| r11g11b10(radiance_at(x % 128, y % 72))), read, &mut keep);
+        let depth = texture(
+            host,
+            &setup,
+            DXGI_FORMAT_R32_FLOAT,
+            SIZE,
+            &texels(SIZE, &depth_at),
+            read,
+            &mut keep,
+        );
+        let light = texture(
+            host,
+            &setup,
+            DXGI_FORMAT_R32_UINT,
+            SIZE,
+            &texels(SIZE, &|_, _| 0),
+            TextureState::UNORDERED_ACCESS,
+            &mut keep,
+        );
+        let dark = texture(
+            host,
+            &setup,
+            DXGI_FORMAT_R11G11B10_FLOAT,
+            HALF,
+            &texels(HALF, &|_, _| r11g11b10([0.001953125; 3])),
+            read,
+            &mut keep,
+        );
+        let bright = texture(
+            host,
+            &setup,
+            DXGI_FORMAT_R11G11B10_FLOAT,
+            HALF,
+            &texels(HALF, &|x, y| r11g11b10(radiance_at(x % 128, y % 72))),
+            read,
+            &mut keep,
+        );
         setup.close();
         host.execute(&[&setup]);
-        let light = Image { image: &light, format: DXGI_FORMAT_R32_UINT, slices: 0 };
-        let depth = Image { image: &depth, format: DXGI_FORMAT_R32_FLOAT, slices: 0 };
+        let light = Image {
+            image: &light,
+            format: DXGI_FORMAT_R32_UINT,
+            slices: 0,
+        };
+        let depth = Image {
+            image: &depth,
+            format: DXGI_FORMAT_R32_FLOAT,
+            slices: 0,
+        };
         // The milliseconds one recording of `record` takes, `EACH` to a list.
         let time = |record: &dyn Fn(&HostList)| -> f64 {
             let mut best = f64::MAX;
@@ -1451,23 +1919,56 @@ mod tests {
             best
         };
         let empty = time(&|_| {});
-        let constants = |given: &set::Pass| set::constants(&set::Pass { size: SIZE, ..*given });
-        let unshaded = set::Pass { shade: [0.0, 0.6, 0.1, 0.45], ..BASE };
+        let constants = |given: &set::Pass| {
+            set::constants(&set::Pass {
+                size: SIZE,
+                ..*given
+            })
+        };
+        let unshaded = set::Pass {
+            shade: [0.0, 0.6, 0.1, 0.45],
+            ..BASE
+        };
         for (name, radiance) in [("dark", &dark), ("bright", &bright)] {
-            let radiance = Image { image: radiance, format: DXGI_FORMAT_R11G11B10_FLOAT, slices: 0 };
+            let radiance = Image {
+                image: radiance,
+                format: DXGI_FORMAT_R11G11B10_FLOAT,
+                slices: 0,
+            };
             let keeping = time(&|list| pass.keep(host, list, radiance, HALF, None, &BASE));
             let placing = time(&|list| {
                 let table = pass.table(host, list, None, Some(depth), None);
-                pass.run(list, "place", &pass.place, &constants(&BASE), table, [set::CX / 8, set::CY / 4, 1]);
+                pass.run(
+                    list,
+                    "place",
+                    &pass.place,
+                    &constants(&BASE),
+                    table,
+                    [set::CX / 8, set::CY / 4, 1],
+                );
             });
             let gathering = time(&|list| {
                 let table = pass.table(host, list, None, Some(depth), None);
-                pass.run(list, "gather", &pass.gather, &constants(&BASE), table, [set::PX / 8, set::PY / 2, 1]);
+                pass.run(
+                    list,
+                    "gather",
+                    &pass.gather,
+                    &constants(&BASE),
+                    table,
+                    [set::PX / 8, set::PY / 2, 1],
+                );
             });
             let raise = |given: set::Pass| {
                 time(&|list| {
                     let table = pass.table(host, list, Some(light), Some(depth), None);
-                    pass.run(list, "raise", &pass.raise, &constants(&given), table, [SIZE[0] / 8, SIZE[1] / 8, 1]);
+                    pass.run(
+                        list,
+                        "raise",
+                        &pass.raise,
+                        &constants(&given),
+                        table,
+                        [SIZE[0] / 8, SIZE[1] / 8, 1],
+                    );
                 })
             };
             let (shaded, plain) = (raise(BASE), raise(unshaded));

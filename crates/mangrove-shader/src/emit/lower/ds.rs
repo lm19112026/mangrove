@@ -96,8 +96,9 @@ impl<'a> Lower<'a> {
             let me = self.lane_index();
             let k = |l: &mut Self, v: u32| l.s.m.i32(v);
             let z = k(self, 0);
-            let rotation = self.permute_rotation_delta(b, inst, addr_op, offset).and_then(
-                |delta| {
+            let rotation = self
+                .permute_rotation_delta(b, inst, addr_op, offset)
+                .and_then(|delta| {
                     // Use the mask's own ballot in native wave32 (exact even
                     // if a backend if-converts a structurised branch, just as
                     // `ds_bpermute_b32` does); in `halves` `permute_rotation_delta`
@@ -109,19 +110,13 @@ impl<'a> Lower<'a> {
                         let on = guard.unwrap_or_else(|| self.s.m.bool(true));
                         let i32t = self.s.t.i32;
                         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
-                        let ballot = self.s.op(
-                            c,
-                            "waveActiveBallot",
-                            Attr::NoUnwind,
-                            four,
-                            116,
-                            &[on],
-                        );
+                        let ballot =
+                            self.s
+                                .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
                         self.s.m.extract(c, ballot, 0)
                     };
                     Some((delta, lo))
-                },
-            );
+                });
             let r = if let Some((delta, lo)) = rotation {
                 // Proven bijection `to = (src + delta) & 31` on a full 32-lane
                 // half: gather directly from the unique sender
@@ -566,9 +561,7 @@ impl<'a> Lower<'a> {
         if pe == cons_exec {
             return true;
         }
-        if prod_b == 0
-            && self.x.p.blocks[0].preds.is_empty()
-            && Some(pe) == self.entry_exec_pair()
+        if prod_b == 0 && self.x.p.blocks[0].preds.is_empty() && Some(pe) == self.entry_exec_pair()
         {
             return true;
         }
@@ -609,13 +602,8 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             return None;
         };
-        (v.abs == 0
-            && v.neg == 0
-            && !v.clamp
-            && v.omod == 0
-            && v.sdwa.is_none()
-            && v.dpp.is_none())
-        .then_some(v)
+        (v.abs == 0 && v.neg == 0 && !v.clamp && v.omod == 0 && v.sdwa.is_none() && v.dpp.is_none())
+            .then_some(v)
     }
 
     fn valu_const(op: &Operand) -> Option<u32> {
@@ -667,8 +655,7 @@ impl<'a> Lower<'a> {
                 self.tid_x_plus_const(s0, tid_x, cons_exec, depth - 1)
             }
             "v_and_b32" => {
-                let (src, mask) =
-                    Self::vgpr_and_const(prod, valu.src.first()?, valu.src.get(1)?)?;
+                let (src, mask) = Self::vgpr_and_const(prod, valu.src.first()?, valu.src.get(1)?)?;
                 if mask & 31 != 31 {
                     return None;
                 }

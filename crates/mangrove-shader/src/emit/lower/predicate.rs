@@ -219,13 +219,11 @@ impl PredicatePlan {
                     plan.skipped_edges.insert((d, end_blk));
                     eff_exits[d] = LaneExit::Jump(cont);
                     if p.blocks[end_blk].preds.iter().all(|&q| {
-                        plan.dead_blocks.contains(&q)
-                            || plan.skipped_edges.contains(&(q, end_blk))
+                        plan.dead_blocks.contains(&q) || plan.skipped_edges.contains(&(q, end_blk))
                     }) {
                         plan.dead_blocks.insert(end_blk);
                     }
-                    plan.step =
-                        barriers::in_step_with(p, st, &eff_exits, &plan.uniform_branches);
+                    plan.step = barriers::in_step_with(p, st, &eff_exits, &plan.uniform_branches);
                     changed = true;
                     break;
                 }
@@ -261,8 +259,7 @@ impl PredicatePlan {
                     plan.skip_joins.insert(join, d);
                     plan.skipped_edges.insert((d, join));
                     eff_exits[d] = LaneExit::Jump(body);
-                    plan.step =
-                        barriers::in_step_with(p, st, &eff_exits, &plan.uniform_branches);
+                    plan.step = barriers::in_step_with(p, st, &eff_exits, &plan.uniform_branches);
                     changed = true;
                     break;
                 }
@@ -270,15 +267,7 @@ impl PredicatePlan {
                 // Shape 3: acyclic two-sided SESE diamond `d -> J`.
                 if let Some(join) = ipdom[d]
                     && let Some(region) = match_sese_diamond(
-                        p,
-                        &eff_exits,
-                        d,
-                        taken,
-                        not_taken,
-                        join,
-                        &rpo,
-                        &needs,
-                        &plan,
+                        p, &eff_exits, d, taken, not_taken, join, &rpo, &needs, &plan,
                     )
                 {
                     plan.exits.insert(d, FlatExit::Linear { next: region[0] });
@@ -294,8 +283,7 @@ impl PredicatePlan {
                     }
                     plan.diamond_joins.insert(join, d);
                     plan.linear_merges.insert(join);
-                    plan.step =
-                        barriers::in_step_with(p, st, &eff_exits, &plan.uniform_branches);
+                    plan.step = barriers::in_step_with(p, st, &eff_exits, &plan.uniform_branches);
                     changed = true;
                     break;
                 }
@@ -517,9 +505,7 @@ fn candidate_blocks(p: &Program, st: &Structured, one_wave_lds: bool) -> Vec<boo
         needs[def_b] = true;
         if let Some(i) = inst_idx {
             let inst = &p.blocks[def_b].insts[i];
-            if matches!(inst.fields, Fields::Sop { .. })
-                && inst.write(Reg::S(EXEC)).is_none()
-            {
+            if matches!(inst.fields, Fields::Sop { .. }) && inst.write(Reg::S(EXEC)).is_none() {
                 for &(_, r) in &inst.reads {
                     if st.masks.contains_key(&r) || st.highs.contains_key(&r) {
                         mask_worklist.push(r);
@@ -534,9 +520,10 @@ fn candidate_blocks(p: &Program, st: &Structured, one_wave_lds: bool) -> Vec<boo
 fn is_trivial_epilogue_inst(i: &Inst) -> bool {
     match i.name() {
         "s_endpgm" | "s_nop" | "s_waitcnt" | "s_waitcnt_depctr" | "s_branch" => true,
-        "s_mov_b64" | "s_or_b64" => {
-            i.writes.iter().all(|&(r, _)| matches!(r, Reg::S(EXEC) | Reg::S(127) | Reg::Scc))
-        }
+        "s_mov_b64" | "s_or_b64" => i
+            .writes
+            .iter()
+            .all(|&(r, _)| matches!(r, Reg::S(EXEC) | Reg::S(127) | Reg::Scc)),
         _ => false,
     }
 }
@@ -712,7 +699,10 @@ fn match_skip_guard(
     }
     // Single-exit: every live predecessor of `join` is `d` or inside `region_set`.
     let join_preds = eff_preds(exits, &plan.dead_blocks, join);
-    if !join_preds.iter().all(|&q| q == d || region_set.contains(&q)) {
+    if !join_preds
+        .iter()
+        .all(|&q| q == d || region_set.contains(&q))
+    {
         return None;
     }
     if !join_preds.iter().any(|&q| q != d) {
@@ -995,7 +985,8 @@ fn match_lockstep_loop(
     // Soundness check: no non-EXEC/VCC SGPR or SCC written inside `body` may
     // be read outside `body` (inactive lanes spinning in lockstep overwrite
     // scalar registers without per-lane guarding).
-    let is_mask_reg = |r: Reg| matches!(r, Reg::S(k) if [EXEC, EXEC + 1, VCC, VCC + 1].contains(&k));
+    let is_mask_reg =
+        |r: Reg| matches!(r, Reg::S(k) if [EXEC, EXEC + 1, VCC, VCC + 1].contains(&k));
     let mut loop_scalars: Set<Value> = Set::default();
     for &b in &body {
         for phi in &p.blocks[b].phis {
@@ -1639,11 +1630,13 @@ impl Lower<'_> {
                 let arg = phi.args[n];
                 let val = match (self.vals.get(&arg).copied(), bit) {
                     (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => Some(x),
-                    _ if self.never_taken(q, b) || self.dead_on_edge(b, n, phi.reg) => Some(if bit {
-                        self.s.m.bool(false)
-                    } else {
-                        self.s.m.i32(0)
-                    }),
+                    _ if self.never_taken(q, b) || self.dead_on_edge(b, n, phi.reg) => {
+                        Some(if bit {
+                            self.s.m.bool(false)
+                        } else {
+                            self.s.m.i32(0)
+                        })
+                    }
                     (Some(Val::Missing(why)), _) => {
                         missing.get_or_insert(why);
                         None
@@ -1820,11 +1813,7 @@ impl Lower<'_> {
             let bit = phi.reg == Reg::Scc;
             let scalar = matches!(phi.reg, Reg::S(_) | Reg::Scc);
             let zero = |l: &mut Self| {
-                if bit {
-                    l.s.m.bool(false)
-                } else {
-                    l.s.m.i32(0)
-                }
+                if bit { l.s.m.bool(false) } else { l.s.m.i32(0) }
             };
             let v_d = match skip_idx {
                 Some(n_d) => {
@@ -1879,11 +1868,7 @@ impl Lower<'_> {
                         };
                         self.s.m.select(self.cur, cond, vb, vd)
                     };
-                    if bit {
-                        Val::Bit(sel)
-                    } else {
-                        Val::I32(sel)
-                    }
+                    if bit { Val::Bit(sel) } else { Val::I32(sel) }
                 }
                 (Err(why), _) | (_, Err(why)) => Val::Missing(why),
             };

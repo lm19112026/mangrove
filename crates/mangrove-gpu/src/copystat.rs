@@ -250,7 +250,9 @@ impl TextureReadProbe {
 fn texture_read_probe() -> Option<&'static TextureReadProbe> {
     static PROBE: std::sync::OnceLock<Option<TextureReadProbe>> = std::sync::OnceLock::new();
     PROBE
-        .get_or_init(|| crate::switch::on("MANGROVE_TEXTURE_READ_PROBE").then(TextureReadProbe::default))
+        .get_or_init(|| {
+            crate::switch::on("MANGROVE_TEXTURE_READ_PROBE").then(TextureReadProbe::default)
+        })
         .as_ref()
 }
 
@@ -321,13 +323,22 @@ fn texture_read_probe_records_size_boundaries_slow_reads_and_failures() {
     assert_eq!(bucket.bytes, (68 << 10) + 1);
     assert_eq!(bucket.elapsed_us, 5_000);
     assert_eq!((bucket.at_least_1ms, bucket.at_least_4ms), (2, 1));
-    assert_eq!((bucket.failed, bucket.failed_us, bucket.longest_us), (1, 4_000, 4_000));
+    assert_eq!(
+        (bucket.failed, bucket.failed_us, bucket.longest_us),
+        (1, 4_000, 4_000)
+    );
     let bucket = probe.take(2);
-    assert_eq!((bucket.calls, bucket.at_least_4ms, bucket.longest_us), (2, 1, 4_001));
+    assert_eq!(
+        (bucket.calls, bucket.at_least_4ms, bucket.longest_us),
+        (2, 1, 4_001)
+    );
     assert_eq!(probe.take(3).calls, 2);
     assert_eq!(probe.take(4).calls, 1);
     let drained = probe.take(1);
-    assert_eq!((drained.calls, drained.failed, drained.longest_us), (0, 0, 0));
+    assert_eq!(
+        (drained.calls, drained.failed, drained.longest_us),
+        (0, 0, 0)
+    );
 }
 
 /// A counter's count so far, for the tests.
@@ -392,7 +403,9 @@ pub(crate) fn hold() -> Counted {
 impl Counted {
     /// A copy of `len` bytes from `src` (memory type `kind`) took `us`.
     pub(crate) fn range(&mut self, src: usize, len: usize, us: u64, kind: u32) {
-        self.0.get_or_insert_with(Vec::new).push((src, len, us, kind));
+        self.0
+            .get_or_insert_with(Vec::new)
+            .push((src, len, us, kind));
     }
 }
 
@@ -459,7 +472,9 @@ fn hard_faults() -> u64 {
     let mut buf = vec![0u8; 4 << 20];
     let mut ret = 0;
     // SAFETY: a buffer of that length.
-    if unsafe { NtQuerySystemInformation(PROCESSES, buf.as_mut_ptr(), buf.len() as u32, &mut ret) } < 0 {
+    if unsafe { NtQuerySystemInformation(PROCESSES, buf.as_mut_ptr(), buf.len() as u32, &mut ret) }
+        < 0
+    {
         return 0;
     }
     let mut at = 0usize;
@@ -468,7 +483,9 @@ fn hard_faults() -> u64 {
         let next = u32::from_le_bytes(entry[0..4].try_into().unwrap_or_default()) as usize;
         let pid = usize::from_le_bytes(entry[0x50..0x58].try_into().unwrap_or_default());
         if pid == id {
-            return u64::from(u32::from_le_bytes(entry[0x10..0x14].try_into().unwrap_or_default()));
+            return u64::from(u32::from_le_bytes(
+                entry[0x10..0x14].try_into().unwrap_or_default(),
+            ));
         }
         if next == 0 || at + next + 0x58 > buf.len() {
             return 0;
@@ -593,7 +610,12 @@ pub(crate) fn log(frames: f64) {
     log_texture_reads(frames);
     let held: Vec<String> = crate::watch::held_times()
         .iter()
-        .map(|(line, total, longest)| format!("watch.rs:{line} {:.1} ms (longest {longest:.1})", total / frames))
+        .map(|(line, total, longest)| {
+            format!(
+                "watch.rs:{line} {:.1} ms (longest {longest:.1})",
+                total / frames
+            )
+        })
         .collect();
     tracing::info!("  guard lock held per frame: {}", held.join(", "));
     tracing::info!(
@@ -645,13 +667,20 @@ pub(crate) fn log(frames: f64) {
             c[C::TextureDirectFailures as usize],
         );
     }
-    let mut snapshots: Vec<((u64, u64), u64)> =
-        SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner()).take().into_iter().flatten().collect();
+    let mut snapshots: Vec<((u64, u64), u64)> = SNAPSHOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .into_iter()
+        .flatten()
+        .collect();
     snapshots.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
     let snapshots: Vec<String> = snapshots
         .iter()
         .take(6)
-        .map(|((start, len), bytes)| format!("{start:#x}+{len:#x} {:.1} MB", *bytes as f64 / 1e6 / frames))
+        .map(|((start, len), bytes)| {
+            format!("{start:#x}+{len:#x} {:.1} MB", *bytes as f64 / 1e6 / frames)
+        })
         .collect();
     tracing::info!("  snapshots per frame by copy: {}", snapshots.join(", "));
     let mut ranges: Vec<_> = merged().into_iter().collect();
@@ -719,9 +748,18 @@ mod tests {
             counted.range(0x5100_0000_1000, 0x40, 6, 7);
         }
         let mut all = merged();
-        assert_eq!(all.remove(&(0x5100_0000_0000, 0x100)), Some((2, 0x200, 7, 0)));
-        assert_eq!(all.remove(&(0x5100_0000_1000, 0x40)), Some((2, 0x80, 11, 7)));
-        assert!(!merged().contains_key(&(0x5100_0000_0000, 0x100)), "the dump took the lists");
+        assert_eq!(
+            all.remove(&(0x5100_0000_0000, 0x100)),
+            Some((2, 0x200, 7, 0))
+        );
+        assert_eq!(
+            all.remove(&(0x5100_0000_1000, 0x40)),
+            Some((2, 0x80, 11, 7))
+        );
+        assert!(
+            !merged().contains_key(&(0x5100_0000_0000, 0x100)),
+            "the dump took the lists"
+        );
     }
 
     /// Threads count into their own lists, and the dump sums them.
@@ -745,7 +783,10 @@ mod tests {
                 Some((250, 250 * 0x100, 750, 0))
             );
         }
-        assert!(!merged().contains_key(&(0x5200_0000_0000, 0x100)), "the dump took the lists");
+        assert!(
+            !merged().contains_key(&(0x5200_0000_0000, 0x100)),
+            "the dump took the lists"
+        );
     }
 }
 
@@ -881,12 +922,12 @@ mod bench {
     }
 }
 
+#[cfg(feature = "mimalloc")]
+use mangrove_alloc::Alloc as Inner;
 /// What [`CountingAlloc`] counts in front of: the system allocator, or
 /// mimalloc with the `mimalloc` feature (`mangrove-alloc`).
 #[cfg(not(feature = "mimalloc"))]
 use std::alloc::System as Inner;
-#[cfg(feature = "mimalloc")]
-use mangrove_alloc::Alloc as Inner;
 
 // SAFETY: every call goes to the inner allocator unchanged. The hooks only
 // measure and count calls. Stack capture and logging can allocate again and

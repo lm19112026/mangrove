@@ -322,12 +322,7 @@ struct Use {
 
 /// Writes a summary of the frame: `top` pipelines by commands, with
 /// `names` for the title's shaders.
-pub fn summary(
-    folder: &Path,
-    names: &Names,
-    top: usize,
-    line: &mut dyn FnMut(&str),
-) -> Result<()> {
+pub fn summary(folder: &Path, names: &Names, top: usize, line: &mut dyn FnMut(&str)) -> Result<()> {
     let frame = Frame::read(&find(folder)?.join("frame.bin"))?;
     for n in &frame.notes {
         line(&format!("recorder: {n}"));
@@ -376,26 +371,54 @@ pub fn summary(
         .descriptor_heaps
         .iter()
         .flat_map(|h| h.runs.iter().map(|r| &r.2))
-        .chain(frame.submits.iter().flat_map(|s| s.views.iter().map(|v| &v.2)));
+        .chain(
+            frame
+                .submits
+                .iter()
+                .flat_map(|s| s.views.iter().map(|v| &v.2)),
+        );
     for s in views.filter(|s| s.kind == wire::slot::UAV) {
         may_write.extend([s.res, s.counter]);
     }
-    for c in frame.lists.iter().filter_map(|l| Cmd::all(&l.commands.0).ok()).flatten() {
+    for c in frame
+        .lists
+        .iter()
+        .filter_map(|l| Cmd::all(&l.commands.0).ok())
+        .flatten()
+    {
         match c {
-            Cmd::RootView { kind: wire::slot::UAV, va: Va::At { res, .. }, .. } => _ = may_write.insert(res),
-            Cmd::CopyBuffer { dst, .. } | Cmd::CopyResource { dst, .. } | Cmd::ResolveQuery { dst, .. } => _ = may_write.insert(dst),
-            Cmd::CopyTexture { dst: Loc::Placed { res, .. }, .. } => _ = may_write.insert(res),
+            Cmd::RootView {
+                kind: wire::slot::UAV,
+                va: Va::At { res, .. },
+                ..
+            } => _ = may_write.insert(res),
+            Cmd::CopyBuffer { dst, .. }
+            | Cmd::CopyResource { dst, .. }
+            | Cmd::ResolveQuery { dst, .. } => _ = may_write.insert(dst),
+            Cmd::CopyTexture {
+                dst: Loc::Placed { res, .. },
+                ..
+            } => _ = may_write.insert(res),
             _ => {}
         }
     }
-    let with_bytes: HashSet<u32> = frame.submits.first().iter().flat_map(|s| s.deltas.iter().map(|d| d.res)).collect();
+    let with_bytes: HashSet<u32> = frame
+        .submits
+        .first()
+        .iter()
+        .flat_map(|s| s.deltas.iter().map(|d| d.res))
+        .collect();
     let mapped = |keep: &dyn Fn(&wire::Resource) -> bool| {
         let all: Vec<&wire::Resource> = frame
             .resources
             .iter()
             .filter(|r| is_buffer(r) && matches!(memory(&frame, r), "mapped" | "upload") && keep(r))
             .collect();
-        format!("{} ({} MB)", all.len(), all.iter().map(|r| r.desc.width).sum::<u64>() >> 20)
+        format!(
+            "{} ({} MB)",
+            all.len(),
+            all.iter().map(|r| r.desc.width).sum::<u64>() >> 20
+        )
     };
     line(&format!(
         "buffers the CPU maps: {} hold bytes at the frame's start, {} the GPU may write, {} either",
@@ -414,7 +437,14 @@ pub fn summary(
         .resources
         .iter()
         .filter(|r| is_buffer(r) && matches!(memory(&frame, r), "mapped" | "upload"))
-        .map(|r| reach.get(&r.id).copied().unwrap_or(0).min(r.desc.width).next_multiple_of(65536))
+        .map(|r| {
+            reach
+                .get(&r.id)
+                .copied()
+                .unwrap_or(0)
+                .min(r.desc.width)
+                .next_multiple_of(65536)
+        })
         .sum();
     line(&format!(
         "of the buffers the CPU maps, {} MB lie before each one's last byte that is not zero or that the CPU writes in the frame",
@@ -518,7 +548,9 @@ pub fn summary(
                         let c = copies.entry(what.to_owned()).or_default();
                         *c = (c.0 + 1, c.1 + bytes);
                     }
-                    Cmd::CopyResource { .. } => copies.entry("whole resource".into()).or_default().0 += 1,
+                    Cmd::CopyResource { .. } => {
+                        copies.entry("whole resource".into()).or_default().0 += 1
+                    }
                     _ => {}
                 }
                 if !c.works() && !matches!(c, Cmd::Barriers { .. }) {
@@ -590,11 +622,7 @@ pub fn summary(
             .join(", ")
     ));
     // The host layer's own passes, and the title's.
-    let ours = |id: &u32| {
-        pipeline_names
-            .get(id)
-            .is_none_or(|n| !n.starts_with('['))
-    };
+    let ours = |id: &u32| pipeline_names.get(id).is_none_or(|n| !n.starts_with('['));
     let mut all: Vec<(&u32, &Use)> = uses.iter().collect();
     all.sort_by_key(|u| std::cmp::Reverse(u.1.commands));
     let own: u32 = all.iter().filter(|u| ours(u.0)).map(|u| u.1.commands).sum();
@@ -618,7 +646,14 @@ pub fn summary(
         let mut targets: Vec<(&String, &u32)> = u.targets.iter().collect();
         targets.sort_by(|a, b| b.1.cmp(a.1));
         for (t, n) in targets.iter().take(2) {
-            what.push(format!("{n} into {}", if t.is_empty() { "no target" } else { t.as_str() }));
+            what.push(format!(
+                "{n} into {}",
+                if t.is_empty() {
+                    "no target"
+                } else {
+                    t.as_str()
+                }
+            ));
         }
         format!(
             "  {:5} commands in {} lists of {} submissions: pipeline {id} {}: {}",
@@ -633,7 +668,10 @@ pub fn summary(
     for (id, u) in all.iter().filter(|u| ours(u.0)) {
         line(&shown(id, u));
     }
-    line(&format!("the title's pipelines with the most commands (of {}):", all.iter().filter(|u| !ours(u.0)).count()));
+    line(&format!(
+        "the title's pipelines with the most commands (of {}):",
+        all.iter().filter(|u| !ours(u.0)).count()
+    ));
     for (id, u) in all.iter().filter(|u| !ours(u.0)).take(top) {
         line(&shown(id, u));
     }
@@ -643,10 +681,20 @@ pub fn summary(
         .iter()
         .filter_map(|l| Cmd::all(&l.commands.0).ok())
         .flatten()
-        .filter(|c| matches!(c, Cmd::RootView { va: Va::Unknown { .. }, .. }))
+        .filter(|c| {
+            matches!(
+                c,
+                Cmd::RootView {
+                    va: Va::Unknown { .. },
+                    ..
+                }
+            )
+        })
         .count();
     if unknown > 0 {
-        line(&format!("{unknown} root views name memory in no known buffer"));
+        line(&format!(
+            "{unknown} root views name memory in no known buffer"
+        ));
     }
     Ok(())
 }
@@ -691,6 +739,9 @@ mod tests {
             "[compute 1111111111111111]"
         );
         assert_eq!(names.of("mangrove: clamp"), "mangrove: clamp");
-        assert_eq!(Names::default().of("[mesh 0123456789abcdef]"), "[mesh 0123456789abcdef]");
+        assert_eq!(
+            Names::default().of("[mesh 0123456789abcdef]"),
+            "[mesh 0123456789abcdef]"
+        );
     }
 }

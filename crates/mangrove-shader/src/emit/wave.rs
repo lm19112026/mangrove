@@ -433,9 +433,7 @@ fn as_count_f64(
                 mask: m_lo,
                 ident: 0,
                 lanes: l_lo,
-            } if (m_lo, l_lo) == (m, lanes)
-                && consts.get(&lo_src).map(|&(k, _)| k) == Some(0) =>
-            {
+            } if (m_lo, l_lo) == (m, lanes) && consts.get(&lo_src).map(|&(k, _)| k) == Some(0) => {
                 Some(Some((m, lanes)))
             }
             _ => None,
@@ -449,7 +447,10 @@ fn combine_count_f64(
     b: (Sym, Sym),
     consts: &HashMap<Value, (u32, bool)>,
 ) -> (Sym, Sym) {
-    match (as_count_f64(a.0, a.1, consts), as_count_f64(b.0, b.1, consts)) {
+    match (
+        as_count_f64(a.0, a.1, consts),
+        as_count_f64(b.0, b.1, consts),
+    ) {
         (Some(None), Some(None)) => (Sym::K(0), Sym::K(0)),
         (Some(None), Some(Some((mask, lanes)))) | (Some(Some((mask, lanes))), Some(None)) => (
             Sym::CountF64 {
@@ -542,9 +543,11 @@ fn simulate(
                 && let Some(w) = inst.write(Reg::S(*dcode))
             {
                 let s = match *op {
-                    Operand::Scalar { code: scode, .. } if scode != NULL => inst
-                        .read(Reg::S(scode))
-                        .map_or(Sym::Unknown, |x| uni.get(&x).copied().unwrap_or(Sym::Uni(x))),
+                    Operand::Scalar { code: scode, .. } if scode != NULL => {
+                        inst.read(Reg::S(scode)).map_or(Sym::Unknown, |x| {
+                            uni.get(&x).copied().unwrap_or(Sym::Uni(x))
+                        })
+                    }
                     _ => const_u32(op).map_or(Sym::Unknown, Sym::K),
                 };
                 uni.insert(w, s);
@@ -557,9 +560,9 @@ fn simulate(
             {
                 for off in 0..2u8 {
                     if let Some(w) = inst.write(Reg::S(dcode + off)) {
-                        let s = inst
-                            .read(Reg::S(scode + off))
-                            .map_or(Sym::Unknown, |x| uni.get(&x).copied().unwrap_or(Sym::Uni(x)));
+                        let s = inst.read(Reg::S(scode + off)).map_or(Sym::Unknown, |x| {
+                            uni.get(&x).copied().unwrap_or(Sym::Uni(x))
+                        });
                         uni.insert(w, s);
                     }
                 }
@@ -612,11 +615,25 @@ fn simulate(
                     match *op {
                         Operand::Vector { reg, .. } => (
                             lanes(&Operand::Vector { reg, dwords: 1 }, &vec, &uni),
-                            lanes(&Operand::Vector { reg: reg + 1, dwords: 1 }, &vec, &uni),
+                            lanes(
+                                &Operand::Vector {
+                                    reg: reg + 1,
+                                    dwords: 1,
+                                },
+                                &vec,
+                                &uni,
+                            ),
                         ),
                         Operand::Scalar { code, .. } if code != NULL => (
                             lanes(&Operand::Scalar { code, dwords: 1 }, &vec, &uni),
-                            lanes(&Operand::Scalar { code: code + 1, dwords: 1 }, &vec, &uni),
+                            lanes(
+                                &Operand::Scalar {
+                                    code: code + 1,
+                                    dwords: 1,
+                                },
+                                &vec,
+                                &uni,
+                            ),
                         ),
                         Operand::Const(128) => (one(Sym::K(0)), one(Sym::K(0))),
                         Operand::Literal(x) => (one(Sym::K(0)), one(Sym::K(x))),
@@ -649,13 +666,25 @@ fn simulate(
                 };
                 if let Some(dst_lo) = inst.write(Reg::V(dreg)) {
                     let merged = (0..wave as usize)
-                        .map(|l| if exec >> l & 1 != 0 { res_lo[l] } else { old_lo[l] })
+                        .map(|l| {
+                            if exec >> l & 1 != 0 {
+                                res_lo[l]
+                            } else {
+                                old_lo[l]
+                            }
+                        })
                         .collect();
                     vec.insert(dst_lo, merged);
                 }
                 if let Some(dst_hi) = inst.write(Reg::V(dreg + 1)) {
                     let merged = (0..wave as usize)
-                        .map(|l| if exec >> l & 1 != 0 { res_hi[l] } else { old_hi[l] })
+                        .map(|l| {
+                            if exec >> l & 1 != 0 {
+                                res_hi[l]
+                            } else {
+                                old_hi[l]
+                            }
+                        })
                         .collect();
                     vec.insert(dst_hi, merged);
                 }
@@ -1364,13 +1393,13 @@ mod tests {
         };
 
         let (zero_shape, v0_in, saved) = run(128);
-        assert_eq!(
-            zero_shape,
-            Some(Shape::Half(Op::AddH, v0_in, saved, 0, 31))
-        );
+        assert_eq!(zero_shape, Some(Shape::Half(Op::AddH, v0_in, saved, 0, 31)));
         for c in 240..=248u16 {
             let (shape, _, _) = run(c);
-            assert_eq!(shape, None, "inline float const {c} was treated as identity");
+            assert_eq!(
+                shape, None,
+                "inline float const {c} was treated as identity"
+            );
         }
     }
 }

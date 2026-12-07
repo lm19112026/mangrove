@@ -2025,9 +2025,14 @@ fn dispatch(
             batch.flush_compute(encoder);
             if let Some(head) = chain.link() {
                 let _t = prof::time(prof::P::DispatchMetal);
-                // SAFETY: a winemetal call on the batch's open encoder; the
-                // chain and what it points to live until it returns.
-                unsafe { (gpu.wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head) };
+                if batch.mtl4_is(encoder) {
+                    // D6: the dispatch flies on the batch's Metal 4 run.
+                    batch.mtl4_encode(gpu, mtl4::space::COMPUTE, head);
+                } else {
+                    // SAFETY: a winemetal call on the batch's open encoder; the
+                    // chain and what it points to live until it returns.
+                    unsafe { (gpu.wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head) };
+                }
             }
         }
         Out::Cmds(_) if batching => {
@@ -2038,9 +2043,14 @@ fn dispatch(
         Out::Cmds(_) => {
             if let Some(head) = batch.compute_scratch.link() {
                 let _t = prof::time(prof::P::DispatchMetal);
-                // SAFETY: a winemetal call on the batch's open encoder; the
-                // commands and what they point to live until it returns.
-                unsafe { (gpu.wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head) };
+                if batch.mtl4_is(encoder) {
+                    // D6: the dispatch flies on the batch's Metal 4 run.
+                    batch.mtl4_encode(gpu, mtl4::space::COMPUTE, head);
+                } else {
+                    // SAFETY: a winemetal call on the batch's open encoder; the
+                    // commands and what they point to live until it returns.
+                    unsafe { (gpu.wm.MTLComputeCommandEncoder_encodeCommands)(encoder, head) };
+                }
             }
         }
     }

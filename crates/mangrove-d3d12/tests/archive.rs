@@ -662,9 +662,13 @@ fn root(device: &ID3D12Device) -> ID3D12RootSignature {
     // SAFETY: plain D3D12 calls; the description and blob outlive them.
     unsafe {
         let mut blob: Option<ID3DBlob> = None;
-        mangrove_d3d12::D3D12SerializeVersionedRootSignature(&desc, &mut blob, std::ptr::null_mut())
-            .ok()
-            .expect("a root signature");
+        mangrove_d3d12::D3D12SerializeVersionedRootSignature(
+            &desc,
+            &mut blob,
+            std::ptr::null_mut(),
+        )
+        .ok()
+        .expect("a root signature");
         let blob = blob.expect("a root signature");
         device
             .CreateRootSignature(

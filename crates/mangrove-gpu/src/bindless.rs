@@ -11,7 +11,10 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex};
 
 use crate::backend::{HostGpu, HostTextures};
@@ -188,13 +191,12 @@ impl Viewed {
             Seen::Buffer(shadow.clone(), address, len, uav)
         });
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let (unordered_changed, hulls_changed) = inner.apply_slot(index, seen.map(Cow::Owned), None);
+        let (unordered_changed, hulls_changed) =
+            inner.apply_slot(index, seen.map(Cow::Owned), None);
         if hulls_changed {
             self.hull_generation.fetch_add(1, Release);
         }
-        if unordered_changed
-            && let Some(fast) = &self.fast
-        {
+        if unordered_changed && let Some(fast) = &self.fast {
             fast.invalidate();
         }
     }
@@ -1095,53 +1097,55 @@ impl Inner {
             Cow::Borrowed(seen) => Some(*seen),
             Cow::Owned(_) => None,
         };
-        let fast = self.slots.update(index, |slot| match (slot.as_mut(), entry.as_ref()) {
-            (
-                Some(Seen::Buffer(old_s, old_a, old_l, old_u)),
-                Seen::Buffer(new_s, new_a, new_l, new_u),
-            ) if Arc::ptr_eq(old_s, new_s) && old_u == new_u => {
-                if old_a == new_a && old_l == new_l {
-                    FastPath::Unchanged
-                } else if !*old_u {
-                    let prev_from = *old_a;
-                    let prev_to = *old_a + *old_l;
-                    *old_a = *new_a;
-                    *old_l = *new_l;
-                    FastPath::SameBufferInPlace {
-                        copy_ptr: Arc::as_ptr(new_s) as usize,
-                        prev_from,
-                        prev_to,
-                        new_from: *new_a,
-                        new_to: *new_a + *new_l,
-                    }
-                } else {
-                    match entry {
-                        Cow::Borrowed(new_ref) => FastPath::Replaced {
-                            old: slot.replace(new_ref.clone()),
-                        },
-                        Cow::Owned(new_entry) => FastPath::ReplaceOwned {
-                            old: slot.take(),
-                            new_entry,
-                        },
+        let fast = self
+            .slots
+            .update(index, |slot| match (slot.as_mut(), entry.as_ref()) {
+                (
+                    Some(Seen::Buffer(old_s, old_a, old_l, old_u)),
+                    Seen::Buffer(new_s, new_a, new_l, new_u),
+                ) if Arc::ptr_eq(old_s, new_s) && old_u == new_u => {
+                    if old_a == new_a && old_l == new_l {
+                        FastPath::Unchanged
+                    } else if !*old_u {
+                        let prev_from = *old_a;
+                        let prev_to = *old_a + *old_l;
+                        *old_a = *new_a;
+                        *old_l = *new_l;
+                        FastPath::SameBufferInPlace {
+                            copy_ptr: Arc::as_ptr(new_s) as usize,
+                            prev_from,
+                            prev_to,
+                            new_from: *new_a,
+                            new_to: *new_a + *new_l,
+                        }
+                    } else {
+                        match entry {
+                            Cow::Borrowed(new_ref) => FastPath::Replaced {
+                                old: slot.replace(new_ref.clone()),
+                            },
+                            Cow::Owned(new_entry) => FastPath::ReplaceOwned {
+                                old: slot.take(),
+                                new_entry,
+                            },
+                        }
                     }
                 }
-            }
-            (Some(Seen::Texture(old_r)), Seen::Texture(new_r)) if old_r == new_r => {
-                FastPath::SameNonBuffer
-            }
-            (Some(Seen::Left(old_k)), Seen::Left(new_k)) if old_k == new_k => {
-                FastPath::SameNonBuffer
-            }
-            _ => match entry {
-                Cow::Borrowed(new_ref) => FastPath::Replaced {
-                    old: slot.replace(new_ref.clone()),
+                (Some(Seen::Texture(old_r)), Seen::Texture(new_r)) if old_r == new_r => {
+                    FastPath::SameNonBuffer
+                }
+                (Some(Seen::Left(old_k)), Seen::Left(new_k)) if old_k == new_k => {
+                    FastPath::SameNonBuffer
+                }
+                _ => match entry {
+                    Cow::Borrowed(new_ref) => FastPath::Replaced {
+                        old: slot.replace(new_ref.clone()),
+                    },
+                    Cow::Owned(new_entry) => FastPath::ReplaceOwned {
+                        old: slot.take(),
+                        new_entry,
+                    },
                 },
-                Cow::Owned(new_entry) => FastPath::ReplaceOwned {
-                    old: slot.take(),
-                    new_entry,
-                },
-            },
-        });
+            });
         match fast {
             FastPath::Unchanged => (false, false),
             FastPath::SameNonBuffer => {
@@ -1267,7 +1271,10 @@ impl Inner {
                 }
             }
             None => {
-                if let Some(slot) = self.untracked_hulls.iter_mut().find(|&&mut idx| idx == old_idx)
+                if let Some(slot) = self
+                    .untracked_hulls
+                    .iter_mut()
+                    .find(|&&mut idx| idx == old_idx)
                 {
                     *slot = new_idx;
                 }
@@ -1289,7 +1296,13 @@ impl Inner {
         add: bool,
         hull_cache: &mut HullCache,
     ) -> (bool, bool) {
-        let step = |n: &mut u32| if add { *n += 1 } else { *n = n.saturating_sub(1) };
+        let step = |n: &mut u32| {
+            if add {
+                *n += 1
+            } else {
+                *n = n.saturating_sub(1)
+            }
+        };
         let mut unordered_changed = false;
         let mut hulls_changed = false;
         match seen {
@@ -1478,7 +1491,13 @@ impl Viewed {
     }
 
     fn set_from(&self, index: u32, view: Option<&View>, made: bool, who: usize) {
-        let seen = view.and_then(|v| if made { seen(v) } else { Some(Seen::Left(left_kind(v))) });
+        let seen = view.and_then(|v| {
+            if made {
+                seen(v)
+            } else {
+                Some(Seen::Left(left_kind(v)))
+            }
+        });
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         // Counted only when the slot changes: an unchanged set must not
         // explain a difference `MANGROVE_SLOT_GROUP=check` finds.
@@ -1487,9 +1506,7 @@ impl Viewed {
         if hulls_changed {
             self.hull_generation.fetch_add(1, Release);
         }
-        if unordered_changed
-            && let Some(fast) = &self.fast
-        {
+        if unordered_changed && let Some(fast) = &self.fast {
             fast.invalidate();
         }
     }
@@ -1554,7 +1571,11 @@ impl Viewed {
                 BatchUpdate::Quick(entry, _) => entry.as_ref().map(Cow::Borrowed),
                 #[cfg(test)]
                 BatchUpdate::TestResolved(entry) => entry.as_ref().map(Cow::Borrowed),
-                BatchUpdate::View(..) => views.next().expect("resolved view").as_ref().map(Cow::Borrowed),
+                BatchUpdate::View(..) => views
+                    .next()
+                    .expect("resolved view")
+                    .as_ref()
+                    .map(Cow::Borrowed),
             };
             // `MANGROVE_SLOT_GROUP=check`: a heap sync's change counts as the
             // host's, like `set_by_host` (`Inner::slot_writes`).
@@ -1565,9 +1586,7 @@ impl Viewed {
         if hulls_changed {
             self.hull_generation.fetch_add(1, Release);
         }
-        if unordered_changed
-            && let Some(fast) = &self.fast
-        {
+        if unordered_changed && let Some(fast) = &self.fast {
             fast.invalidate();
         }
     }
@@ -1597,9 +1616,7 @@ impl Viewed {
         if hulls_changed {
             self.hull_generation.fetch_add(1, Release);
         }
-        if unordered_changed
-            && let Some(fast) = &self.fast
-        {
+        if unordered_changed && let Some(fast) = &self.fast {
             fast.invalidate();
         }
     }
@@ -1608,7 +1625,13 @@ impl Viewed {
     /// `index`, if it currently holds a buffer view (tests).
     #[cfg(test)]
     pub(crate) fn range_at(&self, index: u32) -> Option<Range> {
-        match self.inner.lock().unwrap_or_else(|e| e.into_inner()).slots.get(&index)? {
+        match self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .slots
+            .get(&index)?
+        {
             Seen::Buffer(shadow, address, len, uav) => {
                 Some((Arc::as_ptr(shadow) as usize, *address, *len, *uav))
             }
@@ -1629,9 +1652,7 @@ impl Viewed {
         if hulls_changed {
             self.hull_generation.fetch_add(1, Release);
         }
-        if unordered_changed
-            && let Some(fast) = &self.fast
-        {
+        if unordered_changed && let Some(fast) = &self.fast {
             fast.invalidate();
         }
     }
@@ -1654,13 +1675,7 @@ impl Viewed {
             if !entry.track_spans {
                 let (spans, _) = entry.snapshot_spans(slots, disjoint);
                 for (from, to) in spans {
-                    out.push((
-                        entry.shadow.clone(),
-                        from,
-                        to - from,
-                        entry.uav,
-                        entry.bit,
-                    ));
+                    out.push((entry.shadow.clone(), from, to - from, entry.uav, entry.bit));
                 }
                 continue;
             }
@@ -1668,13 +1683,7 @@ impl Viewed {
                 entry.recompute(disjoint);
             }
             for &(from, to) in &entry.spans {
-                out.push((
-                    entry.shadow.clone(),
-                    from,
-                    to - from,
-                    entry.uav,
-                    entry.bit,
-                ));
+                out.push((entry.shadow.clone(), from, to - from, entry.uav, entry.bit));
             }
         }
         out
@@ -1754,7 +1763,13 @@ pub(crate) fn seen(view: &View) -> Option<Seen> {
     let (shadow, address, len) = match *view {
         View::Constant(address, size) => {
             let len = u64::from(size);
-            ((len > 0).then(|| crate::shadow::find(address, len)).flatten()?, address, len)
+            (
+                (len > 0)
+                    .then(|| crate::shadow::find(address, len))
+                    .flatten()?,
+                address,
+                len,
+            )
         }
         _ => crate::descriptor::host::view_copy(view)?,
     };
@@ -1806,7 +1821,11 @@ fn left_kind(view: &View) -> (usize, u64, u64) {
     match view {
         View::Placed(_, resource, desc) if resource[0] != 1 => {
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-            (2, address, crate::resource::placed_size(resource).unwrap_or(0))
+            (
+                2,
+                address,
+                crate::resource::placed_size(resource).unwrap_or(0),
+            )
         }
         View::Unordered(..) | View::Placed(true, ..) => (1, 0, 0),
         View::Shader(..) | View::Placed(false, ..) | View::Constant(..) => (0, 0, 0),
@@ -1819,7 +1838,8 @@ fn left_kind(view: &View) -> (usize, u64, u64) {
 /// submission and fills them with up to thousands of a heap's textures, where
 /// the standard library's SipHash, and growing from empty, showed in a profile
 /// of the submitting thread (`Sip13Rounds`, `reserve`).
-type PtrSet<T> = std::collections::HashSet<T, std::hash::BuildHasherDefault<crate::list_copies::PtrHasher>>;
+type PtrSet<T> =
+    std::collections::HashSet<T, std::hash::BuildHasherDefault<crate::list_copies::PtrHasher>>;
 
 /// At submission, after its leading title copies: the textures the heaps of its
 /// heap-indexing lists view, and `textures` (staging and host texture of
@@ -1830,13 +1850,19 @@ type PtrSet<T> = std::collections::HashSet<T, std::hash::BuildHasherDefault<crat
 #[cfg(test)]
 pub(crate) fn uploads(
     heaps: &[Arc<Viewed>],
-    textures: &[(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)],
+    textures: &[(
+        Arc<crate::texture::Staging>,
+        Arc<crate::resource::HostTexture>,
+    )],
 ) -> Option<Uploads> {
     uploads_for_slot(0, heaps, textures)
 }
 
 /// A texture upload candidate: its staging state and host texture copy.
-pub(crate) type UploadItem = (Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>);
+pub(crate) type UploadItem = (
+    Arc<crate::texture::Staging>,
+    Arc<crate::resource::HostTexture>,
+);
 
 /// Checks every potential texture upload source in `heaps` (including
 /// currently-clean textures, since an in-flight copy-back can dirty their
@@ -1911,7 +1937,10 @@ pub(crate) fn collect_checked_work(
 pub(crate) fn uploads_for_slot(
     slot: usize,
     heaps: &[Arc<Viewed>],
-    textures: &[(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)],
+    textures: &[(
+        Arc<crate::texture::Staging>,
+        Arc<crate::resource::HostTexture>,
+    )],
 ) -> Option<Uploads> {
     uploads_for_slot_with_work(slot, heaps, textures, None)
 }
@@ -1986,8 +2015,10 @@ pub(crate) fn uploads_for_slot_with_work(
         // memory, detiling and making staging buffers took half the submitting
         // thread in a new shot, and title threads setting views waited on the
         // lock meanwhile (run evict5).
-        let mut work: Vec<(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)> =
-            Vec::new();
+        let mut work: Vec<(
+            Arc<crate::texture::Staging>,
+            Arc<crate::resource::HostTexture>,
+        )> = Vec::new();
         let mut staged = PtrSet::with_capacity_and_hasher(textures.len(), Default::default());
         for (staging, copy) in textures {
             // A host copy wrote it in a submission made before this one (it
@@ -2190,37 +2221,36 @@ impl Drop for Uploads {
 /// Copies the title has not written since they took it are passed by: a
 /// world submission's heaps reach ~9,000 copies, a few of them written.
 pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, usize)) {
-    let emit = |entry: &mut CopySpans,
-                disjoint: bool,
-                add: &mut dyn FnMut(&Arc<Shadow>, usize, usize)| {
-        // Aliased/tiled zero-copy shadows have `dirty_bit() == None` and live in
-        // `untracked_hulls`, yet report `clean() == true` unless widened:
-        // skip coalescing, `page_range`, and `Batch::add` for clean shadows.
-        if entry.shadow.clean() {
-            return;
-        }
-        if !entry.track_spans {
-            // Zero-copy aliased read-only shadows never copy their own bytes on
-            // refresh; only live widened SRVs backed by this shadow need
-            // refreshing from the aliased title memory.
-            for (address, len) in entry.shadow.widened_ranges() {
+    let emit =
+        |entry: &mut CopySpans, disjoint: bool, add: &mut dyn FnMut(&Arc<Shadow>, usize, usize)| {
+            // Aliased/tiled zero-copy shadows have `dirty_bit() == None` and live in
+            // `untracked_hulls`, yet report `clean() == true` unless widened:
+            // skip coalescing, `page_range`, and `Batch::add` for clean shadows.
+            if entry.shadow.clean() {
+                return;
+            }
+            if !entry.track_spans {
+                // Zero-copy aliased read-only shadows never copy their own bytes on
+                // refresh; only live widened SRVs backed by this shadow need
+                // refreshing from the aliased title memory.
+                for (address, len) in entry.shadow.widened_ranges() {
+                    add(&entry.shadow, address as usize, len as usize);
+                }
+                return;
+            }
+            if entry.dirty {
+                entry.recompute(disjoint);
+            }
+            for &(from, to) in &entry.spans {
+                let len = to - from;
+                let (address, len) = if entry.uav && entry.shadow.marked() {
+                    entry.shadow.page_range(from, len)
+                } else {
+                    (from, len)
+                };
                 add(&entry.shadow, address as usize, len as usize);
             }
-            return;
-        }
-        if entry.dirty {
-            entry.recompute(disjoint);
-        }
-        for &(from, to) in &entry.spans {
-            let len = to - from;
-            let (address, len) = if entry.uav && entry.shadow.marked() {
-                entry.shadow.page_range(from, len)
-            } else {
-                (from, len)
-            };
-            add(&entry.shadow, address as usize, len as usize);
-        }
-    };
+        };
     let mut inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
     let Inner {
         active_words,
@@ -2434,7 +2464,11 @@ pub(crate) fn compare_slots(
 ) {
     let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
     for &(index, then, writes) in recorded {
-        seen(slot_key(inner.slots.get(&index)) != then, writes, inner.writes(index));
+        seen(
+            slot_key(inner.slots.get(&index)) != then,
+            writes,
+            inner.writes(index),
+        );
     }
 }
 
@@ -2478,9 +2512,8 @@ pub(crate) fn widened_writes_into(viewed: &Viewed, out: &mut Vec<(Arc<Shadow>, u
     let hashed = inner.ranges.is_hashed();
     drop(inner);
     if hashed {
-        out[start..].sort_unstable_by_key(|(s, address, len)| {
-            (Arc::as_ptr(s) as usize, *address, *len)
-        });
+        out[start..]
+            .sort_unstable_by_key(|(s, address, len)| (Arc::as_ptr(s) as usize, *address, *len));
     }
 }
 
@@ -2573,9 +2606,7 @@ pub(crate) fn forget_shadow(copy_ptr: usize) {
         if hulls_changed {
             viewed.hull_generation.fetch_add(1, Release);
         }
-        if unordered_changed
-            && let Some(fast) = &viewed.fast
-        {
+        if unordered_changed && let Some(fast) = &viewed.fast {
             fast.invalidate();
         }
     }
@@ -2634,12 +2665,20 @@ pub(crate) fn log(frames: f64) {
             }
         }
         let copies = {
-            let mut c: Vec<usize> = inner.hulls.iter().map(|h| Arc::as_ptr(&h.shadow) as usize).collect();
+            let mut c: Vec<usize> = inner
+                .hulls
+                .iter()
+                .map(|h| Arc::as_ptr(&h.shadow) as usize)
+                .collect();
             c.sort_unstable();
             c.dedup();
             c.len()
         };
-        let left: Vec<String> = KINDS.iter().zip(left).map(|(k, n)| format!("{k} {n}")).collect();
+        let left: Vec<String> = KINDS
+            .iter()
+            .zip(left)
+            .map(|(k, n)| format!("{k} {n}"))
+            .collect();
         let all = crate::shadow::all();
         let all_bytes: u64 = all.iter().map(|s| s.range().1).sum();
         tracing::info!(
@@ -2714,8 +2753,20 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// samples, layout, flags).
     fn resource(dimension: u32, width: u64, height: u32, format: u32, layout: u32) -> This {
         let desc: [u32; 14] = [
-            dimension, 0, 0, 0, width as u32, (width >> 32) as u32, height, 1 | 1 << 16, format, 1, 0,
-            layout, 0, 0,
+            dimension,
+            0,
+            0,
+            0,
+            width as u32,
+            (width >> 32) as u32,
+            height,
+            1 | 1 << 16,
+            format,
+            1,
+            0,
+            layout,
+            0,
+            0,
         ];
         let properties = [1u32, 0, 0, 0, 0];
         let mut out = std::ptr::null();
@@ -2741,10 +2792,29 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     /// A title resource at `address` (title memory of its own), as the
     /// title places buffers and textures in its heaps.
-    fn resource_at(address: usize, dimension: u32, width: u64, height: u32, format: u32, layout: u32) -> This {
+    fn resource_at(
+        address: usize,
+        dimension: u32,
+        width: u64,
+        height: u32,
+        format: u32,
+        layout: u32,
+    ) -> This {
         let desc: [u32; 14] = [
-            dimension, 0, 0, 0, width as u32, (width >> 32) as u32, height, 1 | 1 << 16, format, 1, 0,
-            layout, 0, 0,
+            dimension,
+            0,
+            0,
+            0,
+            width as u32,
+            (width >> 32) as u32,
+            height,
+            1 | 1 << 16,
+            format,
+            1,
+            0,
+            layout,
+            0,
+            0,
         ];
         let mut out = std::ptr::null();
         let iid = crate::object::guid(
@@ -2934,7 +3004,13 @@ void main(uint3 id : SV_DispatchThreadID) {
                 inner.slots.insert(slot, seen);
             }
         };
-        let hull = || viewed.ranges().iter().map(|h| (h.1 - at, h.2)).collect::<Vec<_>>();
+        let hull = || {
+            viewed
+                .ranges()
+                .iter()
+                .map(|h| (h.1 - at, h.2))
+                .collect::<Vec<_>>()
+        };
         set(0, Some((0x100, 0x100)));
         set(1, Some((0x800, 0x200)));
         set(2, Some((0x100, 0x100)));
@@ -3030,7 +3106,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         bits.remove(7); // never entered
         bits.remove(1_000_000);
         bits.remove(1_000_000);
-        assert!(bits.pages[1_000_000 / SlotBits::PAGE].is_none(), "its page let go");
+        assert!(
+            bits.pages[1_000_000 / SlotBits::PAGE].is_none(),
+            "its page let go"
+        );
         for slot in [0, 63, 64, 4_095] {
             bits.remove(slot);
         }
@@ -3085,7 +3164,10 @@ void main(uint3 id : SV_DispatchThreadID) {
             alias_buf, alias_data, alias_gpu, alias_base, 0x1000, 0,
         ));
         assert!(ca.dirty_bit().is_none());
-        assert!(ca.clean(), "fresh aliased shadow without widened SRVs is clean");
+        assert!(
+            ca.clean(),
+            "fresh aliased shadow without widened SRVs is clean"
+        );
 
         let viewed = Viewed::default();
         let set_buf = |slot: u32, entry: Option<(&Arc<Shadow>, u64, u64, bool)>| {
@@ -3116,7 +3198,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert!(g1 > g0, "first hull insert bumps generation");
         // Duplicate exact range keeps generation steady.
         set_buf(1, Some((&c1, p1 as u64 + 64, 128, false)));
-        assert_eq!(viewed.hull_generation(), g1, "duplicate range keeps generation");
+        assert_eq!(
+            viewed.hull_generation(),
+            g1,
+            "duplicate range keeps generation"
+        );
         // UAV hull on the same copy shares c1's dirty bit.
         set_buf(2, Some((&c1, p1 as u64 + 256, 128, true)));
         set_buf(3, Some((&c2, p2 as u64, 128, false)));
@@ -3179,19 +3265,21 @@ void main(uint3 id : SV_DispatchThreadID) {
             buf_res as usize,
             Some([39, 1, 0x1688, 0, 0, 0, 64, 0, 1, 0]),
         );
-        let uav_view = View::Unordered(
-            buf_res as usize,
-            0,
-            Some([39, 1, 0, 0, 64, 0, 0, 0, 1, 0]),
-        );
+        let uav_view = View::Unordered(buf_res as usize, 0, Some([39, 1, 0, 0, 64, 0, 0, 0, 1, 0]));
         let v_gen = Viewed::new(true);
         let before_set = v_gen.hull_generation();
         v_gen.set(0, Some(&srv_view), true);
         let after_set = v_gen.hull_generation();
-        assert!(after_set > before_set, "Viewed::set must bump hull_generation");
+        assert!(
+            after_set > before_set,
+            "Viewed::set must bump hull_generation"
+        );
         v_gen.set_batch(&[(1, Some(&uav_view), true)]);
         let after_batch = v_gen.hull_generation();
-        assert!(after_batch > after_set, "Viewed::set_batch must bump hull_generation");
+        assert!(
+            after_batch > after_set,
+            "Viewed::set_batch must bump hull_generation"
+        );
         v_gen.set_batch(&[(2, Some(&uav_view), true)]);
         assert_eq!(
             v_gen.hull_generation(),
@@ -3496,10 +3584,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         let Some(_host) = crate::host::host() else {
             return; // no host GPU here
         };
-        let bufs = [
-            resource(1, 0x1000, 1, 0, 1),
-            resource(1, 0x1000, 1, 0, 1),
-        ];
+        let bufs = [resource(1, 0x1000, 1, 0, 1), resource(1, 0x1000, 1, 0, 1)];
         let mut shadows = Vec::new();
         for &buf in &bufs {
             let (ptr, size) = crate::resource::buffer_bytes(buf).unwrap();
@@ -3510,8 +3595,14 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         let uav0 = View::Unordered(bufs[0] as usize, 0, Some([39, 1, 0, 0, 64, 0, 0, 0, 1, 0]));
         let uav1 = View::Unordered(bufs[1] as usize, 0, Some([39, 1, 16, 0, 32, 0, 0, 0, 1, 0]));
-        let srv0 = View::Shader(bufs[0] as usize, Some([39, 1, 0x1688, 0, 0, 0, 64, 0, 1, 0]));
-        let srv1 = View::Shader(bufs[1] as usize, Some([39, 1, 0x1688, 0, 8, 0, 48, 0, 1, 0]));
+        let srv0 = View::Shader(
+            bufs[0] as usize,
+            Some([39, 1, 0x1688, 0, 0, 0, 64, 0, 1, 0]),
+        );
+        let srv1 = View::Shader(
+            bufs[1] as usize,
+            Some([39, 1, 0x1688, 0, 8, 0, 48, 0, 1, 0]),
+        );
         let resolved_srv0 = Seen::shader_buffer(shadows[0].1.clone(), shadows[0].0, 64 * 4);
         let resolved_srv1 = Seen::shader_buffer(shadows[1].1.clone(), shadows[1].0 + 32, 48 * 4);
 
@@ -3581,18 +3672,21 @@ void main(uint3 id : SV_DispatchThreadID) {
         let missing = View::Constant(0, 0);
         for (idx, v) in variants.iter().enumerate() {
             if idx % 2 == 1 {
-                v.set_batch_resolved::<false>(&[
-                    (0, BatchUpdate::TestResolved(&resolved_srv0)),
-                    (1, BatchUpdate::View(&uav0, true)),
-                    (1, BatchUpdate::Clear),
-                    (2, BatchUpdate::TestResolved(&resolved_srv1)),
-                    (2, BatchUpdate::View(&missing, true)),
-                    (2, BatchUpdate::TestResolved(&resolved_srv1)),
-                    (3, BatchUpdate::View(&uav0, true)),
-                    (1, BatchUpdate::TestResolved(&resolved_srv0)),
-                    (4, BatchUpdate::View(&uav1, true)),
-                    (5, BatchUpdate::View(&uav1, false)),
-                ], &mut Vec::new());
+                v.set_batch_resolved::<false>(
+                    &[
+                        (0, BatchUpdate::TestResolved(&resolved_srv0)),
+                        (1, BatchUpdate::View(&uav0, true)),
+                        (1, BatchUpdate::Clear),
+                        (2, BatchUpdate::TestResolved(&resolved_srv1)),
+                        (2, BatchUpdate::View(&missing, true)),
+                        (2, BatchUpdate::TestResolved(&resolved_srv1)),
+                        (3, BatchUpdate::View(&uav0, true)),
+                        (1, BatchUpdate::TestResolved(&resolved_srv0)),
+                        (4, BatchUpdate::View(&uav1, true)),
+                        (5, BatchUpdate::View(&uav1, false)),
+                    ],
+                    &mut Vec::new(),
+                );
             } else {
                 v.set_batch(&[
                     (0, Some(&srv0), true),
@@ -3612,13 +3706,17 @@ void main(uint3 id : SV_DispatchThreadID) {
 
         // Interior view edits via `set_batch_resolved` must leave `hull_generation` unchanged.
         let inner_srv = Seen::shader_buffer(shadows[0].1.clone(), shadows[0].0 + 16, 32);
-        let inner_uav = View::Unordered(bufs[0] as usize, 0, Some([39, 1, 8, 0, 16, 0, 0, 0, 1, 0]));
+        let inner_uav =
+            View::Unordered(bufs[0] as usize, 0, Some([39, 1, 8, 0, 16, 0, 0, 0, 1, 0]));
         let gens_before: Vec<u64> = variants.iter().map(Viewed::hull_generation).collect();
         for v in &variants {
-            v.set_batch_resolved::<false>(&[
-                (6, BatchUpdate::TestResolved(&inner_srv)),
-                (7, BatchUpdate::View(&inner_uav, true)),
-            ], &mut Vec::new());
+            v.set_batch_resolved::<false>(
+                &[
+                    (6, BatchUpdate::TestResolved(&inner_srv)),
+                    (7, BatchUpdate::View(&inner_uav, true)),
+                ],
+                &mut Vec::new(),
+            );
         }
         for (idx, v) in variants.iter().enumerate() {
             assert_eq!(
@@ -3629,10 +3727,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         assert_all_equal("after interior set_batch_resolved");
         for v in &variants {
-            v.set_batch_resolved::<false>(&[
-                (6, BatchUpdate::Clear),
-                (7, BatchUpdate::Clear),
-            ], &mut Vec::new());
+            v.set_batch_resolved::<false>(
+                &[(6, BatchUpdate::Clear), (7, BatchUpdate::Clear)],
+                &mut Vec::new(),
+            );
         }
         for (idx, v) in variants.iter().enumerate() {
             assert_eq!(
@@ -3761,7 +3859,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         let write = |base: u32, texel: u8| {
             let (src_bytes, _) = crate::resource::buffer_bytes(src).unwrap();
             let (tex_bytes, tex_desc) = crate::resource::texture_memory(tex).unwrap();
-            let size = crate::resource::texture_layout(&tex_desc).unwrap().planes[0].layout.size as usize;
+            let size = crate::resource::texture_layout(&tex_desc).unwrap().planes[0]
+                .layout
+                .size as usize;
             // SAFETY: the resources' own memory, 256 bytes and the texture's.
             unsafe {
                 let words = std::slice::from_raw_parts_mut(src_bytes.cast::<u32>(), 64);
@@ -3810,7 +3910,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         let tex = resource_at(a + PAGE_BYTES, 3, 4, 1, 28, LINEAR);
         let dst = resource(1, 256, 1, 0, 1);
         let (_, tex_desc) = crate::resource::texture_memory(tex).unwrap();
-        let size = crate::resource::texture_layout(&tex_desc).unwrap().planes[0].layout.size as usize;
+        let size = crate::resource::texture_layout(&tex_desc).unwrap().planes[0]
+            .layout
+            .size as usize;
         let write = |base: u32, texel: u8| {
             // SAFETY: the second view of the buffer's and the texture's pages.
             unsafe {
@@ -3845,7 +3947,10 @@ void main(uint3 id : SV_DispatchThreadID) {
             0x4f49,
             [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
         );
-        assert_eq!(crate::descriptor::create_heap(null, heap_desc.as_ptr().cast(), &iid, &mut heap), S_OK);
+        assert_eq!(
+            crate::descriptor::create_heap(null, heap_desc.as_ptr().cast(), &iid, &mut heap),
+            S_OK
+        );
         let title_heap = crate::descriptor::heap(heap);
         let slot = |i: u64| title_heap.start + 32 * i;
         // Raw views of 64 dwords: format R32_TYPELESS, buffer dimension,
@@ -3869,7 +3974,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         let list = host.new_list().unwrap();
         let (dst_bytes, _) = crate::resource::buffer_bytes(dst).unwrap();
         let out = crate::shadow::find(dst_bytes as u64, 256).expect("the output's host copy");
-        for (round, (base, texel)) in [(1000u32, 0x40u8), (5000, 0x10), (9000, 0x22)].into_iter().enumerate() {
+        for (round, (base, texel)) in [(1000u32, 0x40u8), (5000, 0x10), (9000, 0x22)]
+            .into_iter()
+            .enumerate()
+        {
             if round > 0 {
                 list.reset();
             }
@@ -3881,7 +3989,11 @@ void main(uint3 id : SV_DispatchThreadID) {
             host.execute(&[&list]);
             let words = out.read_host(dst_bytes as u64, 64);
             for (i, &v) in words.iter().enumerate() {
-                assert_eq!(v, base + i as u32 + u32::from(texel), "round {round}, dword {i}");
+                assert_eq!(
+                    v,
+                    base + i as u32 + u32::from(texel),
+                    "round {round}, dword {i}"
+                );
             }
         }
     }
@@ -3937,7 +4049,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         let (src_bytes, _) = crate::resource::buffer_bytes(src).unwrap();
         let (dst_bytes, _) = crate::resource::buffer_bytes(dst).unwrap();
         let (c_bytes, c_desc) = crate::resource::texture_memory(tex_c).unwrap();
-        let c_size = crate::resource::texture_layout(&c_desc).unwrap().planes[0].layout.size as usize;
+        let c_size = crate::resource::texture_layout(&c_desc).unwrap().planes[0]
+            .layout
+            .size as usize;
         // SAFETY: owned buffers/texture memory.
         unsafe {
             std::ptr::write_bytes(src_bytes, 0, 256);
@@ -3950,7 +4064,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         crate::descriptor::create_uav(null, dst, null, &uav, slot(1));
         crate::descriptor::create_placed_srv(null, &placed_res, &desc_a, slot(2));
         crate::descriptor::create_placed_srv(null, &placed_res, &desc_b, slot(3));
-        assert!(!heap_host.kept(2) && !heap_host.kept(3), "placed views stay null before worker");
+        assert!(
+            !heap_host.kept(2) && !heap_host.kept(3),
+            "placed views stay null before worker"
+        );
 
         // Stage A and B on the worker pass, then flip B to `host_written` before submission.
         _worker.step_heap(title_heap);
@@ -3975,7 +4092,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert!(heap_host.kept(2), "slot 2 published at submission");
         let out = crate::shadow::find(dst_bytes as u64, 256).unwrap();
         let words = out.read_host(dst_bytes as u64, 4);
-        assert_eq!(words, [0x33, 0x33, 0x33, 0x33], "shader saw A's uploaded texels");
+        assert_eq!(
+            words,
+            [0x33, 0x33, 0x33, 0x33],
+            "shader saw A's uploaded texels"
+        );
         // B's CPU upload was skipped because `host_written` flipped before submission.
         assert_eq!(
             crate::texture::uploads(res_b),
@@ -4013,10 +4134,22 @@ void main(uint3 id : SV_DispatchThreadID) {
         };
 
         for (label, viewed) in [
-            ("standard+disjoint", Viewed::with_options(false, false, true)),
-            ("census_fast+disjoint", Viewed::with_options(true, false, true)),
-            ("quick_maps+disjoint", Viewed::with_options(false, true, true)),
-            ("quick_maps+census_fast+disjoint", Viewed::with_options(true, true, true)),
+            (
+                "standard+disjoint",
+                Viewed::with_options(false, false, true),
+            ),
+            (
+                "census_fast+disjoint",
+                Viewed::with_options(true, false, true),
+            ),
+            (
+                "quick_maps+disjoint",
+                Viewed::with_options(false, true, true),
+            ),
+            (
+                "quick_maps+census_fast+disjoint",
+                Viewed::with_options(true, true, true),
+            ),
         ] {
             viewed.set_buffer_slot(1, Some((&copy, at, 4096, false)));
             viewed.set_buffer_slot(2, Some((&copy, at + 32 * 1024, 4096, false)));
@@ -4063,7 +4196,11 @@ void main(uint3 id : SV_DispatchThreadID) {
             viewed.set_buffer_slot(3, None);
             let mut after = Vec::new();
             refresh(&viewed, |_, a, l| after.push((a as u64 - at, l as u64)));
-            assert_eq!(after, vec![(0, 36 * 1024)], "{label}: shrinks on tail clear");
+            assert_eq!(
+                after,
+                vec![(0, 36 * 1024)],
+                "{label}: shrinks on tail clear"
+            );
             assert_eq!(viewed.inner.lock().unwrap().hulls[0].hole_bytes, 0);
         }
 
@@ -4083,7 +4220,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         flat.set_buffer_slot(4, None);
         assert_eq!(flat.hull_generation(), flat_gen);
         let mut flat_emitted = Vec::new();
-        refresh(&flat, |_, a, l| flat_emitted.push((a as u64 - at, l as u64)));
+        refresh(&flat, |_, a, l| {
+            flat_emitted.push((a as u64 - at, l as u64))
+        });
         assert_eq!(
             flat_emitted,
             vec![(0, SIZE as u64)],
@@ -4416,10 +4555,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 
         // Overwrite slot 20 in place with a different offset on the same shadow.
         let e1_moved = Some(Seen::Buffer(shadow.clone(), base + 0xA_0000, 0x2000, false));
-        viewed.set_batch_resolved::<false>(
-            &[(20, BatchUpdate::TestResolved(&e1_moved))],
-            &mut retry,
-        );
+        viewed
+            .set_batch_resolved::<false>(&[(20, BatchUpdate::TestResolved(&e1_moved))], &mut retry);
         {
             let inner = viewed.inner.lock().unwrap();
             assert_eq!(inner.hulls.len(), 1);
@@ -4445,14 +4582,18 @@ void main(uint3 id : SV_DispatchThreadID) {
 
         // Clean aliased shadow emits nothing in `refresh()`.
         let mut refreshed = Vec::new();
-        refresh(&viewed, |_, a, l| refreshed.push((a as u64 - base, l as u64)));
+        refresh(&viewed, |_, a, l| {
+            refreshed.push((a as u64 - base, l as u64))
+        });
         assert!(refreshed.is_empty());
 
         // Creating a widened SRV makes `shadow.clean()` false: `refresh()` must
         // emit only the live widened range while keeping `track_spans == false`.
         let widened = shadow.widened(base + 0x1000, 120, 0).expect("widened SRV");
         assert!(!shadow.clean());
-        refresh(&viewed, |_, a, l| refreshed.push((a as u64 - base, l as u64)));
+        refresh(&viewed, |_, a, l| {
+            refreshed.push((a as u64 - base, l as u64))
+        });
         assert_eq!(refreshed, vec![(0x1000, 120)]);
         assert!(
             !viewed.inner.lock().unwrap().hulls[0].track_spans,
@@ -4462,9 +4603,14 @@ void main(uint3 id : SV_DispatchThreadID) {
         // Dropping the last widened view prunes it and restores `clean() == true`.
         drop(widened);
         refreshed.clear();
-        refresh(&viewed, |_, a, l| refreshed.push((a as u64 - base, l as u64)));
+        refresh(&viewed, |_, a, l| {
+            refreshed.push((a as u64 - base, l as u64))
+        });
         assert!(refreshed.is_empty());
-        assert!(shadow.clean(), "dropping last widened view restores clean()");
+        assert!(
+            shadow.clean(),
+            "dropping last widened view restores clean()"
+        );
 
         // Also verify `forget_copy` evicts all slots of a lazy aliased shadow.
         let (buf2, data2) = host.shared_buffer(0x10000).unwrap();
@@ -4525,17 +4671,16 @@ void main(uint3 id : SV_DispatchThreadID) {
         let (buf_a, data_a) = host.shared_buffer(0x10000).unwrap();
         let (buf_b, data_b) = host.shared_buffer(0x10000).unwrap();
         // SAFETY: live D3D12 buffers owned by `buf_a` and `buf_b`.
-        let (gpu_a, gpu_b) = unsafe {
-            (
-                buf_a.GetGPUVirtualAddress(),
-                buf_b.GetGPUVirtualAddress(),
-            )
-        };
+        let (gpu_a, gpu_b) =
+            unsafe { (buf_a.GetGPUVirtualAddress(), buf_b.GetGPUVirtualAddress()) };
         let clean_a = Shadow::new_aliased(buf_a, data_a, gpu_a, 0x3000_0000, 0x10000, 0);
         let clean_b = Shadow::new_aliased(buf_b, data_b, gpu_b, 0x4000_0000, 0x10000, 0);
         let viewed = Viewed::with_options(true, true, true);
         for i in 0..10u32 {
-            viewed.set_buffer_slot(i, Some((&clean_a, 0x3000_0000 + u64::from(i) * 256, 256, false)));
+            viewed.set_buffer_slot(
+                i,
+                Some((&clean_a, 0x3000_0000 + u64::from(i) * 256, 256, false)),
+            );
         }
         viewed.set_buffer_slot(10, Some((&clean_b, 0x4000_0000, 256, false)));
 
@@ -4563,7 +4708,11 @@ void main(uint3 id : SV_DispatchThreadID) {
             emitted.push((Arc::as_ptr(s) as usize, a, l));
         });
         assert_eq!(emitted.len(), 10);
-        assert!(emitted.iter().all(|&(p, _, _)| p == Arc::as_ptr(&clean_a) as usize));
+        assert!(
+            emitted
+                .iter()
+                .all(|&(p, _, _)| p == Arc::as_ptr(&clean_a) as usize)
+        );
 
         // Make `clean_b` dirty too -> DirtyHullFilter::Multiple, both emitted.
         let w_b = clean_b
@@ -4591,12 +4740,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         let (buf_a, data_a) = host.shared_buffer(0x10000).unwrap();
         let (buf_b, data_b) = host.shared_buffer(0x10000).unwrap();
         // SAFETY: live D3D12 buffers owned by `buf_a` and `buf_b`.
-        let (gpu_a, gpu_b) = unsafe {
-            (
-                buf_a.GetGPUVirtualAddress(),
-                buf_b.GetGPUVirtualAddress(),
-            )
-        };
+        let (gpu_a, gpu_b) =
+            unsafe { (buf_a.GetGPUVirtualAddress(), buf_b.GetGPUVirtualAddress()) };
         let a = Shadow::new_aliased(buf_a, data_a, gpu_a, 0x1000_0000, 0x10000, 0);
         let b = Shadow::new_aliased(buf_b, data_b, gpu_b, 0x2000_0000, 0x10000, 0);
         let viewed = Viewed::with_options(true, true, true);

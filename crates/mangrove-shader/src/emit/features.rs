@@ -127,7 +127,10 @@ mod tests {
         assert!(a.contains(Features::WAVE64));
         assert!(a.contains(Features::ATOMICS));
         assert!(!a.contains(Features::BIAS));
-        assert_eq!(a.union(Features::BIAS), Features::WAVE64 | Features::ATOMICS | Features::BIAS);
+        assert_eq!(
+            a.union(Features::BIAS),
+            Features::WAVE64 | Features::ATOMICS | Features::BIAS
+        );
         assert_eq!(Features::EMPTY.union(a), a);
         assert!(Features::EMPTY.contains(Features::EMPTY));
     }
@@ -165,8 +168,7 @@ mod tests {
     /// narrow-waves, literal-halves and halves switches key on it.
     #[test]
     fn a_wave64_program_notes_wave64() {
-        let (_, f) =
-            scoped(|| lower::tests::lower_valu_wave64(V_ADD_F16).expect("lowered"));
+        let (_, f) = scoped(|| lower::tests::lower_valu_wave64(V_ADD_F16).expect("lowered"));
         assert!(f.contains(Features::WAVE64));
         let (_, w32) = scoped(|| lower::tests::lower_valu(V_ADD_F16).expect("lowered"));
         assert!(!w32.contains(Features::WAVE64));

@@ -161,9 +161,7 @@ pub(crate) fn clamp_sync_enabled() -> bool {
         return enabled;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        clamp_sync_enabled_value(std::env::var_os("MANGROVE_CLAMP_SYNC").as_deref())
-    })
+    *ON.get_or_init(|| clamp_sync_enabled_value(std::env::var_os("MANGROVE_CLAMP_SYNC").as_deref()))
 }
 
 #[cfg(test)]
@@ -726,7 +724,10 @@ fn group_clamp() -> Option<&'static GroupClamp> {
                 if active && let Ok(clamp) = make_group_clamp(true, true, whole_pass) {
                     return Ok(clamp);
                 }
-                if active && whole_pass && let Ok(clamp) = make_group_clamp(true, true, false) {
+                if active
+                    && whole_pass
+                    && let Ok(clamp) = make_group_clamp(true, true, false)
+                {
                     return Ok(clamp);
                 }
                 make_group_clamp(active, false, false)
@@ -754,7 +755,11 @@ fn prefer_active_tiles<T, E>(
     build(false)
 }
 
-fn make_group_clamp(active_tiles: bool, whole_tiles: bool, whole_pass: bool) -> windows::core::Result<GroupClamp> {
+fn make_group_clamp(
+    active_tiles: bool,
+    whole_tiles: bool,
+    whole_pass: bool,
+) -> windows::core::Result<GroupClamp> {
     use crate::compute::Param;
     let mut params = vec![
         Param::Constants {
@@ -1191,9 +1196,13 @@ fn with_indirect_rest<R>(rest: bool, f: impl FnOnce() -> R) -> R {
 fn precompiled() -> windows::core::Result<Clamp> {
     let mut bytes = include_bytes!(concat!(env!("OUT_DIR"), "/indirect-clamp.dxil")).to_vec();
     match mangrove_shader::emit::sign_container(&mut bytes) {
-        Ok(true) => tracing::info!("argument clamp: the compiled shader was unsigned, its digests are set"),
+        Ok(true) => {
+            tracing::info!("argument clamp: the compiled shader was unsigned, its digests are set")
+        }
         Ok(false) => {}
-        Err(e) => tracing::warn!(error = %e, "argument clamp: could not check the compiled shader's digests"),
+        Err(e) => {
+            tracing::warn!(error = %e, "argument clamp: could not check the compiled shader's digests")
+        }
     }
     from_bytes(&bytes)
 }
@@ -1421,15 +1430,28 @@ fn make_words_1() -> windows::core::Result<Clamp> {
 fn make_words_from(source: &str) -> windows::core::Result<Clamp> {
     use crate::compute::Param;
     let params = [
-        Param::Constants { register: 0, count: 5 },
-        Param::Srv { register: 0, space: 0 },
+        Param::Constants {
+            register: 0,
+            count: 5,
+        },
+        Param::Srv {
+            register: 0,
+            space: 0,
+        },
         Param::Uav { register: 1 },
         Param::Uav { register: 0 },
-        Param::Srv { register: 1, space: 0 },
+        Param::Srv {
+            register: 1,
+            space: 0,
+        },
         Param::Uav { register: 2 },
     ];
     let (root, pso) = crate::compute::pipeline(source, s!("clamp"), 0, &params)?;
-    Ok(Clamp { root, pso, words: true })
+    Ok(Clamp {
+        root,
+        pso,
+        words: true,
+    })
 }
 
 fn make_fxc() -> windows::core::Result<Clamp> {
@@ -1455,7 +1477,10 @@ fn make_fxc() -> windows::core::Result<Clamp> {
         if let Some(errors) = errors {
             // SAFETY: the blob's own bytes.
             let text = unsafe {
-                std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize())
+                std::slice::from_raw_parts(
+                    errors.GetBufferPointer().cast::<u8>(),
+                    errors.GetBufferSize(),
+                )
             };
             tracing::warn!("argument clamp: {}", String::from_utf8_lossy(text));
         }
@@ -1463,7 +1488,9 @@ fn make_fxc() -> windows::core::Result<Clamp> {
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
     // SAFETY: the compiler owns the blob until this call returns.
-    let bytes = unsafe { std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()) };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
+    };
     from_bytes(bytes)
 }
 
@@ -1963,7 +1990,13 @@ mod tests {
     /// Every word the clamp `c` writes for `records` records of `kind` made
     /// from `seed` by a small generator, in one list with no count buffer.
     /// `None` without a host GPU.
-    fn clamp_all(c: &super::Clamp, kind: u32, stride_words: usize, seed: u32, records: u32) -> Option<Vec<u32>> {
+    fn clamp_all(
+        c: &super::Clamp,
+        kind: u32,
+        stride_words: usize,
+        seed: u32,
+        records: u32,
+    ) -> Option<Vec<u32>> {
         let host = super::host()?;
         let all = stride_words * records as usize;
         let (buffer, data) = host.shared_buffer(all as u64 * 4 + 16).unwrap();
@@ -1984,7 +2017,8 @@ mod tests {
                 data.add(at).write_volatile(word);
             }
             let spec = (kind, stride_words as u32 * 4, records);
-            let (out, offset) = super::bound_with(c, &list, buffer.GetGPUVirtualAddress(), spec, None).unwrap();
+            let (out, offset) =
+                super::bound_with(c, &list, buffer.GetGPUVirtualAddress(), spec, None).unwrap();
             super::done(&list, &out);
             list.close();
             host.execute(&[&list]);
@@ -2008,8 +2042,16 @@ mod tests {
         let precompiled = super::precompiled().expect("create pipeline from the compiled clamp");
         assert!(!precompiled.words);
         assert!(!super::clamp().expect("argument clamp").words);
-        let reference = super::make_fxc().or_else(|_| super::make_words()).expect("the existing clamp");
-        for (kind, per, seed, records) in [(0, 4, 1, 200), (1, 5, 2, 200), (2, 3, 3, 130), (10, 3, 4, 70), (0, 8, 5, 135)] {
+        let reference = super::make_fxc()
+            .or_else(|_| super::make_words())
+            .expect("the existing clamp");
+        for (kind, per, seed, records) in [
+            (0, 4, 1, 200),
+            (1, 5, 2, 200),
+            (2, 3, 3, 130),
+            (10, 3, 4, 70),
+            (0, 8, 5, 135),
+        ] {
             let new = clamp_all(&precompiled, kind, per, seed, records).unwrap();
             let old = clamp_all(&reference, kind, per, seed, records).unwrap();
             assert_eq!(new, old, "kind {kind}, {records} records");
@@ -2038,7 +2080,10 @@ mod tests {
                 ] {
                     let a = clamp_all(&wide, kind, per, seed, records).unwrap();
                     let b = clamp_all(&single, kind, per, seed, records).unwrap();
-                    assert_eq!(a, b, "rest {rest}, kind {kind}, stride_words {per}, records {records}");
+                    assert_eq!(
+                        a, b,
+                        "rest {rest}, kind {kind}, stride_words {per}, records {records}"
+                    );
                 }
             });
         }
@@ -2093,7 +2138,11 @@ mod tests {
             list.close();
             host.execute(&[&list]);
             for at in 0..all {
-                assert_eq!(data.add(at).read_volatile(), words[at % words.len()], "the title's copy as written");
+                assert_eq!(
+                    data.add(at).read_volatile(),
+                    words[at % words.len()],
+                    "the title's copy as written"
+                );
             }
             let (out, offset) = out?;
             let mut out_data = std::ptr::null_mut();
@@ -2128,7 +2177,16 @@ mod tests {
                     76 => [(1 << 23) - 1, 1],
                     _ => [12, 2],
                 };
-                *d = [head[0], head[1], 100 + k, 200 + k, 0xa000 + k, 0xb000 + k, 0xc000 + k, 0xd000 + k];
+                *d = [
+                    head[0],
+                    head[1],
+                    100 + k,
+                    200 + k,
+                    0xa000 + k,
+                    0xb000 + k,
+                    0xc000 + k,
+                    0xd000 + k,
+                ];
             }
             let meshes = std::slice::from_raw_parts_mut(mesh_ptr.cast::<[u32; 8]>(), COUNT);
             for (i, m) in meshes.iter_mut().enumerate() {
@@ -2139,17 +2197,35 @@ mod tests {
                     76 => 65_535,
                     _ => 7,
                 };
-                *m = [gx, 9, 5, 0x1000 + k, 0x2000 + k, 0x3000 + k, 0x4000 + k, 0x5000 + k];
+                *m = [
+                    gx,
+                    9,
+                    5,
+                    0x1000 + k,
+                    0x2000 + k,
+                    0x3000 + k,
+                    0x4000 + k,
+                    0x5000 + k,
+                ];
             }
 
             let list = host.new_list().unwrap();
-            let (out_d, off_d) = super::bound(&list, draw_buf.GetGPUVirtualAddress(), (0, 32, COUNT as u32), None).unwrap();
+            let (out_d, off_d) = super::bound(
+                &list,
+                draw_buf.GetGPUVirtualAddress(),
+                (0, 32, COUNT as u32),
+                None,
+            )
+            .unwrap();
             super::done(&list, &out_d);
             list.close();
             host.execute(&[&list]);
             let mut p = std::ptr::null_mut();
             out_d.Map(0, None, Some(&mut p)).unwrap();
-            let got_d = std::slice::from_raw_parts(p.cast::<u8>().add(off_d as usize).cast::<[u32; 8]>(), COUNT);
+            let got_d = std::slice::from_raw_parts(
+                p.cast::<u8>().add(off_d as usize).cast::<[u32; 8]>(),
+                COUNT,
+            );
             for (i, r) in got_d.iter().enumerate() {
                 let k = i as u32;
                 let expected_head = match i {
@@ -2159,7 +2235,16 @@ mod tests {
                 };
                 assert_eq!(
                     *r,
-                    [expected_head[0], expected_head[1], 100 + k, 200 + k, 0xa000 + k, 0xb000 + k, 0xc000 + k, 0xd000 + k],
+                    [
+                        expected_head[0],
+                        expected_head[1],
+                        100 + k,
+                        200 + k,
+                        0xa000 + k,
+                        0xb000 + k,
+                        0xc000 + k,
+                        0xd000 + k
+                    ],
                     "draw record {i}"
                 );
             }
@@ -2170,26 +2255,48 @@ mod tests {
             let (mesh16_buf, mesh16_ptr) = host.shared_buffer(((76 + 16) * 12) as u64).unwrap();
             let m16 = std::slice::from_raw_parts_mut(mesh16_ptr.cast::<[u32; 3]>(), 76 + 16);
             for (i, m) in m16.iter_mut().enumerate() {
-                *m = if i < 76 { [u32::MAX; 3] } else { [65_535, 4, 4] };
+                *m = if i < 76 {
+                    [u32::MAX; 3]
+                } else {
+                    [65_535, 4, 4]
+                };
             }
             list.reset();
-            let (out_m16, off_m16) = super::bound(&list, mesh16_buf.GetGPUVirtualAddress(), (10, 12, (76 + 16) as u32), None).unwrap();
+            let (out_m16, off_m16) = super::bound(
+                &list,
+                mesh16_buf.GetGPUVirtualAddress(),
+                (10, 12, (76 + 16) as u32),
+                None,
+            )
+            .unwrap();
             super::done(&list, &out_m16);
             list.close();
             host.execute(&[&list]);
             out_m16.Map(0, None, Some(&mut p)).unwrap();
-            let got_m16 = std::slice::from_raw_parts(p.cast::<u8>().add(off_m16 as usize).cast::<[u32; 3]>(), 76 + 16);
+            let got_m16 = std::slice::from_raw_parts(
+                p.cast::<u8>().add(off_m16 as usize).cast::<[u32; 3]>(),
+                76 + 16,
+            );
             assert!(got_m16[..76].iter().all(|&m| m == [0, 0, 0]));
             assert!(got_m16[76..].iter().all(|&m| m == [65_535, 1, 1]));
             out_m16.Unmap(0, None);
 
             list.reset();
-            let (out_m, off_m) = super::bound(&list, mesh_buf.GetGPUVirtualAddress(), (10, 32, COUNT as u32), None).unwrap();
+            let (out_m, off_m) = super::bound(
+                &list,
+                mesh_buf.GetGPUVirtualAddress(),
+                (10, 32, COUNT as u32),
+                None,
+            )
+            .unwrap();
             super::done(&list, &out_m);
             list.close();
             host.execute(&[&list]);
             out_m.Map(0, None, Some(&mut p)).unwrap();
-            let got_m = std::slice::from_raw_parts(p.cast::<u8>().add(off_m as usize).cast::<[u32; 8]>(), COUNT);
+            let got_m = std::slice::from_raw_parts(
+                p.cast::<u8>().add(off_m as usize).cast::<[u32; 8]>(),
+                COUNT,
+            );
             for (i, r) in got_m.iter().enumerate() {
                 let k = i as u32;
                 let head = match i {
@@ -2199,7 +2306,16 @@ mod tests {
                 };
                 assert_eq!(
                     *r,
-                    [head[0], head[1], head[2], 0x1000 + k, 0x2000 + k, 0x3000 + k, 0x4000 + k, 0x5000 + k],
+                    [
+                        head[0],
+                        head[1],
+                        head[2],
+                        0x1000 + k,
+                        0x2000 + k,
+                        0x3000 + k,
+                        0x4000 + k,
+                        0x5000 + k
+                    ],
                     "mesh record {i}"
                 );
             }
@@ -2220,16 +2336,25 @@ mod tests {
         let (buf, ptr) = host.shared_buffer((records.len() * 12) as u64).unwrap();
         // SAFETY: our mapped buffers, written before execution and read after.
         unsafe {
-            std::slice::from_raw_parts_mut(ptr.cast::<[u32; 3]>(), records.len()).copy_from_slice(&records);
+            std::slice::from_raw_parts_mut(ptr.cast::<[u32; 3]>(), records.len())
+                .copy_from_slice(&records);
             let list = host.new_list().unwrap();
-            let (out, off) =
-                super::bound(&list, buf.GetGPUVirtualAddress(), (10, 12, records.len() as u32), None).unwrap();
+            let (out, off) = super::bound(
+                &list,
+                buf.GetGPUVirtualAddress(),
+                (10, 12, records.len() as u32),
+                None,
+            )
+            .unwrap();
             super::done(&list, &out);
             list.close();
             host.execute(&[&list]);
             let mut p = std::ptr::null_mut();
             out.Map(0, None, Some(&mut p)).unwrap();
-            let got = std::slice::from_raw_parts(p.cast::<u8>().add(off as usize).cast::<[u32; 3]>(), records.len());
+            let got = std::slice::from_raw_parts(
+                p.cast::<u8>().add(off as usize).cast::<[u32; 3]>(),
+                records.len(),
+            );
             assert_eq!(got, [[7, 1, 1], [7, 1, 1], [7, 1, 1], [0, 0, 0]]);
             out.Unmap(0, None);
         }
@@ -2324,21 +2449,34 @@ mod tests {
             let mut run = issued();
             run.extend(order.iter().flat_map(|&i| recorded[i].2.clone()));
             let mut states: std::collections::HashMap<usize, u32> =
-                [key(&title), key(&recorded[0].0), key(&recorded[1].0)].into_iter().map(|k| (k, 0)).collect();
+                [key(&title), key(&recorded[0].0), key(&recorded[1].0)]
+                    .into_iter()
+                    .map(|k| (k, 0))
+                    .collect();
             replay(&run, &mut states).unwrap();
-            assert!(run.iter().all(|t| t.0 != key(&title)), "the title's copy is never transitioned");
+            assert!(
+                run.iter().all(|t| t.0 != key(&title)),
+                "the title's copy is never transitioned"
+            );
             assert!(states.values().all(|&s| s == 0), "all common again");
             for (out, off, _) in &recorded {
                 let mut p = std::ptr::null_mut();
                 // SAFETY: a mapped buffer of ours, the lists have run.
                 let clamped = unsafe {
                     out.Map(0, None, Some(&mut p)).unwrap();
-                    p.cast::<u8>().add(*off as usize).cast::<[u32; 3]>().read_volatile()
+                    p.cast::<u8>()
+                        .add(*off as usize)
+                        .cast::<[u32; 3]>()
+                        .read_volatile()
                 };
                 assert_eq!(clamped, [70_000.min(super::widest()), 1, 1]);
             }
-            // SAFETY: as above.
-            assert_eq!(unsafe { data.cast::<[u32; 3]>().read_volatile() }, [70_000, 1, 1], "the title's copy as written");
+            assert_eq!(
+                // SAFETY: as above.
+                unsafe { data.cast::<[u32; 3]>().read_volatile() },
+                [70_000, 1, 1],
+                "the title's copy as written"
+            );
         }
     }
 
@@ -2429,11 +2567,7 @@ void main(uint3 g : SV_GroupID) {
             let (arguments, offset) = if clamped {
                 bound(&list, record.GetGPUVirtualAddress(), (2, 12, 1), None).unwrap()
             } else {
-                list.buffer_barrier(
-                    &record,
-                    BufferState::Common,
-                    BufferState::IndirectArgument,
-                );
+                list.buffer_barrier(&record, BufferState::Common, BufferState::IndirectArgument);
                 (record.clone(), 0)
             };
             let l = &list.list;
@@ -2444,11 +2578,7 @@ void main(uint3 g : SV_GroupID) {
             if clamped {
                 done(&list, &arguments);
             } else {
-                list.buffer_barrier(
-                    &record,
-                    BufferState::IndirectArgument,
-                    BufferState::Common,
-                );
+                list.buffer_barrier(&record, BufferState::IndirectArgument, BufferState::Common);
             }
             list.close();
             host.execute(&[&list]);
@@ -2545,7 +2675,9 @@ void main(uint3 g : SV_GroupID) {
             super::with_clamp_cuts(true, || assert!(super::clamp_cuts_enabled()));
             assert!(!super::clamp_cuts_enabled());
         });
-        assert!(crate::switch::on_by_default("MANGROVE_CLAMP_CUTS_UNSET_FOR_TEST"));
+        assert!(crate::switch::on_by_default(
+            "MANGROVE_CLAMP_CUTS_UNSET_FOR_TEST"
+        ));
 
         let _ = super::take_inline_why();
         super::note_inline(Some(ClampBlock::Unknown));
@@ -2594,11 +2726,17 @@ void main(uint3 g : SV_GroupID) {
         // Disjoint writes and boundary checks.
         h.note_write(0x2000, 16);
         h.note_write(0x1000, 16);
-        assert!(h.can_hoist(0x1010, 0x0FF0, None), "adjacent ranges do not overlap");
+        assert!(
+            h.can_hoist(0x1010, 0x0FF0, None),
+            "adjacent ranges do not overlap"
+        );
         assert!(!h.can_hoist(0x100C, 16, None), "partial head overlap");
         assert!(!h.can_hoist(0x0FF8, 16, None), "partial tail overlap");
         assert!(!h.can_hoist(0x3000, 16, Some(0x200C)), "count word overlap");
-        assert!(h.can_hoist(0x3000, 16, Some(0x2010)), "count word right after write");
+        assert!(
+            h.can_hoist(0x3000, 16, Some(0x2010)),
+            "count word right after write"
+        );
 
         // Coalescing bridging write merges [0x1000, 0x1010) and [0x2000, 0x2010).
         h.note_write(0x1010, 0x0FF0);
@@ -2641,9 +2779,18 @@ void main(uint3 g : SV_GroupID) {
                 stride: 16,
                 records: 3,
                 words: vec![
-                    12, 2, 0, 0,
-                    1 << 25, 10, 1, 2, // vertex count clamped to 2^24, instances clamped to 4
-                    5, 1, 3, 4,
+                    12,
+                    2,
+                    0,
+                    0,
+                    1 << 25,
+                    10,
+                    1,
+                    2, // vertex count clamped to 2^24, instances clamped to 4
+                    5,
+                    1,
+                    3,
+                    4,
                 ],
                 count: None,
             },
@@ -2652,10 +2799,26 @@ void main(uint3 g : SV_GroupID) {
                 stride: 20,
                 records: 4,
                 words: vec![
-                    100, 3, 7, 8, 9,
-                    u32::MAX, u32::MAX, 1, 2, 3, // past-count: untouched
-                    u32::MAX, u32::MAX, 4, 5, 6,
-                    u32::MAX, u32::MAX, 7, 8, 9,
+                    100,
+                    3,
+                    7,
+                    8,
+                    9,
+                    u32::MAX,
+                    u32::MAX,
+                    1,
+                    2,
+                    3, // past-count: untouched
+                    u32::MAX,
+                    u32::MAX,
+                    4,
+                    5,
+                    6,
+                    u32::MAX,
+                    u32::MAX,
+                    7,
+                    8,
+                    9,
                 ],
                 count: Some(1),
             },
@@ -2664,8 +2827,12 @@ void main(uint3 g : SV_GroupID) {
                 stride: 12,
                 records: 2,
                 words: vec![
-                    super::widest() + 5, 1, 1, // cut to 65535
-                    128, 2, 1,
+                    super::widest() + 5,
+                    1,
+                    1, // cut to 65535
+                    128,
+                    2,
+                    1,
                 ],
                 count: None,
             },
@@ -2684,12 +2851,7 @@ void main(uint3 g : SV_GroupID) {
                 kind: 0,
                 stride: 16,
                 records: 4,
-                words: vec![
-                    1 << 22, 16, 0, 0,
-                    1 << 22, 16, 0, 0,
-                    3, 1, 0, 0,
-                    3, 1, 0, 0,
-                ],
+                words: vec![1 << 22, 16, 0, 0, 1 << 22, 16, 0, 0, 3, 1, 0, 0, 3, 1, 0, 0],
                 count: None,
             },
         ];
@@ -2703,7 +2865,9 @@ void main(uint3 g : SV_GroupID) {
                 for (i, &w) in case.words.iter().enumerate() {
                     src_ptr.cast::<u32>().add(i).write_volatile(w);
                 }
-                cnt_ptr.cast::<u32>().write_volatile(case.count.unwrap_or(0));
+                cnt_ptr
+                    .cast::<u32>()
+                    .write_volatile(case.count.unwrap_or(0));
             }
             inputs.push((src, cnt));
         }
@@ -2792,8 +2956,11 @@ void main(uint3 g : SV_GroupID) {
             let n = case.count.map_or(case.records, |c| c.min(case.records)) as usize
                 * (case.stride as usize / 4);
             // SAFETY: mapped shared buffer, list has run.
-            let inline: Vec<u32> =
-                unsafe { (0..n).map(|k| ptr.cast::<u32>().add(k).read_volatile()).collect() };
+            let inline: Vec<u32> = unsafe {
+                (0..n)
+                    .map(|k| ptr.cast::<u32>().add(k).read_volatile())
+                    .collect()
+            };
             assert_eq!(hoisted_words[i], inline, "case {i} kind {}", case.kind);
         }
         assert_eq!(host.log_messages(), None);
@@ -2835,7 +3002,10 @@ void main(uint3 g : SV_GroupID) {
         let mut states: std::collections::HashMap<usize, u32> =
             [(key(&title), 0), (key(&out1), 0)].into_iter().collect();
         replay(&run, &mut states).unwrap();
-        assert!(run.iter().all(|t| t.0 != key(&title)), "title copy never transitioned");
+        assert!(
+            run.iter().all(|t| t.0 != key(&title)),
+            "title copy never transitioned"
+        );
         assert_eq!(states[&key(&out1)], 0, "hoisted buffer ends COMMON");
 
         // Update source and re-submit the SAME closed list without reset.
@@ -2848,8 +3018,16 @@ void main(uint3 g : SV_GroupID) {
         // SAFETY: mapped buffer, list has run.
         unsafe {
             out1.Map(0, None, Some(&mut ptr)).unwrap();
-            let got1 = ptr.cast::<u8>().add(off1 as usize).cast::<[u32; 3]>().read_volatile();
-            let got2 = ptr.cast::<u8>().add(off2 as usize).cast::<[u32; 3]>().read_volatile();
+            let got1 = ptr
+                .cast::<u8>()
+                .add(off1 as usize)
+                .cast::<[u32; 3]>()
+                .read_volatile();
+            let got2 = ptr
+                .cast::<u8>()
+                .add(off2 as usize)
+                .cast::<[u32; 3]>()
+                .read_volatile();
             out1.Unmap(0, None);
             assert_eq!(got1, [456, 2, 1]);
             assert_eq!(got2, [456, 2, 1]);
@@ -2908,14 +3086,26 @@ void main() {
             MARK,
             s!("mark_batch"),
             0,
-            &[Param::Uav { register: 0 }, Param::Constants { register: 0, count: 1 }],
+            &[
+                Param::Uav { register: 0 },
+                Param::Constants {
+                    register: 0,
+                    count: 1,
+                },
+            ],
         )
         .unwrap();
         let (write_root, write_pso) = crate::compute::pipeline(
             WRITE_ARGS,
             s!("write_args"),
             0,
-            &[Param::Uav { register: 0 }, Param::Constants { register: 0, count: 3 }],
+            &[
+                Param::Uav { register: 0 },
+                Param::Constants {
+                    register: 0,
+                    count: 3,
+                },
+            ],
         )
         .unwrap();
         let argument = D3D12_INDIRECT_ARGUMENT_DESC {
@@ -2968,7 +3158,10 @@ void main() {
                 for k in 0..8u32 {
                     let expected = u32::from(k < g);
                     assert_eq!(
-                        marks_ptr.cast::<u32>().add((base + k) as usize).read_volatile(),
+                        marks_ptr
+                            .cast::<u32>()
+                            .add((base + k) as usize)
+                            .read_volatile(),
                         expected,
                         "hoisted dispatch base={base} k={k}"
                     );
@@ -2992,7 +3185,10 @@ void main() {
             let mut ptr = std::ptr::null_mut();
             shadow_a.buffer.Map(0, None, Some(&mut ptr)).unwrap();
             ptr.cast::<[u32; 3]>().write_volatile([1, 1, 1]);
-            ptr.cast::<u8>().add(1024).cast::<[u32; 3]>().write_volatile([4, 1, 1]);
+            ptr.cast::<u8>()
+                .add(1024)
+                .cast::<[u32; 3]>()
+                .write_volatile([4, 1, 1]);
             shadow_a.buffer.Unmap(0, None);
 
             // GPU dispatch writes [7, 1, 1] into shadow A.
@@ -3041,7 +3237,10 @@ void main() {
                     "hoisted disjoint B k={k}"
                 );
                 assert_eq!(
-                    marks_ptr.cast::<u32>().add((16 + k) as usize).read_volatile(),
+                    marks_ptr
+                        .cast::<u32>()
+                        .add((16 + k) as usize)
+                        .read_volatile(),
                     u32::from(k < 7),
                     "inline hazard A saw GPU-written [7,1,1] k={k}"
                 );
@@ -3085,14 +3284,26 @@ void main() {
             MARK,
             s!("cut_mark"),
             0,
-            &[Param::Uav { register: 0 }, Param::Constants { register: 0, count: 1 }],
+            &[
+                Param::Uav { register: 0 },
+                Param::Constants {
+                    register: 0,
+                    count: 1,
+                },
+            ],
         )
         .unwrap();
         let (write_root, write_pso) = crate::compute::pipeline(
             WRITE_ARGS,
             s!("cut_write_args"),
             0,
-            &[Param::Uav { register: 0 }, Param::Constants { register: 0, count: 3 }],
+            &[
+                Param::Uav { register: 0 },
+                Param::Constants {
+                    register: 0,
+                    count: 3,
+                },
+            ],
         )
         .unwrap();
         let argument = D3D12_INDIRECT_ARGUMENT_DESC {
@@ -3138,8 +3349,14 @@ void main() {
             l.SetComputeRootUnorderedAccessView(0, shadow.gpu(addr));
             l.SetComputeRoot32BitConstants(1, 3, vals.as_ptr().cast(), 0);
             l.Dispatch(1, 1, 1);
-            assert_eq!(writer.clamp_blocker(addr, 12, None), Some(ClampBlock::Overlap));
-            assert!(writer.clamp_cut_pays(), "a list not started for a clamp may cut");
+            assert_eq!(
+                writer.clamp_blocker(addr, 12, None),
+                Some(ClampBlock::Overlap)
+            );
+            assert!(
+                writer.clamp_cut_pays(),
+                "a list not started for a clamp may cut"
+            );
             writer.close();
 
             // The next list, started for the clamp, hoists it and one more.
@@ -3160,7 +3377,10 @@ void main() {
             for base in [0u32, 16] {
                 for k in 0..8u32 {
                     assert_eq!(
-                        marks_ptr.cast::<u32>().add((base + k) as usize).read_volatile(),
+                        marks_ptr
+                            .cast::<u32>()
+                            .add((base + k) as usize)
+                            .read_volatile(),
                         u32::from(k < 6),
                         "the cut list's prelude read the written [6, 1, 1]: base {base} group {k}"
                     );
@@ -4848,7 +5068,10 @@ float4 ps() : SV_Target { return float4(1.0, 1.0, 1.0, 1.0); }
             ip.add(1).write_volatile(1);
             ip.add(2).write_volatile(0);
             ip.add(3).write_volatile(0);
-            (src.GetGPUVirtualAddress(), inline_src.GetGPUVirtualAddress())
+            (
+                src.GetGPUVirtualAddress(),
+                inline_src.GetGPUVirtualAddress(),
+            )
         };
         let list = host.new_list().unwrap();
         let (hoisted_buf, hoisted_off) = super::enqueue(&list, src_gpu, (0, 16, 2), None).unwrap();
@@ -4863,8 +5086,16 @@ float4 ps() : SV_Target { return float4(1.0, 1.0, 1.0, 1.0); }
         unsafe {
             hoisted_buf.Map(0, None, Some(&mut p)).unwrap();
             let base = p.cast::<u8>().add(hoisted_off as usize).cast::<u32>();
-            assert_eq!(base.add(0).read_volatile(), 1 << 22, "hoisted record 0 fits");
-            assert_eq!(base.add(4).read_volatile(), 1 << 22, "hoisted record 1 fits");
+            assert_eq!(
+                base.add(0).read_volatile(),
+                1 << 22,
+                "hoisted record 0 fits"
+            );
+            assert_eq!(
+                base.add(4).read_volatile(),
+                1 << 22,
+                "hoisted record 1 fits"
+            );
             hoisted_buf.Unmap(0, None);
 
             inline_buf.Map(0, None, Some(&mut p)).unwrap();
@@ -4941,11 +5172,7 @@ float4 ps() : SV_Target { return float4(1.0, 1.0, 1.0, 1.0); }
                 kind: 0,
                 stride: 16,
                 records: 3,
-                words: vec![
-                    12, 2, 0, 0,
-                    1 << 25, 10, 1, 2,
-                    5, 1, 3, 4,
-                ],
+                words: vec![12, 2, 0, 0, 1 << 25, 10, 1, 2, 5, 1, 3, 4],
                 count: None,
             },
             Case {
@@ -4953,10 +5180,26 @@ float4 ps() : SV_Target { return float4(1.0, 1.0, 1.0, 1.0); }
                 stride: 20,
                 records: 4,
                 words: vec![
-                    100, 3, 7, 8, 9,
-                    u32::MAX, u32::MAX, 1, 2, 3,
-                    u32::MAX, u32::MAX, 4, 5, 6,
-                    u32::MAX, u32::MAX, 7, 8, 9,
+                    100,
+                    3,
+                    7,
+                    8,
+                    9,
+                    u32::MAX,
+                    u32::MAX,
+                    1,
+                    2,
+                    3,
+                    u32::MAX,
+                    u32::MAX,
+                    4,
+                    5,
+                    6,
+                    u32::MAX,
+                    u32::MAX,
+                    7,
+                    8,
+                    9,
                 ],
                 count: Some(1),
             },
@@ -4964,32 +5207,21 @@ float4 ps() : SV_Target { return float4(1.0, 1.0, 1.0, 1.0); }
                 kind: 2,
                 stride: 12,
                 records: 2,
-                words: vec![
-                    super::widest() + 5, 1, 1,
-                    128, 2, 1,
-                ],
+                words: vec![super::widest() + 5, 1, 1, 128, 2, 1],
                 count: None,
             },
             Case {
                 kind: 10,
                 stride: 12,
                 records: 2,
-                words: vec![
-                    100, 5, 3,
-                    70_000, 1, 1,
-                ],
+                words: vec![100, 5, 3, 70_000, 1, 1],
                 count: None,
             },
             Case {
                 kind: 0,
                 stride: 16,
                 records: 4,
-                words: vec![
-                    1 << 22, 16, 0, 0,
-                    1 << 22, 16, 0, 0,
-                    3, 1, 0, 0,
-                    3, 1, 0, 0,
-                ],
+                words: vec![1 << 22, 16, 0, 0, 1 << 22, 16, 0, 0, 3, 1, 0, 0, 3, 1, 0, 0],
                 count: None,
             },
         ];
@@ -5003,7 +5235,9 @@ float4 ps() : SV_Target { return float4(1.0, 1.0, 1.0, 1.0); }
                 for (i, &w) in case.words.iter().enumerate() {
                     src_ptr.cast::<u32>().add(i).write_volatile(w);
                 }
-                cnt_ptr.cast::<u32>().write_volatile(case.count.unwrap_or(0));
+                cnt_ptr
+                    .cast::<u32>()
+                    .write_volatile(case.count.unwrap_or(0));
             }
             inputs.push((src, cnt));
         }
@@ -5036,8 +5270,14 @@ float4 ps() : SV_Target { return float4(1.0, 1.0, 1.0, 1.0); }
                 host.execute(&[&hoisted_list]);
                 let exec_t = issued();
                 if narrow {
-                    assert!(close_t.is_empty(), "narrow hoisted close emitted legacy transitions: {close_t:?}");
-                    assert!(exec_t.is_empty(), "narrow hoisted prelude emitted legacy transitions: {exec_t:?}");
+                    assert!(
+                        close_t.is_empty(),
+                        "narrow hoisted close emitted legacy transitions: {close_t:?}"
+                    );
+                    assert!(
+                        exec_t.is_empty(),
+                        "narrow hoisted prelude emitted legacy transitions: {exec_t:?}"
+                    );
                 } else {
                     assert!(!close_t.is_empty() && !exec_t.is_empty());
                 }
@@ -5125,9 +5365,11 @@ float4 ps() : SV_Target { return float4(1.0, 1.0, 1.0, 1.0); }
                         unsafe {
                             buf.Map(0, None, Some(&mut ptr)).unwrap();
                             let base = ptr.cast::<u8>().add(*off as usize).cast::<u32>();
-                            let n = case.count.map_or(case.records, |c| c.min(case.records)) as usize
+                            let n = case.count.map_or(case.records, |c| c.min(case.records))
+                                as usize
                                 * (case.stride as usize / 4);
-                            inline_words.push((0..n).map(|k| base.add(k).read_volatile()).collect());
+                            inline_words
+                                .push((0..n).map(|k| base.add(k).read_volatile()).collect());
                             buf.Unmap(0, None);
                         }
                     }
@@ -5137,7 +5379,9 @@ float4 ps() : SV_Target { return float4(1.0, 1.0, 1.0, 1.0); }
                             * (case.stride as usize / 4);
                         // SAFETY: mapped shared buffer, list has run.
                         let got: Vec<u32> = unsafe {
-                            (0..n).map(|k| ptr.cast::<u32>().add(k).read_volatile()).collect()
+                            (0..n)
+                                .map(|k| ptr.cast::<u32>().add(k).read_volatile())
+                                .collect()
                         };
                         inline_words.push(got);
                     }
@@ -5169,7 +5413,9 @@ float4 ps() : SV_Target { return float4(1.0, 1.0, 1.0, 1.0); }
         use super::*;
         use crate::compute::Param;
         use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
 
         const PRODUCER: &str = r#"
 RWByteAddressBuffer argsOut : register(u0);
@@ -5212,7 +5458,10 @@ float4 ps() : SV_Target {
             &[
                 Param::Uav { register: 0 },
                 Param::Uav { register: 1 },
-                Param::Constants { register: 0, count: 3 },
+                Param::Constants {
+                    register: 0,
+                    count: 3,
+                },
             ],
         )
         .unwrap();
@@ -5222,7 +5471,10 @@ float4 ps() : SV_Target {
             0,
             &[
                 Param::Uav { register: 0 },
-                Param::Constants { register: 0, count: 1 },
+                Param::Constants {
+                    register: 0,
+                    count: 1,
+                },
             ],
         )
         .unwrap();
@@ -5266,7 +5518,10 @@ float4 ps() : SV_Target {
                 SampleMask: u32::MAX,
                 PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 NumRenderTargets: 1,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 ..Default::default()
             };
             gfx_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -5283,7 +5538,10 @@ float4 ps() : SV_Target {
                 DepthOrArraySize: 1,
                 MipLevels: 1,
                 Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                 ..Default::default()
             };
@@ -5452,7 +5710,9 @@ float4 ps() : SV_Target {
                 let from = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::transmute_copy(&rt),
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: 0,
+                    },
                 };
                 l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
 
@@ -5464,7 +5724,11 @@ float4 ps() : SV_Target {
                     let groups = (iter % 7) + 1;
                     for k in 0..16u32 {
                         let got = out_words.add((iter * 16 + k) as usize).read_volatile();
-                        let expected = if k < groups { (iter + 1) * 100 + k + 1 } else { 0 };
+                        let expected = if k < groups {
+                            (iter + 1) * 100 + k + 1
+                        } else {
+                            0
+                        };
                         assert_eq!(got, expected, "iter={iter} k={k} groups={groups}");
                     }
                 }
@@ -5478,7 +5742,8 @@ float4 ps() : SV_Target {
                 rt_readback.Map(0, None, Some(&mut rt_ptr)).unwrap();
                 let pitch = rt_footprint.Footprint.RowPitch as usize;
                 for y in 0..16usize {
-                    let row = std::slice::from_raw_parts(rt_ptr.cast::<u8>().add(y * pitch), 16 * 4);
+                    let row =
+                        std::slice::from_raw_parts(rt_ptr.cast::<u8>().add(y * pitch), 16 * 4);
                     for x in 0..16usize {
                         assert_eq!(
                             &row[x * 4..x * 4 + 4],
@@ -5523,7 +5788,10 @@ void main(uint3 g : SV_GroupID) {
             0,
             &[
                 Param::Uav { register: 0 },
-                Param::Constants { register: 0, count: 1 },
+                Param::Constants {
+                    register: 0,
+                    count: 1,
+                },
             ],
         )
         .unwrap();
@@ -5569,7 +5837,10 @@ void main(uint3 g : SV_GroupID) {
                         let base = (i as u32) * 8;
                         for k in 0..8u32 {
                             assert_eq!(
-                                marks_ptr.cast::<u32>().add((base + k) as usize).read_volatile(),
+                                marks_ptr
+                                    .cast::<u32>()
+                                    .add((base + k) as usize)
+                                    .read_volatile(),
                                 u32::from(k < g),
                                 "{label}: slot={i} k={k} g={g}"
                             );
@@ -5616,9 +5887,15 @@ void main(uint3 g : SV_GroupID) {
                     done(&list, &clamped);
                 }
                 list.close();
-                assert!(issued().is_empty(), "mixed narrow close must emit zero legacy transitions");
+                assert!(
+                    issued().is_empty(),
+                    "mixed narrow close must emit zero legacy transitions"
+                );
                 host.execute(&[&list]);
-                assert!(issued().is_empty(), "mixed narrow execute must emit zero legacy transitions");
+                assert!(
+                    issued().is_empty(),
+                    "mixed narrow execute must emit zero legacy transitions"
+                );
                 check_marks(counts1, "first submit");
                 assert_eq!(list.budget_used(), Some(counts1.iter().sum::<u32>() * 64));
 
@@ -5627,7 +5904,10 @@ void main(uint3 g : SV_GroupID) {
                 write_args(counts2);
                 std::ptr::write_bytes(marks_ptr, 0, 64 * 4);
                 host.execute(&[&list]);
-                assert!(issued().is_empty(), "narrow re-submit must emit zero legacy transitions");
+                assert!(
+                    issued().is_empty(),
+                    "narrow re-submit must emit zero legacy transitions"
+                );
                 check_marks(counts2, "re-submit");
                 assert_eq!(list.budget_used(), Some(counts2.iter().sum::<u32>() * 64));
 
@@ -5637,7 +5917,10 @@ void main(uint3 g : SV_GroupID) {
             // Pass 3: reset() list, verify inline arena chunk reuse & cursor
             // reset to 0, record new hoisted + inline dispatches, and run.
             list.reset();
-            assert_eq!(first_inline_off, 0, "first inline clamp started at offset 0");
+            assert_eq!(
+                first_inline_off, 0,
+                "first inline clamp started at offset 0"
+            );
             // SAFETY: mapped buffers, freshly reset open list.
             unsafe {
                 let args_gpu = args_buf.GetGPUVirtualAddress();
@@ -5661,7 +5944,11 @@ void main(uint3 g : SV_GroupID) {
                 l.ExecuteIndirect(&signature, 1, &h_buf, h_off, None, 0);
 
                 let (i_buf, i_off) = bound(&list, args_gpu + 32, (2, 12, 1), None).unwrap();
-                assert_eq!(i_buf.as_raw() as usize, first_inline_key, "inline chunk reused after reset");
+                assert_eq!(
+                    i_buf.as_raw() as usize,
+                    first_inline_key,
+                    "inline chunk reused after reset"
+                );
                 assert_eq!(i_off, 0, "inline arena cursor resets to 0");
                 list.note_inline_clamp();
                 l.SetComputeRootSignature(&mark_root);
@@ -5673,9 +5960,15 @@ void main(uint3 g : SV_GroupID) {
                 done(&list, &i_buf);
 
                 list.close();
-                assert!(issued().is_empty(), "post-reset narrow close must emit zero legacy transitions");
+                assert!(
+                    issued().is_empty(),
+                    "post-reset narrow close must emit zero legacy transitions"
+                );
                 host.execute(&[&list]);
-                assert!(issued().is_empty(), "post-reset narrow execute must emit zero legacy transitions");
+                assert!(
+                    issued().is_empty(),
+                    "post-reset narrow execute must emit zero legacy transitions"
+                );
 
                 for k in 0..8u32 {
                     assert_eq!(
@@ -5684,7 +5977,10 @@ void main(uint3 g : SV_GroupID) {
                         "post-reset hoisted k={k}"
                     );
                     assert_eq!(
-                        marks_ptr.cast::<u32>().add((16 + k) as usize).read_volatile(),
+                        marks_ptr
+                            .cast::<u32>()
+                            .add((16 + k) as usize)
+                            .read_volatile(),
                         u32::from(k < 6),
                         "post-reset inline k={k}"
                     );

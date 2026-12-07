@@ -412,7 +412,8 @@ fn a_hold_begun_with_no_lists_holds_what_is_submitted_after_it() {
     rig.finish(1);
     let begun = Instant::now();
     // SAFETY: our queue; no lists.
-    let hr = unsafe { mangrove_d3d12::MangroveExecuteHeld(rig.queue.as_raw(), std::ptr::null(), 0) };
+    let hr =
+        unsafe { mangrove_d3d12::MangroveExecuteHeld(rig.queue.as_raw(), std::ptr::null(), 0) };
     if hr != S_OK {
         return skipped("holds do not work here (work waited for piece by piece)");
     }
@@ -507,7 +508,8 @@ fn work_on_another_queue_during_a_hold_stays_behind_it() {
 /// Whether holds work here: one begun with no lists, released at once.
 fn holds_work(rig: &Rig) -> bool {
     // SAFETY: our queue; no lists.
-    let hr = unsafe { mangrove_d3d12::MangroveExecuteHeld(rig.queue.as_raw(), std::ptr::null(), 0) };
+    let hr =
+        unsafe { mangrove_d3d12::MangroveExecuteHeld(rig.queue.as_raw(), std::ptr::null(), 0) };
     hr == S_OK && rig.release() == S_OK
 }
 

@@ -340,7 +340,9 @@ impl WaitBudgets {
                 ready,
                 used_compute_budget: use_compute,
                 compute_timed_out: use_compute && !ready,
-                pipeline_timed_out: use_compute && !ready && making_elapsed() >= self.compute_budget,
+                pipeline_timed_out: use_compute
+                    && !ready
+                    && making_elapsed() >= self.compute_budget,
             };
         }
 
@@ -503,7 +505,8 @@ mod tests {
     /// shares the graphics budget and drops once it is spent.
     #[test]
     fn disabled_compute_wait_uses_graphics_budget() {
-        let budgets = WaitBudgets::with_budgets(Duration::from_millis(20), Duration::from_millis(500));
+        let budgets =
+            WaitBudgets::with_budgets(Duration::from_millis(20), Duration::from_millis(500));
         let done = (Mutex::new(()), Condvar::new());
 
         let first = budgets.wait_for(1, false, || Duration::ZERO, || false, &done);

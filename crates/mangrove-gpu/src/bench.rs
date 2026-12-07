@@ -164,8 +164,7 @@ fn resolve_path(path: &Path) -> Result<PathBuf, String> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        let cwd = std::env::current_dir()
-            .map_err(|e| format!("cannot get current dir: {e}"))?;
+        let cwd = std::env::current_dir().map_err(|e| format!("cannot get current dir: {e}"))?;
         // On Windows/Wine, a root-relative path like `/Users/...` (such as a
         // cross-compiled `CARGO_MANIFEST_DIR` or a POSIX path passed on macOS)
         // has `RootDir` without `Prefix`. `PathBuf::join` would drop `cwd`'s
@@ -607,8 +606,8 @@ fn write_report_atomically(path: &Path, report: &BenchReport) -> std::io::Result
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     tmp_name.push(format!(".tmp.{pid}.{seq}"));
     let tmp = path.with_file_name(tmp_name);
-    if let Err(e) = std::fs::write(&tmp, report.to_json().as_bytes())
-        .and_then(|()| std::fs::rename(&tmp, path))
+    if let Err(e) =
+        std::fs::write(&tmp, report.to_json().as_bytes()).and_then(|()| std::fs::rename(&tmp, path))
     {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);

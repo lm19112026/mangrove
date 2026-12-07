@@ -132,7 +132,11 @@ impl Heaps {
         }
         let empty = |h: &Heap| h.free.get(&0) == Some(&heap_bytes());
         // Emptied (or released): an ordinary heap again.
-        if !self.heaps.iter().any(|h| Some(h.id) == self.emptying && !empty(h)) {
+        if !self
+            .heaps
+            .iter()
+            .any(|h| Some(h.id) == self.emptying && !empty(h))
+        {
             self.emptying = None;
         }
         let mut spare = 0;
@@ -154,16 +158,31 @@ impl Heaps {
 
     /// A range of `size` bytes: in the first heap with room, the one being
     /// emptied last, else in a new heap.
-    fn allocate(&mut self, device: &ID3D12Device, size: u64, align: u64) -> Option<(ID3D12Heap, Placement)> {
+    fn allocate(
+        &mut self,
+        device: &ID3D12Device,
+        size: u64,
+        align: u64,
+    ) -> Option<(ID3D12Heap, Placement)> {
         let emptying = self.heaps.iter().position(|h| Some(h.id) == self.emptying);
         if let Some(i) = pick(self.heaps.iter().map(|h| &h.free), size, align, emptying) {
             let h = &mut self.heaps[i];
             let offset = take(&mut h.free, size, align)?;
-            return Some((h.heap.clone(), Placement { heap: h.id, offset, size }));
+            return Some((
+                h.heap.clone(),
+                Placement {
+                    heap: h.id,
+                    offset,
+                    size,
+                },
+            ));
         }
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: heap_bytes(),
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
             Alignment: ALIGN,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
         };
@@ -178,8 +197,19 @@ impl Heaps {
         let mut free = BTreeMap::new();
         free.insert(0, heap_bytes());
         let offset = take(&mut free, size, align)?;
-        self.heaps.push(Heap { heap: heap.clone(), id, free });
-        Some((heap, Placement { heap: id, offset, size }))
+        self.heaps.push(Heap {
+            heap: heap.clone(),
+            id,
+            free,
+        });
+        Some((
+            heap,
+            Placement {
+                heap: id,
+                offset,
+                size,
+            },
+        ))
     }
 }
 
@@ -190,7 +220,10 @@ pub(crate) fn fits(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> bool {
         | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
         | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0
         | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0;
-    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || desc.Flags.0 & USES != 0 || desc.SampleDesc.Count > 1 {
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        || desc.Flags.0 & USES != 0
+        || desc.SampleDesc.Count > 1
+    {
         return false;
     }
     // SAFETY: a plain query.
@@ -200,7 +233,10 @@ pub(crate) fn fits(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> bool {
 
 /// Room for a texture of `desc` in a heap ([`fits`] first): the heap and
 /// the placement, which the texture gives back with [`free`].
-pub(crate) fn place(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, Placement)> {
+pub(crate) fn place(
+    device: &ID3D12Device,
+    desc: &D3D12_RESOURCE_DESC,
+) -> Option<(ID3D12Heap, Placement)> {
     // SAFETY: a plain query.
     let info = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) };
     let size = info.SizeInBytes.next_multiple_of(ALIGN);
@@ -213,7 +249,10 @@ pub(crate) fn place(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option
 /// A range [`place`] gave whose texture could not be made there.
 pub(crate) fn unplace(p: Placement) {
     let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(h) = heaps.as_mut().and_then(|hs| hs.heaps.iter_mut().find(|h| h.id == p.heap)) {
+    if let Some(h) = heaps
+        .as_mut()
+        .and_then(|hs| hs.heaps.iter_mut().find(|h| h.id == p.heap))
+    {
         give(&mut h.free, p.offset, p.size);
     }
 }
@@ -245,7 +284,9 @@ pub(crate) fn trim_empty(bytes: u64) -> u64 {
     }
     let empty = {
         let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(heaps) = heaps.as_mut() else { return 0 };
+        let Some(heaps) = heaps.as_mut() else {
+            return 0;
+        };
         heaps.reap();
         let mut remaining = bytes.div_ceil(heap_bytes());
         heaps
@@ -269,10 +310,16 @@ pub(crate) fn trim_empty(bytes: u64) -> u64 {
 /// what nothing holds now), for the statistics line.
 pub(crate) fn stats() -> (usize, u64, u64) {
     let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(h) = heaps.as_mut() else { return (0, 0, 0) };
+    let Some(h) = heaps.as_mut() else {
+        return (0, 0, 0);
+    };
     h.reap();
     let free: u64 = h.heaps.iter().flat_map(|h| h.free.values()).sum();
-    (h.heaps.len(), h.heaps.len() as u64 * heap_bytes() - free, free)
+    (
+        h.heaps.len(),
+        h.heaps.len() as u64 * heap_bytes() - free,
+        free,
+    )
 }
 
 /// Picks the heap to empty (`crate::heap_fit::to_empty`), with
@@ -286,7 +333,11 @@ pub(crate) fn choose_to_empty(may_go: impl Fn(u64) -> u64) -> Option<u64> {
     let uses: Vec<HeapUse> = h
         .heaps
         .iter()
-        .map(|heap| HeapUse { id: heap.id, free: heap.free.values().sum(), may_go: may_go(heap.id) })
+        .map(|heap| HeapUse {
+            id: heap.id,
+            free: heap.free.values().sum(),
+            may_go: may_go(heap.id),
+        })
         .collect();
     h.emptying = crate::heap_fit::to_empty(&uses, heap_bytes());
     h.emptying
@@ -330,7 +381,10 @@ mod tests {
             DepthOrArraySize: 1,
             MipLevels: 9,
             Format: DXGI_FORMAT_BC1_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             ..Default::default()
         };
         assert!(fits(&host.device, &desc));
@@ -338,7 +392,17 @@ mod tests {
         let (heap, a) = heaps.allocate(&host.device, ALIGN, ALIGN).unwrap();
         let mut texture: Option<ID3D12Resource> = None;
         // SAFETY: a range of the heap, our out pointer.
-        unsafe { host.device.CreatePlacedResource(&heap, a.offset(), &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut texture) }.unwrap();
+        unsafe {
+            host.device.CreatePlacedResource(
+                &heap,
+                a.offset(),
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut texture,
+            )
+        }
+        .unwrap();
         let texture = texture.unwrap();
         let held = texture.clone();
         heaps.pending.push((texture, a));
@@ -359,13 +423,21 @@ mod tests {
             return; // no host GPU here
         };
         let mut heaps = Heaps::default();
-        let (_, a) = heaps.allocate(&host.device, heap_bytes() / 2, ALIGN).unwrap();
-        let (_, b) = heaps.allocate(&host.device, heap_bytes() * 3 / 4, ALIGN).unwrap();
+        let (_, a) = heaps
+            .allocate(&host.device, heap_bytes() / 2, ALIGN)
+            .unwrap();
+        let (_, b) = heaps
+            .allocate(&host.device, heap_bytes() * 3 / 4, ALIGN)
+            .unwrap();
         assert_ne!(a.heap, b.heap, "no room in the first: a second heap");
         heaps.emptying = Some(a.heap);
-        let (_, c) = heaps.allocate(&host.device, heap_bytes() / 8, ALIGN).unwrap();
+        let (_, c) = heaps
+            .allocate(&host.device, heap_bytes() / 8, ALIGN)
+            .unwrap();
         assert_eq!(c.heap, b.heap, "not into the heap emptied");
-        let (_, d) = heaps.allocate(&host.device, heap_bytes() / 4, ALIGN).unwrap();
+        let (_, d) = heaps
+            .allocate(&host.device, heap_bytes() / 4, ALIGN)
+            .unwrap();
         assert_eq!(
             d.heap, a.heap,
             "no other heap has room: there, not a new heap"

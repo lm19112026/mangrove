@@ -182,7 +182,9 @@ fn what(parts: u8) -> Option<String> {
         .into_iter()
         .filter(|p| parts & p != 0)
         .map(|p| match p {
-            RESOLVE => "CS_RaytracingResolve (the shading of reflection hits, one program per material)",
+            RESOLVE => {
+                "CS_RaytracingResolve (the shading of reflection hits, one program per material)"
+            }
             ACTIVATE => "CS_ScreenProbes_ActivateRays (the screen probes' choice of rays)",
             _ => "CS_RaytraceShadows_Mixed and CS_TraceShadowRays (the local lights' shadow rays)",
         })
@@ -386,7 +388,10 @@ mod tests {
             line.contains("shadow rays") && line.contains("MANGROVE_RAY_SKIP=0"),
             "{line}"
         );
-        assert!(line.contains("pipelines are not compiled unless MANGROVE_BVH_BUILDER=1"), "{line}");
+        assert!(
+            line.contains("pipelines are not compiled unless MANGROVE_BVH_BUILDER=1"),
+            "{line}"
+        );
         assert_eq!(default_line(0), None);
     }
 
@@ -417,8 +422,14 @@ mod tests {
             0
         );
         assert_eq!(kind_of(&container("CS_RaytraceVBuffer")), 0);
-        assert_eq!(kind_of(&container("CS_RaytraceShadows_Mixed_22f3acbc")), SHADOW);
-        assert_eq!(kind_of(&container("CS_TraceShadowRays_Checkerboard_c568be8a")), SHADOW);
+        assert_eq!(
+            kind_of(&container("CS_RaytraceShadows_Mixed_22f3acbc")),
+            SHADOW
+        );
+        assert_eq!(
+            kind_of(&container("CS_TraceShadowRays_Checkerboard_c568be8a")),
+            SHADOW
+        );
         assert_eq!(kind_of(&container("CS_RTDistantShadowTrace32_Tiled")), 0);
         assert_eq!(kind_of(&container("CS_RaytracingResolv")), 0);
         assert_eq!(kind_of(b""), 0);
@@ -438,7 +449,12 @@ mod tests {
         // Nor one the estimate follows (`MANGROVE_AMBIENT=estimate`).
         use crate::ambient_estimate_set as estimate;
         for (_, name) in NAMES {
-            assert_eq!(estimate::role_of(name), 0, "{}", String::from_utf8_lossy(name));
+            assert_eq!(
+                estimate::role_of(name),
+                0,
+                "{}",
+                String::from_utf8_lossy(name)
+            );
         }
         for name in [estimate::RADIANCE_PROGRAM, estimate::AIR_PROGRAM] {
             assert_eq!(kind_of(name), 0, "{}", String::from_utf8_lossy(name));
@@ -459,7 +475,10 @@ mod tests {
         assert!(!start_line(RESOLVE).unwrap().contains("ActivateRays"));
         assert!(!start_line(ACTIVATE).unwrap().contains("RaytracingResolve"));
         let shadow = start_line(SHADOW).unwrap();
-        assert!(shadow.contains("shadow rays") && !shadow.contains("Resolve"), "{shadow}");
+        assert!(
+            shadow.contains("shadow rays") && !shadow.contains("Resolve"),
+            "{shadow}"
+        );
         let line = frame_line([3_160, 10, 25], 10.0, [278, 1, 2]);
         assert!(line.contains(" 316.0 CS_RaytracingResolve, 1.0 CS_ScreenProbes_ActivateRays and 2.5 shadow-ray dispatches/frame; programs known 278, 1 and 2"), "{line}");
     }

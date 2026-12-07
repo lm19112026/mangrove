@@ -436,22 +436,41 @@ mod tests {
             );
         }
         // A scale from 1.0 down to 0.0 across the next block.
-        let command = Command { gains: [1.0, 0.0], ..command };
+        let command = Command {
+            gains: [1.0, 0.0],
+            ..command
+        };
         assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
         for n in 0..0x400 {
-            let earlier = if n < 2 { input[0x400 - 2 + n] } else { input[n - 2] };
+            let earlier = if n < 2 {
+                input[0x400 - 2 + n]
+            } else {
+                input[n - 2]
+            };
             let want = earlier * 0.5 * gain() * (1.0 - n as f32 / 0x400 as f32);
             // The FFT leaves noise of about 1e-4 across the block boundary.
-            assert!((output[n] - want).abs() < 1e-3, "sample {n}: {} vs {want}", output[n]);
+            assert!(
+                (output[n] - want).abs() < 1e-3,
+                "sample {n}: {} vs {want}",
+                output[n]
+            );
         }
         // An in-place block must use its original input samples.
         let mut in_place = input.clone();
         let ptr = in_place.as_mut_ptr();
-        let command = Command { gains: [1.0, 1.0], input: ptr, output: ptr, ..command };
+        let command = Command {
+            gains: [1.0, 1.0],
+            input: ptr,
+            output: ptr,
+            ..command
+        };
         assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
         for (n, &sample) in in_place.iter().enumerate() {
             let want = input[(n + 0x400 - 2) % 0x400] * 0.5 * gain();
-            assert!((sample - want).abs() < 1e-3, "sample {n}: {sample} vs {want}");
+            assert!(
+                (sample - want).abs() < 1e-3,
+                "sample {n}: {sample} vs {want}"
+            );
         }
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);

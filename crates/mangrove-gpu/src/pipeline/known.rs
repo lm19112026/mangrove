@@ -36,8 +36,16 @@ mod writer;
 const SHADERS: &str = "known-shaders.bin";
 const PIPELINES: &str = "known-pipelines.bin";
 /// Stages by their number in the files.
-const STAGES: [&str; 8] =
-    ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
+const STAGES: [&str; 8] = [
+    "vertex",
+    "pixel",
+    "domain",
+    "hull",
+    "geometry",
+    "compute",
+    "amplification",
+    "mesh",
+];
 
 /// `MANGROVE_PIPELINE_BOOK=1`: the pipelines the title creates are kept.
 fn on() -> bool {
@@ -68,10 +76,13 @@ fn book() -> Option<&'static Recorder> {
         let mut keys = HashSet::new();
         let mut shaders = HashSet::new();
         let ends = [
-            walk_shaders(&dir, |_, hash, _, _| { let _ = shaders.insert(hash); }),
+            walk_shaders(&dir, |_, hash, _, _| {
+                let _ = shaders.insert(hash);
+            }),
             walk_pipelines(&dir, |_, bytes| {
                 keys.extend(bytes.first_chunk::<16>().copied());
-            }).ok()?,
+            })
+            .ok()?,
         ];
         for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
             let path = dir.join(file);
@@ -81,10 +92,20 @@ fn book() -> Option<&'static Recorder> {
                 let _ = f.set_len(end);
             }
         }
-        tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
+        tracing::info!(
+            pipelines = keys.len(),
+            shaders = shaders.len(),
+            "title pipelines known from earlier runs"
+        );
         Some(Recorder {
             writer: writer::Writer::start(flush).ok()?,
-            book: Mutex::new(Book { dir, keys, shaders, new: Default::default(), added: 0 }),
+            book: Mutex::new(Book {
+                dir,
+                keys,
+                shaders,
+                new: Default::default(),
+                added: 0,
+            }),
         })
     })
     .as_ref()
@@ -95,7 +116,10 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     let Some(recorder) = book() else { return };
     let mut id = [0u8; 16];
     for (at, b) in id.iter_mut().enumerate() {
-        *b = key.get(2 * at..2 * at + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(0);
+        *b = key
+            .get(2 * at..2 * at + 2)
+            .and_then(|x| u8::from_str_radix(x, 16).ok())
+            .unwrap_or(0);
     }
     let mut book = recorder.book.lock().unwrap_or_else(|e| e.into_inner());
     if shaders.is_empty() || !book.keys.insert(id) {
@@ -136,14 +160,18 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
 
 /// Appends pipelines noted since the last successful write, if the book is active.
 pub fn flush() {
-    let Some(Some(recorder)) = BOOK.get() else { return };
+    let Some(Some(recorder)) = BOOK.get() else {
+        return;
+    };
     flush_book(&recorder.book);
 }
 
 /// Gives the existing writer a short chance to save after the fatal GPU report.
 pub fn flush_on_gpu_failure() {
     if let Some(Some(recorder)) = BOOK.get() {
-        recorder.writer.request_flush(std::time::Duration::from_millis(250));
+        recorder
+            .writer
+            .request_flush(std::time::Duration::from_millis(250));
     }
 }
 
@@ -157,7 +185,11 @@ fn flush_book(book: &Mutex<Book>) {
         if book.added == 0 {
             return;
         }
-        (book.dir.clone(), std::mem::take(&mut book.new), std::mem::take(&mut book.added))
+        (
+            book.dir.clone(),
+            std::mem::take(&mut book.new),
+            std::mem::take(&mut book.added),
+        )
     };
     for (file, bytes) in [SHADERS, PIPELINES].into_iter().zip(&mut new) {
         if bytes.is_empty() {
@@ -207,7 +239,9 @@ fn append_bytes(mut out: impl Write, bytes: &mut Vec<u8>) -> std::io::Result<()>
 /// Calls `f` with each container's stage, hash, place and length; where the
 /// last whole one ends.
 fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
-    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return 0 };
+    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else {
+        return 0;
+    };
     let len = file.metadata().map_or(0, |m| m.len());
     let mut file = std::io::BufReader::new(file);
     let mut at = 0;
@@ -237,7 +271,11 @@ fn walk_pipelines(dir: &Path, f: impl FnMut(usize, &[u8])) -> io::Result<u64> {
     scan_records(BufReader::with_capacity(64 << 10, file.take(len)), len, f)
 }
 
-fn scan_records(mut reader: impl BufRead, len: u64, mut f: impl FnMut(usize, &[u8])) -> io::Result<u64> {
+fn scan_records(
+    mut reader: impl BufRead,
+    len: u64,
+    mut f: impl FnMut(usize, &[u8]),
+) -> io::Result<u64> {
     let mut entry = Vec::new();
     let (mut at, mut n) = (0, 0);
     while len - at >= 4 {
@@ -266,7 +304,9 @@ fn scan_records(mut reader: impl BufRead, len: u64, mut f: impl FnMut(usize, &[u
 /// How many pipelines are known in `dir`.
 pub fn count(dir: &Path) -> usize {
     let mut n = 0;
-    if walk_pipelines(dir, |_, _| n += 1).is_err() { return 0 }
+    if walk_pipelines(dir, |_, _| n += 1).is_err() {
+        return 0;
+    }
     n
 }
 
@@ -274,8 +314,18 @@ pub fn count(dir: &Path) -> usize {
 pub fn keys(dir: &Path) -> Vec<String> {
     let mut all = Vec::new();
     if walk_pipelines(dir, |_, e| {
-        all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
-    }).is_err() { all.clear() }
+        all.push(
+            e.get(..16)
+                .unwrap_or_default()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        );
+    })
+    .is_err()
+    {
+        all.clear()
+    }
     all
 }
 
@@ -302,15 +352,23 @@ pub fn use_translations(dir: PathBuf) {
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
     let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert(hash, (stage, at, len)); });
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+    walk_shaders(dir, |stage, hash, at, len| {
+        let _ = places.insert(hash, (stage, at, len));
+    });
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else {
+        return;
+    };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
     if walk_pipelines(dir, |n, bytes| {
         if wanted.contains(&n) {
             entries.insert(n, bytes.to_vec());
         }
-    }).is_err() { return }
+    })
+    .is_err()
+    {
+        return;
+    }
     let mut read = |hash: &[u8; 32]| {
         let &(_, at, len) = places.get(hash)?;
         let mut bytes = vec![0; len as usize];
@@ -319,7 +377,9 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         Some(bytes)
     };
     for n in which {
-        let Some(entry) = entries.get(n) else { continue };
+        let Some(entry) = entries.get(n) else {
+            continue;
+        };
         each(*n, None);
         let began = std::time::Instant::now();
         let made = parse(entry, &mut read)
@@ -343,7 +403,10 @@ fn parse(
         rest = after;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..]);
-        shaders.push(super::shader(STAGES.get(usize::from(head[0]))?, &read(&hash)?));
+        shaders.push(super::shader(
+            STAGES.get(usize::from(head[0]))?,
+            &read(&hash)?,
+        ));
     }
     let (&graphics, rest) = rest.split_first()?;
     let g = match graphics {
@@ -409,7 +472,10 @@ impl GraphicsState {
     /// The state as bytes.
     fn put(&self, out: &mut Vec<u8>) {
         out.push(u8::from(self.depth_bounds));
-        for f in [self.rasterizer.DepthBiasClamp, self.rasterizer.SlopeScaledDepthBias] {
+        for f in [
+            self.rasterizer.DepthBiasClamp,
+            self.rasterizer.SlopeScaledDepthBias,
+        ] {
             out.extend(f.to_le_bytes());
         }
         let mut plain = GraphicsState {
@@ -548,7 +614,11 @@ mod tests {
 
     #[test]
     fn a_state_comes_back_as_it_was() {
-        let mut g = GraphicsState { sample_mask: 7, depth_bounds: true, ..Default::default() };
+        let mut g = GraphicsState {
+            sample_mask: 7,
+            depth_bounds: true,
+            ..Default::default()
+        };
         g.rasterizer.DepthBias = -3;
         g.rasterizer.SlopeScaledDepthBias = 1.25;
         g.blend.RenderTarget[3].RenderTargetWriteMask = 5;
@@ -556,7 +626,10 @@ mod tests {
         g.targets.NumRenderTargets = 2;
         g.targets.RTFormats[1] = DXGI_FORMAT_R8_UNORM;
         g.depth_format = DXGI_FORMAT_D32_FLOAT;
-        g.names = vec![CString::new("POSITION").unwrap(), CString::new("T").unwrap()];
+        g.names = vec![
+            CString::new("POSITION").unwrap(),
+            CString::new("T").unwrap(),
+        ];
         g.inputs = g
             .names
             .iter()
@@ -582,22 +655,40 @@ mod tests {
     #[test]
     fn streamed_records_match_whole_records_at_every_truncation() {
         let records: [&[u8]; 5] = [b"", b"abc", &[42; 173], b"", b"last"];
-        let full: Vec<u8> = records.iter().flat_map(|r| {
-            (r.len() as u32).to_le_bytes().into_iter().chain(r.iter().copied())
-        }).chain(u32::MAX.to_le_bytes()).collect();
+        let full: Vec<u8> = records
+            .iter()
+            .flat_map(|r| {
+                (r.len() as u32)
+                    .to_le_bytes()
+                    .into_iter()
+                    .chain(r.iter().copied())
+            })
+            .chain(u32::MAX.to_le_bytes())
+            .collect();
         for cap in [1, 4, 17, 256] {
             for len in 0..=full.len() {
                 let mut end = 0;
-                let want = records.iter().take_while(|r| {
-                    if end + 4 + r.len() > len { return false }
-                    end += 4 + r.len(); true
-                }).count();
+                let want = records
+                    .iter()
+                    .take_while(|r| {
+                        if end + 4 + r.len() > len {
+                            return false;
+                        }
+                        end += 4 + r.len();
+                        true
+                    })
+                    .count();
                 let mut count = 0;
-                let actual = scan_records(BufReader::with_capacity(cap, &full[..len]), len as u64, |i, row| {
-                    assert_eq!(i, count);
-                    assert_eq!(row, records[i]);
-                    count += 1;
-                }).unwrap();
+                let actual = scan_records(
+                    BufReader::with_capacity(cap, &full[..len]),
+                    len as u64,
+                    |i, row| {
+                        assert_eq!(i, count);
+                        assert_eq!(row, records[i]);
+                        count += 1;
+                    },
+                )
+                .unwrap();
                 assert_eq!((actual, count), (end as u64, want));
             }
         }
@@ -627,7 +718,11 @@ mod tests {
         shader.extend_from_slice(&shader.clone()[..20]);
         std::fs::write(dir.join(SHADERS), &shader).unwrap();
         let mut seen = Vec::new();
-        assert_eq!(walk_shaders(&dir, |stage, hash, at, len| seen.push((stage, hash[0], at, len))), one);
+        assert_eq!(
+            walk_shaders(&dir, |stage, hash, at, len| seen
+                .push((stage, hash[0], at, len))),
+            one
+        );
         assert_eq!(seen, [(5, 9, 37, 4)]);
         let _ = std::fs::remove_dir_all(&dir);
     }

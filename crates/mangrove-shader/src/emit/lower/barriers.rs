@@ -60,10 +60,7 @@ pub(crate) fn split_wave_barriers_with_step(
         {
             return None;
         }
-        Some((
-            !name.starts_with("ds_write"),
-            !name.starts_with("ds_read"),
-        ))
+        Some((!name.starts_with("ds_write"), !name.starts_with("ds_read")))
     };
     let n = p.blocks.len();
     let succ = |b: usize| p.blocks[b].exit.successors();
@@ -288,15 +285,11 @@ pub(crate) fn step_and_cap_with(
     };
     let together = |d: usize, when: Bool, alike: &Set<Value>| {
         uniform_branches.contains(&d)
-            || st
-                .bools
-                .support(when)
-                .iter()
-                .all(|a| match *a {
-                    Atom::Uniform(v) => alike.contains(&v),
-                    Atom::Any(_) => st.literal,
-                    _ => false,
-                })
+            || st.bools.support(when).iter().all(|a| match *a {
+                Atom::Uniform(v) => alike.contains(&v),
+                Atom::Any(_) => st.literal,
+                _ => false,
+            })
     };
     let mut alike: Set<Value> = p
         .inputs
@@ -407,10 +400,7 @@ pub(crate) fn step_and_cap_with(
                             when,
                             taken,
                             not_taken,
-                        } => {
-                            (taken == header || not_taken == header)
-                                && together(b, when, alike)
-                        }
+                        } => (taken == header || not_taken == header) && together(b, when, alike),
                         _ => false,
                     }
                 })
@@ -595,11 +585,12 @@ pub(crate) fn step_and_cap_with(
                                 _ => true,
                             };
                         let sc_ok = |op: &Operand| match *op {
-                            Operand::Scalar { code, dwords } if code != NULL => (0..dwords)
-                                .all(|k| {
+                            Operand::Scalar { code, dwords } if code != NULL => {
+                                (0..dwords).all(|k| {
                                     let r = Reg::S(code + k);
                                     !mask(r) && inst.read(r).is_none_or(|v| alike.contains(&v))
-                                }),
+                                })
+                            }
                             _ => true,
                         };
                         if addr_ok && sc_ok(rsrc) && sc_ok(soffset) {
@@ -647,11 +638,12 @@ pub(crate) fn step_and_cap_with(
                             _ => true,
                         });
                         let sc_ok = |op: &Operand| match *op {
-                            Operand::Scalar { code, dwords } if code != NULL => (0..dwords)
-                                .all(|k| {
+                            Operand::Scalar { code, dwords } if code != NULL => {
+                                (0..dwords).all(|k| {
                                     let r = Reg::S(code + k);
                                     !mask(r) && inst.read(r).is_none_or(|v| alike.contains(&v))
-                                }),
+                                })
+                            }
                             _ => true,
                         };
                         if addr_ok && sc_ok(rsrc) && sampler.as_ref().is_none_or(sc_ok) {
@@ -664,7 +656,10 @@ pub(crate) fn step_and_cap_with(
                         data,
                         ..
                     } if step[b] && name.starts_with("ds_read") && data.is_empty() => {
-                        if inst.read(Reg::V(*reg)).is_some_and(|v| alike_v.contains(&v)) {
+                        if inst
+                            .read(Reg::V(*reg))
+                            .is_some_and(|v| alike_v.contains(&v))
+                        {
                             next_v.extend(inst.writes.iter().filter(|w| vector(w.0)).map(|w| w.1));
                         }
                     }

@@ -56,7 +56,10 @@ pub(super) trait Keep {
 unsafe fn plain(kind: i32, at: *const c_void, size: usize) -> Part {
     // SAFETY: the caller's: `at` points at a value of `size` bytes.
     let data = unsafe { std::slice::from_raw_parts(at.cast::<u8>(), size) }.to_vec();
-    Part::Plain { kind, data: Blob(data) }
+    Part::Plain {
+        kind,
+        data: Blob(data),
+    }
 }
 
 unsafe fn code(kind: i32, c: &D3D12_SHADER_BYTECODE, keep: &mut dyn Keep) -> Option<Part> {
@@ -465,17 +468,8 @@ mod tests {
     fn stream_subobject_bounds_reject_truncation_and_overflow() {
         assert_eq!(subobject_bounds(0, 4, 4, 8), Some((4, 8)));
         assert_eq!(subobject_bounds(0, 4, 4, 7), None);
-        assert_eq!(
-            subobject_bounds(usize::MAX - 3, 8, 16, usize::MAX),
-            None
-        );
-        assert_eq!(
-            subobject_bounds(0, usize::MAX - 3, 16, usize::MAX),
-            None
-        );
-        assert_eq!(
-            subobject_bounds(usize::MAX - 14, 0, 8, usize::MAX),
-            None
-        );
+        assert_eq!(subobject_bounds(usize::MAX - 3, 8, 16, usize::MAX), None);
+        assert_eq!(subobject_bounds(0, usize::MAX - 3, 16, usize::MAX), None);
+        assert_eq!(subobject_bounds(usize::MAX - 14, 0, 8, usize::MAX), None);
     }
 }

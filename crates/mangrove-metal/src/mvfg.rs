@@ -32,10 +32,7 @@ use crate::framegen::Encoder;
 use crate::{Handle, Winemetal};
 
 /// The kernels' MSL source, as `build.rs` wrote it.
-static SOURCE: &str = concat!(
-    include_str!(concat!(env!("OUT_DIR"), "/mvfg.metal")),
-    "\0"
-);
+static SOURCE: &str = concat!(include_str!(concat!(env!("OUT_DIR"), "/mvfg.metal")), "\0");
 
 #[cfg(mangrove_mvfg_kernel)]
 static KERNELS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mvfg.metallib"));
@@ -195,7 +192,10 @@ pub unsafe fn encode_generate(
     // SAFETY: by the caller.
     let e = unsafe { Encoder::new(wm, cmdbuf, fence) };
     let args = |e: &Encoder, c: &MvfgArgs| {
-        e.bytes(std::ptr::from_ref(c).cast::<c_void>(), size_of::<MvfgArgs>() as u64)
+        e.bytes(
+            std::ptr::from_ref(c).cast::<c_void>(),
+            size_of::<MvfgArgs>() as u64,
+        )
     };
     e.buffer(1, g.keys);
     e.texture(0, g.frame_a);
@@ -287,7 +287,10 @@ pub unsafe fn encode_interface(
     e.texture(1, hudless);
     e.texture(12, out);
     e.pipeline(k.interface, GROUP);
-    e.bytes(std::ptr::from_ref(args).cast::<c_void>(), size_of::<MvfgArgs>() as u64);
+    e.bytes(
+        std::ptr::from_ref(args).cast::<c_void>(),
+        size_of::<MvfgArgs>() as u64,
+    );
     e.dispatch(size);
     e.end();
 }

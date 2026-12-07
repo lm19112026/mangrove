@@ -1129,6 +1129,9 @@ pub struct Msc {
     /// Placement heaps, sparse buffers and their mappings: `None` from an
     /// older mangrovemsc.
     tiles: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+    /// Metal 4 command encoding for the title's compute and copy work:
+    /// `None` from an older mangrovemsc.
+    mtl4: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
 }
 
 /// A request about the pipeline archive (`crates/mangrovemsc-unix`'s
@@ -1448,6 +1451,87 @@ pub mod tiles_op {
     pub const WAIT_KICKED: u32 = 11;
 }
 
+/// A request to mangrovemsc's Metal 4 encoding call (`crates/mangrovemsc-unix`'s
+/// `mtl4::Mtl4Params`, field for field): see [`Msc::mtl4`].
+#[repr(C)]
+pub struct Mtl4Params {
+    pub op: u32,
+    pub device: u64,
+    pub queue: u64,
+    pub mtl4: u64,
+    pub event: u64,
+    pub allocator: u64,
+    pub residency: u64,
+    /// A second `id<MTLResidencySet>` of the queue (0: none): the tiles'
+    /// set, whose placement heaps the run's kernels write into.
+    pub residency_b: u64,
+    pub cmdbuf: u64,
+    pub encoder: u64,
+    /// 0 the chain is the compute encoder's commands, 1 the blit encoder's
+    /// (the two kind spaces share their numbers).
+    pub space: u32,
+    pub cmds: *const c_void,
+    pub encoded: u64,
+    pub skipped: u64,
+    pub value: u64,
+    pub release: u64,
+    /// `WAIT`: how long to wait for the event, in milliseconds.
+    pub timeout_ms: u64,
+    pub error: [u8; 256],
+}
+
+const _: () = assert!(size_of::<Mtl4Params>() == 392);
+
+impl Mtl4Params {
+    /// A request for `op` with nothing else filled in.
+    pub fn new(op: u32) -> Mtl4Params {
+        Mtl4Params {
+            op,
+            device: 0,
+            queue: 0,
+            mtl4: 0,
+            event: 0,
+            allocator: 0,
+            residency: 0,
+            residency_b: 0,
+            cmdbuf: 0,
+            encoder: 0,
+            space: 0,
+            cmds: std::ptr::null(),
+            encoded: 0,
+            skipped: 0,
+            value: 0,
+            release: 0,
+            timeout_ms: 0,
+            error: [0; 256],
+        }
+    }
+}
+
+/// The Metal 4 encoding call's operations ([`Mtl4Params::op`]).
+pub mod mtl4_op {
+    /// A queue's `MTL4CommandQueue` and event, made on first use.
+    pub const QUEUE: u32 = 0;
+    /// A new `MTL4CommandAllocator`.
+    pub const ALLOC: u32 = 1;
+    /// The allocator's command buffers are done with.
+    pub const ALLOC_RESET: u32 = 2;
+    /// A command buffer over the allocator and its compute encoder.
+    pub const BEGIN: u32 = 3;
+    /// winemetal's commands into the open encoder.
+    pub const ENCODE: u32 = 4;
+    /// The encoder and the command buffer are ended.
+    pub const END: u32 = 5;
+    /// The command buffer on the MTL4 queue.
+    pub const COMMIT: u32 = 6;
+    /// The queue's event at the value the commit reaches.
+    pub const SIGNAL: u32 = 7;
+    /// One object let go.
+    pub const RELEASE: u32 = 8;
+    /// Waits (up to `timeout_ms`) for the queue's event to reach `value`.
+    pub const WAIT: u32 = 9;
+}
+
 /// A placement heap of shared memory ([`Msc::tiles_heap_create`]): an
 /// `MTLHeap` of type placement, shared storage, untracked, and one buffer
 /// placed over all of it at offset 0, through which the CPU and the GPU
@@ -1572,7 +1656,8 @@ impl Msc {
                     }
                     let convert = GetProcAddress(module, c"mangrove_msc_convert".as_ptr().cast())?;
                     let release = GetProcAddress(module, c"mangrove_msc_release".as_ptr().cast())?;
-                    let pipeline = GetProcAddress(module, c"mangrove_msc_pipeline".as_ptr().cast())?;
+                    let pipeline =
+                        GetProcAddress(module, c"mangrove_msc_pipeline".as_ptr().cast())?;
                     let residency =
                         GetProcAddress(module, c"mangrove_msc_residency".as_ptr().cast())?;
                     let debug = GetProcAddress(module, c"mangrove_msc_debug".as_ptr().cast());
@@ -1595,6 +1680,7 @@ impl Msc {
                         archived_pipeline: optional(c"mangrove_msc_archived_pipeline"),
                         library_from_source: optional(c"mangrove_msc_library_from_source"),
                         tiles: optional(c"mangrove_msc_tiles"),
+                        mtl4: optional(c"mangrove_msc_mtl4"),
                     })
                 }
             })
@@ -2016,6 +2102,34 @@ impl Msc {
     pub unsafe fn tiles(&self, p: &mut TilesParams) -> Result<(), String> {
         let Some(f) = self.tiles else {
             return Err("this mangrovemsc has no tiles call".into());
+        };
+        // SAFETY: by the caller; the block outlives the call.
+        if unsafe { f((&raw mut *p).cast()) } != 0 {
+            let end = p
+                .error
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(p.error.len());
+            return Err(String::from_utf8_lossy(&p.error[..end]).into_owned());
+        }
+        Ok(())
+    }
+
+    /// Whether this mangrovemsc has the Metal 4 encoding call
+    /// ([`Msc::mtl4`], D6).
+    pub fn has_mtl4(&self) -> bool {
+        self.mtl4.is_some()
+    }
+
+    /// Runs the Metal 4 encoding request `p`.
+    ///
+    /// # Safety
+    /// `p`'s Metal objects are live and of the kinds its op takes, and its
+    /// `cmds` chain (when its op reads one) holds as many commands as the
+    /// encoder takes.
+    pub unsafe fn mtl4(&self, p: &mut Mtl4Params) -> Result<(), String> {
+        let Some(f) = self.mtl4 else {
+            return Err("this mangrovemsc has no Metal 4 call".into());
         };
         // SAFETY: by the caller; the block outlives the call.
         if unsafe { f((&raw mut *p).cast()) } != 0 {

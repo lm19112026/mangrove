@@ -141,7 +141,11 @@ fn loads_binds_and_calls_probe() {
 
     // The "title" ships mangrove-probe-title.dll: any real DLL will do.
     let title_dir = tempfile::tempdir().unwrap();
-    std::fs::copy(host_dll(), title_dir.path().join("mangrove-probe-title.dll")).unwrap();
+    std::fs::copy(
+        host_dll(),
+        title_dir.path().join("mangrove-probe-title.dll"),
+    )
+    .unwrap();
     let dlls =
         mangrove_loader::load_title_dlls(image.info(), title_dir.path(), dir.path(), &|_| true)
             .unwrap();

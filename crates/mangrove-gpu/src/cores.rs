@@ -796,7 +796,10 @@ mod tests {
         let m5max = layout(&[("Super", 6), ("Performance", 12)]);
         let four = Plan::of(&m5max, &[(Role::Submit, 1), (Role::SyncPart, 3)]);
         assert_eq!(four.raised, [(Role::Submit, 1), (Role::SyncPart, 3)]);
-        assert!(four.text().contains("mangrove-submit, mangrove-sync-par x3"));
+        assert!(
+            four.text()
+                .contains("mangrove-submit, mangrove-sync-par x3")
+        );
         let eight = Plan::of(&m5max, &[(Role::Submit, 1), (Role::SyncPart, 7)]);
         assert_eq!(eight.raised, [(Role::Submit, 1)]);
         assert_eq!(eight.left, [(Role::SyncPart, 7)]);

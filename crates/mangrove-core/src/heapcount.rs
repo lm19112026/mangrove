@@ -124,7 +124,11 @@ mod tests {
             .collect();
         freed.into_iter().for_each(|t| t.join().unwrap());
         let after = LIVE.iter().map(|s| s.0.load(Relaxed)).sum::<i64>();
-        assert_eq!(after - before, 0, "made on eight threads, freed on four others");
+        assert_eq!(
+            after - before,
+            0,
+            "made on eight threads, freed on four others"
+        );
         grow(4096);
         assert!(sample() >= 4096 || before < 0);
         shrink(4096);
@@ -140,7 +144,10 @@ mod tests {
         assert!(RUST_HEAP[0].load(Relaxed) >= 1 << 20);
         shrink(1 << 20);
         assert!(sample() <= live);
-        assert!(RUST_HEAP[1].load(Relaxed) >= live, "the peak keeps the largest sample");
+        assert!(
+            RUST_HEAP[1].load(Relaxed) >= live,
+            "the peak keeps the largest sample"
+        );
     }
 
     /// With the counting off nothing is counted, whatever is grown.

@@ -231,10 +231,7 @@ fn core_build() -> &'static [u8; 32] {
 /// (`mangrove_shader::emit`, noted at the sites where an option changes the
 /// translation). An option a container does not carry stays out of its key,
 /// so changing it does not re-key the container's entry.
-fn relevant_build(
-    options: &mangrove_shader::emit::Options,
-    features: Features,
-) -> [u8; 32] {
+fn relevant_build(options: &mangrove_shader::emit::Options, features: Features) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     // Every translation: the caller's constants and the per-pipeline setting.
     h.update(&[u8::from(options.view_marks)]);
@@ -256,8 +253,16 @@ fn relevant_build(
             }
         }
     };
-    option(Features::F16_FMA, mangrove_shader::emit::f16_fma(), b"f16 fma");
-    option(Features::RCP, mangrove_shader::emit::fast_rcp(), b"fast rcp");
+    option(
+        Features::F16_FMA,
+        mangrove_shader::emit::f16_fma(),
+        b"f16 fma",
+    );
+    option(
+        Features::RCP,
+        mangrove_shader::emit::fast_rcp(),
+        b"fast rcp",
+    );
     option(
         Features::TYPED_RAW,
         mangrove_shader::emit::typed_as_raw(),
@@ -368,7 +373,9 @@ fn racy_minmax() -> bool {
     *RACY.get_or_init(|| {
         let on = atomic_locks() && crate::switch::on("MANGROVE_ATOMIC_RACY");
         if on {
-            tracing::info!("MANGROVE_ATOMIC_RACY=1: compute programs' 64-bit min/max without locks");
+            tracing::info!(
+                "MANGROVE_ATOMIC_RACY=1: compute programs' 64-bit min/max without locks"
+            );
         }
         on
     })
@@ -385,11 +392,13 @@ fn rounds_on(locks: bool, var: Option<&str>) -> bool {
 /// `MANGROVE_BIAS_AS_GRADIENTS=0` or `1` overrides.
 fn bias_as_gradients() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("MANGROVE_BIAS_AS_GRADIENTS").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => under_wine(),
-    })
+    *ON.get_or_init(
+        || match std::env::var("MANGROVE_BIAS_AS_GRADIENTS").as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => under_wine(),
+        },
+    )
 }
 
 /// Whether translations take wave64 programs to run in 32-lane host waves:
@@ -893,7 +902,9 @@ fn host_shader_per_shader(
             write_features(cache, container, features);
             let relevant = relevant_build(&options, features);
             let input = [&core[..], &relevant[..], container].concat();
-            let made = Made { bytes: encode(&result) };
+            let made = Made {
+                bytes: encode(&result),
+            };
             match cache.get_or_convert(&made, &input) {
                 Ok(path) => {
                     MISSES.fetch_add(1, Ordering::Relaxed);
@@ -978,7 +989,7 @@ impl Converter for FeaturesRecord {
         1
     }
     fn convert(&self, _: &[u8]) -> anyhow::Result<Vec<u8>> {
-        Ok(self.0 .0.to_le_bytes().to_vec())
+        Ok(self.0.0.to_le_bytes().to_vec())
     }
 }
 
@@ -991,7 +1002,10 @@ fn read_features(cache: &Cache, container: &[u8]) -> Option<Features> {
 
 fn write_features(cache: &Cache, container: &[u8], features: Features) {
     if let Err(e) = cache.get_or_convert(&FeaturesRecord(features), container) {
-        tracing::warn!(error = format!("{e:#}"), "shader features record not written");
+        tracing::warn!(
+            error = format!("{e:#}"),
+            "shader features record not written"
+        );
     }
 }
 
@@ -1935,7 +1949,10 @@ mod tests {
         let fails = AtomicU64::new(0);
         let fail = |_: &[u8]| {
             fails.fetch_add(1, Ordering::Relaxed);
-            (Err::<HostShader, _>("unsupported".to_owned()), Features::EMPTY)
+            (
+                Err::<HostShader, _>("unsupported".to_owned()),
+                Features::EMPTY,
+            )
         };
         let refused = (Err("unsupported".to_owned()), false);
         assert_eq!(cached(&cache, &build, b"other", fail), refused);
@@ -1950,23 +1967,62 @@ mod tests {
     fn an_option_rekeys_only_the_programs_carrying_it() {
         use mangrove_shader::emit::Options;
         let plain = Options::default();
-        let locks = Options { atomic_locks: true, ..plain };
-        let narrow = Options { narrow_waves: true, ..plain };
-        let bias = Options { bias_as_gradients: true, ..plain };
-        let level0 = Options { uav_size_level0: true, ..plain };
+        let locks = Options {
+            atomic_locks: true,
+            ..plain
+        };
+        let narrow = Options {
+            narrow_waves: true,
+            ..plain
+        };
+        let bias = Options {
+            bias_as_gradients: true,
+            ..plain
+        };
+        let level0 = Options {
+            uav_size_level0: true,
+            ..plain
+        };
         // Programs without them: the switches stay out of their keys.
-        assert_eq!(relevant_build(&locks, Features::EMPTY), relevant_build(&plain, Features::EMPTY));
-        assert_eq!(relevant_build(&narrow, Features::EMPTY), relevant_build(&plain, Features::EMPTY));
-        assert_eq!(relevant_build(&bias, Features::EMPTY), relevant_build(&plain, Features::EMPTY));
-        assert_eq!(relevant_build(&level0, Features::EMPTY), relevant_build(&plain, Features::EMPTY));
+        assert_eq!(
+            relevant_build(&locks, Features::EMPTY),
+            relevant_build(&plain, Features::EMPTY)
+        );
+        assert_eq!(
+            relevant_build(&narrow, Features::EMPTY),
+            relevant_build(&plain, Features::EMPTY)
+        );
+        assert_eq!(
+            relevant_build(&bias, Features::EMPTY),
+            relevant_build(&plain, Features::EMPTY)
+        );
+        assert_eq!(
+            relevant_build(&level0, Features::EMPTY),
+            relevant_build(&plain, Features::EMPTY)
+        );
         // Programs carrying them: the switches are in their keys.
-        assert_ne!(relevant_build(&locks, Features::ATOMICS), relevant_build(&plain, Features::ATOMICS));
-        assert_ne!(relevant_build(&narrow, Features::WAVE64), relevant_build(&plain, Features::WAVE64));
-        assert_ne!(relevant_build(&bias, Features::BIAS), relevant_build(&plain, Features::BIAS));
-        assert_ne!(relevant_build(&level0, Features::UAV_SIZE), relevant_build(&plain, Features::UAV_SIZE));
+        assert_ne!(
+            relevant_build(&locks, Features::ATOMICS),
+            relevant_build(&plain, Features::ATOMICS)
+        );
+        assert_ne!(
+            relevant_build(&narrow, Features::WAVE64),
+            relevant_build(&plain, Features::WAVE64)
+        );
+        assert_ne!(
+            relevant_build(&bias, Features::BIAS),
+            relevant_build(&plain, Features::BIAS)
+        );
+        assert_ne!(
+            relevant_build(&level0, Features::UAV_SIZE),
+            relevant_build(&plain, Features::UAV_SIZE)
+        );
         // And they do not cross over: the locks switch is not in a wave64
         // program's key either way.
-        assert_eq!(relevant_build(&locks, Features::WAVE64), relevant_build(&plain, Features::WAVE64));
+        assert_eq!(
+            relevant_build(&locks, Features::WAVE64),
+            relevant_build(&plain, Features::WAVE64)
+        );
     }
 
     /// The per-shader entries' keys ([`cached_per_shader`]): the core (what

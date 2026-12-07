@@ -150,7 +150,10 @@ impl InputFilter {
         }
         match parse_deadzone(std::env::var("MANGROVE_STICK_DEADZONE").ok().as_deref()) {
             Ok(zone) if zone > 0.0 => {
-                tracing::info!(zone, "stick radial deadzone enabled (MANGROVE_STICK_DEADZONE)");
+                tracing::info!(
+                    zone,
+                    "stick radial deadzone enabled (MANGROVE_STICK_DEADZONE)"
+                );
                 filter.deadzone = zone;
             }
             Ok(_) => {}
@@ -233,13 +236,27 @@ mod tests {
 
     #[test]
     fn env_parsing_defaults_off_and_validates_bounds() {
-        for off in [None, Some(""), Some("0"), Some(" 0 "), Some("off"), Some("false")] {
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some(" 0 "),
+            Some("off"),
+            Some("false"),
+        ] {
             assert!(!parse_latch(off), "{off:?}");
         }
         for on in [Some("1"), Some(" 1 "), Some("on"), Some("true")] {
             assert!(parse_latch(on), "{on:?}");
         }
-        for off in [None, Some(""), Some("0"), Some("0.0"), Some("off"), Some("false")] {
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("0.0"),
+            Some("off"),
+            Some("false"),
+        ] {
             assert_eq!(parse_deadzone(off), Ok(0.0), "{off:?}");
         }
         assert_eq!(parse_deadzone(Some("0.15")), Ok(0.15));
@@ -268,9 +285,17 @@ mod tests {
         let mut filter = for_tests(Some(LATCH_HOLD), 0.0);
         assert_eq!(buttons(&mut filter, A, 10), A);
         filter.handed(0, 1_000);
-        assert_eq!(buttons(&mut filter, 0, 9_000), A, "stable inside hold window");
+        assert_eq!(
+            buttons(&mut filter, 0, 9_000),
+            A,
+            "stable inside hold window"
+        );
         filter.handed(0, 9_500);
-        assert_eq!(buttons(&mut filter, 0, 17_000), 0, "updated after hold window");
+        assert_eq!(
+            buttons(&mut filter, 0, 17_000),
+            0,
+            "updated after hold window"
+        );
     }
 
     #[test]
@@ -305,7 +330,10 @@ mod tests {
         let shown = filter.latch(1, pad(0, 0.25), 20).unwrap();
         assert_eq!((shown.left_trigger, shown.left_x), (0.75, 0.25));
         filter.handed(1, 25);
-        assert_eq!(filter.latch(1, pad(0, 0.25), 30).unwrap().left_trigger, 0.25);
+        assert_eq!(
+            filter.latch(1, pad(0, 0.25), 30).unwrap().left_trigger,
+            0.25
+        );
 
         filter.latch(1, pad(A, 0.0), 40);
         assert_eq!(filter.latch(1, None, 50), None);

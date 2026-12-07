@@ -345,7 +345,10 @@ pub fn warm(
     let threads = thread_count(jobs);
     let keys_only = std::env::var_os("MANGROVE_PREBUILD_KEYS").is_some();
     if let Some(file) = pipeline_selection {
-        anyhow::ensure!(!keys_only, "unset MANGROVE_PREBUILD_KEYS to pre-build a selection");
+        anyhow::ensure!(
+            !keys_only,
+            "unset MANGROVE_PREBUILD_KEYS to pre-build a selection"
+        );
         // The selected pipelines translate their own shaders as needed.
         let keys = crate::prebuild::read_selection(&file)?;
         return crate::prebuild::run(&paths, threads, Some(&keys));
@@ -561,8 +564,9 @@ fn translate(
     // reason, as the title has them (`.cdxil`), to work on a translator gap
     // offline (`MANGROVE_REF_PS`, `MANGROVE_TRANSLATE_ONLY`).
     let dump = std::env::var_os("MANGROVE_FAIL_DUMP");
-    let before: Option<BTreeMap<String, usize>> =
-        dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
+    let before: Option<BTreeMap<String, usize>> = dump
+        .as_ref()
+        .map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
     translate_programs(&container, programs, &example, t, checks);
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {

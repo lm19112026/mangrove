@@ -462,7 +462,11 @@ impl Program {
             match committed(&desc, state) {
                 Ok(res) => {
                     crate::host::name(&res, || name.clone());
-                    let planes: u32 = if matches!(desc.Format.0, 20 | 45) { 2 } else { 1 };
+                    let planes: u32 = if matches!(desc.Format.0, 20 | 45) {
+                        2
+                    } else {
+                        1
+                    };
                     let layers = match desc.Dimension {
                         D3D12_RESOURCE_DIMENSION_TEXTURE3D => 1,
                         _ => u32::from(desc.DepthOrArraySize),
@@ -591,11 +595,8 @@ impl Program {
         };
         // SAFETY: a slot of our heap; a null view has a description.
         unsafe {
-            host.device.CreateShaderResourceView(
-                None::<&ID3D12Resource>,
-                Some(&desc),
-                self.slot(i),
-            )
+            host.device
+                .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.slot(i))
         };
     }
 
@@ -677,7 +678,10 @@ impl Program {
 
     /// The layout of a subresource of `desc` in a buffer: its footprint,
     /// its rows and the bytes of each that mean something.
-    fn layout(desc: &D3D12_RESOURCE_DESC, sub: u32) -> (D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64) {
+    fn layout(
+        desc: &D3D12_RESOURCE_DESC,
+        sub: u32,
+    ) -> (D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64) {
         let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let (mut rows, mut row, mut total) = (0, 0, 0);
         if let Some(host) = host() {
@@ -746,10 +750,18 @@ impl Program {
             };
             let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
             // SAFETY: an open list; a live texture in that state by then.
-            unsafe { fetch.list.ResourceBarrier(&[transition(&e.res, filled, source)]) };
+            unsafe {
+                fetch
+                    .list
+                    .ResourceBarrier(&[transition(&e.res, filled, source)])
+            };
             if e.depth {
                 let all = D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL;
-                let flags = if e.subs > 1 { all } else { D3D12_CLEAR_FLAG_DEPTH };
+                let flags = if e.subs > 1 {
+                    all
+                } else {
+                    D3D12_CLEAR_FLAG_DEPTH
+                };
                 // SAFETY: an open list; a depth target in its state.
                 unsafe {
                     fill.list.ClearDepthStencilView(
@@ -809,7 +821,11 @@ impl Program {
             // sources.
             if e.depth {
                 // SAFETY: as above.
-                unsafe { fetch.list.ResourceBarrier(&[transition(&e.res, source, filled)]) };
+                unsafe {
+                    fetch
+                        .list
+                        .ResourceBarrier(&[transition(&e.res, source, filled)])
+                };
             }
         }
         fill.close();
@@ -828,7 +844,11 @@ impl Program {
             // What was given is what is held, but for the packed floats.
             let packed = matches!(e.desc.Format.0, 26 | 67);
             if !e.depth && !packed {
-                assert!(bytes == given, "{} does not hold the bytes it was given", e.name);
+                assert!(
+                    bytes == given,
+                    "{} does not hold the bytes it was given",
+                    e.name
+                );
             } else if !e.depth && bytes != given {
                 eprintln!("{} holds other bits than it was given", e.name);
             }
@@ -916,7 +936,10 @@ impl Program {
         let Some(host) = host() else { return };
         let (rtv, dsv) = (host.rtv(&self.target, None), host.dsv(&self.depth, None));
         let mut constants = [0u32; 9];
-        for (c, v) in constants.iter_mut().zip(place.iter().chain(&tint).chain([&depth])) {
+        for (c, v) in constants
+            .iter_mut()
+            .zip(place.iter().chain(&tint).chain([&depth]))
+        {
             *c = v.to_bits();
         }
         // SAFETY: an open list; live objects; the targets in their states.
@@ -958,9 +981,14 @@ impl Program {
                     None::<&ID3D12Resource>,
                     0,
                 ),
-                How::Clamped(arguments, at) => {
-                    l.ExecuteIndirect(&self.signature, 1, arguments, at, None::<&ID3D12Resource>, 0)
-                }
+                How::Clamped(arguments, at) => l.ExecuteIndirect(
+                    &self.signature,
+                    1,
+                    arguments,
+                    at,
+                    None::<&ID3D12Resource>,
+                    0,
+                ),
             }
         }
     }
@@ -976,7 +1004,9 @@ impl Program {
     /// One frame: three submissions, then the present.
     fn frame(&self, number: u64, drawn: u64) {
         let Some(host) = host() else { return };
-        let [a, b, c, d] = &self.lists[..] else { return };
+        let [a, b, c, d] = &self.lists[..] else {
+            return;
+        };
         let common = D3D12_RESOURCE_STATE_COMMON;
         let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
         // The first submission: clears, a pass, a rectangle of the first
@@ -1021,12 +1051,26 @@ impl Program {
         d.reset();
         self.pass(&d.list, 1);
         let green = [0.7, 1.0, 0.5, 1.0];
-        self.rectangle(&d.list, [-0.6, -0.2, 1.5, 0.9], green, 0.5, 2, How::Indirect);
+        self.rectangle(
+            &d.list,
+            [-0.6, -0.2, 1.5, 0.9],
+            green,
+            0.5,
+            2,
+            How::Indirect,
+        );
         // And one the host layer clamps in place, just before it.
         let (at, spec) = self.arguments();
         if let Some((arguments, offset)) = crate::indirect::bound(d, at, spec, None) {
             let yellow = [1.0, 0.9, 0.3, 1.0];
-            self.rectangle(&d.list, [0.2, 0.4, 0.7, 0.5], yellow, 0.2, 2, How::Clamped(&arguments, offset));
+            self.rectangle(
+                &d.list,
+                [0.2, 0.4, 0.7, 0.5],
+                yellow,
+                0.2,
+                2,
+                How::Clamped(&arguments, offset),
+            );
             crate::indirect::done(d, &arguments);
         }
         // SAFETY: an open list; live objects.
@@ -1066,8 +1110,7 @@ impl Program {
             });
         }
         // SAFETY: the buffer's mapping; its passes have run.
-        let results =
-            unsafe { std::slice::from_raw_parts(self.results.1, WORDS * 4) }.to_vec();
+        let results = unsafe { std::slice::from_raw_parts(self.results.1, WORDS * 4) }.to_vec();
         let others = self
             .extras
             .iter()

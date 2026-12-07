@@ -161,9 +161,13 @@ fn pipeline(
     // SAFETY: plain D3D12 calls; the descriptions and blobs outlive them.
     unsafe {
         let mut blob: Option<ID3DBlob> = None;
-        mangrove_d3d12::D3D12SerializeVersionedRootSignature(&desc, &mut blob, std::ptr::null_mut())
-            .ok()
-            .expect("a root signature");
+        mangrove_d3d12::D3D12SerializeVersionedRootSignature(
+            &desc,
+            &mut blob,
+            std::ptr::null_mut(),
+        )
+        .ok()
+        .expect("a root signature");
         let blob = blob.expect("a root signature");
         let root: ID3D12RootSignature = device
             .CreateRootSignature(
@@ -520,7 +524,10 @@ fn an_indirect_dispatch_waits_for_a_barrier_only_where_one_came() {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
     let shared = env("MANGROVE_D3D12_DISPATCH_BARRIERS") == "d3d12"
         && env("MANGROVE_D3D12_INDIRECT_ENCODERS") == "0"
-        && !matches!(env("MANGROVE_D3D12_ENCODER_ORDER").as_str(), "d3d12" | "none")
+        && !matches!(
+            env("MANGROVE_D3D12_ENCODER_ORDER").as_str(),
+            "d3d12" | "none"
+        )
         && env("MANGROVE_D3D12_INDIRECT") != "cpu"
         && env("MANGROVE_D3D12_SYNC") != "1";
     let scope = env("MANGROVE_D3D12_INDIRECT_SCOPE") == "1";

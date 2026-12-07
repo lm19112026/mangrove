@@ -214,7 +214,11 @@ impl Encoding {
         // SAFETY: a winemetal call; the pool is popped on this thread when
         // the scope ends.
         let pool = unsafe { (wm.NSAutoreleasePool_alloc_init)() };
-        Encoding { wm, pool, _scope: scope }
+        Encoding {
+            wm,
+            pool,
+            _scope: scope,
+        }
     }
 }
 
@@ -273,7 +277,10 @@ mod tests {
         entered.recv().unwrap();
         let closer = std::thread::spawn(|| close(Duration::from_secs(10)));
         std::thread::sleep(Duration::from_millis(50));
-        assert!(closing() && !closer.is_finished(), "waits for the scope under way");
+        assert!(
+            closing() && !closer.is_finished(),
+            "waits for the scope under way"
+        );
         // A thread arriving now stays out.
         let (came, got_in) = std::sync::mpsc::channel();
         let late = std::thread::spawn(move || {
@@ -283,7 +290,10 @@ mod tests {
         finish.send(()).unwrap();
         worker.join().unwrap();
         assert_eq!(closer.join().unwrap(), 0, "every scope ended");
-        assert!(got_in.recv_timeout(Duration::from_millis(200)).is_err(), "the late thread waits");
+        assert!(
+            got_in.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the late thread waits"
+        );
         assert!(!late.is_finished());
         // (The late thread stays parked; the process ends it.)
         std::mem::forget(late);

@@ -28,10 +28,7 @@ const MAX_DEPTH: usize = 10;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BufferBinding {
     /// Descriptor at byte offset `table_offset_dwords * 4` in root table `slot`.
-    Table {
-        slot: u8,
-        table_offset_dwords: u32,
-    },
+    Table { slot: u8, table_offset_dwords: u32 },
     /// Root descriptor (root CBV or root SRV) at root parameter `slot`.
     RootDescriptor { slot: u8 },
 }
@@ -185,10 +182,11 @@ impl<'a> Analyzer<'a> {
             .iter()
             .map(|i| i.1.0 as usize)
             .chain(p.blocks.iter().flat_map(|b| {
-                b.phis
-                    .iter()
-                    .map(|phi| phi.value.0 as usize)
-                    .chain(b.insts.iter().flat_map(|i| i.writes.iter().map(|w| w.1.0 as usize)))
+                b.phis.iter().map(|phi| phi.value.0 as usize).chain(
+                    b.insts
+                        .iter()
+                        .flat_map(|i| i.writes.iter().map(|w| w.1.0 as usize)),
+                )
             }))
             .max()
             .map_or(0, |m| m + 1);
@@ -595,8 +593,7 @@ impl<'a> Analyzer<'a> {
                 idxen,
                 ..
             } if name.starts_with("buffer_load_dword") => {
-                let Some(k) = (0..*dwords).find(|&k| inst.write(Reg::V(reg + k)) == Some(v))
-                else {
+                let Some(k) = (0..*dwords).find(|&k| inst.write(Reg::V(reg + k)) == Some(v)) else {
                     return true;
                 };
                 let Some(src) = self.desc_map.get(&site).copied() else {
@@ -716,8 +713,9 @@ impl<'a> Analyzer<'a> {
         let Some((header, _)) = self.phi(linear.var) else {
             // Not a loop phi: check if it's a single record indexed by a scalar
             // CBV/root-constant value (e.g. `records[cb.end].texIdx`).
-            if let Some(start @ (ScalarSource::BufferWord { .. } | ScalarSource::RootConstant { .. })) =
-                self.trace_scalar(OperandVal::Val(linear.var), 0)
+            if let Some(
+                start @ (ScalarSource::BufferWord { .. } | ScalarSource::RootConstant { .. }),
+            ) = self.trace_scalar(OperandVal::Val(linear.var), 0)
             {
                 let (stride, field_byte_offset) = if idxen {
                     if linear.scale != 1 || linear.add != 0 {
@@ -728,7 +726,10 @@ impl<'a> Analyzer<'a> {
                     if linear.scale == 0 {
                         return;
                     }
-                    (Some(linear.scale), base_field_offset.wrapping_add(linear.add))
+                    (
+                        Some(linear.scale),
+                        base_field_offset.wrapping_add(linear.add),
+                    )
                 };
                 out.insert(HeapIndexSource::StructuredLoopField {
                     buffer,
@@ -772,7 +773,10 @@ impl<'a> Analyzer<'a> {
                 if linear.scale == 0 {
                     return;
                 }
-                (Some(linear.scale), base_field_offset.wrapping_add(linear.add))
+                (
+                    Some(linear.scale),
+                    base_field_offset.wrapping_add(linear.add),
+                )
             };
             out.insert(HeapIndexSource::StructuredLoopField {
                 buffer,
@@ -801,14 +805,17 @@ impl<'a> Analyzer<'a> {
                     }
                 }
             };
-            let Some(bound) = self.find_loop_bound(lp, None, Some((iv, stride, init_off)), start_op)
+            let Some(bound) =
+                self.find_loop_bound(lp, None, Some((iv, stride, init_off)), start_op)
             else {
                 return;
             };
             out.insert(HeapIndexSource::StructuredLoopField {
                 buffer,
                 stride: Some(stride),
-                field_byte_offset: base_field_offset.wrapping_add(linear.add).wrapping_add(init_off),
+                field_byte_offset: base_field_offset
+                    .wrapping_add(linear.add)
+                    .wrapping_add(init_off),
                 start,
                 end: bound.end,
                 end_is_count: bound.end_is_count,
@@ -1062,7 +1069,10 @@ impl<'a> Analyzer<'a> {
         } else {
             norm_op.negate()
         };
-        if !matches!((cont_op, bound_op), (CmpOp::Ne | CmpOp::Gt, OperandVal::Const(0))) {
+        if !matches!(
+            (cont_op, bound_op),
+            (CmpOp::Ne | CmpOp::Gt, OperandVal::Const(0))
+        ) {
             return None;
         }
         // If `rem_iv.init` is `end - start`, recover `[start, end)` directly.
@@ -1282,12 +1292,15 @@ impl<'a> Analyzer<'a> {
                 }
                 "s_andn2_b32" | "s_andn2_b64" => {
                     // `dst = src0 & ~src1`: try `src1` (negated) first, then `src0`.
-                    if let Some(OperandVal::Val(v)) = src.get(1).and_then(|s| self.operand_val(inst, s))
+                    if let Some(OperandVal::Val(v)) =
+                        src.get(1).and_then(|s| self.operand_val(inst, s))
                         && let Some((op, l, r, inv)) = self.extract_mask_compare(v, depth + 1)
                     {
                         return Some((op, l, r, !inv));
                     }
-                    if let Some(OperandVal::Val(v)) = src.first().and_then(|s| self.operand_val(inst, s)) {
+                    if let Some(OperandVal::Val(v)) =
+                        src.first().and_then(|s| self.operand_val(inst, s))
+                    {
                         return self.extract_mask_compare(v, depth + 1);
                     }
                 }
@@ -1397,8 +1410,11 @@ impl<'a> Analyzer<'a> {
                 f.src.get(1).and_then(|o| self.operand_val(inst, o)),
                 f.src.get(2).and_then(|o| self.operand_val(inst, o)),
             )
-            && let (OperandVal::Val(av), OperandVal::Const(sh), OperandVal::Val(bv)) =
-                (self.eval_operand(a), self.eval_operand(s), self.eval_operand(b))
+            && let (OperandVal::Val(av), OperandVal::Const(sh), OperandVal::Val(bv)) = (
+                self.eval_operand(a),
+                self.eval_operand(s),
+                self.eval_operand(b),
+            )
             && sh < 31
         {
             let factor = 1u32 << sh;
@@ -1468,10 +1484,8 @@ impl<'a> Analyzer<'a> {
         if let Some(src) = self.copy_source(inst, v) {
             return self.trace_scalar(src, depth + 1);
         }
-        if matches!(
-            name,
-            "s_min_u32" | "v_min_u32" | "s_min_i32" | "v_min_i32"
-        ) && let Some((a, b)) = self.binary_operands(inst)
+        if matches!(name, "s_min_u32" | "v_min_u32" | "s_min_i32" | "v_min_i32")
+            && let Some((a, b)) = self.binary_operands(inst)
         {
             match (self.eval_operand(a), self.eval_operand(b)) {
                 (OperandVal::Val(x), OperandVal::Const(_))
@@ -1685,9 +1699,7 @@ impl<'a> Analyzer<'a> {
     fn copy_source(&self, inst: &Inst, v: Value) -> Option<OperandVal> {
         let name = inst.name();
         match &inst.fields {
-            Fields::Sop { src, .. } if name == "s_mov_b32" => {
-                self.operand_val(inst, src.first()?)
-            }
+            Fields::Sop { src, .. } if name == "s_mov_b32" => self.operand_val(inst, src.first()?),
             Fields::Sop {
                 dst: Some(Operand::Scalar { code, dwords: 2 }),
                 src,
@@ -1780,7 +1792,10 @@ impl<'a> Analyzer<'a> {
                     return None;
                 };
                 let old = inst.read(Reg::S(code))?;
-                Some((OperandVal::Val(old), OperandVal::Const(i32::from(k as i16) as u32)))
+                Some((
+                    OperandVal::Val(old),
+                    OperandVal::Const(i32::from(k as i16) as u32),
+                ))
             }
             _ => None,
         }
@@ -2117,7 +2132,9 @@ fn find_natural_loops(blocks: &[Block]) -> HashMap<usize, NaturalLoop> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native::{HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+    use crate::native::{
+        HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
     use crate::{ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
@@ -2155,7 +2172,10 @@ mod tests {
 
     /// `s_mul_i32 sdst, ssrc0, ssrc1` (with optional 32-bit literal if `ssrc1 == 0xFF`).
     fn s_mul_i32_lit(sdst: u32, ssrc0: u32, lit: u32) -> [u32; 2] {
-        [(0b10 << 30) | (0x26 << 23) | (sdst << 16) | (0xFF << 8) | ssrc0, lit]
+        [
+            (0b10 << 30) | (0x26 << 23) | (sdst << 16) | (0xFF << 8) | ssrc0,
+            lit,
+        ]
     }
 
     /// `s_cmp_lt_u32 ssrc0, ssrc1` (op 0x0a)

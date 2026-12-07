@@ -492,7 +492,9 @@ mod tests {
     fn quick_sync_matches_standard_across_buffer_views_textures_uavs_and_duplicates() {
         // Placed-texture slots stay null until read (`0`), as this test expects;
         // the default `keep` would make one at once when a host texture exists.
-        let _placed = crate::descriptor::host::tests::PlacedAtOnceGuard::set(crate::descriptor::host::PlacedAtOnce::Off);
+        let _placed = crate::descriptor::host::tests::PlacedAtOnceGuard::set(
+            crate::descriptor::host::PlacedAtOnce::Off,
+        );
         if host().is_none() {
             return; // no host GPU here
         }
@@ -706,7 +708,9 @@ mod tests {
         }
         // Placed-texture slots stay null until read (`0`), as this test expects;
         // the default `keep` would make one at once when a host texture exists.
-        let _placed = crate::descriptor::host::tests::PlacedAtOnceGuard::set(crate::descriptor::host::PlacedAtOnce::Off);
+        let _placed = crate::descriptor::host::tests::PlacedAtOnceGuard::set(
+            crate::descriptor::host::PlacedAtOnce::Off,
+        );
         const SHADER: &str = r#"
 ByteAddressBuffer cbv_raw : register(t0);
 Buffer<uint> typed_u32 : register(t1);
