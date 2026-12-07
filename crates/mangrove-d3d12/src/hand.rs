@@ -150,12 +150,11 @@ fn libraries(gpu: &'static Gpu) -> &'static [Result<Handle, String>] {
                 let path = dir()
                     .ok_or("no hand kernel folder (MANGROVE_HANDMETAL_DIR)")?
                     .join(format!("{}.metal", hand.entry));
-                let source = std::fs::read_to_string(&path)
-                    .map_err(|why| {
-                        let why = format!("{}: {}: {why}", hand.entry, path.display());
-                        eprintln!("mangrove-d3d12: hand kernel not made: {why}");
-                        why
-                    })?;
+                let source = std::fs::read_to_string(&path).map_err(|why| {
+                    let why = format!("{}: {}: {why}", hand.entry, path.display());
+                    eprintln!("mangrove-d3d12: hand kernel not made: {why}");
+                    why
+                })?;
                 let source = format!("{source}\0");
                 // SAFETY: the NUL-terminated source outlives the call.
                 let source = std::ffi::CStr::from_bytes_with_nul(source.as_bytes())

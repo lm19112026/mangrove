@@ -20,6 +20,8 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
     // Hand-written Metal kernels (crates/mangrove-d3d12/src/hand): our own
     // source, named by the recorded program's id, never the title's shaders.
     "metal",
+    // Our own helper scripts (tools/hand: the hand-kernel build).
+    "py",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",

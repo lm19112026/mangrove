@@ -29,7 +29,12 @@ use windows::core::Interface;
 
 /// The programs whose hand kernel claims bit-identity: only these fail the
 /// test on a difference (the others are stubs and report theirs).
-const CLAIMED: &[&str] = &["0c8b5a8c0c8c585e", "bbbdac8631066c48", "9b701b272a2544dc", "ef070121145965cd"];
+const CLAIMED: &[&str] = &[
+    "0c8b5a8c0c8c585e",
+    "bbbdac8631066c48",
+    "9b701b272a2544dc",
+    "ef070121145965cd",
+];
 
 /// The recorded programs to try: their DXIL digest (the dump's file name)
 /// and the dispatch's groups. The lighting kernel (`6ac9…`, tg [32, 1, 1],
@@ -377,7 +382,8 @@ impl Wires {
         groups: (u32, u32, u32),
         variant: Variant,
     ) -> (Vec<u32>, Vec<u32>) {
-        self.dispatch_reps(device, root, pso, digest, groups, variant, 1).0
+        self.dispatch_reps(device, root, pso, digest, groups, variant, 1)
+            .0
     }
 
     /// `reps` dispatches in one list; the output, the initial words and the
@@ -428,7 +434,12 @@ impl Wires {
             list.SetComputeRootSignature(root);
             list.SetPipelineState(pso);
             list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
-            list.SetComputeRoot32BitConstants(0, self.consts.len() as u32, self.consts.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(
+                0,
+                self.consts.len() as u32,
+                self.consts.as_ptr().cast(),
+                0,
+            );
             list.SetComputeRootShaderResourceView(1, self.srv0.GetGPUVirtualAddress());
             list.SetComputeRootShaderResourceView(2, self.srv1.GetGPUVirtualAddress());
             list.SetComputeRootUnorderedAccessView(3, self.uav.GetGPUVirtualAddress());
