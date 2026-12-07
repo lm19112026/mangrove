@@ -100,14 +100,18 @@ impl ID3D12Device_Impl for Device_Impl {
             .pRootSignature
             .as_ref()
             .ok_or(windows_core::Error::from(E_INVALIDARG))?;
+        eprintln!("mangrove-d3d12: ccps: desc read");
         let root: &RootSignature = root.cast_object_ref::<RootSignature>()?;
+        eprintln!("mangrove-d3d12: ccps: root cast");
         let code = desc.CS;
         // SAFETY: the caller's shader bytecode.
         let dxil = unsafe {
             std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength)
         };
+        eprintln!("mangrove-d3d12: ccps: dxil {} bytes", dxil.len());
         let started = std::time::Instant::now();
         let pipeline = pipeline::compute(self.gpu, dxil, &root.parsed, self.device2());
+        eprintln!("mangrove-d3d12: ccps: compute returned");
         submit::made_pipeline(started);
         let p: ID3D12PipelineState = pipeline?.into();
         hand_out(p, riid, pppipelinestate)
