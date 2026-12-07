@@ -443,7 +443,10 @@ unsafe fn wait_tiles(p: &mut Mtl4Params) -> Result<(), String> {
     unsafe {
         let (_, event) = super::tiles::mapping_queue(p.queue)?;
         if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
-            eprintln!("mtl4: run queue waits for tiles event {event} value {}", p.value);
+            eprintln!(
+                "mtl4: run queue waits for tiles event {event} value {}",
+                p.value
+            );
         }
         send!(
             p.mtl4 as Id,
@@ -468,7 +471,10 @@ unsafe fn tiles_wait(p: &mut Mtl4Params) -> Result<(), String> {
     unsafe {
         let (mtl4, _) = super::tiles::mapping_queue(p.queue)?;
         if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
-            eprintln!("mtl4: mapping queue waits for run event {} value {}", p.event, p.value);
+            eprintln!(
+                "mtl4: mapping queue waits for run event {} value {}",
+                p.event, p.value
+            );
         }
         send!(
             mtl4 as Id,
