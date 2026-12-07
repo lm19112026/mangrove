@@ -638,6 +638,7 @@ impl Batch {
 
     fn cmdbuf(&mut self) -> Handle {
         if self.cmdbuf == 0 {
+            self.commit_run_first();
             let _t = prof::time(prof::P::CommandBuffer);
             let (wm, msc) = (self.gpu.wm, debug::msc(self.gpu));
             phase(Phase::CommandBuffer);
@@ -650,6 +651,7 @@ impl Batch {
                     .unwrap_or_else(|| (wm.MTLCommandQueue_commandBuffer)(queue));
                 (wm.NSObject_retain)(c);
                 self.cmdbuf = c;
+                mtl4::wait_for_runs(self.gpu, queue, c);
             }
             phase(Phase::Encoding);
             if let Some(m) = msc {
@@ -658,6 +660,21 @@ impl Batch {
             add(S::CommandBuffers, 1);
         }
         self.cmdbuf
+    }
+
+    /// D6: a Metal 3 command buffer is begun after the batch's Metal 4 run
+    /// took work: the run is committed first, in a commit of its own. A
+    /// commit that holds both would commit the Metal 3 command buffer first,
+    /// and the work in it that waits for the run's fence updates (a render
+    /// pass reading what a dispatch wrote) would not be behind them. With
+    /// an encoder open (a pass put off) the run was committed already.
+    fn commit_run_first(&mut self) {
+        if matches!(self.open, Open::None)
+            && self.cmdbuf == 0
+            && self.mtl4.as_ref().is_some_and(|run| run.has_work())
+        {
+            self.commit_as(false);
+        }
     }
 
     /// Monotonic per-batch generation for root arguments (no atomic traffic;
@@ -707,6 +724,12 @@ impl Batch {
     /// (the batch keeps its work on Metal 3, and [`Batch::mtl4_off`]).
     fn mtl4_encoder(&mut self) -> Option<(Handle, bool)> {
         let gpu = self.gpu;
+        // The run's work comes after the Metal 3 work before it: that is
+        // committed first, in a commit of its own (see
+        // [`Batch::commit_run_first`]).
+        if self.cmdbuf != 0 && self.mtl4.as_ref().is_none_or(|run| run.encoder() == 0) {
+            self.commit();
+        }
         if self.mtl4.is_none() {
             self.mtl4 = mtl4::Run::begin(gpu, crate::lanes::metal_queue(gpu, self.lane), self.lane);
             if self.mtl4.is_none() {
@@ -868,6 +891,7 @@ impl Batch {
         self.end();
         // D6: as [`Batch::render`], the batch stays on Metal 3.
         self.saw_render = true;
+        self.commit_run_first();
         if !self.batching_encoders() {
             return false;
         }

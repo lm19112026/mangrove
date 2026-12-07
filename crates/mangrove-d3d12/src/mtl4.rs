@@ -53,6 +53,28 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 /// sit on two MTL4 queues, which have no order between them.
 static LAST_RUNS: Mutex<Vec<(Handle, Handle, u64)>> = Mutex::new(Vec::new());
 
+/// A Metal 3 command buffer of Metal queue `queue`, just begun, waits for
+/// every run taken on that queue so far to be done (D6): the run signals its
+/// event behind its work, and a Metal 3 encoder (a render pass reading what
+/// a dispatch wrote) is not ordered behind a Metal 4 command buffer by the
+/// encoders' fences alone.
+pub(crate) fn wait_for_runs(gpu: &Gpu, queue: Handle, cmdbuf: Handle) {
+    if !enabled() {
+        return;
+    }
+    let Some(events) = gpu.wm.events.as_ref() else {
+        return;
+    };
+    let runs = LAST_RUNS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for (q, event, value) in runs {
+        if q == queue {
+            // SAFETY: a winemetal call on our open command buffer, no
+            // encoder open; the run queue's live event.
+            unsafe { (events.MTLCommandBuffer_encodeWaitForEvent)(cmdbuf, event, value) };
+        }
+    }
+}
+
 /// Before a tile mapping is asked for: the mappings' MTL4 queue waits for
 /// every run taken so far to be done, so that the pages change only behind
 /// the work before them (D6). Nothing with the switch off.
@@ -93,6 +115,8 @@ fn failed(why: &str) {
 /// encoder are the run's own.
 pub(crate) struct Run {
     device: Handle,
+    /// The Metal queue the run's MTL4 queue and event belong to.
+    queue: Handle,
     /// The queue's lane (`lanes`), whose residency set the command buffer
     /// takes.
     lane: usize,
@@ -158,6 +182,7 @@ impl Run {
         match unsafe { msc.mtl4(&mut p) } {
             Ok(()) => Some(Run {
                 device: gpu.device,
+                queue,
                 lane,
                 mtl4,
                 event,
@@ -176,6 +201,11 @@ impl Run {
                 None
             }
         }
+    }
+
+    /// Whether the run's open command buffer took commands.
+    pub(crate) fn has_work(&self) -> bool {
+        self.cmdbuf != 0 && self.dirty
     }
 
     /// The run's open encoder (0 where none is open).
@@ -364,7 +394,7 @@ impl Committed {
             let mut last = LAST_RUNS.lock().unwrap_or_else(|e| e.into_inner());
             match last.iter_mut().find(|(_, event, _)| *event == run.event) {
                 Some(e) => e.2 = value,
-                None => last.push((gpu.queue, run.event, value)),
+                None => last.push((run.queue, run.event, value)),
             }
         }
         run.value = value;

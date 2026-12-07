@@ -730,6 +730,10 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
                     encoded += 1;
                 }
                 (false, compute::UPDATE_FENCE) | (true, blit::UPDATE_FENCE) => {
+                    // The work behind this fence may be a Metal 3 encoder (a
+                    // render pass, the next batch): what the encoder wrote is
+                    // flushed to the device before the fence is updated.
+                    visibility_barrier(encoder);
                     let c = &*cmds.cast::<CmdFence>();
                     send!(
                         encoder,
