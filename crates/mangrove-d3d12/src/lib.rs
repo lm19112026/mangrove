@@ -564,6 +564,16 @@ pub struct Fence {
     pub(crate) asked: std::sync::atomic::AtomicU64,
     /// Its side on the GPU between lanes (`lanes`).
     pub(crate) gpu: Mutex<lanes::FenceGpu>,
+    /// `value.0` for `GetCompletedValue` without the lock
+    /// (`MANGROVE_FENCE_EARLY=poll`), set once a reach has set its events;
+    /// while `reaching`, the lock is taken instead.
+    pub(crate) completed: std::sync::atomic::AtomicU64,
+    pub(crate) reaching: std::sync::atomic::AtomicBool,
+    /// `MANGROVE_FENCE_LATENCY`: when the last reach that raised it set its
+    /// events (`fencetime::qpc_ns`), and the highest value a
+    /// `GetCompletedValue` has seen since.
+    pub(crate) set_ns: std::sync::atomic::AtomicU64,
+    pub(crate) polled: std::sync::atomic::AtomicU64,
 }
 
 #[implement(ID3D12DescriptorHeap)]
@@ -666,6 +676,7 @@ mod exact;
 mod exec;
 mod external;
 mod features;
+pub mod fencetime;
 mod formats;
 pub mod gpu_views;
 mod graphics;

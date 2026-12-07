@@ -2689,19 +2689,41 @@ impl List {
 
 impl Fence {
     /// The fence has reached `value`: events waiting for it or less fire.
+    ///
+    /// The events are set under the fence's lock, so a title that sees the
+    /// value (`GetCompletedValue`) and closes an event it gave never has it
+    /// set after (by another object of the handle's number). The value for
+    /// `GetCompletedValue` without the lock (`fencetime`'s `poll`) follows
+    /// once they are set; meanwhile `reaching` sends it to the lock.
     pub(crate) fn reach(&self, value: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
         let mut v = self.value.lock().unwrap_or_else(|e| e.into_inner());
+        self.reaching.store(true, SeqCst);
+        let raised = value > v.0;
         v.0 = v.0.max(value);
         let now = v.0;
+        // `MANGROVE_FENCE_LATENCY`: the title's side is timed from here.
+        let set_ns = if raised && fencetime::latency() {
+            let t = fencetime::qpc_ns();
+            self.set_ns.store(t, SeqCst);
+            t
+        } else {
+            0
+        };
         v.1.retain(|&(want, event)| {
             if want <= now {
                 // SAFETY: the event the caller gave SetEventOnCompletion.
                 let _ = unsafe { windows::Win32::System::Threading::SetEvent(event) };
+                if set_ns != 0 {
+                    fencetime::event_set(event.0 as isize, set_ns);
+                }
                 false
             } else {
                 true
             }
         });
+        self.completed.fetch_max(now, SeqCst);
+        self.reaching.store(false, SeqCst);
     }
 }
 
