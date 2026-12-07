@@ -62,11 +62,84 @@ pub(crate) fn on() -> bool {
     })
 }
 
-/// Whether passes' attachments are counted ([`on`] or
+/// Whether passes' attachments are counted ([`on`] or [`memoryless`] or
 /// `MANGROVE_FRAME_BUDGET=1`).
 pub(crate) fn counting() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| on() || std::env::var_os("MANGROVE_FRAME_BUDGET").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| {
+        on() || memoryless() || std::env::var_os("MANGROVE_FRAME_BUDGET").is_some_and(|v| v != "0")
+    })
+}
+
+/// Whether a render target nothing reads after the pass that writes it is
+/// made memoryless (`MANGROVE_D3D12_MEMORYLESS=1`, off by default; D4 step
+/// 2 of `plan-four-developments-2026-12-06.md`). A memoryless texture has no
+/// device memory of its own ([`mangrove_metal::STORAGE_MEMORYLESS`]): it is
+/// an attachment of a render pass and nothing else, its contents living and
+/// dying with the pass. This decides which textures qualify (the decision
+/// half); making one a memoryless attachment is the follow-up.
+pub(crate) fn memoryless() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("MANGROVE_D3D12_MEMORYLESS").is_some_and(|v| v == "1");
+        if on {
+            eprintln!(
+                "mangrove-d3d12: a render target nothing reads after its pass is decided memoryless \
+                 (MANGROVE_D3D12_MEMORYLESS=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Textures whose reads were looked for, by their base handle: whether any
+/// copy of the submission's lists names them. The first frame's proof, cached
+/// by identity (the plan's "per-texture decision at the first frame, cached
+/// by texture identity"). A descriptor naming one later only takes it out
+/// again ([`is_memoryless`] asks [`crate::maybe_viewed`] live; the bit is
+/// never cleared).
+static UNREAD: Mutex<Option<std::collections::HashMap<Handle, bool>>> = Mutex::new(None);
+
+/// Whether a command of the lists names `base` in a copy (its source, or the
+/// texture a copy writes into): a copy needs the texture's device memory, so
+/// a texture any copy names is no memoryless candidate.
+fn named_in_a_copy(c: &Cursor, base: Handle) -> bool {
+    let hits = |h: Handle| h != 0 && textures::base_of(h) == base;
+    c.lists
+        .iter()
+        .flat_map(|recorded| recorded.cmds.iter())
+        .any(|cmd| match cmd {
+            Cmd::TextureToBuffer { src, .. } => hits(*src),
+            Cmd::TextureToTexture { src, dst, .. } => hits(*src) || hits(*dst),
+            Cmd::BufferToTexture { dst, .. } => hits(*dst),
+            _ => false,
+        })
+}
+
+/// The proof behind [`is_memoryless`]: no descriptor ever names `base` (an
+/// SRV or UAV samples or writes it; [`crate::maybe_viewed`], asked live — the
+/// bit is never cleared) and no copy of the submission's lists takes or fills
+/// it ([`named_in_a_copy`], looked for once and cached, [`UNREAD`]). The
+/// read/write sets of D2 step 2 refine this with what a dispatch reaches; a
+/// texture a descriptor names is already out.
+fn unread(c: &Cursor, base: Handle) -> bool {
+    if crate::maybe_viewed(base) {
+        return false;
+    }
+    let mut decided = UNREAD.lock().unwrap_or_else(|e| e.into_inner());
+    let decided = decided.get_or_insert_with(std::collections::HashMap::new);
+    if let Some(&copy_free) = decided.get(&base) {
+        return copy_free;
+    }
+    let copy_free = !named_in_a_copy(c, base);
+    decided.insert(base, copy_free);
+    copy_free
+}
+
+/// Whether `base` is a memoryless candidate: nothing reads it after the pass
+/// that writes it ([`unread`]), where [`memoryless`] is on.
+pub(crate) fn is_memoryless(c: &Cursor, base: Handle) -> bool {
+    memoryless() && base != 0 && unread(c, base)
 }
 
 /// Commands [`next_overwrite`] looks at, at most, after a pass.
@@ -380,6 +453,12 @@ pub(crate) fn ended(c: &Cursor, pass: &draw::Pass, info: &mut RenderPassInfo, en
         add(C::EARLY, 1);
     }
     for (slot, a, k, size) in attachments(&pass.colors, pass.depth.as_ref(), info) {
+        // D4 step 2: a texture nothing reads after its pass is a memoryless
+        // candidate (decided once, cached by identity); counted per plane.
+        if memoryless() && is_memoryless(c, a.texture) {
+            add(C::MEMORYLESS, 1);
+            add(C::MEMORYLESS_BYTES, size);
+        }
         // Clear-only passes store (a kept clear's pass is made later than
         // its command); our scratch depth is in no list.
         let why = if pass.clear_only || c.lists.is_empty() {
@@ -446,7 +525,9 @@ mod c {
     pub const STORES_DISCARDED: [usize; 3] = [22, 23, 24];
     pub const STORES_CLEARED: [usize; 3] = [25, 26, 27];
     pub const NOT_STORED: [usize; 3] = [28, 29, 30];
-    pub const N: usize = 31;
+    pub const MEMORYLESS: usize = 31;
+    pub const MEMORYLESS_BYTES: usize = 32;
+    pub const N: usize = 33;
 }
 use c as C;
 
@@ -471,13 +552,16 @@ fn line(per: f64, unit: &str) -> String {
     };
     let mb = |c: usize| v[c] as f64 / per / 1e6;
     format!(
-        "mangrove-d3d12 attachments per {unit} (MANGROVE_D3D12_DISCARD_STORES {}): {:.1} render passes \
+        "mangrove-d3d12 attachments per {unit} (MANGROVE_D3D12_DISCARD_STORES {}, \
+         MANGROVE_D3D12_MEMORYLESS {}): {:.1} render passes \
          ({:.1} clear-only, {:.1} multisampled, {:.1} on a scratch depth); attachments {}; loaded {} \
          ({:.1} MB if whole), not loaded {}; stored {} ({:.1} MB if whole); stores nothing reads before \
-         a discard {} or a clear {} ({:.1} MB if whole), left out {}; stencil planes in passes that \
+         a discard {} or a clear {} ({:.1} MB if whole), left out {}; memoryless candidates {} \
+         ({:.1} MB if whole); stencil planes in passes that \
          neither test nor write nor clear stencil {:.1}; passes whose encoder a draw needed before their \
          end {:.1}; resolves {:.1} (not implemented)",
         if on() { "on" } else { "off" },
+        if memoryless() { "on" } else { "off" },
         n(C::PASSES),
         n(C::CLEAR_PASSES),
         n(C::MULTISAMPLED),
@@ -492,6 +576,8 @@ fn line(per: f64, unit: &str) -> String {
         three(C::STORES_CLEARED),
         mb(C::UNNEEDED_BYTES),
         three(C::NOT_STORED),
+        n(C::MEMORYLESS),
+        mb(C::MEMORYLESS_BYTES),
         n(C::STENCIL_IDLE),
         n(C::EARLY),
         n(C::RESOLVES),
@@ -541,5 +627,81 @@ mod tests {
         assert!(!two.cleared_by(&target(0x10, 1, 1)));
         assert!(two.touched_by(&target(0x10, 2, 1)));
         assert!(!two.touched_by(&target(0x10, 3, 1)));
+    }
+
+    fn ttt(src: Handle, dst: Handle) -> Cmd {
+        Cmd::TextureToTexture {
+            src,
+            src_level: 0,
+            src_slice: 0,
+            src_origin: [0; 3],
+            size: [8, 8, 1],
+            dst,
+            dst_level: 0,
+            dst_slice: 0,
+            dst_origin: [0; 3],
+            via: 0,
+            src_block: 0,
+            dst_size: [8, 8, 1],
+        }
+    }
+
+    fn btt(dst: Handle) -> Cmd {
+        Cmd::BufferToTexture {
+            src: 0x99,
+            offset: 0,
+            row: 32,
+            image: 256,
+            size: [8, 8, 1],
+            dst,
+            level: 0,
+            slice: 0,
+            origin: [0; 3],
+        }
+    }
+
+    fn cursor(cmds: Vec<Cmd>) -> Cursor {
+        Cursor {
+            lists: vec![std::sync::Arc::new(Recorded {
+                cmds,
+                ..Default::default()
+            })],
+            list: 0,
+            at: 0,
+        }
+    }
+
+    /// A copy names the texture it reads or fills, so that texture is no
+    /// memoryless candidate; one no copy names is ([`named_in_a_copy`]).
+    #[test]
+    fn a_copy_takes_a_texture_out_of_the_memoryless_set() {
+        let (tex, other) = (0x1234_0000u64, 0x5678_0000u64);
+        // A texture-to-texture copy names both its source and its destination.
+        let c = cursor(vec![ttt(tex, other)]);
+        assert!(named_in_a_copy(&c, tex));
+        assert!(named_in_a_copy(&c, other));
+        // A buffer-to-texture copy names its destination.
+        let c = cursor(vec![btt(tex)]);
+        assert!(named_in_a_copy(&c, tex));
+        // A texture a copy never names is a candidate, and one in no list.
+        let c = cursor(vec![ttt(other, 0x9abc_0000)]);
+        assert!(!named_in_a_copy(&c, tex));
+        assert!(!named_in_a_copy(&cursor(vec![]), tex));
+    }
+
+    /// The proof ([`unread`]): a texture no descriptor and no copy names is
+    /// a memoryless candidate; a descriptor naming it or a copy naming it is
+    /// not; and the copy decision is cached by identity.
+    #[test]
+    fn a_texture_nothing_reads_is_a_memoryless_candidate() {
+        let (free, copied, viewed) = (0x1111_0000u64, 0x2222_0000u64, 0x3333_0000u64);
+        note_viewed(viewed);
+        let c = cursor(vec![ttt(copied, 0x4444_0000)]);
+        assert!(unread(&c, free), "nothing reads it");
+        assert!(!unread(&c, copied), "a copy names it");
+        assert!(!unread(&c, viewed), "a descriptor names it");
+        // The decision is cached by identity: the same handle stays decided.
+        assert!(unread(&c, free));
+        assert!(!unread(&c, viewed));
     }
 }
