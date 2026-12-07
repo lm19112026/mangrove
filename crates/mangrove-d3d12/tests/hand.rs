@@ -29,16 +29,61 @@ use windows::core::Interface;
 
 /// The programs whose hand kernel claims bit-identity: only these fail the
 /// test on a difference (the others are stubs and report theirs).
-const CLAIMED: &[&str] = &[];
+const CLAIMED: &[&str] = &["0c8b5a8c0c8c585e", "bbbdac8631066c48", "9b701b272a2544dc", "ef070121145965cd", "8779e238a75f9ce3"];
 
 /// The recorded programs to try: their DXIL digest (the dump's file name)
 /// and the dispatch's groups. The lighting kernel (`6ac9…`, tg [32, 1, 1],
 /// with the static-sampler table) joins when its transcription lands; its
 /// root signature has a fifth parameter.
-const PROGRAMS: [(&str, u32, u32, u32); 3] = [
-    ("0c8b5a8c0c8c585e", 4, 4, 1),
-    ("bbbdac8631066c48", 8, 8, 1),
-    ("9b701b272a2544dc", 8, 8, 1),
+/// One seeding of the buffers: the data buffer's words masked, its words
+/// 4..8 (the tile kernels' sizes, item count and start chunk), the mask and
+/// the forced bits of the format words (the first SRV's words: bit 29 says
+/// "valid"), and a salt that changes every random word.
+#[derive(Clone, Copy, Debug)]
+struct Variant {
+    mask: u32,
+    size0: u32,
+    count: u32,
+    size1: u32,
+    chunk: u32,
+    fmt_mask: u32,
+    fmt_or: u32,
+    salt: u64,
+}
+
+/// Seedings to try: a program is compared on every one, and only those
+/// where the converter's program changed something count as proof.
+fn variants() -> Vec<Variant> {
+    let mut all = Vec::new();
+    for salt in 0..6u64 {
+        for (mask, fmt_mask, fmt_or, dim) in [
+            (0x3FF, 0x2000_0003, 0x2000_0001, 16),
+            (0xFF, 0x2070_0007, 0x2000_0001, 8),
+            (0xFFFF, 0x2003_C003, 0x2000_0001, 32),
+            (0x3F, 0x2FFF_000F, 0x2000_0001, 16),
+        ] {
+            all.push(Variant {
+                mask,
+                size0: dim,
+                count: 200 + 8 * salt as u32,
+                size1: dim,
+                chunk: salt as u32 & 1,
+                fmt_mask,
+                fmt_or,
+                salt,
+            });
+        }
+    }
+    all
+}
+
+/// (digest, groups x y z, root constant words).
+const PROGRAMS: [(&str, u32, u32, u32, u32); 5] = [
+    ("0c8b5a8c0c8c585e", 4, 4, 1, 8),
+    ("bbbdac8631066c48", 8, 8, 1, 8),
+    ("9b701b272a2544dc", 8, 8, 1, 8),
+    ("ef070121145965cd", 4, 4, 1, 8),
+    ("8779e238a75f9ce3", 4, 1, 1, 12),
 ];
 
 /// The descriptor heap's descriptors. The kernels index the heap with
@@ -84,7 +129,7 @@ fn dump_dir() -> Option<PathBuf> {
 /// The root signature of the recorded programs: the 32-byte constant block
 /// and the SRV, SRV and UAV root descriptors, at the registers and spaces
 /// the converter's reflection lists for all of them.
-fn root(device: &ID3D12Device) -> ID3D12RootSignature {
+fn root(device: &ID3D12Device, words: u32) -> ID3D12RootSignature {
     let params = [
         D3D12_ROOT_PARAMETER1 {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
@@ -92,7 +137,7 @@ fn root(device: &ID3D12Device) -> ID3D12RootSignature {
                 Constants: D3D12_ROOT_CONSTANTS {
                     ShaderRegister: 0,
                     RegisterSpace: 0,
-                    Num32BitValues: 8,
+                    Num32BitValues: words,
                 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
@@ -228,11 +273,11 @@ struct Wires {
     srv1: ID3D12Resource,
     uav: ID3D12Resource,
     heap: ID3D12DescriptorHeap,
-    consts: [u32; 8],
+    consts: Vec<u32>,
 }
 
 impl Wires {
-    fn new(device: &ID3D12Device, digest: &str) -> Wires {
+    fn new(device: &ID3D12Device, digest: &str, words: u32) -> Wires {
         let data = buffer(device, (INPUT_WORDS * 4) as u64);
         let srv0 = buffer(device, (INPUT_WORDS * 4) as u64);
         let srv1 = buffer(device, (INPUT_WORDS * 4) as u64);
@@ -260,14 +305,26 @@ impl Wires {
             unsafe {
                 device.CreateShaderResourceView(
                     &data,
-                    None,
+                    Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_SRV {
+                                FirstElement: 0,
+                                NumElements: INPUT_WORDS as u32,
+                                StructureByteStride: 0,
+                                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                            },
+                        },
+                    }),
                     D3D12_CPU_DESCRIPTOR_HANDLE {
                         ptr: cpu + k * step,
                     },
                 );
             }
         }
-        let mut consts = [0u32; 8];
+        let mut consts = vec![0u32; words as usize];
         seed(&mut consts, key_of(digest, 0));
         // The descriptor-heap base the kernels index with: under the bound,
         // so every index is a descriptor of the heap above.
@@ -282,6 +339,32 @@ impl Wires {
         }
     }
 
+    /// The words every run starts from, in the order the output has: the UAV
+    /// (zeros), then the three inputs. `variant` shapes the data buffer: its
+    /// words are masked, and words 4..8 are the loop bounds the tile kernels
+    /// read.
+    fn initial(&self, digest: &str, variant: Variant) -> Vec<u32> {
+        let mut all = vec![0u32; UAV_WORDS + 3 * INPUT_WORDS];
+        let (uav, rest) = all.split_at_mut(UAV_WORDS);
+        let _ = uav;
+        let (data, rest) = rest.split_at_mut(INPUT_WORDS);
+        let (srv0, srv1) = rest.split_at_mut(INPUT_WORDS);
+        seed(data, key_of(digest, 1) ^ variant.salt);
+        for w in data.iter_mut() {
+            *w &= variant.mask;
+        }
+        data[4] = variant.size0;
+        data[5] = variant.count;
+        data[6] = variant.size1;
+        data[7] = variant.chunk;
+        seed(srv0, key_of(digest, 2) ^ variant.salt);
+        for w in srv0.iter_mut() {
+            *w = (*w & variant.fmt_mask) | variant.fmt_or;
+        }
+        seed(srv1, key_of(digest, 3) ^ variant.salt);
+        all
+    }
+
     /// Seeds the inputs afresh (the kernels write to them), zeroes the UAV,
     /// dispatches `groups` threadgroups of `pso`, and the words of
     /// everything the kernel can write: the UAV, then the three inputs.
@@ -292,36 +375,26 @@ impl Wires {
         pso: &ID3D12PipelineState,
         digest: &str,
         groups: (u32, u32, u32),
-    ) -> Vec<u32> {
+        variant: Variant,
+    ) -> (Vec<u32>, Vec<u32>) {
+        let initial = self.initial(digest, variant);
         {
             // SAFETY: our buffers are shared memory, mappable.
             unsafe {
                 let mut p = std::ptr::null_mut();
-                self.data.Map(0, None, Some(&mut p)).expect("mapped");
-                let data = std::slice::from_raw_parts_mut(p.cast::<u32>(), INPUT_WORDS);
-                seed(data, key_of(digest, 1));
-                // Small words keep the tile loops' item counts and indices
-                // in range; words 4..8 are the loop bounds the kernels read
-                // (start chunk 0, 200 items), so every run does real work.
-                for w in data.iter_mut() {
-                    *w &= 0x3FF;
+                for (buffer, words) in [
+                    (&self.uav, &initial[..UAV_WORDS]),
+                    (&self.data, &initial[UAV_WORDS..UAV_WORDS + INPUT_WORDS]),
+                    (
+                        &self.srv0,
+                        &initial[UAV_WORDS + INPUT_WORDS..UAV_WORDS + 2 * INPUT_WORDS],
+                    ),
+                    (&self.srv1, &initial[UAV_WORDS + 2 * INPUT_WORDS..]),
+                ] {
+                    buffer.Map(0, None, Some(&mut p)).expect("mapped");
+                    std::slice::from_raw_parts_mut(p.cast::<u32>(), words.len())
+                        .copy_from_slice(words);
                 }
-                data[4] = 1 << 20;
-                data[5] = 200;
-                data[6] = 1 << 20;
-                data[7] = 0;
-                self.srv0.Map(0, None, Some(&mut p)).expect("mapped");
-                seed(
-                    std::slice::from_raw_parts_mut(p.cast::<u32>(), INPUT_WORDS),
-                    key_of(digest, 2),
-                );
-                self.srv1.Map(0, None, Some(&mut p)).expect("mapped");
-                seed(
-                    std::slice::from_raw_parts_mut(p.cast::<u32>(), INPUT_WORDS),
-                    key_of(digest, 3),
-                );
-                self.uav.Map(0, None, Some(&mut p)).expect("mapped");
-                std::slice::from_raw_parts_mut(p.cast::<u32>(), UAV_WORDS).fill(0);
             }
         }
         // SAFETY: plain D3D12 calls on objects that outlive them.
@@ -338,7 +411,7 @@ impl Wires {
             list.SetComputeRootSignature(root);
             list.SetPipelineState(pso);
             list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
-            list.SetComputeRoot32BitConstants(0, 8, self.consts.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(0, self.consts.len() as u32, self.consts.as_ptr().cast(), 0);
             list.SetComputeRootShaderResourceView(1, self.srv0.GetGPUVirtualAddress());
             list.SetComputeRootShaderResourceView(2, self.srv1.GetGPUVirtualAddress());
             list.SetComputeRootUnorderedAccessView(3, self.uav.GetGPUVirtualAddress());
@@ -367,7 +440,7 @@ impl Wires {
             out.extend_from_slice(std::slice::from_raw_parts(p.cast::<u32>(), INPUT_WORDS));
             self.srv1.Map(0, None, Some(&mut p)).expect("mapped");
             out.extend_from_slice(std::slice::from_raw_parts(p.cast::<u32>(), INPUT_WORDS));
-            out
+            (out, initial)
         }
     }
 }
@@ -409,7 +482,7 @@ fn root_field_is_the_interface_pointer() {
         println!("hand: skipped (no device)");
         return;
     };
-    let root = root(&device);
+    let root = root(&device, 8);
     let field = root_field(&root);
     let held = field.as_ref().expect("a root signature");
     assert_eq!(
@@ -420,12 +493,18 @@ fn root_field_is_the_interface_pointer() {
     let (table, again) = unsafe {
         let raw = windows::core::Interface::as_raw(held);
         let table = *(raw as *const *const usize);
-        (table, *(windows::core::Interface::as_raw(&root) as *const *const usize))
+        (
+            table,
+            *(windows::core::Interface::as_raw(&root) as *const *const usize),
+        )
     };
     assert_eq!(table, again);
     // The table's first entry is code, and a pointer to a local would
     // instead hold the heap address of the interface.
-    assert_ne!(table as usize, windows::core::Interface::as_raw(&root) as usize);
+    assert_ne!(
+        table as usize,
+        windows::core::Interface::as_raw(&root) as usize
+    );
 }
 
 #[test]
@@ -438,11 +517,11 @@ fn hand_matches_converter() {
         println!("hand: skipped (no dump folder)");
         return;
     };
-    for (digest, gx, gy, gz) in PROGRAMS {
+    for (digest, gx, gy, gz, words) in PROGRAMS {
         let input = std::fs::read(dir.join(format!("{digest}.in")))
             .unwrap_or_else(|why| panic!("reading {digest}.in: {why}"));
-        let root = root(&device);
-        let wires = Wires::new(&device, digest);
+        let root = root(&device, words);
+        let wires = Wires::new(&device, digest, words);
         // The hand switch, which `hand::pipeline` reads per call: one
         // process makes both pipelines. SAFETY: nothing else reads the
         // environment while these calls run.
@@ -462,41 +541,51 @@ fn hand_matches_converter() {
             println!("{digest}: the hand kernel fell back to the converter");
             continue;
         }
-        let want = wires.dispatch(&device, &root, &converted, digest, (gx, gy, gz));
-        let got = wires.dispatch(&device, &root, &hand, digest, (gx, gy, gz));
-        assert_eq!(want.len(), got.len());
-        // A comparison of two untouched buffers proves nothing: report how
-        // much the converter's program wrote (the UAV starts as zeros).
-        let wrote = want[..UAV_WORDS].iter().filter(|w| **w != 0).count();
-        println!("{digest}: the converter's program wrote {wrote} nonzero UAV words");
-        println!(
-            "{digest}: the hand kernel wrote {} nonzero UAV words",
-            got[..UAV_WORDS].iter().filter(|w| **w != 0).count()
-        );
-        let mut differing = 0usize;
-        let mut first = None;
-        for (k, (a, b)) in want.iter().zip(&got).enumerate() {
-            if a != b {
-                differing += 1;
-                first.get_or_insert((k, *a, *b));
+        let mut proven = 0usize;
+        let mut differing_all = 0usize;
+        let all = variants();
+        for variant in &all {
+            let (want, initial) =
+                wires.dispatch(&device, &root, &converted, digest, (gx, gy, gz), *variant);
+            let (got, _) = wires.dispatch(&device, &root, &hand, digest, (gx, gy, gz), *variant);
+            assert_eq!(want.len(), got.len());
+            // A comparison of two untouched buffers proves nothing: count
+            // the words the converter's program changed.
+            let wrote = want.iter().zip(&initial).filter(|(w, i)| w != i).count();
+            let mut differing = 0usize;
+            let mut first = None;
+            for (k, (a, b)) in want.iter().zip(&got).enumerate() {
+                if a != b {
+                    differing += 1;
+                    first.get_or_insert((k, *a, *b));
+                }
+            }
+            if wrote > 0 {
+                proven += 1;
+            }
+            differing_all += differing;
+            match first {
+                None => println!(
+                    "{digest}: {variant:?}: converter changed {wrote} words, bit-identical ({} words)",
+                    want.len()
+                ),
+                Some((k, a, b)) => println!(
+                    "{digest}: {variant:?}: converter changed {wrote} words, {differing} of {} differ, first at {k}: {a:#010x} != {b:#010x}",
+                    want.len()
+                ),
             }
         }
-        if differing == 0 {
-            println!("{digest}: bit-identical ({} words)", want.len());
-        } else {
-            let (k, a, b) = first.expect("a difference");
-            println!(
-                "{digest}: {differing} of {} words differ, first at {k}: {a:#010x} != {b:#010x}",
-                want.len()
-            );
-        }
+        println!(
+            "{digest}: {proven} of {} seedings made the converter's program write",
+            all.len()
+        );
         if CLAIMED.contains(&digest) {
             assert!(
-                wrote > 0,
-                "{digest}: the converter's program wrote nothing, so the comparison proves nothing"
+                proven > 0,
+                "{digest}: the converter's program wrote nothing under any seeding, so the comparison proves nothing"
             );
             assert_eq!(
-                differing, 0,
+                differing_all, 0,
                 "{digest}: the hand kernel is not bit-identical"
             );
         }
