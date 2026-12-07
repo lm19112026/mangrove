@@ -554,6 +554,12 @@ pub(crate) fn log(frames: f64) {
     );
 }
 
+/// Tests: whether a sync ahead is asked for and not yet taken.
+#[cfg(test)]
+pub(crate) fn ask_pending_for_test() -> bool {
+    *WORK.0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 pub(crate) fn at_submit_counts_for_test() -> [u64; 2] {
     AT_SUBMIT.each_ref().map(|c| c.swap(0, Ordering::Relaxed))

@@ -4698,14 +4698,17 @@ pub(crate) mod tests {
             let _ = crate::prep_overlap::take_for_test();
             crate::prep_overlap::at_submit();
             assert_eq!(crate::prep_overlap::at_submit_counts_for_test()[0], 1);
-            // The thread syncs ahead for it.
+            // The thread takes the ask (this test has no heap to sync).
             let started = Instant::now();
-            let mut syncs = 0;
-            while syncs == 0 && started.elapsed() < Duration::from_secs(2) {
+            while crate::prep_overlap::ask_pending_for_test()
+                && started.elapsed() < Duration::from_secs(2)
+            {
                 std::thread::sleep(Duration::from_millis(2));
-                syncs += crate::prep_overlap::take_for_test()[2];
             }
-            assert!(syncs > 0, "mangrove-prep-next synced for the submission");
+            assert!(
+                !crate::prep_overlap::ask_pending_for_test(),
+                "mangrove-prep-next took the ask made at the submission"
+            );
         }
 
         /// A kick starts `mangrove-prep-next`, which syncs again until a sync
