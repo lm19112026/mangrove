@@ -593,32 +593,34 @@ kernel void view_translate_all(device const HeapTrans *heaps [[buffer(0)]],
         if (hit) {
             HeapRange g = ranges[lo - 1u];
             hit = address >= g.start && address + size <= g.end;
-        }
-        if (hit) {
-            device ulong *out = (device ulong *)h.heap + ulong(i) * 3ul;
-            out[0] = g.gpu + (address - g.start);
-            out[1] = 0ul;
-            out[2] = size & 0xfffffffcul;
-            if (i < h.side_slots && (h.flags & 3u) != 0u) {
-                if ((h.flags & 1u) != 0u) {
-                    device uint *strides = (device uint *)h.strides;
-                    strides[i] = 4u;
+            // The placement's write stays inside the hit: `g` is the
+            // range it names, and nothing outside this block can see it.
+            if (hit) {
+                device ulong *out = (device ulong *)h.heap + ulong(i) * 3ul;
+                out[0] = g.gpu + (address - g.start);
+                out[1] = 0ul;
+                out[2] = size & 0xfffffffcul;
+                if (i < h.side_slots && (h.flags & 3u) != 0u) {
+                    if ((h.flags & 1u) != 0u) {
+                        device uint *strides = (device uint *)h.strides;
+                        strides[i] = 4u;
+                    }
+                    if ((h.flags & 2u) != 0u) {
+                        device uint *marks = (device uint *)h.marks;
+                        marks[2u * i] = 0xffffffffu;
+                        marks[2u * i + 1u] = 0u;
+                    }
                 }
-                if ((h.flags & 2u) != 0u) {
-                    device uint *marks = (device uint *)h.marks;
-                    marks[2u * i] = 0xffffffffu;
-                    marks[2u * i + 1u] = 0u;
+                if ((h.flags & 4u) != 0u && i < h.address_slots) {
+                    device uint *addresses = (device uint *)h.addresses;
+                    device uint *w = addresses + 4ul * ulong(i);
+                    w[0] = 0u;
+                    w[1] = 0u;
+                    w[2] = 0u;
+                    w[3] = 0u;
                 }
+                return;
             }
-            if ((h.flags & 4u) != 0u && i < h.address_slots) {
-                device uint *addresses = (device uint *)h.addresses;
-                device uint *w = addresses + 4ul * ulong(i);
-                w[0] = 0u;
-                w[1] = 0u;
-                w[2] = 0u;
-                w[3] = 0u;
-            }
-            return;
         }
         miss = true;
     } else if (a.foreign == 0u) {
