@@ -35,6 +35,11 @@ pub struct Config {
 struct FileConfig {
     #[serde(default)]
     paths: FilePaths,
+    /// Written by the in-game menu (see [`crate::settings`]); read by
+    /// `settings::apply_to_env`, not here.
+    #[serde(default)]
+    #[allow(dead_code)]
+    overlay_switches: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
