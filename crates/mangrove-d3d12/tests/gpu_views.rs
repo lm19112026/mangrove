@@ -23,7 +23,7 @@ use mangrove_d3d12::gpu_views::{
     MangroveWriteAhead, PlacedKey, QUEUED_ALL, ROW_DEAD, ROW_LIVE, TRANSLATED_ALL, ViewRow,
     ViewTranslate, placed_hash,
 };
-use mangrove_d3d12::heaps::HeapRun;
+use mangrove_d3d12::heaps::{HeapRange, HeapRun};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1390,6 +1390,8 @@ fn translate_all(
     placed_mask: u32,
     dying: &[[u64; 3]],
     foreign: u32,
+    ranges: u64,
+    range_count: u32,
 ) {
     // SAFETY: our heaps, borrowed; the arrays are read in the call.
     let hr = unsafe {
@@ -1406,6 +1408,8 @@ fn translate_all(
             dying.as_ptr(),
             dying.len() as u32,
             foreign,
+            ranges,
+            range_count,
         )
     };
     assert!(hr.is_ok(), "queued: {hr:?}");
@@ -1600,6 +1604,8 @@ fn every_heap_in_one_dispatch_translates_as_the_single_heap_one() {
         15,
         &dying,
         1,
+        0,
+        0,
     );
     queue.run(&device, |_| {});
     assert_eq!(entries(&heap_a, 0, NA), entries_a, "heap A, one dispatch");
@@ -1627,6 +1633,115 @@ fn every_heap_in_one_dispatch_translates_as_the_single_heap_one() {
     assert!(
         !misses_a.is_empty(),
         "the stale and past-the-table records miss"
+    );
+}
+
+/// A constant named whole inside a live copy of title memory becomes,
+/// through the multi-heap translation, the entry the CPU's constants path
+/// makes: the copy's GPU address at the constant's offset, with stride 4,
+/// no mark and no address in the side tables (the words
+/// `translate_gpu_constants` writes beside `MangroveTranslateHeap`). A
+/// constant in no range, or straddling one's end, is left as it is and
+/// named in the miss list.
+#[test]
+fn constants_in_a_range_become_the_copy_they_name() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(device) = device() else {
+        eprintln!("no Metal device (winemetal not installed): skipped");
+        return;
+    };
+    // Title memory `[0x2000, 0x3000)` read through the buffer at `src`'s
+    // GPU address: the one range of the table.
+    let src = buffer(&device, 4096);
+    const TITLE: u64 = 0x2000;
+    let range_table = buffer(&device, 32);
+    write_ahead(
+        va(&range_table),
+        &[HeapRange {
+            start: TITLE,
+            end: TITLE + 4096,
+            gpu: va(&src),
+            unused: 0,
+        }],
+    );
+    // Slot 0: a constant inside the range; slot 1: in no range; slot 2:
+    // straddling the range's end.
+    let records = buffer(&device, 32 * 3);
+    put(&records, 0, &[constant_record(TITLE + 64, 256)]);
+    put(&records, 1, &[constant_record(0x9000, 256)]);
+    put(&records, 2, &[constant_record(TITLE + 4096 - 128, 256)]);
+    let tables = Tables::new(&device, 1, 16, 3);
+    // The side tables' untouched slots read as written zeros: zero them.
+    put(&tables.strides, 0, &[0u32; 3]);
+    put(&tables.marks, 0, &[0u32; 6]);
+    put(&tables.addresses, 0, &[0u32; 12]);
+    put(&tables.misses, 0, &[0u32; 64]);
+    let (heap, _, _) = view_heap(&device, 3, true);
+    const SIDE: u32 = HEAP_SIDE_STRIDES | HEAP_SIDE_MARKS | HEAP_SIDE_ADDRESSES;
+    let args = [HeapTransArg {
+        heap: heap.as_raw(),
+        records: va(&records),
+        strides: va(&tables.strides),
+        marks: va(&tables.marks),
+        addresses: va(&tables.addresses),
+        miss: va(&tables.misses),
+        count: 3,
+        stride: 32,
+        tag: TAG,
+        side_slots: 3,
+        address_slots: 3,
+        miss_capacity: 63,
+        flags: SIDE,
+    }];
+    let runs = [HeapRunAll {
+        first: 0,
+        count: 3,
+        heap: 0,
+        unused: 0,
+    }];
+    translate_all(
+        &args,
+        &runs,
+        va(&tables.rows),
+        1,
+        1,
+        va(&tables.placed),
+        15,
+        &[],
+        1,
+        va(&range_table),
+        1,
+    );
+    Queue::new(&device).run(&device, |_| {});
+    assert_eq!(
+        entries(&heap, 0, 3),
+        [[va(&src) + 64, 0, 256], [0, 0, 0], [0, 0, 0],],
+        "the copy's GPU address at the constant's offset"
+    );
+    assert_eq!(
+        get::<u32>(&tables.strides, 0, 3),
+        [4, 0, 0],
+        "CBV raw buffers require stride 4"
+    );
+    assert_eq!(
+        get::<u32>(&tables.marks, 0, 6),
+        [u32::MAX, 0, 0, 0, 0, 0],
+        "no mark on a constant"
+    );
+    assert_eq!(
+        get::<u32>(&tables.addresses, 0, 12),
+        [0u32; 12],
+        "no address on a constant"
+    );
+    let mut misses: Vec<u32> = get::<u32>(&tables.misses, 1, 63)
+        .into_iter()
+        .filter(|&s| s != 0)
+        .collect();
+    misses.sort_unstable();
+    assert_eq!(
+        misses,
+        [1, 2],
+        "a constant in no range and one straddling the end miss"
     );
 }
 
@@ -1715,6 +1830,8 @@ fn nothing_queued_translates_nothing() {
                 std::ptr::null(),
                 0,
                 1,
+                0,
+                0,
             )
         }
         .is_err()
@@ -1903,7 +2020,7 @@ void main() {
             miss_capacity: 0,
             flags: 0,
         }];
-        translate_all(&args, runs, va(&tables.rows), 2, 8, 0, 0, &[], 1);
+        translate_all(&args, runs, va(&tables.rows), 2, 8, 0, 0, &[], 1, 0, 0);
     };
     translate_one(&[HeapRunAll {
         first: 0,

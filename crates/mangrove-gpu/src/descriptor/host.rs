@@ -2590,7 +2590,7 @@ impl HostHeap {
         use crate::descriptor::gpu;
 
         let started = std::time::Instant::now();
-        let ranges = gpu::aliased_ranges();
+        let ranges = gpu::copy_ranges();
         if ranges.is_empty() {
             return;
         }

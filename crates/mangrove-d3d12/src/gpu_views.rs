@@ -21,7 +21,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
-use heaps::HeapRun;
+use heaps::{HeapRange, HeapRun};
 use mangrove_metal::{
     CmdBase, CmdDispatch, CmdMemoryBarrier, CmdSetBuffer, CmdSetPso, CmdUseResource, Size, compute,
     scope,
@@ -568,9 +568,11 @@ pub(crate) struct AheadAll {
     dying: Vec<[u64; 3]>,
     rows: (Handle, u64),
     placed: (Handle, u64),
+    ranges: (Handle, u64),
     row_count: u32,
     row_total: u32,
     placed_mask: u32,
+    range_count: u32,
     foreign: u32,
 }
 
@@ -581,9 +583,11 @@ impl AheadAll {
     fn absorb(&mut self, other: &mut AheadAll) -> bool {
         let same = self.rows == other.rows
             && self.placed == other.placed
+            && self.ranges == other.ranges
             && self.row_count == other.row_count
             && self.row_total == other.row_total
             && self.placed_mask == other.placed_mask
+            && self.range_count == other.range_count
             && self.foreign == other.foreign;
         if same {
             let shift = self.heaps.len() as u32;
@@ -605,7 +609,10 @@ impl AheadAll {
 /// translates slots `first..first + count` of `heaps[run.heap]` from its
 /// records, through the one view table (`rows`: GPU address of `row_total`
 /// [`ViewRow`]s, the first `row_count` named by kind-0 records; `placed`:
-/// GPU address of `placed_mask + 1` [`PlacedKey`]s, 0 for none; `dying`:
+/// GPU address of `placed_mask + 1` [`PlacedKey`]s, 0 for none; `ranges`:
+/// GPU address of `range_count` [`HeapRange`]s, every live copy of title
+/// memory, 0 for none (kind-1 records resolve through them; a constant in
+/// no range misses); `dying`:
 /// rows' entries that died since the last translation, sorted or not). One
 /// dispatch at the head translates every heap written since the last one,
 /// and none at all when nothing was queued: the sync of `MANGROVE_FLIGHT1`
@@ -634,6 +641,8 @@ pub unsafe extern "system" fn MangroveTranslateHeapsAhead(
     dying: *const [u64; 3],
     dying_count: u32,
     foreign: u32,
+    ranges: u64,
+    range_count: u32,
 ) -> HRESULT {
     if heap_count == 0
         || heaps.is_null()
@@ -643,6 +652,11 @@ pub unsafe extern "system" fn MangroveTranslateHeapsAhead(
         || (dying.is_null() && dying_count != 0)
         || row_count > row_total
         || (placed != 0 && !(placed_mask.wrapping_add(1)).is_power_of_two())
+        || span(
+            ranges,
+            u64::from(range_count) * size_of::<HeapRange>() as u64,
+        )
+        .is_none()
     {
         return E_INVALIDARG;
     }
@@ -664,6 +678,13 @@ pub unsafe extern "system" fn MangroveTranslateHeapsAhead(
     let placed = match span(
         placed,
         (u64::from(placed_mask) + 1) * size_of::<PlacedKey>() as u64,
+    ) {
+        Some(s) => s,
+        None => return E_INVALIDARG,
+    };
+    let ranges = match span(
+        ranges,
+        u64::from(range_count) * size_of::<HeapRange>() as u64,
     ) {
         Some(s) => s,
         None => return E_INVALIDARG,
@@ -751,9 +772,11 @@ pub unsafe extern "system" fn MangroveTranslateHeapsAhead(
         dying,
         rows,
         placed,
+        ranges,
         row_count,
         row_total,
         placed_mask,
+        range_count,
         foreign,
         heaps: table,
     };
@@ -833,7 +856,7 @@ pub(crate) fn encode_ahead_all(batch: &mut Batch) -> bool {
                     a.dying.len() as u32,
                     a.foreign,
                     u32::from(a.placed.0 != 0),
-                    0,
+                    a.range_count,
                 ]);
         }
         let args_at = (buffer, offset + at_args);
@@ -845,6 +868,7 @@ pub(crate) fn encode_ahead_all(batch: &mut Batch) -> bool {
             or_args(a.rows),
             or_args(a.placed),
             (buffer, offset + at_dying),
+            or_args(a.ranges),
         ];
         let width = a.runs.iter().map(|r| r.count).max().unwrap_or(0);
         let height = a.runs.len().max(1) as u64;

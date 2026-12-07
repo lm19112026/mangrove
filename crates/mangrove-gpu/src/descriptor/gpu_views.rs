@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
-use super::gpu::HeapRun;
+use super::gpu::{HeapRange, HeapRun};
 use super::host::{Held, Kept};
 use crate::backend::HostDescriptors;
 use crate::descriptor::{KIND_SHIFT, PLACED};
@@ -94,6 +94,10 @@ pub(crate) const TOTAL_ROWS: u32 = KIND0_CAPACITY + PLACED_CAPACITY;
 /// Power-of-two slots for open-addressed `PlacedKey` hash table (max 64 probes).
 pub(crate) const PLACED_HASH_SLOTS: u32 = 262_144;
 pub(crate) const PLACED_HASH_MASK: u32 = PLACED_HASH_SLOTS - 1;
+/// Capacity of the `HeapRange` table (every live copy of title memory):
+/// 4096 ranges, 128 KiB. A title with more copies than this keeps the first
+/// 4096 (sorted by address); the rest of its constants miss to the CPU.
+pub(crate) const RANGE_SLOTS: u64 = 4096;
 const MAX_PLACED_PROBES: u32 = 64;
 
 type TranslateViewsAheadFn = unsafe extern "system" fn(
@@ -399,6 +403,12 @@ struct GpuViewTable {
     rows_gpu: u64,
     _placed_buf: ID3D12Resource,
     placed_gpu: u64,
+    _ranges_buf: ID3D12Resource,
+    ranges_gpu: u64,
+    /// How many of the table's ranges the kernel may read, and the
+    /// `shadow::lookup_epoch` they were built at (rebuilt when it moves).
+    ranges_count: u32,
+    ranges_epoch: u64,
     _staging_heap: ID3D12DescriptorHeap,
     staging_cpu: usize,
     mirror: CpuMirror,
@@ -454,6 +464,10 @@ impl GpuViewTable {
 
         let (rows_buf, rows_gpu) = make_default_buf(rows_bytes, "gpu view rows")?;
         let (placed_buf, placed_gpu) = make_default_buf(placed_bytes, "gpu placed view hash")?;
+        let (ranges_buf, ranges_gpu) = make_default_buf(
+            RANGE_SLOTS * size_of::<HeapRange>() as u64,
+            "gpu constant ranges",
+        )?;
         let staging_heap = host
             .create_descriptor_heap(crate::backend::DescriptorHeapKind::Resource, 1, false)
             .inspect_err(|error| tracing::warn!(%error, "failed to create GPU view staging heap"))
@@ -472,6 +486,10 @@ impl GpuViewTable {
             rows_gpu,
             _placed_buf: placed_buf,
             placed_gpu,
+            _ranges_buf: ranges_buf,
+            ranges_gpu,
+            ranges_count: 0,
+            ranges_epoch: 0,
             _staging_heap: staging_heap,
             staging_cpu,
             mirror: CpuMirror::new(),
@@ -981,6 +999,8 @@ type TranslateHeapsAheadFn = unsafe extern "system" fn(
     dying: *const [u64; 3],
     dying_count: u32,
     foreign: u32,
+    ranges: u64,
+    range_count: u32,
 ) -> i32;
 
 fn probe_heaps_api() -> Option<&'static TranslateHeapsAheadFn> {
@@ -1148,6 +1168,28 @@ pub(crate) fn translate_heaps_ahead(
 ) -> Option<usize> {
     let api = probe_heaps_api()?;
     with_table(|table| {
+        // The ranges table follows the shadow registry: rebuilt when
+        // `lookup_epoch` moves (a buffer registered, forgotten or remapped),
+        // written in queue order before this head's translation.
+        let epoch = crate::shadow::lookup_epoch();
+        if table.ranges_epoch != epoch {
+            let ranges = super::gpu::copy_ranges();
+            let count = ranges.len().min(RANGE_SLOTS as usize);
+            if let Some(api) = probe_api() {
+                let mut written = true;
+                for (j, range) in ranges[..count].iter().enumerate() {
+                    let va = table.ranges_gpu + j as u64 * size_of::<HeapRange>() as u64;
+                    if !write_ahead_bytes(api, va, range) {
+                        written = false;
+                        break;
+                    }
+                }
+                if written {
+                    table.ranges_count = count as u32;
+                    table.ranges_epoch = epoch;
+                }
+            }
+        }
         let dying = std::mem::take(&mut table.mirror.dying);
         // SAFETY: `heaps`, `runs` and `dying` are valid for this synchronous
         // enqueue call; the addresses they name are of live buffers.
@@ -1165,6 +1207,8 @@ pub(crate) fn translate_heaps_ahead(
                 dying.as_ptr(),
                 dying.len() as u32,
                 foreign,
+                table.ranges_gpu,
+                table.ranges_count,
             )
         };
         if hr < 0 {

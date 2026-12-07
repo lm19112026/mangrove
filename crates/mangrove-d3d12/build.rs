@@ -472,9 +472,12 @@ kernel void view_translate(device const uint *records [[buffer(0)]],
 // every run names the heap it translates (a row of `heaps`), and the kernel
 // reaches that heap's records, its own buffer, its side tables and its miss
 // list by the GPU addresses in its row — device pointers in Apple Silicon's
-// one address space. The rows, the placed hash and the dying list are one
-// shared set, bound as buffers; a heap's `flags` say which of its side
-// tables it has (bit 0 strides, bit 1 marks, bit 2 addresses).
+// one address space. The rows, the placed hash, the dying list and the
+// ranges of every live copy of title memory are one shared set, bound as
+// buffers; a constant record resolves through the ranges to the copy's GPU
+// address (in place or host copy), as `heap_translate` does; a heap's
+// `flags` say which of its side tables it has (bit 0 strides, bit 1 marks,
+// bit 2 addresses).
 struct HeapTrans {
     ulong records;
     ulong heap;
@@ -507,7 +510,7 @@ struct ViewArgsAll {
     uint dying;
     uint foreign;
     uint has_placed;
-    uint unused;
+    uint range_count;
 };
 
 kernel void view_translate_all(device const HeapTrans *heaps [[buffer(0)]],
@@ -516,6 +519,7 @@ kernel void view_translate_all(device const HeapTrans *heaps [[buffer(0)]],
                                device const ViewRow *rows [[buffer(3)]],
                                device const PlacedKey *placed [[buffer(4)]],
                                device const ulong *dying [[buffer(5)]],
+                               device const HeapRange *ranges [[buffer(6)]],
                                uint2 at [[thread_position_in_grid]]) {
     if (at.y >= a.runs) {
         return;
@@ -563,9 +567,59 @@ kernel void view_translate_all(device const HeapTrans *heaps [[buffer(0)]],
         }
         miss = true;
     } else if (ours) {
-        // Constants named whole and kinds to come: the head path has no
-        // gather to make them from, so they are named as misses and the
-        // next sync's CPU path makes them (one submission late).
+        // Constants named whole: resolved through the ranges table (every
+        // live copy of title memory, in place and host copies). The entry
+        // is the copy's GPU address at the constant's offset, and the side
+        // tables get what the CPU's constants path writes (stride 4, no
+        // mark, no address) — the same words `translate_gpu_constants`
+        // writes beside `MangroveTranslateHeap`. A constant in no range is
+        // named as a miss and the next sync's CPU path makes it (one
+        // submission late); so is any other kind.
+        ulong payload = (ulong(generation & 0x3fffffffu) << 32) | ulong(index);
+        ulong address = payload & ((1ul << 47) - 1ul);
+        uint code = uint(payload >> 47);
+        ulong size = (code >> 14) == 0u ? ulong(code) : ulong(code & 0x3fffu) << 8;
+        uint lo = 0u;
+        uint hi = a.range_count;
+        while (lo < hi) {
+            uint mid = (lo + hi) / 2u;
+            if (ranges[mid].start <= address) {
+                lo = mid + 1u;
+            } else {
+                hi = mid;
+            }
+        }
+        bool hit = lo > 0u && size >= 4ul;
+        if (hit) {
+            HeapRange g = ranges[lo - 1u];
+            hit = address >= g.start && address + size <= g.end;
+        }
+        if (hit) {
+            device ulong *out = (device ulong *)h.heap + ulong(i) * 3ul;
+            out[0] = g.gpu + (address - g.start);
+            out[1] = 0ul;
+            out[2] = size & 0xfffffffcul;
+            if (i < h.side_slots && (h.flags & 3u) != 0u) {
+                if ((h.flags & 1u) != 0u) {
+                    device uint *strides = (device uint *)h.strides;
+                    strides[i] = 4u;
+                }
+                if ((h.flags & 2u) != 0u) {
+                    device uint *marks = (device uint *)h.marks;
+                    marks[2u * i] = 0xffffffffu;
+                    marks[2u * i + 1u] = 0u;
+                }
+            }
+            if ((h.flags & 4u) != 0u && i < h.address_slots) {
+                device uint *addresses = (device uint *)h.addresses;
+                device uint *w = addresses + 4ul * ulong(i);
+                w[0] = 0u;
+                w[1] = 0u;
+                w[2] = 0u;
+                w[3] = 0u;
+            }
+            return;
+        }
         miss = true;
     } else if (a.foreign == 0u) {
         what = 2u;
