@@ -175,11 +175,8 @@ static WAIT_PROBE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 #[allow(unused_variables)]
 fn note_wait(this: This, wanted: u64, current: u64) {
-    if wanted <= current {
-        return;
-    }
     #[cfg(windows)]
-    {
+    if wanted > current {
         let queued = crate::host::host()
             .and_then(|h| h.queued_signal(this as usize))
             .is_some_and(|v| v >= wanted);
