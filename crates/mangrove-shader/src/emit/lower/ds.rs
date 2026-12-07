@@ -66,8 +66,12 @@ impl<'a> Lower<'a> {
             };
             let use_quad = mesh_quad || self.helpers_read(quad);
             let src_ok = self.src_lane_active(inst, src, guard, mesh_quad);
+            let quad_pattern = (offset & 0x8000 != 0).then_some((offset & 0xFF) as u8);
             let mut r = if use_quad {
-                self.quad_pick(x, src)
+                match quad_pattern.and_then(|pattern| self.quad_perm(x, pattern)) {
+                    Some(r) => r,
+                    None => self.quad_pick(x, src),
+                }
             } else {
                 let safe_src = match src_ok {
                     Some(ok) => self.s.m.select(c, ok, src, lane),

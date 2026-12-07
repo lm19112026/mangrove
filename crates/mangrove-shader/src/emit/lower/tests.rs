@@ -5008,3 +5008,220 @@ fn mask_meets(words: &[u32], threads: u32, rendezvous: bool) {
         (_, r) => panic!("{threads} rendezvous={rendezvous}: {:?}", r.map(|_| ())),
     }
 }
+
+/// A pixel program (`v_mov_b32 v1, v0 quad_perm:ctrl` from a constant, then
+/// an export) lowered with `MANGROVE_SHADER_OPT` as `mask`.
+fn lower_pixel_quad(ctrl: u16, mask: u32) -> Lowered {
+    use crate::emit::container::SigElement;
+    // v_mov_b32 v1, 1.0; v_mov_b32 v2, 0.5; v_mov_b32_dpp v1, v1
+    // quad_perm; exp mrt0 v1, v2, v2, v1 done vm.
+    let dpp_word = (0xFu32 << 28) | (0xF << 24) | (1 << 19) | ((ctrl as u32 & 0x1FF) << 8) | 1;
+    let words = [
+        0x7E02_02FF,
+        0x3F80_0000,
+        0x7E04_02FF,
+        0x3F00_0000,
+        0x7E00_0000 | (1 << 17) | (0x01 << 9) | 0xFA,
+        dpp_word,
+        0xF800_180F,
+        0x0102_0201,
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code,
+    };
+    let p = ir::build(&native.patched_code(), false, 4).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    crate::emit::shader_opt::with_shader_opt(mask, || {
+        lower(&Parts {
+            halves_rendezvous: false,
+            halves_first_meet: false,
+            halves_reduce_meet: false,
+            halves_wide_meet: false,
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            }],
+            prims: vec![],
+            mesh_stride: 0,
+            atomic_locks: false,
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            racy_minmax: false,
+            bias_as_gradients: false,
+            host_wave32: false,
+            narrow_waves: false,
+            uav_size_level0: false,
+            view_marks: false,
+            write_marks: Default::default(),
+        })
+        .expect("lower")
+    })
+}
+
+/// `MANGROVE_SHADER_OPT=quad`: constant `quad_perm` patterns read once or
+/// through one quad operation; the default and the other patterns keep the
+/// four reads.
+#[test]
+fn quad_perm_is_one_read_with_the_switch() {
+    use crate::emit::shader_opt::QUAD;
+    for ctrl in [0xB1, 0x4E, 0x1B, 0x00, 0x55, 0xAA, 0xFF] {
+        let plain = lower_pixel_quad(ctrl, 0);
+        assert_eq!(
+            (plain.quad_reads, plain.quad_ops),
+            (4, 0),
+            "default {ctrl:#x}"
+        );
+        let one = lower_pixel_quad(ctrl, QUAD);
+        let swap = matches!(ctrl, 0xB1 | 0x4E | 0x1B);
+        assert_eq!(
+            (one.quad_reads, one.quad_ops),
+            if swap { (0, 1) } else { (1, 0) },
+            "quad {ctrl:#x}"
+        );
+    }
+    // A pattern that is neither keeps the four reads.
+    let other = lower_pixel_quad(0xE4, QUAD);
+    assert_eq!((other.quad_reads, other.quad_ops), (4, 0));
+    // The switch is noted for the shader cache's per-shader keys.
+    let (_, noted) = crate::emit::features::scoped(|| lower_pixel_quad(0xB1, 0));
+    assert!(noted.contains(crate::emit::Features::OPT));
+}
+
+/// `MANGROVE_SHADER_OPT=barriers`: an `s_barrier` keeps the device-memory
+/// fence only where a buffer write can reach it and an access can follow.
+#[cfg(target_os = "macos")]
+#[test]
+fn barrier_fences_follow_write_and_access_reachability() {
+    use crate::emit::shader_opt::{BARRIERS, with_shader_opt};
+    const S_BARRIER: u32 = 0xBF8A_0000;
+    let base = crate::emit::msc_tests::program();
+    // Where the program's loads and stores sit (the first dword of each).
+    let first_store = base.iter().position(|&w| w == 0xE078_1000).unwrap();
+    let load = base.iter().position(|&w| w == 0xE038_1000).unwrap();
+    let end = base.len() - 1;
+    let second_store = first_store + 2;
+    let with_barrier_at = |at: usize| {
+        let mut w = base.clone();
+        w.insert(at, S_BARRIER);
+        w
+    };
+    let fences = |words: &[u32], mask: u32| {
+        with_shader_opt(mask, || crate::emit::msc_tests::lowered(words).fences)
+    };
+    // (barrier before the loads, between two stores, after the last store)
+    let cases = [
+        ("before any write", load, 0),
+        ("between two stores", second_store, 1),
+        ("after the last access", end, 0),
+    ];
+    for (label, at, wanted) in cases {
+        let words = with_barrier_at(at);
+        assert_eq!(
+            fences(&words, 0),
+            1,
+            "default fences every barrier: {label}"
+        );
+        assert_eq!(fences(&words, BARRIERS), wanted, "{label}");
+    }
+    // Two barriers: the first sees no write, the second one does.
+    let mut two = base.clone();
+    two.insert(second_store, S_BARRIER);
+    two.insert(load, S_BARRIER);
+    assert_eq!(fences(&two, 0), 2);
+    assert_eq!(fences(&two, BARRIERS), 1);
+    // The group sync itself stays in all of them.
+    for (_, at, _) in cases {
+        let words = with_barrier_at(at);
+        let sync =
+            |mask| with_shader_opt(mask, || crate::emit::msc_tests::lowered(&words).barriers);
+        assert_eq!(sync(0), sync(BARRIERS));
+        assert!(sync(BARRIERS) >= 1);
+    }
+}
+
+/// `fence_plan` on programs with branches: a write in a loop reaches a
+/// barrier earlier in the loop body through the back edge; a barrier before a
+/// loop with no write before it keeps no fence.
+#[test]
+fn fence_plan_sees_writes_through_back_edges() {
+    use crate::emit::lower::barriers::fence_plan;
+    const S_BARRIER: u32 = 0xBF8A_0000;
+    const S_CBRANCH_VCCNZ_BACK_4: u32 = 0xBF87_FFFC;
+    let store = [0xE078_1000, 0x800A_0414];
+    let barrier_blocks = |words: &[u32]| {
+        let code: Vec<u8> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 32).unwrap();
+        let plan = fence_plan(&p).unwrap();
+        let at: Vec<_> = (0..p.blocks.len())
+            .flat_map(|b| {
+                p.blocks[b]
+                    .insts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, i)| i.name() == "s_barrier")
+                    .map(move |(i, _)| (b, i))
+            })
+            .collect();
+        at.into_iter()
+            .map(|k| plan.contains(&k))
+            .collect::<Vec<_>>()
+    };
+    // barrier; store; branch back to the barrier: the store reaches it.
+    let looped = [
+        0xBF80_0000,
+        S_BARRIER,
+        store[0],
+        store[1],
+        S_CBRANCH_VCCNZ_BACK_4,
+        S_ENDPGM,
+    ];
+    assert_eq!(barrier_blocks(&looped), vec![true]);
+    // The same barrier ahead of the loop, whose store it cannot see yet.
+    let before = [
+        0xBF80_0000,
+        S_BARRIER,
+        0xBF80_0000,
+        store[0],
+        store[1],
+        0xBF87_FFFD,
+        S_ENDPGM,
+    ];
+    // (the loop is the store and the branch only: the barrier's block is
+    // left once)
+    assert_eq!(barrier_blocks(&before), vec![false]);
+    // barrier after a store, then more memory use: fenced.
+    let after = [store[0], store[1], S_BARRIER, store[0], store[1], S_ENDPGM];
+    assert_eq!(barrier_blocks(&after), vec![true]);
+    // A barrier with only plain ALU after the last store: not fenced.
+    let tail = [store[0], store[1], S_BARRIER, 0xBF80_0000, S_ENDPGM];
+    assert_eq!(barrier_blocks(&tail), vec![false]);
+}

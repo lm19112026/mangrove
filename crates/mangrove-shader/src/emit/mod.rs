@@ -315,6 +315,7 @@ mod sampler;
 #[cfg(all(test, windows))]
 mod semantics_tests;
 mod shader;
+pub mod shader_opt;
 #[cfg(all(test, windows))]
 mod stride_tests;
 #[cfg(all(test, windows))]

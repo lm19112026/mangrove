@@ -30,6 +30,12 @@ const OWNERSHIP_NONE: u32 = 0;
 
 type Opaque = *mut c_void;
 
+mod target;
+use target::version_text;
+pub use target::{
+    Target, Verdict, check_mode, compare, tag as target_tag, wanted as wanted_target,
+};
+
 /// The converter's functions used here, as `metal_irconverter.h` declares them.
 #[allow(non_snake_case)]
 struct Fns {
@@ -64,6 +70,12 @@ struct Fns {
     /// function the converter exports without a header (D3DMetal's own
     /// conversions use it), likewise.
     support_unaligned_typed_buffers: Option<unsafe extern "C" fn(Opaque, bool)>,
+    /// `IRCompilerSetMinimumGPUFamily(IRCompiler*, IRGPUFamily)`: what GPU
+    /// the code is generated for ([`Target`]), likewise optional.
+    IRCompilerSetMinimumGPUFamily: Option<unsafe extern "C" fn(Opaque, u32)>,
+    /// `IRCompilerSetMinimumDeploymentTarget(IRCompiler*, IROperatingSystem,
+    /// const char*)`, likewise.
+    IRCompilerSetMinimumDeploymentTarget: Option<unsafe extern "C" fn(Opaque, u32, *const c_char)>,
 }
 
 /// The converter's functions for geometry shaders, run as Metal's object and
@@ -81,6 +93,9 @@ struct EmulationFns {
 /// `IRShaderStage`s used here.
 pub const STAGE_VERTEX: u32 = 1;
 pub const STAGE_GEOMETRY: u32 = 7;
+
+/// `IROperatingSystem_macOS`.
+const OS_MACOS: u32 = 0;
 
 /// `IRStageInCodeGenerationModeUseSeparateStageInFunction`.
 const SEPARATE_STAGE_IN: u32 = 1;
@@ -374,6 +389,27 @@ impl Converter {
                         std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Opaque, bool)>(p)
                     })
                 },
+                IRCompilerSetMinimumGPUFamily: {
+                    let name = c"IRCompilerSetMinimumGPUFamily";
+                    // SAFETY: a library we loaded and a NUL-terminated name.
+                    let p = unsafe { dlsym(lib, name.as_ptr()) };
+                    // SAFETY: the symbol has this C signature (metal_irconverter.h).
+                    (!p.is_null()).then(|| unsafe {
+                        std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Opaque, u32)>(p)
+                    })
+                },
+                IRCompilerSetMinimumDeploymentTarget: {
+                    let name = c"IRCompilerSetMinimumDeploymentTarget";
+                    // SAFETY: a library we loaded and a NUL-terminated name.
+                    let p = unsafe { dlsym(lib, name.as_ptr()) };
+                    // SAFETY: the symbol has this C signature (metal_irconverter.h).
+                    (!p.is_null()).then(|| unsafe {
+                        std::mem::transmute::<
+                            *mut c_void,
+                            unsafe extern "C" fn(Opaque, u32, *const c_char),
+                        >(p)
+                    })
+                },
                 emulation: (|| {
                     Ok::<_, String>(EmulationFns {
                         IRCompilerEnableGeometryAndTessellationEmulation: f!(
@@ -427,6 +463,44 @@ impl Converter {
         root_signature: *const c_void,
         purpose: Purpose,
     ) -> Result<Converted, String> {
+        let wanted = target::wanted();
+        if wanted.is_default() {
+            // SAFETY: by the caller.
+            return unsafe {
+                self.convert_target(dxil, entry, root_signature, purpose, Target::DEFAULT)
+            };
+        }
+        if !target::check_mode() {
+            // SAFETY: by the caller.
+            return unsafe { self.convert_target(dxil, entry, root_signature, purpose, wanted) };
+        }
+        // Check mode: both, the default's the reference, the target's the
+        // one used when it converts (and the default's when it does not).
+        // SAFETY: by the caller.
+        let base =
+            unsafe { self.convert_target(dxil, entry, root_signature, purpose, Target::DEFAULT) };
+        // SAFETY: by the caller.
+        let other = unsafe { self.convert_target(dxil, entry, root_signature, purpose, wanted) };
+        target::record(&base, &other);
+        match (other, base) {
+            (Ok(o), _) => Ok(o),
+            (Err(_), base) => base,
+        }
+    }
+
+    /// One conversion for `target` ([`Target::DEFAULT`]: the converter's
+    /// own defaults), whatever `MANGROVE_MSC_TARGET` says.
+    ///
+    /// # Safety
+    /// As [`Converter::convert_with`].
+    pub unsafe fn convert_target(
+        &self,
+        dxil: &[u8],
+        entry: &str,
+        root_signature: *const c_void,
+        purpose: Purpose,
+        target: Target,
+    ) -> Result<Converted, String> {
         let f = &self.fns;
         let entry = CString::new(entry).map_err(|e| e.to_string())?;
         if matches!(purpose, Purpose::DualSourcePixel)
@@ -447,6 +521,15 @@ impl Converter {
         unsafe {
             let compiler = (f.IRCompilerCreate)();
             (f.IRCompilerSetCompatibilityFlags)(compiler, compatibility(bounds_check(dxil)));
+            if let (Some(family), Some(set)) = (target.family, f.IRCompilerSetMinimumGPUFamily) {
+                set(compiler, family);
+            }
+            if let (Some(version), Some(set)) =
+                (target.macos, f.IRCompilerSetMinimumDeploymentTarget)
+                && let Ok(version) = CString::new(version_text(version))
+            {
+                set(compiler, OS_MACOS, version.as_ptr());
+            }
             // A typed buffer view starts where Metal can make a texture-buffer
             // view (an aligned offset), and the descriptor entry says how
             // many elements before the view's first that is (bits 32 to 39

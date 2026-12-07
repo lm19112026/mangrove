@@ -156,6 +156,19 @@ fn build() -> &'static [u8; 32] {
         } else {
             k
         };
+        // Exact shortcuts and diagnostics (`MANGROVE_SHADER_OPT`): entries of
+        // their own for each mask, the others' keys unchanged.
+        let k = match mangrove_shader::emit::shader_opt::shader_opt() {
+            0 => k,
+            mask => {
+                tracing::info!(mask, "MANGROVE_SHADER_OPT: shader shortcuts on");
+                let mut h = blake3::Hasher::new();
+                h.update(&k);
+                h.update(b"shader opt");
+                h.update(&mask.to_le_bytes());
+                *h.finalize().as_bytes()
+            }
+        };
         // Views read by their records (`MANGROVE_RECORDS=1`, `emit::records_abi`):
         // entries of their own, the others' keys unchanged. Both switches
         // together: the typed-as-raw key keyed again, so each of the four
@@ -326,6 +339,11 @@ fn relevant_build(options: &mangrove_shader::emit::Options, features: Features) 
         mangrove_shader::emit::root_bounds(),
         b"root view bounds",
     );
+    // The shortcut mask, for the programs a bit can change.
+    if features.contains(Features::OPT) {
+        h.update(b"shader opt");
+        h.update(&mangrove_shader::emit::shader_opt::shader_opt().to_le_bytes());
+    }
     *h.finalize().as_bytes()
 }
 
