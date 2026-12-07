@@ -32,7 +32,92 @@ pub const READ_WRITE: u32 = 0x2000;
 static LABELS: RwLock<BTreeMap<usize, (usize, u32)>> = RwLock::new(BTreeMap::new());
 
 /// Labels recorded and ranges proved since the start (the frame report).
-static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Tests: labels and proof on, whatever the environment says.
+#[cfg(test)]
+pub(crate) static TEST_FORCE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Tests: [`fill_mode`] as 0 the environment, else `Fill` as `u8 + 1`.
+#[cfg(test)]
+pub(crate) static TEST_FILL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `MANGROVE_FILL_AT_CLOSE`: what a constant fill from memory labelled
+/// execute-read does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fill {
+    /// At submission, in the preparation, as always.
+    Off,
+    /// When the list is closed (`=1`).
+    Close,
+    /// `=check`: at close and in the preparation as well, which compares the
+    /// bytes and counts those that differ.
+    Check,
+}
+
+/// [`Fill`] for the value of `MANGROVE_FILL_AT_CLOSE` and whether
+/// `MANGROVE_GPU_ACCESS_PROOF` is on (the switch is effective only with it).
+pub fn parse_fill(value: Option<&str>, proof: bool) -> Fill {
+    match value.map(str::trim) {
+        _ if !proof => Fill::Off,
+        Some("check") => Fill::Check,
+        Some("" | "0" | "off") | None => Fill::Off,
+        Some(_) => Fill::Close,
+    }
+}
+
+/// The mode of this run (`MANGROVE_FILL_AT_CLOSE=1|check`, off by default,
+/// effective only with `MANGROVE_GPU_ACCESS_PROOF=1`).
+pub fn fill_mode() -> Fill {
+    #[cfg(test)]
+    match TEST_FILL.load(Ordering::Acquire) {
+        0 => {}
+        1 => return Fill::Off,
+        2 => return Fill::Close,
+        _ => return Fill::Check,
+    }
+    static MODE: std::sync::OnceLock<Fill> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let asked = std::env::var("MANGROVE_FILL_AT_CLOSE").ok();
+        let mode = parse_fill(asked.as_deref(), proof_on());
+        if asked.is_some() && mode == Fill::Off && !proof_on() {
+            tracing::warn!("MANGROVE_FILL_AT_CLOSE needs MANGROVE_GPU_ACCESS_PROOF=1: off");
+        }
+        mode
+    })
+}
+
+/// A constant fill was made at close (`len` bytes).
+pub(crate) fn note_filled_at_close(len: usize) {
+    COUNTS[2].fetch_add(1, Ordering::Relaxed);
+    COUNTS[3].fetch_add(len as u64, Ordering::Relaxed);
+}
+
+/// `MANGROVE_FILL_AT_CLOSE=check`, at submission: the bytes the close-time
+/// copy at `dst` holds against title memory at `src` now; a difference is
+/// counted and the first few are logged. The title wrote the constants after
+/// the list was closed, which would make the fill at close wrong.
+pub(crate) fn check_filled(dst: usize, src: usize, len: usize) -> bool {
+    COUNTS[4].fetch_add(1, Ordering::Relaxed);
+    // SAFETY: `dst` is the list's own scratch (alive until it is reset),
+    // `src` title memory the title keeps while the list is submitted.
+    let same = unsafe {
+        std::slice::from_raw_parts(dst as *const u8, len)
+            == std::slice::from_raw_parts(src as *const u8, len)
+    };
+    if !same {
+        let n = COUNTS[5].fetch_add(1, Ordering::Relaxed);
+        if n < 5 {
+            tracing::warn!(
+                src = format_args!("{src:#x}"),
+                len,
+                "MANGROVE_FILL_AT_CLOSE=check: the bytes changed between the list's close and its submission"
+            );
+        }
+    }
+    same
+}
 
 fn asked(name: &str, cell: &std::sync::OnceLock<bool>) -> bool {
     *cell.get_or_init(|| crate::switch::on(name))
@@ -41,12 +126,20 @@ fn asked(name: &str, cell: &std::sync::OnceLock<bool>) -> bool {
 /// Whether the labels are kept (`MANGROVE_GPU_ACCESS=1`, or the proof or the
 /// census, which need them).
 pub fn on() -> bool {
+    #[cfg(test)]
+    if TEST_FORCE.load(Ordering::Acquire) {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("MANGROVE_GPU_ACCESS") || proof_on() || census_on())
 }
 
 /// `MANGROVE_GPU_ACCESS_PROOF=1`: [`proves_unwritten`] answers.
 pub fn proof_on() -> bool {
+    #[cfg(test)]
+    if TEST_FORCE.load(Ordering::Acquire) {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     asked("MANGROVE_GPU_ACCESS_PROOF", &ON)
 }
@@ -166,11 +259,18 @@ pub(crate) fn line(frames: f64) -> Option<String> {
         .count();
     Some(format!(
         "console GPU-access labels (MANGROVE_GPU_ACCESS=1): {} reservations kept, {exec} execute-read; per frame \
-         {:.2} recorded, {:.2} CPU reads proved unwritten by a flight's writes (MANGROVE_GPU_ACCESS_PROOF {})",
+         {:.2} recorded, {:.2} CPU reads proved unwritten by a flight's writes (MANGROVE_GPU_ACCESS_PROOF {}); \
+         constant fills at list close (MANGROVE_FILL_AT_CLOSE {:?}) {:.2} of {:.0} bytes, checked at submission {:.2}, \
+         bytes changed since the close {:.2}",
         kept.len(),
         n[0] as f64 / frames.max(f64::MIN_POSITIVE),
         n[1] as f64 / frames.max(f64::MIN_POSITIVE),
         if proof_on() { "on" } else { "off" },
+        fill_mode(),
+        n[2] as f64 / frames.max(f64::MIN_POSITIVE),
+        n[3] as f64 / frames.max(f64::MIN_POSITIVE),
+        n[4] as f64 / frames.max(f64::MIN_POSITIVE),
+        n[5] as f64 / frames.max(f64::MIN_POSITIVE),
     ))
 }
 
@@ -228,5 +328,38 @@ mod tests {
         record(0x7000_0000, 0x1000, 0x8404);
         assert_eq!(label(0x7000_0000, 8), None);
         assert!(!proves_unwritten(0x7000_0000, 8));
+    }
+
+    /// `MANGROVE_FILL_AT_CLOSE`: only with the proof switch, `1` fills at
+    /// close, `check` also at submission, anything off leaves it as before.
+    #[test]
+    fn the_fill_mode_needs_the_proof_switch() {
+        assert_eq!(parse_fill(Some("1"), false), Fill::Off);
+        assert_eq!(parse_fill(Some("check"), false), Fill::Off);
+        assert_eq!(parse_fill(Some("1"), true), Fill::Close);
+        assert_eq!(parse_fill(Some("check"), true), Fill::Check);
+        assert_eq!(parse_fill(Some("0"), true), Fill::Off);
+        assert_eq!(parse_fill(None, true), Fill::Off);
+    }
+
+    /// The check counts bytes that changed between the close and the
+    /// submission, and none when they are the same.
+    #[test]
+    fn the_check_counts_only_changed_bytes() {
+        let src = vec![7u8; 64];
+        let mut dst = src.clone();
+        let before = COUNTS[5].load(Ordering::Relaxed);
+        assert!(check_filled(
+            dst.as_ptr() as usize,
+            src.as_ptr() as usize,
+            64
+        ));
+        dst[13] = 1;
+        assert!(!check_filled(
+            dst.as_ptr() as usize,
+            src.as_ptr() as usize,
+            64
+        ));
+        assert_eq!(COUNTS[5].load(Ordering::Relaxed) - before, 1);
     }
 }

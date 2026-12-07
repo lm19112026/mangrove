@@ -2434,6 +2434,50 @@ pub(crate) mod tests {
         list.close();
     }
 
+    /// `MANGROVE_FILL_AT_CLOSE`: a constant fill from memory the console
+    /// labels execute-read is copied at once and leaves no step; `=check` also
+    /// leaves a check and the fill as before; memory without the label, or
+    /// the mode off, leaves the fill as today.
+    #[test]
+    fn a_fill_from_execute_read_memory_is_made_at_close() {
+        use crate::gpu_access::{self as acc, Fill, TEST_FILL, TEST_FORCE};
+        use std::sync::atomic::Ordering::Release;
+        let Some(host) = host() else { return };
+        let Ok(list) = host.new_list() else { return };
+        let labelled = vec![0x5au8; 4096];
+        let plain = vec![0x6bu8; 4096];
+        let base = labelled.as_ptr() as usize;
+        TEST_FORCE.store(true, Release);
+        acc::record(base, 4096, 0x8404);
+        let _ = Fill::Off;
+        let steps = |l: &HostList| l.deferred().copies.len();
+        // Off: the step, labelled or not.
+        TEST_FILL.store(1, Release);
+        list.fill_scratch(labelled.as_ptr(), 64).expect("off");
+        assert_eq!(steps(&list), 1);
+        // Close: nothing for the labelled memory, the step for the rest.
+        TEST_FILL.store(2, Release);
+        list.fill_scratch(labelled.as_ptr().wrapping_add(256), 64)
+            .expect("close");
+        assert_eq!(steps(&list), 1, "no step for execute-read memory");
+        list.fill_scratch(plain.as_ptr(), 64).expect("unlabelled");
+        assert_eq!(
+            steps(&list),
+            2,
+            "unlabelled memory is still filled in the preparation"
+        );
+        // Check: the comparison and the fill.
+        TEST_FILL.store(3, Release);
+        list.fill_scratch(labelled.as_ptr().wrapping_add(512), 64)
+            .expect("check");
+        assert_eq!(steps(&list), 4);
+        TEST_FILL.store(0, Release);
+        acc::forget(base, 4096);
+        TEST_FORCE.store(false, Release);
+        list.close();
+        list.reset();
+    }
+
     #[test]
     fn fill_scratch_reuses_upload_until_title_copy_and_reset() {
         let Some(host) = host() else { return };
@@ -6876,6 +6920,12 @@ impl HostList {
             self.deferred().filled_scratch.insert(key, gpu);
             return Some(gpu);
         }
+        // `MANGROVE_FILL_AT_CLOSE`: memory the console GPU only reads is
+        // copied now, on the recording thread, instead of at submission.
+        if self.fill_at_close(to as usize, src as usize, len as usize) {
+            self.deferred().filled_scratch.insert(key, gpu);
+            return Some(gpu);
+        }
         let mut deferred = self.deferred();
         deferred
             .copies
@@ -6899,6 +6949,14 @@ impl HostList {
             crate::rewritten::snapshot_taken(len);
             return Some((buffer, at));
         }
+        // `MANGROVE_FILL_AT_CLOSE`: as in [`Self::fill_scratch`]. No title
+        // copy can write such memory, so nothing of `crate::rewritten`
+        // needs the step either.
+        if self.fill_at_close(to as usize, src as usize, len as usize) {
+            self.deferred().snapshots.insert(key, (buffer.clone(), at));
+            crate::rewritten::snapshot_taken(len);
+            return Some((buffer, at));
+        }
         let mut deferred = self.deferred();
         deferred
             .copies
@@ -6906,6 +6964,31 @@ impl HostList {
         deferred.snapshots.insert(key, (buffer.clone(), at));
         crate::rewritten::snapshot_taken(len);
         Some((buffer, at))
+    }
+
+    /// `MANGROVE_FILL_AT_CLOSE` (with `MANGROVE_GPU_ACCESS_PROOF=1`): copies
+    /// `len` bytes of title memory at `src` into the list's scratch memory at
+    /// `to` now, if the console labels `src` GPU execute-read: no shader,
+    /// title copy or flight writes it, so no ordering step is needed and the
+    /// copy leaves the submission's preparation. Whether the list needs no
+    /// fill step. With `=check` it also copies, then leaves a step that
+    /// compares the bytes at submission against the close-time copy and counts
+    /// differences (the title wrote the constants after recording the draw),
+    /// and the caller pushes its fill as before: false then.
+    fn fill_at_close(&self, to: usize, src: usize, len: usize) -> bool {
+        let mode = crate::gpu_access::fill_mode();
+        if mode == crate::gpu_access::Fill::Off || !crate::gpu_access::in_execute_read(src, len) {
+            return false;
+        }
+        copy_mapped(to as *mut u8, src as *const u8, len, false);
+        crate::gpu_access::note_filled_at_close(len);
+        if mode == crate::gpu_access::Fill::Check {
+            self.deferred().copies.push(Step::Host(Box::new(move || {
+                crate::gpu_access::check_filled(to, src, len);
+            })));
+            return false;
+        }
+        true
     }
 
     /// A constant view in a table reads `[address, address + len)` in its
