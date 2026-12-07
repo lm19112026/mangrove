@@ -15,7 +15,7 @@ use crate::{io, ir, resource, structure};
 /// `synthetic_tests::program(true)`: per lane, a record from a buffer at
 /// entry 1 of the table at s0, its level made whole, gathers from the texture at entry 0 with an
 /// immediate sampler, stores to the raw UAV at entry 2.
-fn program() -> Vec<u32> {
+pub(super) fn program() -> Vec<u32> {
     vec![
         0xBE84_0300,
         0xBE85_0380,
@@ -56,6 +56,11 @@ fn program() -> Vec<u32> {
 }
 
 fn dxil(words: &[u32]) -> Vec<u8> {
+    lowered(words).dxil
+}
+
+/// The program `words` (laid out like [`program`]'s) lowered.
+pub(super) fn lowered(words: &[u32]) -> lower::Lowered {
     let range = |kind, table_offset_dwords, dwords, stride| UsedResource {
         kind,
         root: RootType::Table,
@@ -93,7 +98,7 @@ fn dxil(words: &[u32]) -> Vec<u8> {
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, &native).expect("io::raise");
-    let lowered = lower::lower(&lower::Parts {
+    lower::lower(&lower::Parts {
         halves_rendezvous: false,
         halves_first_meet: false,
         halves_reduce_meet: false,
@@ -118,8 +123,7 @@ fn dxil(words: &[u32]) -> Vec<u8> {
         view_marks: false,
         write_marks: Default::default(),
     })
-    .expect("lower");
-    lowered.dxil
+    .expect("lower")
 }
 
 #[test]
@@ -183,4 +187,39 @@ fn the_converter_leaves_fault_handlers_alone() {
     let after = (now(SIGSEGV), now(SIGBUS));
     eprintln!("SIGSEGV/SIGBUS handlers before {before:x?}, after {after:x?}");
     assert_eq!(before, after, "the converter replaced the fault handlers");
+}
+
+/// A target the converter is told (`MANGROVE_MSC_TARGET`): the setters exist
+/// in the converter, the conversion still succeeds and yields a Metal
+/// library, and the comparison with the default's says what changed (printed:
+/// the numbers go in the log).
+#[test]
+fn the_converter_accepts_a_gpu_family_and_deployment_target() {
+    use crate::msc::{Target, Verdict, compare};
+    let Ok(converter) = Converter::load(&Converter::default_path()) else {
+        eprintln!("Metal Shader Converter not loaded: skipped");
+        return;
+    };
+    let dxil = dxil(&program());
+    // SAFETY: no root signature.
+    let convert = |target| unsafe {
+        converter.convert_target(
+            &dxil,
+            "main",
+            std::ptr::null(),
+            crate::msc::Purpose::None,
+            target,
+        )
+    };
+    let base = convert(Target::DEFAULT);
+    assert!(base.is_ok(), "default converts");
+    for spec in ["apple10", "apple9", "macos=26.0.0", "apple10,macos=26.0.0"] {
+        let target = Target::parse(spec, Some(99)).expect("target");
+        let out = convert(target);
+        let out_ok = out.as_ref().is_ok_and(|o| &o.metallib[..4] == b"MTLB");
+        let verdict = compare(&base, &out);
+        eprintln!("target {spec}: {verdict:?}");
+        assert!(out_ok, "target {spec} refused: {:?}", out.as_ref().err());
+        assert_ne!(verdict, Verdict::Refused);
+    }
 }

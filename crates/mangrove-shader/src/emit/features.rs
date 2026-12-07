@@ -51,6 +51,10 @@ impl Features {
     /// Title memory read through a root view: `MANGROVE_BVH_BOUNDS` bounds
     /// the access (`Lower::root_near`).
     pub const ROOT_VIEW: Self = Self(1 << 8);
+    /// A site `MANGROVE_SHADER_OPT` can change ([`super::shader_opt`]): a
+    /// quad permutation, a group barrier in a program that writes buffers
+    /// or images, a read mark.
+    pub const OPT: Self = Self(1 << 9);
 
     /// Whether every bit of `other` is in `self`.
     pub const fn contains(self, other: Self) -> bool {

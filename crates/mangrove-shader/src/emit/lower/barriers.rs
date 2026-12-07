@@ -751,3 +751,98 @@ pub(crate) fn once_per_lane(p: &Program) -> Vec<bool> {
         })
         .collect()
 }
+
+/// Whether `inst` may write memory a later access in another lane can read:
+/// a buffer or image store or atomic (what makes a program write UAVs,
+/// `Lower::writes_uavs`), and flat or global stores and atomics too.
+fn writes_memory(inst: &Inst) -> bool {
+    matches!(
+        inst.fields,
+        Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. }
+    ) && {
+        let n = inst.name();
+        n.contains("store") || n.contains("atomic")
+    }
+}
+
+/// Whether `inst` may read or write memory outside the group's: any buffer,
+/// image, flat or scalar memory instruction (scalar loads included: a
+/// constant a lane wrote and another lane reads through one).
+fn touches_memory(inst: &Inst) -> bool {
+    matches!(
+        inst.fields,
+        Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. } | Fields::Smem { .. }
+    )
+}
+
+/// The `s_barrier`s of `p` that need the device-memory fence, (block,
+/// instruction): those a memory write can reach (before it in program
+/// order, around a loop's back edge too) and a memory access can follow. A
+/// barrier outside that holds nothing to make visible, or nothing that could
+/// see it, so syncing the group is all it does: the fence only orders the
+/// writes made before it against the accesses made after it.
+///
+/// `None`: the plan is unknown (a block leaves through a computed address),
+/// every barrier keeps its fence.
+pub(crate) fn fence_plan(p: &Program) -> Option<Set<(usize, usize)>> {
+    let n = p.blocks.len();
+    if p.blocks.iter().any(|b| b.exit == Exit::Indirect) {
+        return None;
+    }
+    let successors: Vec<Vec<usize>> = p.blocks.iter().map(|b| b.exit.successors()).collect();
+    // Blocks reachable from `b` by at least one edge.
+    let reach = |from: &Vec<Vec<usize>>, b: usize| {
+        let mut seen = vec![false; n];
+        let mut stack = from[b].clone();
+        while let Some(x) = stack.pop() {
+            if !std::mem::replace(&mut seen[x], true) {
+                stack.extend(from[x].iter().copied());
+            }
+        }
+        seen
+    };
+    let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (b, succ) in successors.iter().enumerate() {
+        for &s in succ {
+            predecessors[s].push(b);
+        }
+    }
+    let writes: Vec<bool> = p
+        .blocks
+        .iter()
+        .map(|b| b.insts.iter().any(writes_memory))
+        .collect();
+    let touches: Vec<bool> = p
+        .blocks
+        .iter()
+        .map(|b| b.insts.iter().any(touches_memory))
+        .collect();
+    let mut plan = Set::default();
+    for (b, block) in p.blocks.iter().enumerate() {
+        let mut before = None;
+        let mut after = None;
+        for (i, inst) in block.insts.iter().enumerate() {
+            if inst.name() != "s_barrier" {
+                continue;
+            }
+            let write_before = block.insts[..i].iter().any(writes_memory)
+                || *before.get_or_insert_with(|| {
+                    reach(&predecessors, b)
+                        .iter()
+                        .zip(&writes)
+                        .any(|(&r, &w)| r && w)
+                });
+            let access_after = block.insts[i + 1..].iter().any(touches_memory)
+                || *after.get_or_insert_with(|| {
+                    reach(&successors, b)
+                        .iter()
+                        .zip(&touches)
+                        .any(|(&r, &t)| r && t)
+                });
+            if write_before && access_after {
+                plan.insert((b, i));
+            }
+        }
+    }
+    Some(plan)
+}

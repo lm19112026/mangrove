@@ -13,6 +13,7 @@ use super::bitcode::{Attr, Bin, Cast, Module, Term, V, pred};
 use super::container::SigElement;
 use super::features::{self, Features};
 use super::shader::{Shader, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, flags};
+use super::shader_opt;
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Attribute, Barycentric, Elsewhere, Export, Input, Interp, Io, Target};
@@ -187,6 +188,14 @@ pub(crate) struct Lowered {
     /// `dx.op.waveReadLaneAt.i32` calls written.
     #[cfg(all(test, windows))]
     pub wave_read_lanes: usize,
+    /// `dx.op.quadReadLaneAt.i32` and `dx.op.quadOp.i32` calls written.
+    #[cfg(test)]
+    pub quad_reads: usize,
+    #[cfg(test)]
+    pub quad_ops: usize,
+    /// Group barriers written with the device-memory fence.
+    #[cfg(all(test, target_os = "macos"))]
+    pub fences: usize,
     /// The `WaveSize` the program declares.
     #[cfg(test)]
     pub wave_size: Option<u32>,
@@ -431,6 +440,13 @@ struct Lower<'a> {
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
+    /// With `MANGROVE_SHADER_OPT=barriers` and [`Self::writes_uavs`]: the
+    /// `s_barrier`s that keep the fence ([`barriers::fence_plan`]); `None`:
+    /// every one does.
+    fence_plan: Option<Set<(usize, usize)>>,
+    /// `s_barrier` fences written (tests).
+    #[cfg(all(test, target_os = "macos"))]
+    fences: usize,
     /// [`Lowered::heap`], [`Lowered::heap_writes`].
     heap: [bool; 2],
     /// Handles of unordered views no table names (from the heap itself,
@@ -869,6 +885,11 @@ impl<'a> Lower<'a> {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
+        let fence_plan = if writes_uavs && shader_opt::opt(shader_opt::BARRIERS) {
+            barriers::fence_plan(p)
+        } else {
+            None
+        };
         let root_memory = x.res.scalar.iter().any(|&((b, i), a)| {
             matches!(a.param, MEMORY | USER_DATA)
                 || scalar_root_load(x.native, a, p.blocks[b].insts[i].name())
@@ -1101,6 +1122,9 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs,
+            fence_plan,
+            #[cfg(all(test, target_os = "macos"))]
+            fences: 0,
             heap: [false; 2],
             untabled_writes: Set::default(),
             uav_handle: false,
@@ -1922,6 +1946,12 @@ impl<'a> Lower<'a> {
             barriers: self.s.m.written_calls("dx.op.barrier"),
             #[cfg(all(test, windows))]
             wave_read_lanes: self.s.m.written_calls("dx.op.waveReadLaneAt.i32"),
+            #[cfg(test)]
+            quad_reads: self.s.m.written_calls("dx.op.quadReadLaneAt.i32"),
+            #[cfg(test)]
+            quad_ops: self.s.m.written_calls("dx.op.quadOp.i32"),
+            #[cfg(all(test, target_os = "macos"))]
+            fences: self.fences,
             #[cfg(test)]
             wave_size: self.s.wave_size,
             #[cfg(test)]
@@ -3746,6 +3776,44 @@ impl<'a> Lower<'a> {
         r
     }
 
+    /// `x` of the lane `pattern` (a `quad_perm` control: two bits a lane of
+    /// the quad) names, in one quad operation where `MANGROVE_SHADER_OPT=quad`
+    /// is on and the pattern is a broadcast or one of the three swaps: the
+    /// same lane of the quad every lane reads is one `quadReadLaneAt` with
+    /// that constant, the lane's neighbour across X, Y or the diagonal one
+    /// `quadOp`. Exactly what [`Self::quad_pick`] selects (it picks the
+    /// read of the lane the pattern gives), without the three reads and the
+    /// selects that discard. Quad reads see helper lanes like `quad_pick`'s.
+    /// `None`: the switch is off or another pattern, which `quad_pick` reads.
+    fn quad_perm(&mut self, x: V, pattern: u8) -> Option<V> {
+        features::note(Features::OPT);
+        if !shader_opt::opt(shader_opt::QUAD) {
+            return None;
+        }
+        let shape = shader_opt::quad_shape(pattern)?;
+        self.s.flags |= flags::WAVE_OPS;
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        Some(match shape {
+            shader_opt::QuadShape::Broadcast(lane) => {
+                let lane = self.s.m.i32(lane);
+                self.s.op(
+                    c,
+                    "quadReadLaneAt.i32",
+                    Attr::NoUnwind,
+                    i32t,
+                    122,
+                    &[x, lane],
+                )
+            }
+            shader_opt::QuadShape::Across(kind) => {
+                let kind = self.s.m.i8(kind);
+                self.s
+                    .op(c, "quadOp.i32", Attr::NoUnwind, i32t, 123, &[x, kind])
+            }
+        })
+    }
+
     /// Whether a quad-local read must reach helper lanes: in a pixel program
     /// every quad a triangle edge crosses has some (the console's whole-quad
     /// mode runs them; discarded pixels stay helpers too), and only quad
@@ -3937,7 +4005,30 @@ impl<'a> Lower<'a> {
     /// the program writes UAVs (the waits before an s_barrier make those
     /// writes visible on the console).
     fn group_barrier(&mut self) {
-        let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+        self.group_barrier_with(self.writes_uavs);
+    }
+
+    /// [`Self::group_barrier`] of the console's `s_barrier` at (`b`, `i`):
+    /// with `MANGROVE_SHADER_OPT=barriers` its fence stays only where a write
+    /// can reach it and an access can follow ([`barriers::fence_plan`]).
+    fn s_barrier(&mut self, b: usize, i: usize) {
+        if self.writes_uavs {
+            features::note(Features::OPT);
+        }
+        let fence = self.writes_uavs
+            && self
+                .fence_plan
+                .as_ref()
+                .is_none_or(|plan| plan.contains(&(b, i)));
+        self.group_barrier_with(fence);
+    }
+
+    fn group_barrier_with(&mut self, fence: bool) {
+        #[cfg(all(test, target_os = "macos"))]
+        {
+            self.fences += usize::from(fence);
+        }
+        let mode = if fence { 1 | 2 | 8 } else { 1 | 8 };
         let mode = self.s.m.i32(mode);
         let void = self.s.t.void;
         self.s
@@ -3995,7 +4086,7 @@ impl<'a> Lower<'a> {
                         "an s_barrier where a lane may have left the program early at a loop's iteration limit",
                     )
                 } else {
-                    self.group_barrier();
+                    self.s_barrier(b, i);
                     Ok(())
                 }
             }
@@ -6574,8 +6665,18 @@ impl<'a> Lower<'a> {
             (Some(in_b), Some(act)) => Some(self.s.m.bin(c, Bin::And, in_b, act)),
             (a, b) => a.or(b),
         };
+        let quad_pattern = match dpp {
+            Dpp::Row {
+                ctrl: ctrl @ 0..=0xFF,
+                ..
+            } => Some(ctrl as u8),
+            _ => None,
+        };
         let mut r = if use_quad {
-            self.quad_pick(x, src)
+            match quad_pattern.and_then(|pattern| self.quad_perm(x, pattern)) {
+                Some(r) => r,
+                None => self.quad_pick(x, src),
+            }
         } else {
             let safe_src = match valid {
                 Some(ok) => self.s.m.select(c, ok, src, lane),

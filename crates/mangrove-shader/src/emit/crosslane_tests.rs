@@ -950,8 +950,10 @@ fn ds_swizzle_b32_inactive_source_returns_zero_on_gpu() {
     check_cases("ds_swizzle_b32", &items);
 }
 
-#[test]
-fn pixel_quad_swizzle_and_dpp_validate_and_create_pipeline() {
+/// The pixel program of [`pixel_quad_swizzle_and_dpp_validate_and_create_pipeline`]
+/// with the DPP `quad_perm` control `ctrl` and the quad swizzle `swizzle`,
+/// translated and validated, its pipeline made on the hardware and WARP.
+fn pixel_quad_program(ctrl: u16, swizzle: u16) -> HostShader {
     // Pixel shader with both unguarded WQM quad_perm (must not depend on
     // waveActiveBallot) and guarded quad ds_swizzle_b32.
     let exp_mrt0 = [
@@ -968,7 +970,7 @@ fn pixel_quad_swizzle_and_dpp_validate_and_create_pipeline() {
         1,
         None,
         Dpp::Row {
-            ctrl: 0xB1,
+            ctrl,
             row_mask: 0xF,
             bank_mask: 0xF,
             bound_ctrl: true,
@@ -978,7 +980,7 @@ fn pixel_quad_swizzle_and_dpp_validate_and_create_pipeline() {
     // Guarded quad swizzle under narrowed EXEC.
     w.push(s_mov_b32(12, EXEC_LO));
     w.push(v_cmpx_eq_u32_imm(0, 0));
-    w.extend_from_slice(&ds_swizzle_b32(2, 1, 0x80B1));
+    w.extend_from_slice(&ds_swizzle_b32(2, 1, swizzle));
     w.push(s_mov_b32(EXEC_LO, 12));
     w.extend_from_slice(&exp_mrt0);
     w.push(S_ENDPGM);
@@ -1038,6 +1040,32 @@ fn pixel_quad_swizzle_and_dpp_validate_and_create_pipeline() {
         let _ = host
             .pipeline(&vs, &ps)
             .unwrap_or_else(|e| panic!("{label}: graphics pipeline creation failed: {e}"));
+    }
+    ps
+}
+
+#[test]
+fn pixel_quad_swizzle_and_dpp_validate_and_create_pipeline() {
+    pixel_quad_program(0xB1, 0x80B1);
+}
+
+/// `MANGROVE_SHADER_OPT=quad`: a quad permutation with a constant pattern is
+/// one `quadReadLaneAt` or one `quadOp` (counted in
+/// `lower::tests::quad_perm_is_one_read_with_the_switch`); here every variant
+/// validates and makes its pipeline on the hardware and WARP.
+#[test]
+fn quad_single_read_validates_and_creates_pipelines() {
+    for (ctrl, swizzle) in [
+        (0xB1u16, 0x80B1u16),
+        (0x4E, 0x804E),
+        (0x1B, 0x801B),
+        (0x00, 0x8000),
+        (0xAA, 0x80AA),
+        (0xE4, 0x80E4),
+    ] {
+        super::shader_opt::with_shader_opt(super::shader_opt::QUAD, || {
+            pixel_quad_program(ctrl, swizzle)
+        });
     }
 }
 
