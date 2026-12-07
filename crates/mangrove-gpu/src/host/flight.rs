@@ -2317,6 +2317,9 @@ pub(crate) fn log_frame(frames: f64) {
     if let Some(line) = crate::title_priority::line(frames) {
         tracing::info!("{line}");
     }
+    if let Some(line) = crate::thread_census::line(frames) {
+        tracing::info!("{line}");
+    }
     if crate::host::async_compute_enabled() {
         let per =
             ASYNC_THIS_FRAME.swap(0, Ordering::Relaxed) as f64 / frames.max(f64::MIN_POSITIVE);

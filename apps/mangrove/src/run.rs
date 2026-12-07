@@ -337,6 +337,27 @@ pub fn run(
             Err(why) => println!("time step      not applied: {why}"),
         }
     }
+    // The title's own C routines (copy, fill, compare, string length) found
+    // by the byte signatures a file holds, counted, checked and, above a
+    // size, done natively (mangrove_loader::crt_routines); off unless asked.
+    if std::env::var_os(mangrove_loader::crt_routines::SWITCH).is_some() {
+        // SAFETY: the mapped title, before any of its threads runs.
+        let told = unsafe { mangrove_loader::crt_routines::install(image.base() as u64, size) };
+        for line in &told {
+            println!("title routines {line}");
+        }
+        std::thread::Builder::new()
+            .name("mangrove-crt-report".to_owned())
+            .spawn(|| {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    if let Some(line) = mangrove_loader::crt_routines::line(5.0, "second") {
+                        println!("{line}");
+                    }
+                }
+            })
+            .ok();
+    }
     // The title's time budget for placing map pieces, made
     // larger (mangrove_loader::map_budget); off unless asked for.
     if let Some(k) = mangrove_loader::map_budget::wanted(

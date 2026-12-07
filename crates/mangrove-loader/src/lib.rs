@@ -24,6 +24,7 @@
 pub mod amd;
 #[cfg(windows)]
 mod crash;
+pub mod crt_routines;
 pub mod descriptor_sites;
 pub mod graphics_experiments;
 pub mod map_budget;

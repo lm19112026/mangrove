@@ -477,6 +477,7 @@ pub(crate) fn presented() {
     // The presenting thread is a title thread like any other
     // (`MANGROVE_TITLE_PRIORITY`).
     crate::title_priority::seen();
+    crate::title_priority::presenting();
     if !on() {
         return;
     }
