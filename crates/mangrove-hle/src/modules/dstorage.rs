@@ -418,13 +418,56 @@ impl Files {
     }
 }
 
-/// Worker pool size (`MANGROVE_DSTORAGE_WORKERS`, else logical CPU count).
+/// `MANGROVE_DSTORAGE_LOW=1` (off by default): the decode workers run below
+/// normal priority and, unless `MANGROVE_DSTORAGE_WORKERS` says otherwise,
+/// there are a third as many as logical CPUs (at least 4, [`low_workers`])
+/// instead of one per CPU. The title's Rosetta threads and the workers
+/// compete for the same fast cores, and a lower priority is what keeps a
+/// worker off them (the Mach priority decides the core, `mangrove-gpu`'s
+/// `cores.rs`); a read waits a little longer, no read is skipped.
+fn low() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("MANGROVE_DSTORAGE_LOW")
+            .is_some_and(|v| !v.is_empty() && v != "0" && v != "off")
+    })
+}
+
+/// Workers with `MANGROVE_DSTORAGE_LOW=1` on a machine of `cpus` logical
+/// CPUs: a third, at least 4 (never more than the CPUs).
+fn low_workers(cpus: usize) -> usize {
+    (cpus / 3).max(4).min(cpus.max(1))
+}
+
+/// The Windows priority of the workers: `THREAD_PRIORITY_BELOW_NORMAL` with
+/// `MANGROVE_DSTORAGE_LOW=1`, else as started.
+fn worker_priority(low: bool) -> Option<i32> {
+    low.then_some(-1)
+}
+
+/// Gives the calling worker thread its priority ([`worker_priority`]).
+fn lower_this_thread() {
+    #[cfg(windows)]
+    if let Some(priority) = worker_priority(low()) {
+        // SAFETY: the calling thread's own pseudo-handle.
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+            SetThreadPriority(GetCurrentThread(), priority);
+        }
+    }
+}
+
+/// Worker pool size (`MANGROVE_DSTORAGE_WORKERS`, else logical CPU count, or
+/// with `MANGROVE_DSTORAGE_LOW=1` [`low_workers`] of it).
 fn workers() -> usize {
     std::env::var("MANGROVE_DSTORAGE_WORKERS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&n| (1..=256).contains(&n))
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+        .unwrap_or_else(|| {
+            let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+            if low() { low_workers(cpus) } else { cpus }
+        })
 }
 
 thread_local! {
@@ -814,6 +857,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .name(format!("dstorage {i}"))
                     .spawn(move || {
                         WORKER_SLOT.set(Some(i));
+                        lower_this_thread();
                         work(scheduler);
                     })
                     .is_ok()
@@ -3781,5 +3825,31 @@ mod abi {
             options: 0, destination: 8, page_offset: 16, destination_size: 24, source: 32,
             offset: 40, source_size: 48, intermediate_size: 52, tag: 56, name: 64,
         });
+    }
+}
+
+#[cfg(test)]
+mod low_priority_tests {
+    use super::*;
+
+    /// `MANGROVE_DSTORAGE_LOW=1`: a third of the CPUs (at least 4, at most
+    /// all of them), below normal priority; off, the pool is as it was.
+    #[test]
+    fn the_low_pool_is_a_third_of_the_cpus_below_normal() {
+        assert_eq!(low_workers(18), 6);
+        assert_eq!(low_workers(8), 4);
+        assert_eq!(low_workers(2), 2);
+        assert_eq!(low_workers(0), 1);
+        assert_eq!(worker_priority(true), Some(-1));
+        assert_eq!(worker_priority(false), None);
+        // Not asked for in the test environment: one worker per CPU.
+        if std::env::var_os("MANGROVE_DSTORAGE_LOW").is_none()
+            && std::env::var_os("MANGROVE_DSTORAGE_WORKERS").is_none()
+        {
+            assert_eq!(
+                workers(),
+                std::thread::available_parallelism().map_or(4, |n| n.get())
+            );
+        }
     }
 }

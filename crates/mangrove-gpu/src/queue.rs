@@ -171,6 +171,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             }
         }
         account().submissions += 1;
+        // `MANGROVE_SYNC_AT_ECL=1`: the heap sync for what the title wrote
+        // starts now, beside the flight in the air.
+        crate::prep_overlap::at_submit();
         if crate::timeline::enabled() {
             crate::timeline::title(count, arrived, settled, entered, std::time::Instant::now());
         }

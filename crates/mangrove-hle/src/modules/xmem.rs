@@ -117,6 +117,9 @@ pub extern "system" fn XMemVirtualAlloc(
     protect: u32,
 ) -> *mut c_void {
     let (lowest, highest) = address_range(flags);
+    // The console's GPU-access bits of the word, kept beside the reservation
+    // (`MANGROVE_GPU_ACCESS=1`) before the host's mask drops them.
+    let title_protect = protect;
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
@@ -228,6 +231,9 @@ pub extern "system" fn XMemVirtualAlloc(
                 "XMemVirtualAlloc refused"
             );
         }
+    }
+    if !at.is_null() {
+        mangrove_gpu::gpu_access::record(at as usize, size, title_protect);
     }
     // Committed title memory: aliased zero-copy where it can be, else
     // counted by why not (the frame report: what host copies refresh).
@@ -437,6 +443,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     if address.is_null() {
         return;
     }
+    mangrove_gpu::gpu_access::forget(address as usize, 0);
     // SAFETY: the address came from `XMemAlloc` with these attributes: a
     // whole reservation, or a header-prefixed block.
     unsafe {
@@ -2011,6 +2018,8 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         // The table of streamed pages forgets it first (`soft`; nothing to
         // forget with the table off).
         soft::freed(address as usize, len);
+        // What the console's GPU may do with it is no longer known.
+        mangrove_gpu::gpu_access::forget(address as usize, len);
         mangrove_gpu::title_memory_unmapping(address as usize, len)
     });
     let placeholder = kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0;

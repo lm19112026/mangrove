@@ -1233,6 +1233,15 @@ pub(crate) fn before_table_rewrite() {
 /// Whether refreshing any range in `ranges` of copy `copy` conflicts with the
 /// flight currently in the air (`AHEAD_OF`).
 pub(crate) fn conflicts_refresh(copy: usize, ranges: &[(usize, usize)]) -> bool {
+    // `MANGROVE_GPU_ACCESS_PROOF=1`: memory the console's GPU only reads is
+    // written by no flight, whole copies and unknown landings included.
+    if !ranges.is_empty()
+        && ranges
+            .iter()
+            .all(|&(from, to)| crate::gpu_access::proves_unwritten(from, to.saturating_sub(from)))
+    {
+        return false;
+    }
     AHEAD_OF.with(|w| {
         w.borrow().as_ref().is_some_and(|w| {
             w.whole.contains(&copy) || ranges.iter().any(|&(from, to)| w.overlaps(from, to))
@@ -1273,6 +1282,11 @@ pub(crate) fn before_gpu_write(copy: usize, address: usize, len: usize) {
 /// Before a preparation reads title memory on the CPU: `[address, address
 /// + len)`, or anything (`None`, host work).
 pub(crate) fn before_cpu_read(range: Option<(usize, usize)>) {
+    // `MANGROVE_GPU_ACCESS_PROOF=1`: a read of memory the console's GPU only
+    // reads cannot see anything a flight in the air writes.
+    if range.is_some_and(|(address, len)| crate::gpu_access::proves_unwritten(address, len)) {
+        return;
+    }
     let hit = AHEAD_OF.with(|w| {
         w.borrow().as_ref().is_some_and(|w| {
             w.unknown != 0
@@ -2292,6 +2306,9 @@ pub(crate) fn log_frame(frames: f64) {
         tracing::info!("{line}");
     }
     if let Some(line) = marks_behind_line(frames) {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = crate::gpu_access::line(frames) {
         tracing::info!("{line}");
     }
     if let Some(line) = crate::fence::take_wait_probe(frames) {

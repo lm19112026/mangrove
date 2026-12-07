@@ -83,6 +83,7 @@ pub mod fence;
 pub mod frame;
 #[cfg(windows)]
 mod framegen;
+pub mod gpu_access;
 // Diagnostics: the frame's host steps on the d3d12 line's clock (`MANGROVE_FLIGHT_TIMELINE`).
 #[cfg(windows)]
 mod mvfg;

@@ -329,6 +329,50 @@ const HELP_FOR: Duration = Duration::from_millis(5);
 /// Whether the next sync is asked for, and the condition the thread waits on.
 static WORK: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
+/// `MANGROVE_SYNC_AT_ECL=1` (off by default; needs `MANGROVE_PREP_OVERLAP=1`):
+/// whether the title's `ExecuteCommandLists` asks for a sync ahead
+/// ([`at_submit`]).
+fn at_submit_on() -> bool {
+    #[cfg(test)]
+    if TEST_AT_SUBMIT.load(Ordering::Acquire) {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MANGROVE_SYNC_AT_ECL"))
+}
+
+#[cfg(test)]
+pub(crate) static TEST_AT_SUBMIT: AtomicBool = AtomicBool::new(false);
+
+/// Title submissions that asked for a sync ahead, and of them those that
+/// found one already asked for and not begun (`MANGROVE_SYNC_AT_ECL=1`),
+/// since the last frame report.
+static AT_SUBMIT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The title called `ExecuteCommandLists` (`MANGROVE_SYNC_AT_ECL=1`, D1/D3):
+/// the slots it wrote for these lists are made now, on `mangrove-prep-next`,
+/// instead of when the submission's preparation is asked for, which is after
+/// the flight before it landed. Exact as every sync ahead is (the module
+/// doc): the title rewrites no slot of work it has submitted before that
+/// work's fence moves, so the sync makes what any later sync would, only
+/// earlier; the worker's own sync still follows and makes what was written
+/// since. Nothing is waited for here: the title thread takes a lock and
+/// notifies. Counts apart from [`kick`], and leaves the worker's arrival
+/// flag alone.
+pub(crate) fn at_submit() {
+    if !at_submit_on() || !on() {
+        return;
+    }
+    start();
+    AT_SUBMIT[0].fetch_add(1, Ordering::Relaxed);
+    let mut work = WORK.0.lock().unwrap_or_else(|e| e.into_inner());
+    if *work {
+        AT_SUBMIT[1].fetch_add(1, Ordering::Relaxed);
+    }
+    *work = true;
+    WORK.1.notify_one();
+}
+
 /// A preparation's heap sync is done: the next preparation's begins now,
 /// on `mangrove-prep-next` (started at the first call). With the head
 /// ([`rows_on`]) the thread wakes to publish the new views' rows beside it.
@@ -483,6 +527,16 @@ pub(crate) fn log(frames: f64) {
         return;
     }
     let s = take();
+    if at_submit_on() {
+        let asked = AT_SUBMIT[0].swap(0, Ordering::Relaxed);
+        let merged = AT_SUBMIT[1].swap(0, Ordering::Relaxed);
+        tracing::info!(
+            "heap syncs asked at the title's ExecuteCommandLists (MANGROVE_SYNC_AT_ECL=1) per frame: {:.1} \
+             ({:.1} taken by one asked before)",
+            asked as f64 / frames,
+            merged as f64 / frames,
+        );
+    }
     let per = |n: u64| n as f64 / frames;
     let ms = |ns: u64| ns as f64 / 1e6 / frames;
     tracing::info!(
@@ -498,6 +552,17 @@ pub(crate) fn log(frames: f64) {
         per(s[Stat::Waits as usize]),
         ms(s[Stat::WaitNs as usize]),
     );
+}
+
+/// Tests: whether a sync ahead is asked for and not yet taken.
+#[cfg(test)]
+pub(crate) fn ask_pending_for_test() -> bool {
+    *WORK.0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn at_submit_counts_for_test() -> [u64; 2] {
+    AT_SUBMIT.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
 }
 
 #[cfg(test)]
