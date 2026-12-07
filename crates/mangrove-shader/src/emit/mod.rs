@@ -738,6 +738,13 @@ pub enum WriteMarks {
     /// such a view reaches and takes the declaration's range as written
     /// (the host's `MANGROVE_DIRECT_WRITE_MARKS=heap-only`).
     HeapOnly,
+    /// No write marks at all (D2 step 3 of the plan): for a program whose
+    /// written views are all read in place — direct memory, zero copy —
+    /// the host copies nothing back, and the marks' atomics per store are
+    /// the whole of their cost. Read marks stay, as under [`HeapOnly`]
+    /// (mt503: dropping them left textures read only through the heap
+    /// unmade). The host's `MANGROVE_DIRECT_WRITE_MARKS=none`.
+    None,
 }
 
 /// How a translation is made.

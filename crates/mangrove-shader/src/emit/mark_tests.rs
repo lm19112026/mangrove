@@ -322,3 +322,20 @@ fn heap_only_write_marks_keep_read_marks() {
     assert_eq!(heap_only.shape.atomics.len(), 1, "the read's mark only: {:?}", heap_only.shape);
     assert!(heap_only.shape.atomics.iter().all(|&b| b != 0), "{:?}", heap_only.shape);
 }
+
+/// With [`WriteMarks::None`] no store marks at all, through any view (D2
+/// step 3: a program whose written views are all read in place — no atomic,
+/// and no bitmap for a store's marks), and the read marks stay, as under
+/// [`WriteMarks::HeapOnly`] (mt503).
+#[test]
+fn none_write_marks_leave_every_write_unmarked() {
+    for through in [Through::Table, Through::Heap, Through::Root] {
+        let none = store_through(through, false, WriteMarks::None);
+        assert!(!none.view_marks, "{through:?}: no bitmap for a store's marks");
+        assert!(none.shape.atomics.is_empty(), "{through:?}: {:?}", none.shape);
+    }
+    let read = store_through(Through::Table, true, WriteMarks::None);
+    assert!(read.view_marks, "{:?}: the read's mark", read.shape);
+    assert_eq!(read.shape.atomics.len(), 1, "{:?}", read.shape);
+    assert!(read.shape.atomics.iter().all(|&b| b != 0), "{:?}", read.shape);
+}

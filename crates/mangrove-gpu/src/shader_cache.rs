@@ -241,6 +241,7 @@ fn relevant_build(
     h.update(&[match options.write_marks {
         mangrove_shader::emit::WriteMarks::All => 0,
         mangrove_shader::emit::WriteMarks::HeapOnly => 1,
+        mangrove_shader::emit::WriteMarks::None => 2,
     }]);
     h.update(&[u8::from(options.per_vertex_center)]);
     h.update(&[u8::from(options.thread_limits)]);
@@ -329,6 +330,23 @@ fn atomic_locks() -> bool {
         Ok("0") => false,
         Ok("1") => true,
         _ => under_wine(),
+    })
+}
+
+/// Which stores through buffer views mark the pages they write (`emit`,
+/// "Write marks"): `MANGROVE_DIRECT_WRITE_MARKS=heap-only` leaves the
+/// tables' views unmarked, `=none` leaves every write unmarked (D2 step 3
+/// of the plan: a program whose written views are all read in place — the
+/// morning's `d2s3-new` run measures whether the top four are such), and
+/// anything else marks all, as today.
+fn write_marks() -> mangrove_shader::emit::WriteMarks {
+    static MARKS: OnceLock<mangrove_shader::emit::WriteMarks> = OnceLock::new();
+    *MARKS.get_or_init(|| {
+        match std::env::var("MANGROVE_DIRECT_WRITE_MARKS").as_deref() {
+            Ok("heap-only") => mangrove_shader::emit::WriteMarks::HeapOnly,
+            Ok("none") => mangrove_shader::emit::WriteMarks::None,
+            _ => mangrove_shader::emit::WriteMarks::All,
+        }
     })
 }
 
@@ -634,7 +652,7 @@ pub(crate) fn runtime_options() -> mangrove_shader::emit::Options {
     // 32-lane waves, wave64 programs run in halves (`build` keys on it).
     mangrove_shader::emit::Options {
         view_marks: true,
-        write_marks: mangrove_shader::emit::WriteMarks::All,
+        write_marks: write_marks(),
         atomic_locks: atomic_locks(),
         atomic_lock_rounds: atomic_lock_rounds(),
         atomic_umax: atomic_umax(),
