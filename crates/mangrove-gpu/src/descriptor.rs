@@ -17,6 +17,7 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 pub(crate) mod gpu;
 #[cfg(windows)]
 pub(crate) mod gpu_views;
+#[cfg(windows)]
 pub(crate) mod head_check;
 #[cfg(windows)]
 pub(crate) mod host;
@@ -536,6 +537,7 @@ pub(crate) fn log_sync(frames: f64) {
     gpu_views::log_stats(frames);
     #[cfg(windows)]
     gpu_views::log_head_stats(frames);
+    #[cfg(windows)]
     if let Some(line) = head_check::line(frames) {
         tracing::info!("{line}");
     }
