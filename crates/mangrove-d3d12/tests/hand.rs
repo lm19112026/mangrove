@@ -420,12 +420,18 @@ fn root_field_is_the_interface_pointer() {
     let (table, again) = unsafe {
         let raw = windows::core::Interface::as_raw(held);
         let table = *(raw as *const *const usize);
-        (table, *(windows::core::Interface::as_raw(&root) as *const *const usize))
+        (
+            table,
+            *(windows::core::Interface::as_raw(&root) as *const *const usize),
+        )
     };
     assert_eq!(table, again);
     // The table's first entry is code, and a pointer to a local would
     // instead hold the heap address of the interface.
-    assert_ne!(table as usize, windows::core::Interface::as_raw(&root) as usize);
+    assert_ne!(
+        table as usize,
+        windows::core::Interface::as_raw(&root) as usize
+    );
 }
 
 #[test]
