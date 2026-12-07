@@ -145,6 +145,45 @@ const _: () = assert!(size_of::<InputLayout>() == 1008);
 /// threads of a group.
 const COMPATIBILITY: u32 = 1 | (1 << 2) | (1 << 3) | (1 << 9) | (1 << 10);
 
+/// Whether the bounds check stays in (`MANGROVE_IR_BOUNDS_CHECK=0` leaves
+/// it out — D2 step 3's converter check, the plan's "further approaches":
+/// the converter's per-read clamping goes, and a read past a buffer's or
+/// texture's end reads what is there instead of zero; where it is provably
+/// safe — constant indices, ranges known from root constants — the check is
+/// ours to drop per shader, and the morning's run measures whether it is
+/// safe at all).
+fn bounds_check() -> bool {
+    std::env::var("MANGROVE_IR_BOUNDS_CHECK").as_deref() != Ok("0")
+}
+
+/// The flags [`bounds_check`] says: every D3D12 compatibility bit above,
+/// and the bounds check out where it is off.
+fn compatibility(bounds_check: bool) -> u32 {
+    let mut flags = COMPATIBILITY;
+    if !bounds_check {
+        flags &= !1;
+    }
+    flags
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bounds check comes out where the switch says, and only that
+    /// bit: the LOD clamps, the NaN and the group memory stay.
+    #[test]
+    fn the_bounds_check_comes_out_where_the_switch_says() {
+        let full = compatibility(true);
+        assert_eq!(full, COMPATIBILITY);
+        assert_eq!(full & 1, 1, "the bounds check reads out of bounds as zero");
+        let lean = compatibility(false);
+        assert_eq!(lean & 1, 0, "the check is out");
+        assert_eq!(lean, full & !1, "and only that bit");
+        assert_eq!(lean & !COMPATIBILITY, 0, "no other bit comes in");
+    }
+}
+
 /// The converter, loaded.
 pub struct Converter {
     fns: Fns,
@@ -318,7 +357,7 @@ impl Converter {
         // and `dxil` outlives the object made over it.
         unsafe {
             let compiler = (f.IRCompilerCreate)();
-            (f.IRCompilerSetCompatibilityFlags)(compiler, COMPATIBILITY);
+            (f.IRCompilerSetCompatibilityFlags)(compiler, compatibility(bounds_check()));
             // A typed buffer view starts where Metal can make a texture-buffer
             // view (an aligned offset), and the descriptor entry says how
             // many elements before the view's first that is (bits 32 to 39
