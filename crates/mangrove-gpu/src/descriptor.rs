@@ -1652,7 +1652,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -1669,6 +1669,135 @@ pub(crate) enum View {
     /// access, the resource description, then the view's (the plain one
     /// followed by the memory address and console fields).
     Placed(bool, [u32; 14], [u32; 16]),
+}
+
+/// `MANGROVE_VIEW_HASH=1` (off by default): the view index, its resource
+/// index and the shapes are looked up in hash maps with a cheap 64-bit hasher
+/// instead of B-trees. Every view written and every slot a draw binds reads
+/// them under the views' lock, and a B-tree walk over a key of tens of bytes
+/// costs more under Rosetta. Only lookups are affected: nothing reads the
+/// maps in key order, so the entries, numbers and generations are the same.
+fn view_hash() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MANGROVE_VIEW_HASH"))
+}
+
+/// A multiply-and-rotate hasher for the view keys (trusted, internal).
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl KeyHasher {
+    const SEED: u64 = 0x517c_c1b7_2722_0a95;
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::SEED);
+    }
+}
+
+impl std::hash::Hasher for KeyHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for c in chunks {
+            self.add(u64::from_le_bytes(*c));
+        }
+        if !rest.is_empty() {
+            let mut last = [0u8; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            self.add(u64::from_le_bytes(last));
+        }
+    }
+    fn write_u8(&mut self, n: u8) {
+        self.add(n.into());
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.add(n.into());
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.add(n);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.add(n as u64);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// A map that is a B-tree, or a hash map with `MANGROVE_VIEW_HASH=1`
+/// ([`view_hash`]); the one not in use stays empty.
+struct Lookup<K, V> {
+    tree: std::collections::BTreeMap<K, V>,
+    hash: std::collections::HashMap<K, V, std::hash::BuildHasherDefault<KeyHasher>>,
+    /// Tests: the kind pinned, whatever the environment says.
+    #[cfg(test)]
+    pinned: Option<bool>,
+}
+
+#[cfg(test)]
+impl<K, V> Default for Lookup<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, V> Lookup<K, V> {
+    const fn new() -> Self {
+        Self {
+            tree: std::collections::BTreeMap::new(),
+            hash: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            #[cfg(test)]
+            pinned: None,
+        }
+    }
+
+    fn hashed(&self) -> bool {
+        #[cfg(test)]
+        if let Some(on) = self.pinned {
+            return on;
+        }
+        view_hash()
+    }
+}
+
+impl<K: Ord + Eq + std::hash::Hash, V> Lookup<K, V> {
+    fn get(&self, key: &K) -> Option<&V> {
+        if self.hashed() {
+            self.hash.get(key)
+        } else {
+            self.tree.get(key)
+        }
+    }
+    fn insert(&mut self, key: K, value: V) {
+        if self.hashed() {
+            self.hash.insert(key, value);
+        } else {
+            self.tree.insert(key, value);
+        }
+    }
+    fn remove(&mut self, key: &K) -> Option<V> {
+        if self.hashed() {
+            self.hash.remove(key)
+        } else {
+            self.tree.remove(key)
+        }
+    }
+    #[cfg(any(all(windows, feature = "diagnostics"), test))]
+    fn len(&self) -> usize {
+        self.tree.len() + self.hash.len()
+    }
+    #[cfg(test)]
+    fn keys(&self) -> impl Iterator<Item = &K> {
+        self.tree.keys().chain(self.hash.keys())
+    }
+}
+
+impl<K: Ord + Eq + std::hash::Hash, V: Default> Lookup<K, V> {
+    fn entry_or_default(&mut self, key: K) -> &mut V {
+        if self.hashed() {
+            self.hash.entry(key).or_default()
+        } else {
+            self.tree.entry(key).or_default()
+        }
+    }
 }
 
 /// Every distinct view in use; a descriptor holds a tag, an index into it
@@ -1697,9 +1826,9 @@ struct Views {
     /// Live entries in [`index`](Self::index) holding constant buffer views
     /// (`[0]`) and placed memory views (`[1]`), kept O(1) as entries change.
     address_entries: [u64; 2],
-    index: std::collections::BTreeMap<View, u32>,
+    index: Lookup<View, u32>,
     /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    by_resource: Lookup<usize, Vec<u32>>,
     free: Vec<u32>,
 }
 
@@ -1711,8 +1840,8 @@ struct Views {
 static VIEWS: crate::read_mostly::ReadMostly<Views> = crate::read_mostly::ReadMostly::new(Views {
     list: Vec::new(),
     address_entries: [0, 0],
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
+    index: Lookup::new(),
+    by_resource: Lookup::new(),
     free: Vec::new(),
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
@@ -1752,12 +1881,12 @@ type Shape = (bool, [u32; 14], [u32; 14]);
 /// nearly every placed view has a shape seen before, which readers share.
 struct Shapes {
     list: Vec<Shape>,
-    index: std::collections::BTreeMap<Shape, u32>,
+    index: Lookup<Shape, u32>,
 }
 
 static SHAPES: std::sync::RwLock<Shapes> = std::sync::RwLock::new(Shapes {
     list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
+    index: Lookup::new(),
 });
 
 /// The number of shapes in [`SHAPES`], for [`view_gen_current`] to know a
@@ -1965,7 +2094,7 @@ impl Views {
         let generation = self.list[i as usize].1;
         self.count_address(&view);
         for r in view.resources().into_iter().filter(|&r| r != 0) {
-            self.by_resource.entry(r).or_default().push(i);
+            self.by_resource.entry_or_default(r).push(i);
         }
         self.index.insert(view, i);
         (i, generation)
@@ -3998,6 +4127,51 @@ pub(crate) mod tests {
         }
     }
 
+    /// `MANGROVE_VIEW_HASH`: the hash-map lookup answers as the B-tree does
+    /// for the view index, the resource index and the shapes, through
+    /// inserts, replacements and removals.
+    #[test]
+    fn the_view_lookup_is_the_same_hashed_or_a_tree() {
+        let run = |hashed: bool| {
+            let mut index: Lookup<View, u32> = Lookup::new();
+            index.pinned = Some(hashed);
+            let mut by_resource: Lookup<usize, Vec<u32>> = Lookup::new();
+            by_resource.pinned = Some(hashed);
+            let mut shapes: Lookup<Shape, u32> = Lookup::new();
+            shapes.pinned = Some(hashed);
+            let mut seen = Vec::new();
+            for n in 0..2000u32 {
+                let view = match n % 4 {
+                    0 => View::Constant(u64::from(n) * 256, 256),
+                    1 => View::Shader(n as usize, None),
+                    2 => View::Placed(n % 3 == 0, [n; 14], [n / 2; 16]),
+                    _ => View::Sampler([n; 13]),
+                };
+                for r in view.resources().into_iter().filter(|&r| r != 0) {
+                    by_resource.entry_or_default(r).push(n);
+                }
+                seen.push(index.get(&view).copied());
+                index.insert(view.clone(), n);
+                index.insert(view.clone(), n + 1);
+                seen.push(index.get(&view).copied());
+                let shape: Shape = (n % 2 == 0, [n % 7; 14], [n % 5; 14]);
+                if shapes.get(&shape).is_none() {
+                    shapes.insert(shape, n);
+                }
+                if n % 3 == 0 {
+                    seen.push(index.remove(&view));
+                    seen.push(index.get(&view).copied());
+                }
+            }
+            let counts = (index.len(), by_resource.len(), shapes.len());
+            let first = by_resource.get(&1).cloned();
+            (seen, counts, first)
+        };
+        assert_eq!(run(false), run(true));
+        let (seen, counts, _) = run(true);
+        assert!(counts.0 > 1000 && counts.2 > 0 && seen.len() > 3000);
+    }
+
     /// Views without a resource object are never freed, however many are
     /// made after them: a slot written once still names its view (the
     /// world's tables went null once #414's cap of them was reached).
@@ -4500,6 +4674,38 @@ pub(crate) mod tests {
             }
             drop(h);
             crate::watch::tests::free(memory);
+        }
+
+        /// `MANGROVE_SYNC_AT_ECL=1`: a title submission asks `mangrove-prep-next`
+        /// for a sync ahead with no preparation kick before it; with the
+        /// switch off nothing is asked.
+        #[test]
+        fn a_title_submission_asks_for_a_sync_ahead_only_with_the_switch() {
+            let _serial = crate::prep_overlap::test_serial();
+            struct Off;
+            impl Drop for Off {
+                fn drop(&mut self) {
+                    crate::prep_overlap::TEST_OVERLAP.store(false, Ordering::Release);
+                    crate::prep_overlap::TEST_AT_SUBMIT.store(false, Ordering::Release);
+                }
+            }
+            let _off = Off;
+            crate::prep_overlap::TEST_OVERLAP.store(true, Ordering::Release);
+            let _ = crate::prep_overlap::at_submit_counts_for_test();
+            crate::prep_overlap::at_submit();
+            assert_eq!(crate::prep_overlap::at_submit_counts_for_test()[0], 0);
+            crate::prep_overlap::TEST_AT_SUBMIT.store(true, Ordering::Release);
+            let _ = crate::prep_overlap::take_for_test();
+            crate::prep_overlap::at_submit();
+            assert_eq!(crate::prep_overlap::at_submit_counts_for_test()[0], 1);
+            // The thread syncs ahead for it.
+            let started = Instant::now();
+            let mut syncs = 0;
+            while syncs == 0 && started.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(2));
+                syncs += crate::prep_overlap::take_for_test()[2];
+            }
+            assert!(syncs > 0, "mangrove-prep-next synced for the submission");
         }
 
         /// A kick starts `mangrove-prep-next`, which syncs again until a sync
