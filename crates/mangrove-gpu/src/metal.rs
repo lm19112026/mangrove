@@ -3285,10 +3285,28 @@ impl HostPipelines for MetalHost {
         // SAFETY: `d3d_desc` and the slices inside `root` outlive `msc.convert`.
         let converted = unsafe { msc.convert(bytecode, c"main", (&raw const d3d_desc).cast()) }
             .map_err(MetalPipelineError::Compile)?;
-        let compute_pso = self
-            .wm
-            .compute_pipeline(self.device, &converted.metallib, c"main")
-            .map_err(|err| MetalPipelineError::Compile(err.into()))?;
+        // `MANGROVE_TG_HINT`: the shader's threadgroup size for Metal's
+        // register budget (`check` only says what it would set).
+        let hint = mangrove_metal::tghint::plan_run("gpu cs", converted.threads());
+        let compute_pso = match hint {
+            Some(h) => self
+                .wm
+                .library(self.device, &converted.metallib)
+                .map_err(str::to_owned)
+                .and_then(|library| {
+                    // SAFETY: our live device and the library made here.
+                    let made =
+                        unsafe { msc.compute_hinted(self.wm, self.device, library, c"main", h) };
+                    // SAFETY: the library made above, released once.
+                    unsafe { (self.wm.NSObject_release)(library) };
+                    made
+                }),
+            None => self
+                .wm
+                .compute_pipeline(self.device, &converted.metallib, c"main")
+                .map_err(str::to_owned),
+        }
+        .map_err(MetalPipelineError::Compile)?;
         let static_samplers = match self.build_static_sampler_table(root) {
             Ok(table) => table,
             Err(err) => {

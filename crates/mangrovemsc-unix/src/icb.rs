@@ -209,13 +209,17 @@ pub unsafe fn encode_pipeline(device: Id) -> Result<Id, String> {
 ///
 /// # Safety
 /// `device` and `function` are live Metal objects.
-pub unsafe fn icb_pipeline(device: Id, function: Id) -> Result<Id, String> {
+///
+/// With `max_threads` not 0 the descriptor carries the threadgroup size
+/// ([`crate::archive::threadgroup_hint`]).
+pub unsafe fn icb_pipeline(device: Id, function: Id, max_threads: u32) -> Result<Id, String> {
     // SAFETY: Objective-C messages with their methods' signatures.
     unsafe {
         let class = objc_getClass(c"MTLComputePipelineDescriptor".as_ptr());
         let descriptor = send!(send!(class, c"alloc"; -> Id), c"init"; -> Id);
         send!(descriptor, c"setComputeFunction:", function => Id; -> ());
         send!(descriptor, c"setSupportIndirectCommandBuffers:", true => bool; -> ());
+        crate::archive::threadgroup_hint(descriptor, max_threads);
         let mut error: Id = std::ptr::null_mut();
         let pipeline = send!(
             device,
@@ -362,7 +366,8 @@ pub struct IcbParams {
     /// its start when it is not 0.
     pub container: u64,
     pub container_offset: u64,
-    /// In ([`ICB_PIPELINE`]): the `id<MTLFunction>`; out: the pipeline.
+    /// In ([`ICB_PIPELINE`], [`ICB_PIPELINE_SIZED`]): the `id<MTLFunction>`;
+    /// out: the pipeline.
     pub function: u64,
     /// In ([`NEW_BUFFER`]): the most commands the ICB takes.
     pub max_commands: u64,
@@ -384,6 +389,9 @@ pub const ICB_PIPELINE: u32 = 2;
 pub const ENCODE: u32 = 3;
 /// Executes the first `count` commands of `icb` on `encoder`.
 pub const EXECUTE: u32 = 4;
+/// As [`ICB_PIPELINE`] with the threadgroup size [`IcbParams::count`]
+/// (`MANGROVE_TG_HINT`).
+pub const ICB_PIPELINE_SIZED: u32 = 5;
 
 /// Runs the request `p`.
 ///
@@ -409,7 +417,10 @@ pub unsafe fn run(p: &mut IcbParams) -> Result<(), String> {
                     );
                 }
             }
-            ICB_PIPELINE => p.function = icb_pipeline(p.device as Id, p.function as Id)? as u64,
+            ICB_PIPELINE => p.function = icb_pipeline(p.device as Id, p.function as Id, 0)? as u64,
+            ICB_PIPELINE_SIZED => {
+                p.function = icb_pipeline(p.device as Id, p.function as Id, p.count)? as u64
+            }
             ENCODE => encode(
                 p.encoder as Id,
                 p.kernel as Id,

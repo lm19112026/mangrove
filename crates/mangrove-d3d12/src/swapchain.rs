@@ -52,7 +52,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::{CreateSemaphoreW, GetCurrentProcess, ReleaseSemaphore};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-mod pacing;
+pub(crate) mod pacing;
 use pacing::Pacing;
 
 #[implement(IDXGISwapChain4)]
@@ -104,6 +104,9 @@ struct PendingPresent {
     /// Whether its end is a sample of the GPU's cadence (`pacing`): shown
     /// at once by its interval, its drawable not late.
     sample: bool,
+    /// Whether its drawable came late (shown at once by its interval, past
+    /// the pacing bound): no sample, but kept in the run with a hold.
+    late: bool,
 }
 
 impl Drop for PendingPresent {
@@ -509,7 +512,7 @@ impl SwapChain {
         let bpp = layer_bytes(layer_format);
         let wm = gpu.wm;
         let headless_target = if self.layer == 0 {
-            offscreen(gpu, &mut s, w, h, layer_format)
+            offscreen(gpu, &mut s, w, h, layer_format, convert.is_some())
         } else {
             0
         };
@@ -738,6 +741,9 @@ impl SwapChain {
             submit::add(submit::S::PacedPresents, 1);
             submit::add(submit::S::PacedUs, (min_duration * 1e6) as u64);
         }
+        // The period held across a late present (`MANGROVE_PACING_HOLD`),
+        // read once; the late present's GPU end keeps the cadence's run.
+        let hold = pacing::hold_mode();
         // The present before, not waited for: how it ended, and its sample
         // of the cadence, if it is done. One still running a frame later
         // gives none (nothing waits for it).
@@ -754,10 +760,16 @@ impl SwapChain {
                         )
                     };
                     if let Pacing::Gpu(cadence) = &mut s.pacing
-                        && before.sample
                         && at != 0
                     {
-                        cadence.record(u64::from(before.n), at as f64 / 1e9);
+                        if before.sample {
+                            cadence.record(u64::from(before.n), at as f64 / 1e9);
+                        } else if before.late && hold != 0 {
+                            submit::add(submit::S::PacingHeld, 1);
+                            if hold == 1 {
+                                cadence.note_missed(u64::from(before.n), at as f64 / 1e9);
+                            }
+                        }
                     }
                 }
                 mangrove_metal::CommandBufferStatus::Error => {
@@ -767,20 +779,27 @@ impl SwapChain {
             }
         }
         // A present the interval shows at once is a sample of the GPU's
-        // cadence, unless its drawable was late (`pacing`).
+        // cadence, unless its drawable was late (`pacing`); a late one is
+        // kept in the run with a hold, its end noted but not sampled.
         let sample = shown_drawable && gpu_timed && drawable_wait < pacing::DRAWABLE_WAIT;
+        let late = shown_drawable && gpu_timed && drawable_wait >= pacing::DRAWABLE_WAIT;
         if unwaited != 0 {
             s.pending = Some(PendingPresent {
                 wm: gpu.wm,
                 cmdbuf: unwaited,
                 n,
                 sample,
+                late,
             });
-        } else if let Pacing::Gpu(cadence) = &mut s.pacing
-            && sample
-            && end != 0
-        {
-            cadence.record(u64::from(n), end as f64 / 1e9);
+        } else if let Pacing::Gpu(cadence) = &mut s.pacing {
+            if sample && end != 0 {
+                cadence.record(u64::from(n), end as f64 / 1e9);
+            } else if late && hold != 0 {
+                submit::add(submit::S::PacingHeld, 1);
+                if hold == 1 {
+                    cadence.note_missed(u64::from(n), end as f64 / 1e9);
+                }
+            }
         }
         if shown && copy_out {
             let presents = n;
@@ -881,8 +900,17 @@ impl SwapChain {
 }
 
 /// Headless: the texture of ours copies go to, at `width` x `height` in the
-/// layer format `format`, made again when those change.
-fn offscreen(gpu: &Gpu, s: &mut State, width: u32, height: u32, format: u32) -> Handle {
+/// layer format `format`, made again when those change. A present whose
+/// format converts writes it from a compute kernel (`shader_written`); a
+/// plain one only copies into it.
+fn offscreen(
+    gpu: &Gpu,
+    s: &mut State,
+    width: u32,
+    height: u32,
+    format: u32,
+    shader_written: bool,
+) -> Handle {
     if let Some((t, w, h, f)) = s.offscreen {
         if (w, h, f) == (width, height, format) {
             return t;
@@ -892,18 +920,28 @@ fn offscreen(gpu: &Gpu, s: &mut State, width: u32, height: u32, format: u32) -> 
         s.offscreen = None;
     }
     use mangrove_metal::{TextureInfo, texture_type, texture_usage};
+    let mut usage = texture_usage::SHADER_READ | texture_usage::RENDER_TARGET;
+    let tight = textures::usage_tight();
+    if shader_written || tight == textures::Tight::Off {
+        usage |= texture_usage::SHADER_WRITE;
+    } else {
+        let verb = if tight == textures::Tight::On {
+            "drops"
+        } else {
+            "would drop"
+        };
+        eprintln!(
+            "mangrove-d3d12: texture usage tight: the swapchain's offscreen: {verb} ShaderWrite \
+             (a plain present only copies into it, no shader writes it)"
+        );
+    }
     let mut info = TextureInfo {
         pixel_format: format,
         width,
         height,
         depth: 1,
         array_length: 1,
-        bits: TextureInfo::bits(
-            texture_type::D2,
-            1,
-            1,
-            texture_usage::SHADER_READ | texture_usage::SHADER_WRITE | texture_usage::RENDER_TARGET,
-        ),
+        bits: TextureInfo::bits(texture_type::D2, 1, 1, usage),
         options: mangrove_metal::STORAGE_PRIVATE | crate::untracked(),
         ..Default::default()
     };

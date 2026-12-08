@@ -411,7 +411,9 @@ fn part(cmd: &Cmd) -> prof::P {
         Cmd::ClearColor { .. } | Cmd::ClearDepth { .. } => P::Clear,
         Cmd::ClearUav { .. } => P::ClearUav,
         Cmd::Barrier { .. } => P::Barrier,
-        Cmd::Translate(_) | Cmd::Metal(_) | Cmd::Queue(_) | Cmd::Discard { .. } => P::Other,
+        Cmd::Translate(_) | Cmd::Metal(_) | Cmd::Queue(_) | Cmd::Event(_) | Cmd::Discard { .. } => {
+            P::Other
+        }
     }
 }
 
@@ -925,6 +927,7 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
             }
             Cmd::Metal(work) => external::run(batch, work),
             Cmd::Queue(kind) => batch.title_queue(*kind),
+            Cmd::Event(event) => batch.names.event(event),
             Cmd::Discard { texture } => batch.discard(*texture),
         }
         // `MANGROVE_EXACT_BARRIERS=1`: every other command of the list
@@ -953,6 +956,7 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                     | Cmd::StencilRef(_)
                     | Cmd::Barrier { .. }
                     | Cmd::Queue(_)
+                    | Cmd::Event(_)
             )
         {
             s.exact.note_other_work();
@@ -2007,6 +2011,8 @@ fn dispatch_with(
     };
     // Where lean, the commands go into the batch's buffers (kept for the
     // encoder's next dispatches where batched), else a chain of their own.
+    // `MANGROVE_ENCODER_LABELS=1`: the encoder is named by the shader.
+    batch.name_work(encoder, || p.name.clone());
     let batching = lean && submit::batched() && debug::msc(gpu).is_none();
     if lean && !batching {
         batch.compute_scratch.clear();
@@ -2689,19 +2695,41 @@ impl List {
 
 impl Fence {
     /// The fence has reached `value`: events waiting for it or less fire.
+    ///
+    /// The events are set under the fence's lock, so a title that sees the
+    /// value (`GetCompletedValue`) and closes an event it gave never has it
+    /// set after (by another object of the handle's number). The value for
+    /// `GetCompletedValue` without the lock (`fencetime`'s `poll`) follows
+    /// once they are set; meanwhile `reaching` sends it to the lock.
     pub(crate) fn reach(&self, value: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
         let mut v = self.value.lock().unwrap_or_else(|e| e.into_inner());
+        self.reaching.store(true, SeqCst);
+        let raised = value > v.0;
         v.0 = v.0.max(value);
         let now = v.0;
+        // `MANGROVE_FENCE_LATENCY`: the title's side is timed from here.
+        let set_ns = if raised && fencetime::latency() {
+            let t = fencetime::qpc_ns();
+            self.set_ns.store(t, SeqCst);
+            t
+        } else {
+            0
+        };
         v.1.retain(|&(want, event)| {
             if want <= now {
                 // SAFETY: the event the caller gave SetEventOnCompletion.
                 let _ = unsafe { windows::Win32::System::Threading::SetEvent(event) };
+                if set_ns != 0 {
+                    fencetime::event_set(event.0 as isize, set_ns);
+                }
                 false
             } else {
                 true
             }
         });
+        self.completed.fetch_max(now, SeqCst);
+        self.reaching.store(false, SeqCst);
     }
 }
 

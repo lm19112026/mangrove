@@ -467,9 +467,12 @@ pub const MTL4_CALL: usize = 12;
 /// The indirect command buffer call's number ([`icb_call`]).
 pub const ICB_CALL: usize = 13;
 
+/// The env mirror call's number ([`archive::set_env`]).
+pub const SET_ENV_CALL: usize = 14;
+
 /// Wine's table of this library's calls, by number.
 #[unsafe(no_mangle)]
-pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 14] = [
+pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 15] = [
     convert,
     release,
     render_pipeline,
@@ -484,9 +487,11 @@ pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 14
     tiles,
     mtl4,
     icb_call,
+    archive::set_env,
 ];
 
 const _: () = assert!(ARCHIVE_CALLS[1] + 1 == TILES_CALL);
 const _: () = assert!(TILES_CALL + 1 == MTL4_CALL);
 const _: () = assert!(MTL4_CALL + 1 == ICB_CALL);
-const _: () = assert!(ICB_CALL + 1 == __wine_unix_call_funcs.len());
+const _: () = assert!(ICB_CALL + 1 == SET_ENV_CALL);
+const _: () = assert!(SET_ENV_CALL + 1 == __wine_unix_call_funcs.len());

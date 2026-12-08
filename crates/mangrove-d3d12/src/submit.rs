@@ -329,6 +329,9 @@ pub(crate) struct Batch {
     /// Where GPU work is labelled: the labels and notes of its encoders,
     /// for the report of a command buffer that fails.
     notes: Vec<String>,
+    /// The names of the open encoder and command buffer
+    /// (`MANGROVE_ENCODER_LABELS=1`, [`labels`]).
+    pub(crate) names: labels::Names,
     /// What the command buffer ran, where [`profile`]: its GPU time is put
     /// down to it.
     pub what: Option<String>,
@@ -393,8 +396,10 @@ pub(crate) struct Batch {
     /// D6 (`MANGROVE_METAL4`): the batch's Metal 4 run, begun at its first
     /// dispatch or copy while no render pass has been seen (`mtl4::Run`).
     mtl4: Option<mtl4::Run>,
-    /// The Metal 4 run failed or was refused: the batch's work stays on
-    /// Metal 3 for good (`mtl4::failed`).
+    /// The Metal 4 run failed or was refused, or the batch began behind a
+    /// queue's wait for a CPU-signalled fence not reached yet
+    /// (`mtl4::hold_runs_for`): the batch's work stays on Metal 3 for good
+    /// (`mtl4::failed`).
     mtl4_off: bool,
     /// A render pass has been opened in this batch: its compute and copy
     /// work stays on Metal 3 too (`mtl4`, D6's rest).
@@ -480,6 +485,7 @@ impl Batch {
             work: 0,
             committed: 0,
             notes: Vec::new(),
+            names: labels::Names::default(),
             what: None,
             helper_wrote: false,
             args: [None; 2],
@@ -506,7 +512,9 @@ impl Batch {
             tag: 0,
             lane,
             mtl4: None,
-            mtl4_off: false,
+            // Behind a queue's wait for a CPU-signalled fence not reached
+            // yet, the batch's work stays on Metal 3 (`mtl4::hold_runs_for`).
+            mtl4_off: mtl4::cpu_waits_pending(),
             saw_render: false,
             _encoding: encoding,
         }
@@ -550,6 +558,7 @@ impl Batch {
             work: 0,
             committed: 0,
             notes: Vec::new(),
+            names: labels::Names::default(),
             what: None,
             helper_wrote: false,
             args: [None; 2],
@@ -576,7 +585,9 @@ impl Batch {
             tag,
             lane,
             mtl4: None,
-            mtl4_off: false,
+            // Behind a queue's wait for a CPU-signalled fence not reached
+            // yet, the batch's work stays on Metal 3 (`mtl4::hold_runs_for`).
+            mtl4_off: mtl4::cpu_waits_pending(),
             saw_render: false,
             _encoding: encoding,
         }
@@ -636,6 +647,25 @@ impl Batch {
         crate::lanes::chain(self.gpu, self.lane)
     }
 
+    /// `MANGROVE_ENCODER_LABELS=1`: `name` ran in the open `encoder`: its
+    /// label and its command buffer's list what they ran, under the title's
+    /// open PIX event. Nothing is built or sent with the switch off.
+    pub(crate) fn name_work(&mut self, encoder: Handle, name: impl FnOnce() -> String) {
+        if !labels::on() {
+            return;
+        }
+        let Some(m) = self.gpu.msc else {
+            return;
+        };
+        let (on_encoder, on_buffer) = self.names.work(&name());
+        if let Some(label) = on_encoder.filter(|_| encoder != 0 && !self.mtl4_is(encoder)) {
+            m.label(encoder, &label);
+        }
+        if let Some(label) = on_buffer.filter(|_| self.cmdbuf != 0) {
+            m.label(self.cmdbuf, &label);
+        }
+    }
+
     fn cmdbuf(&mut self) -> Handle {
         if self.cmdbuf == 0 {
             self.commit_run_first();
@@ -656,6 +686,9 @@ impl Batch {
             phase(Phase::Encoding);
             if let Some(m) = msc {
                 m.label(self.cmdbuf, &format!("command buffer {}", debug::next()));
+            }
+            if labels::on() {
+                self.names.begin_buffer(debug::next());
             }
             add(S::CommandBuffers, 1);
         }
@@ -835,6 +868,9 @@ impl Batch {
             let label = format!("compute {}", debug::next());
             m.label(encoder, &label);
             self.notes.push(label);
+        }
+        if labels::on() {
+            self.names.begin_encoder("compute", debug::next());
         }
         add(S::ComputeEncoders, 1);
         self.compute_bound = [None; 3];
@@ -1113,6 +1149,10 @@ impl Batch {
         } else {
             (self.order().copy_conflicts(&reads, &writes), false)
         };
+        if noted {
+            // The copy runs on the open blit encoder's commands (`order`).
+            add(S::BlitsJoined, 1);
+        }
         if !can_join || conflicts {
             add(
                 match self.open {
@@ -1154,6 +1194,9 @@ impl Batch {
                     m.label(encoder, &label);
                     self.notes.push(label);
                 }
+                if labels::on() {
+                    self.names.begin_encoder("copies", debug::next());
+                }
                 add(S::BlitEncoders, 1);
             }
             self.open = Open::Blit {
@@ -1182,6 +1225,7 @@ impl Batch {
         if profile() {
             self.what = Some(format!("copy {}", label()));
         }
+        self.name_work(encoder, || format!("copy {}", label()));
         if self.batching_encoders() && !each {
             self.blit_pending.push(c);
             if self.blit_pending.len() >= BATCHED {
@@ -1696,6 +1740,17 @@ impl Batch {
                         pass.first.as_deref().unwrap_or("(no draw)")
                     ));
                 }
+                // The encoder is named by its targets and first pipeline
+                // (as the profile keeps it) before it ends.
+                if pass.encoder != 0 {
+                    self.name_work(pass.encoder, || {
+                        format!(
+                            "{}, first {}",
+                            pass.targets(),
+                            pass.first.as_deref().unwrap_or("(no draw)")
+                        )
+                    });
+                }
                 if let Some(label) = pass.label {
                     self.notes.push(if pass.notes.is_empty() {
                         label
@@ -1765,6 +1820,23 @@ impl Batch {
         if self.cmdbuf == 0 && mtl4.is_none() && !holds {
             return;
         }
+        // `fencetime`'s `event`: the end of the command buffer's work signals
+        // the lane's event, behind its last encoder, which the chain keeps
+        // behind every encoder before it (the default order; not with
+        // `d3d12`'s, where encoders may overlap). Not in parts (their
+        // command buffers are encoded beside each other), nor without a
+        // chain.
+        let signal = if fencetime::events()
+            && mtl4.is_none()
+            && self.part.is_none()
+            && !sync()
+            && self.chain() != 0
+            && order::mode() == order::Mode::Chain
+        {
+            fencetime::encode_end(gpu, self.lane, self.cmdbuf)
+        } else {
+            0
+        };
         let done = Done {
             cmdbuf: std::mem::take(&mut self.cmdbuf),
             mtl4,
@@ -1791,7 +1863,10 @@ impl Batch {
                 last: last && self.part.as_ref().is_none_or(|p| p.last),
                 tag: self.tag,
                 lane: self.lane as u8,
+                commit_ns: 0,
             },
+            ticket: 0,
+            signal,
         };
         self.work = 0;
         // Held back, in order, while a hold lasts (`MangroveExecuteHeld`):
@@ -1837,6 +1912,7 @@ impl Batch {
         if done.cmdbuf != 0 {
             phase(Phase::Committing);
             let _t = prof::time(prof::P::Commit);
+            done.meta.commit_ns = fencetime::stamp();
             // SAFETY: a winemetal call on our command buffer.
             unsafe { (self.gpu.wm.MTLCommandBuffer_commit)(done.cmdbuf) };
             phase(Phase::Encoding);
@@ -2026,7 +2102,10 @@ pub(crate) fn side_buffer(gpu: &'static Gpu, lane: usize, run: impl FnOnce(Handl
             last: false,
             tag: 0,
             lane: lane as u8,
+            commit_ns: 0,
         },
+        ticket: 0,
+        signal: 0,
     };
     // Held back, in order, while a hold lasts (`MangroveExecuteHeld`), as a
     // batch's command buffers are: committed and sent at its release.
@@ -2039,6 +2118,7 @@ pub(crate) fn side_buffer(gpu: &'static Gpu, lane: usize, run: impl FnOnce(Handl
     }
     done.meta.seq = COMMAND_BUFFERS.fetch_add(1, Ordering::Relaxed) + 1;
     done.meta.committed_at = Instant::now();
+    done.meta.commit_ns = fencetime::stamp();
     // SAFETY: a winemetal call on our command buffer.
     unsafe { (wm.MTLCommandBuffer_commit)(cmdbuf) };
     send(done);
@@ -2091,6 +2171,11 @@ struct Done {
     what: Option<String>,
     timed: Option<Arc<str>>,
     meta: Meta,
+    /// Its ticket ([`ticket`]), given as it is sent.
+    ticket: u64,
+    /// The value of its lane's shared event it signals at its end
+    /// (`fencetime`'s `event`; 0 none).
+    signal: u64,
 }
 
 /// What the stall report says of a command buffer.
@@ -2109,6 +2194,9 @@ struct Meta {
     tag: u8,
     /// Its lane (`lanes`).
     lane: u8,
+    /// Its commit on the counter, just before the call (`fencetime`; 0
+    /// unmeasured).
+    commit_ns: u64,
 }
 
 // SAFETY: Metal objects may be waited for and released on any thread; the
@@ -2128,10 +2216,33 @@ struct Reach {
     /// The lane (`lanes`) whose work it is reached behind: a reach held
     /// while a hold lasts goes to its lane's at the release.
     lane: u8,
+    /// `fencetime`: the title's `Signal` on the counter (0 unmeasured);
+    /// where `MANGROVE_FENCE_EARLY=check` would have placed it (the ticket
+    /// of the work it would have waited for, 0 none), and when it could
+    /// have been reached (0 not known yet).
+    at_ns: u64,
+    would_ticket: u64,
+    would_ns: u64,
 }
 
 // SAFETY: D3D12 fences are free-threaded.
 unsafe impl Send for Reach {}
+
+impl Reach {
+    fn new(fence: &ID3D12Fence, value: u64, queue: usize, encoded: bool, lane: usize) -> Reach {
+        Reach {
+            fence: fence.clone(),
+            value,
+            queue,
+            at: Instant::now(),
+            encoded,
+            lane: lane as u8,
+            at_ns: fencetime::stamp(),
+            would_ticket: 0,
+            would_ns: 0,
+        }
+    }
+}
 
 enum Item {
     Done(Done),
@@ -2145,6 +2256,10 @@ struct Pending {
     in_flight: u64,
     /// The tickets of those, in order ([`ticket`]).
     tickets: VecDeque<u64>,
+    /// The queue and ticket of the work the completion thread took and
+    /// waits for (`fencetime`'s `place`): until the GPU is done with it
+    /// (`wake`) or it is finished.
+    busy: Option<(usize, u64)>,
 }
 
 const fn no_pending() -> Mutex<Pending> {
@@ -2152,6 +2267,7 @@ const fn no_pending() -> Mutex<Pending> {
         items: VecDeque::new(),
         in_flight: 0,
         tickets: VecDeque::new(),
+        busy: None,
     })
 }
 
@@ -2216,13 +2332,14 @@ fn pending_of(lane: usize) -> MutexGuard<'static, Pending> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-fn send(done: Done) {
+fn send(mut done: Done) {
     let lane = usize::from(done.meta.lane).min(crate::lanes::LANES - 1);
     waiter(lane);
     let mut p = pending_of(lane);
     p.in_flight += 1;
     let ticket = SENT.fetch_add(1, Ordering::AcqRel) + 1;
     p.tickets.push_back(ticket);
+    done.ticket = ticket;
     if done.cmdbuf != 0 {
         IN_FLIGHT_MAX.fetch_max(p.in_flight, Ordering::Relaxed);
     }
@@ -2253,49 +2370,103 @@ pub(crate) fn signal_from(
     {
         let mut h = hold();
         if h.holding {
-            h.items.push(Item::Reach(Reach {
-                fence: fence.clone(),
-                value,
-                queue,
-                at: Instant::now(),
-                encoded,
-                lane: lane as u8,
-            }));
+            h.items
+                .push(Item::Reach(Reach::new(fence, value, queue, encoded, lane)));
             return Ok(());
         }
     }
-    reach_after(f, fence, queue, value, encoded, lane);
+    reach_after(f, Reach::new(fence, value, queue, encoded, lane));
     Ok(())
 }
 
-/// Reaches `value` of `fence` (`f`) once the work lane `lane` sent before is
-/// done (`encoded`: as [`signal_from`]'s).
-fn reach_after(
-    f: &Fence,
-    fence: &ID3D12Fence,
-    queue: usize,
-    value: u64,
-    encoded: bool,
-    lane: usize,
-) {
-    let lane = lane.min(crate::lanes::LANES - 1);
+/// Reaches `r` (of `f`) once the work its lane sent before is done; with
+/// `MANGROVE_FENCE_EARLY=place`, once the work its queue sent before is
+/// (`fencetime`).
+fn reach_after(f: &Fence, mut r: Reach) {
+    let lane = usize::from(r.lane).min(crate::lanes::LANES - 1);
+    // Asked before the lane's lock (it asks fences for their values).
+    let placing = fencetime::placing() && fencetime::unhindered(r.queue);
     let mut p = pending_of(lane);
     if p.in_flight == 0 && p.items.is_empty() {
         drop(p);
-        f.reach(value);
-        if !encoded {
-            f.event_follows(value);
+        reach_now(f, &r, None, 0);
+        return;
+    }
+    if placing {
+        let seen: Vec<fencetime::Seen> = p.items.iter().map(Item::seen).collect();
+        let at = fencetime::slot(
+            &seen,
+            p.busy.map(|b| b.0),
+            r.queue,
+            r.fence.as_raw() as usize,
+        );
+        let ahead = at.is_none_or(|i| i < seen.len());
+        if ahead {
+            fencetime::add(fencetime::C::Placed);
+            fencetime::add_n(fencetime::C::Passed, (seen.len() - at.unwrap_or(0)) as u64);
         }
+        if fencetime::early().place {
+            match at {
+                None => {
+                    drop(p);
+                    reach_now(f, &r, None, 0);
+                    return;
+                }
+                Some(i) => {
+                    p.items.insert(i, Item::Reach(r));
+                    ARRIVED[lane].notify_one();
+                    return;
+                }
+            }
+        }
+        // `check`: where it would have gone: behind the work before that
+        // place (or that the thread waits for), else at once.
+        if ahead {
+            let before = at.and_then(|i| {
+                p.items.iter().take(i).rev().find_map(|item| match item {
+                    Item::Done(d) => Some(d.ticket),
+                    Item::Reach(_) => None,
+                })
+            });
+            match before.or(p.busy.filter(|_| at.is_some()).map(|b| b.1)) {
+                Some(t) => r.would_ticket = t,
+                None => r.would_ns = fencetime::stamp().max(1),
+            }
+        }
+    }
+    p.items.push_back(Item::Reach(r));
+    ARRIVED[lane].notify_one();
+}
+
+/// Reaches `r`'s value of `f` now, behind the work `guard` says of (None:
+/// nothing was in flight), and measures it (`fencetime`).
+fn reach_now(f: &Fence, r: &Reach, guard: Option<fencetime::Guard>, reach_ns: u64) {
+    let reach_ns = if reach_ns == 0 {
+        fencetime::stamp()
     } else {
-        p.items.push_back(Item::Reach(Reach {
-            fence: fence.clone(),
-            value,
-            queue,
-            at: Instant::now(),
-            encoded,
-            lane: lane as u8,
-        }));
-        ARRIVED[lane].notify_one();
+        reach_ns
+    };
+    f.reach(r.value);
+    if !r.encoded {
+        f.event_follows(r.value);
+    }
+    if fencetime::latency() {
+        fencetime::reached(r.at_ns, guard, reach_ns, fencetime::qpc_ns(), r.would_ns);
+    }
+}
+
+impl Item {
+    /// What placing a signal sees of it (`fencetime::slot`).
+    fn seen(&self) -> fencetime::Seen {
+        match self {
+            Item::Done(d) => fencetime::Seen::Work {
+                queue: d.meta.queue,
+                gpu: d.cmdbuf != 0 || d.mtl4.is_some(),
+            },
+            Item::Reach(r) => fencetime::Seen::Reach {
+                fence: r.fence.as_raw() as usize,
+            },
+        }
     }
 }
 
@@ -2445,6 +2616,7 @@ fn release_where(gpu: &Gpu, which: impl FnOnce(&Hold) -> bool) -> bool {
                     add(S::HeldBuffers, 1);
                 }
                 if done.cmdbuf != 0 {
+                    done.meta.commit_ns = fencetime::stamp();
                     // SAFETY: a winemetal call on a command buffer whose
                     // encoders were ended before it was held.
                     unsafe { (gpu.wm.MTLCommandBuffer_commit)(done.cmdbuf) };
@@ -2456,15 +2628,9 @@ fn release_where(gpu: &Gpu, which: impl FnOnce(&Hold) -> bool) -> bool {
                 send(done);
             }
             Item::Reach(r) => {
-                if let Ok(f) = r.fence.cast_object_ref::<Fence>() {
-                    reach_after(
-                        f,
-                        &r.fence,
-                        r.queue,
-                        r.value,
-                        r.encoded,
-                        usize::from(r.lane),
-                    );
+                let fence = r.fence.clone();
+                if let Ok(f) = fence.cast_object_ref::<Fence>() {
+                    reach_after(f, r);
                 }
             }
         }
@@ -2584,20 +2750,29 @@ fn current_of(lane: usize) -> MutexGuard<'static, Option<Current>> {
 /// and the threads it waits for): the calling thread at
 /// `THREAD_PRIORITY_HIGHEST` or above, so the GPU's completions reach the
 /// title's fences from the fastest cores.
+///
+/// `MANGROVE_FENCE_EARLY=prio` (`fencetime`): at
+/// `THREAD_PRIORITY_TIME_CRITICAL` instead, as the title's presenting
+/// thread runs.
 fn raise_with_host_qos() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY,
+        THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL,
+    };
     let on =
         std::env::var("MANGROVE_HOST_QOS").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
-    if !on {
+    let to: THREAD_PRIORITY = if fencetime::early().prio {
+        THREAD_PRIORITY_TIME_CRITICAL
+    } else if on {
+        THREAD_PRIORITY_HIGHEST
+    } else {
         return;
-    }
-    use windows::Win32::System::Threading::{
-        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
     };
     // SAFETY: the calling thread's own priority.
     unsafe {
         let now = GetThreadPriority(GetCurrentThread());
-        if now < THREAD_PRIORITY_HIGHEST.0 {
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        if now < to.0 {
+            let _ = SetThreadPriority(GetCurrentThread(), to);
         }
     }
 }
@@ -2620,19 +2795,22 @@ fn waiter(lane: usize) {
             .spawn(move || {
                 raise_with_host_qos();
                 let Some(gpu) = gpu() else { return };
+                let early = fencetime::early();
+                let measure = fencetime::latency() || early.any();
                 loop {
                     let item = {
                         let mut p = pending_of(lane);
                         loop {
                             if let Some(item) = p.items.pop_front() {
-                                if let Item::Done(d) = &item
-                                    && d.cmdbuf != 0
-                                {
-                                    *current_of(lane) = Some(Current {
-                                        cmdbuf: d.cmdbuf,
-                                        meta: d.meta,
-                                        since: Instant::now(),
-                                    });
+                                if let Item::Done(d) = &item {
+                                    if d.cmdbuf != 0 {
+                                        *current_of(lane) = Some(Current {
+                                            cmdbuf: d.cmdbuf,
+                                            meta: d.meta,
+                                            since: Instant::now(),
+                                        });
+                                    }
+                                    p.busy = Some((d.meta.queue, d.ticket));
                                 }
                                 break item;
                             }
@@ -2641,26 +2819,23 @@ fn waiter(lane: usize) {
                     };
                     match item {
                         Item::Done(done) => {
+                            if measure && (done.cmdbuf != 0 || done.mtl4.is_some()) {
+                                ahead_of_finish(gpu, lane, &done, early);
+                            }
                             finish(gpu, done, true);
                             {
                                 let mut p = pending_of(lane);
                                 p.in_flight -= 1;
                                 p.tickets.pop_front();
+                                p.busy = None;
                             }
                             note_done_ticket();
                             FINISHED[lane].notify_all();
                         }
-                        Item::Reach(Reach {
-                            fence,
-                            value,
-                            encoded,
-                            ..
-                        }) => {
-                            if let Ok(f) = fence.cast_object_ref::<Fence>() {
-                                f.reach(value);
-                                if !encoded {
-                                    f.event_follows(value);
-                                }
+                        Item::Reach(r) => {
+                            if let Ok(f) = r.fence.cast_object_ref::<Fence>() {
+                                let guard = fencetime::latency().then(|| fencetime::guard(lane));
+                                reach_now(f, &r, guard, 0);
                             }
                         }
                     }
@@ -2668,6 +2843,105 @@ fn waiter(lane: usize) {
             })
             .expect("a thread for command buffer completion");
     });
+}
+
+/// `fencetime` (`MANGROVE_FENCE_LATENCY`, `MANGROVE_FENCE_EARLY`), on lane
+/// `lane`'s completion thread before [`finish`]: waits for `done`'s GPU work
+/// (through the lane's event where it signals one), then with `wake`
+/// reaches the signals right behind it ahead of its bookkeeping, or with
+/// `check` notes when they could have been; and measures.
+fn ahead_of_finish(gpu: &Gpu, lane: usize, done: &Done, early: fencetime::Early) {
+    let wm = gpu.wm;
+    if let Some(m) = &done.mtl4 {
+        m.wait(gpu);
+    }
+    // Seen done through the event, or the command buffer.
+    let via_event = done.signal != 0
+        && done.cmdbuf != 0
+        && (early.event || early.check)
+        && fencetime::wait_event(gpu, lane, done.signal, done.cmdbuf);
+    if !via_event && done.cmdbuf != 0 {
+        // SAFETY: a winemetal call on our retained command buffer (`finish`
+        // waits for it again, done at once).
+        unsafe { (wm.MTLCommandBuffer_waitUntilCompleted)(done.cmdbuf) };
+    }
+    let seen = fencetime::stamp();
+    let mut woken: Vec<(Reach, u64, u64)> = Vec::new();
+    if early.wake {
+        let reaches = {
+            let mut p = pending_of(lane);
+            p.busy = None;
+            let seen_items: Vec<fencetime::Seen> = p.items.iter().map(Item::seen).collect();
+            let lead = fencetime::leading(&seen_items);
+            let mut out = Vec::with_capacity(lead.len());
+            for &i in lead.iter().rev() {
+                if let Some(Item::Reach(r)) = p.items.remove(i) {
+                    out.push(r);
+                }
+            }
+            out.reverse();
+            out
+        };
+        fencetime::add_n(fencetime::C::Woken, reaches.len() as u64);
+        for r in reaches {
+            if let Ok(f) = r.fence.cast_object_ref::<Fence>() {
+                let reach_ns = fencetime::stamp();
+                f.reach(r.value);
+                if !r.encoded {
+                    f.event_follows(r.value);
+                }
+                let set_ns = fencetime::stamp();
+                woken.push((r, reach_ns, set_ns));
+            }
+        }
+    } else if early.check {
+        // Where they could have been reached: the signals right behind it,
+        // and those `place` would have put behind it.
+        let now = seen.max(fencetime::qpc_ns()).max(1);
+        let mut p = pending_of(lane);
+        let seen_items: Vec<fencetime::Seen> = p.items.iter().map(Item::seen).collect();
+        let lead = fencetime::leading(&seen_items);
+        for (i, item) in p.items.iter_mut().enumerate() {
+            if let Item::Reach(r) = item
+                && r.would_ns == 0
+                && (r.would_ticket == done.ticket || lead.contains(&i))
+            {
+                r.would_ns = now;
+            }
+        }
+    }
+    if !fencetime::latency() {
+        return;
+    }
+    // The command buffer's times (after its completion: the event may come
+    // first).
+    let mut gpu_end = 0;
+    if done.cmdbuf != 0 {
+        // SAFETY: winemetal calls on our retained command buffer.
+        unsafe {
+            if via_event {
+                (wm.MTLCommandBuffer_waitUntilCompleted)(done.cmdbuf);
+                fencetime::sample(fencetime::Stage::EventDone, seen, fencetime::qpc_ns());
+            }
+            gpu_end = (wm.MTLCommandBuffer_property)(done.cmdbuf, property::GPU_END_TIME);
+            let kernel_start =
+                (wm.MTLCommandBuffer_property)(done.cmdbuf, property::KERNEL_START_TIME);
+            fencetime::note_clock(
+                done.meta.commit_ns,
+                kernel_start,
+                if via_event { 0 } else { seen },
+                gpu_end,
+            );
+        }
+    }
+    let guard = fencetime::Guard {
+        gpu_end: fencetime::on_counter(gpu_end),
+        seen,
+    };
+    fencetime::set_guard(lane, guard);
+    for (r, reach_ns, set_ns) in woken {
+        fencetime::reached(r.at_ns, Some(guard), reach_ns, set_ns, r.would_ns);
+    }
 }
 
 /// Waits for `done`'s command buffer, keeps its GPU times, reports it
@@ -3072,8 +3346,14 @@ pub(crate) enum S {
     /// and the least times their drawables were asked to wait.
     PacedPresents,
     PacedUs,
+    /// Presents whose drawable came late: the period holds across them
+    /// (`MANGROVE_PACING_HOLD=1`), or they are counted without holding
+    /// (`=check`).
+    PacingHeld,
     Barriers,
     BlitsKept,
+    /// Copies that joined an open blit encoder instead of one of their own.
+    BlitsJoined,
     FenceWaits,
     Joins,
     BlitAfterBlit,
@@ -3101,6 +3381,9 @@ pub(crate) enum S {
     LaneFenceWaits,
     LaneMarkers,
     LaneWaits,
+    /// Queue waits on the GPU for a fence only the CPU signals
+    /// (`MangroveQueueWaitCpu`: mangrove-gpu's flights behind a landing).
+    CpuFenceWaits,
     /// Kernel runs that worked out geometry pipelines' groups (each ends an
     /// open render pass).
     GeometryGroupRuns,
@@ -3318,6 +3601,7 @@ pub(crate) fn made_pipeline(started: Instant) {
 
 /// Prints the line for the last second, if a second has passed.
 pub(crate) fn report() {
+    fencetime::report();
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let secs = {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -3385,8 +3669,22 @@ pub(crate) fn report() {
     // Committed buffers made and taken again (`recycle`).
     let buffers = crate::recycle::report(per) + &crate::queues::report(per);
     let paced = if g(S::PacedPresents) > 0 {
+        let held = if g(S::PacingHeld) > 0 {
+            format!(
+                "; {:.1} presents whose drawable came late {} the period across them (MANGROVE_PACING_HOLD {})",
+                n(S::PacingHeld),
+                if crate::swapchain::pacing::hold_mode() == 1 {
+                    "held"
+                } else {
+                    "would have held"
+                },
+                std::env::var("MANGROVE_PACING_HOLD").unwrap_or_default(),
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "; presents paced from GPU completion {:.1}, at least {:.1} ms apart",
+            "; presents paced from GPU completion {:.1}, at least {:.1} ms apart{held}",
             n(S::PacedPresents),
             g(S::PacedUs) as f64 / 1e3 / g(S::PacedPresents) as f64
         )
@@ -3405,6 +3703,16 @@ pub(crate) fn report() {
                 n(S::LaneMarkers),
                 n(S::LaneWaits),
                 crate::queues::lanes_report(per)
+            )
+    } else {
+        buffers
+    };
+    // Queue waits for a fence the CPU signals (`MangroveQueueWaitCpu`).
+    let buffers = if g(S::CpuFenceWaits) > 0 {
+        buffers
+            + &format!(
+                "; queue waits on the GPU for a CPU-signalled fence {:.1}",
+                n(S::CpuFenceWaits)
             )
     } else {
         buffers
@@ -3581,7 +3889,8 @@ pub(crate) fn report() {
          pass), attachments a pass need not load for a discard {:.1} (MANGROVE_D3D12_DISCARDS {}); geometry pipelines' groups worked out in {:.1} kernel runs (MANGROVE_D3D12_GROUPS_AHEAD {}), the look \
          aheads for them ended at a barrier of named resources {:.1}, at an aliasing barrier or one of every unordered \
          access {:.1}; clears taken by the next pass as its load action {:.1}, made passes that share them {:.1} \
-         (MANGROVE_D3D12_CLEARS_AHEAD {})",
+         (MANGROVE_D3D12_CLEARS_AHEAD {}); copies that shared an open blit encoder {:.1} \
+         (MANGROVE_D3D12_COPY_ENCODERS {})",
         n(S::ClearPasses),
         n(S::PassesAfterClear),
         n(S::PassesReopened),
@@ -3608,6 +3917,11 @@ pub(crate) fn report() {
         std::env::var("MANGROVE_D3D12_CLEARS_AHEAD")
             .ok()
             .filter(|_| crate::draw::clears_ahead())
+            .unwrap_or_else(|| "off".into()),
+        n(S::BlitsJoined),
+        std::env::var("MANGROVE_D3D12_COPY_ENCODERS")
+            .ok()
+            .filter(|_| order::copy_regions())
             .unwrap_or_else(|| "off".into()),
     );
     tracing::info!("{line}");
@@ -3870,6 +4184,10 @@ static QUEUE_WAITS: Mutex<VecDeque<QueueWait>> = Mutex::new(VecDeque::new());
 
 /// Notes `queue`'s (its address) `Wait` for `value` of `fence`.
 pub(crate) fn queue_wait(queue: usize, fence: &ID3D12Fence, value: u64) {
+    // Its signals stay behind all work while it waits (`fencetime`).
+    if fencetime::placing() {
+        fencetime::queue_waits(queue, fence, value);
+    }
     let mut w = QUEUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
     if w.len() >= 16 {
         w.pop_front();

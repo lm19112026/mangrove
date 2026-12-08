@@ -98,6 +98,48 @@ pub(crate) fn mapping_after_runs(gpu: &Gpu) {
     }
 }
 
+/// Queue waits on the GPU for fences only the CPU signals, not reached yet
+/// (`MangroveQueueWaitCpu`, `lanes::wait_cpu`): the fence and the value.
+/// The wait is an event wait in a Metal 3 command buffer and an encoder
+/// behind the lane's chain; a Metal 4 run is not ordered behind it by the
+/// chain's fences, so while any is pending the batches begun keep their
+/// work on Metal 3 ([`cpu_waits_pending`]).
+static CPU_WAITS: Mutex<Vec<(ID3D12Fence, u64)>> = Mutex::new(Vec::new());
+
+/// Whether [`CPU_WAITS`] may hold a wait not reached yet (read without the
+/// lock on every batch).
+static CPU_WAITING: AtomicBool = AtomicBool::new(false);
+
+/// A queue's work from now on waits on the GPU for `fence` to reach `value`
+/// (the CPU signals it): batches keep their work on Metal 3 until it has.
+pub(crate) fn hold_runs_for(fence: &ID3D12Fence, value: u64) {
+    if !enabled() {
+        return;
+    }
+    let mut waits = CPU_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    waits.push((fence.clone(), value));
+    CPU_WAITING.store(true, Ordering::Release);
+}
+
+/// Whether a queue's wait for a CPU-signalled fence is not reached yet
+/// ([`hold_runs_for`]): a batch begun now keeps its work on Metal 3.
+pub(crate) fn cpu_waits_pending() -> bool {
+    if !CPU_WAITING.load(Ordering::Acquire) {
+        return false;
+    }
+    let mut waits = CPU_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    waits.retain(|(fence, value)| {
+        fence
+            .cast_object_ref::<Fence>()
+            .is_ok_and(|f| f.value.lock().unwrap_or_else(|e| e.into_inner()).0 < *value)
+    });
+    let pending = !waits.is_empty();
+    if !pending {
+        CPU_WAITING.store(false, Ordering::Release);
+    }
+    pending
+}
+
 /// Whether the Metal 4 run was told about once (its failure keeps the
 /// batch's work on Metal 3, told once like a `stub`).
 static TOLD: AtomicBool = AtomicBool::new(false);

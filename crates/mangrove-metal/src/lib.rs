@@ -31,6 +31,7 @@ pub mod interpolator;
 pub mod mvfg;
 pub mod present;
 pub mod render;
+pub mod tghint;
 
 /// A Metal object as `winemetal` names it (`obj_handle_t`; 0 is none).
 pub type Handle = u64;
@@ -425,6 +426,27 @@ pub enum CommandBufferStatus {
     Error = 5,
 }
 
+/// `WMTCaptureDestination` values (Xcode's Metal frame capture).
+pub mod capture {
+    /// The capture goes to the developer tools (Xcode's window).
+    pub const DEVELOPER_TOOLS: u8 = 1;
+    /// The capture is a GPU trace document written to the output URL.
+    pub const GPU_TRACE_DOCUMENT: u8 = 2;
+}
+
+/// `WMTCaptureInfo`: what a capture records and where its document goes.
+/// `output_url` is wine's unix path of the document as a C string (the unix
+/// side turns it into a file URL; a Windows path's backslashes are
+/// file-name characters there, not separators); [`capture::DEVELOPER_TOOLS`]
+/// ignores it, so it is the path even there.
+#[repr(C)]
+#[derive(Debug)]
+pub struct CaptureInfo {
+    pub capture_object: Handle,
+    pub output_url: ConstMemoryPointer,
+    pub destination: u8,
+}
+
 /// The `winemetal` exports used so far, loaded once.
 #[allow(non_snake_case)]
 pub struct Winemetal {
@@ -465,6 +487,13 @@ pub struct Winemetal {
     pub MTLDevice_newFence: unsafe extern "C" fn(Handle) -> Handle,
     /// `property::*` of a command buffer.
     pub MTLCommandBuffer_property: unsafe extern "C" fn(Handle, u32) -> u64,
+    /// The process's shared capture manager (Xcode's Metal frame capture).
+    pub MTLCaptureManager_sharedCaptureManager: unsafe extern "C" fn() -> Handle,
+    /// Starts a capture of `info`'s object. The boolean is not winemetal's
+    /// to give: the unix side leaves the call's result out of the return, so
+    /// the document after the stop is the proof of a start.
+    pub MTLCaptureManager_startCapture: unsafe extern "C" fn(Handle, *mut CaptureInfo) -> bool,
+    pub MTLCaptureManager_stopCapture: unsafe extern "C" fn(Handle),
     /// Shared events, where this winemetal exports them ([`Events`]).
     pub events: Option<Events>,
 }
@@ -565,6 +594,9 @@ impl Winemetal {
             NSString_getCString: export!(NSString_getCString),
             MTLDevice_newFence: export!(MTLDevice_newFence),
             MTLCommandBuffer_property: export!(MTLCommandBuffer_property),
+            MTLCaptureManager_sharedCaptureManager: export!(MTLCaptureManager_sharedCaptureManager),
+            MTLCaptureManager_startCapture: export!(MTLCaptureManager_startCapture),
+            MTLCaptureManager_stopCapture: export!(MTLCaptureManager_stopCapture),
         })
     }
 
@@ -721,6 +753,19 @@ impl Winemetal {
         library: Handle,
         function: &std::ffi::CStr,
     ) -> Result<Handle, &'static str> {
+        self.compute_pipeline_flagged(device, library, function, false)
+    }
+
+    /// [`Winemetal::compute_pipeline_in`] with winemetal's one
+    /// threadgroup-size field: whether the size is a whole number of SIMD
+    /// groups (it has no field for the largest size).
+    pub fn compute_pipeline_flagged(
+        &self,
+        device: Handle,
+        library: Handle,
+        function: &std::ffi::CStr,
+        multiple_of_width: bool,
+    ) -> Result<Handle, &'static str> {
         // SAFETY: winemetal calls on the caller's live device and library;
         // `function` outlives them.
         unsafe {
@@ -737,7 +782,7 @@ impl Winemetal {
                 num_binary_archives_for_lookup: 0,
                 fail_on_binary_archive_miss: false,
                 padding: 0,
-                tgsize_is_multiple_of_sgwidth: false,
+                tgsize_is_multiple_of_sgwidth: multiple_of_width,
                 immutable_buffers: 0,
             };
             let mut error = 0;
@@ -1141,6 +1186,9 @@ pub struct Msc {
     /// Indirect command buffers for `ExecuteIndirect`'s dispatches: `None`
     /// from an older mangrovemsc.
     icb: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+    /// The env mirror into the unix library's C environ: `None` from an
+    /// older mangrovemsc.
+    set_env: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
 }
 
 /// A request about the pipeline archive (`crates/mangrovemsc-unix`'s
@@ -1171,6 +1219,18 @@ pub struct ArchiveParams {
 }
 
 const _: () = assert!(size_of::<ArchiveParams>() == 912);
+
+/// One env entry mirrored into the C environ the unix library reads
+/// (`crates/mangrovemsc-unix`'s `archive::SetEnvParams`, field for field):
+/// see [`Msc::set_env`].
+#[repr(C)]
+#[derive(Default)]
+pub struct SetEnvParams {
+    pub name: *const c_char,
+    pub value: *const c_char,
+}
+
+const _: () = assert!(size_of::<SetEnvParams>() == 16);
 
 /// What the pipeline archive says of itself ([`Msc::archive_open`],
 /// [`Msc::archive_write`]).
@@ -1265,9 +1325,12 @@ struct ArchivedParams {
     render: *mut render::PipelineParams,
     pso: u64,
     error: [u8; 256],
+    /// In (kind 2): `maxTotalThreadsPerThreadgroup`.
+    max_threads: u32,
+    reserved: u32,
 }
 
-const _: () = assert!(size_of::<ArchivedParams>() == 296);
+const _: () = assert!(size_of::<ArchivedParams>() == 304);
 
 /// The NUL-terminated text in `bytes`.
 #[cfg(windows)]
@@ -1591,6 +1654,9 @@ pub mod icb_op {
     pub const ENCODE: u32 = 3;
     /// The ICB's first commands on the encoder.
     pub const EXECUTE: u32 = 4;
+    /// As `ICB_PIPELINE`, with the threadgroup size in `count`
+    /// (`MANGROVE_TG_HINT`).
+    pub const ICB_PIPELINE_SIZED: u32 = 5;
 }
 
 /// The bytes of the encode kernel's parameters
@@ -1780,6 +1846,7 @@ impl Msc {
                         tiles: optional(c"mangrove_msc_tiles"),
                         mtl4: optional(c"mangrove_msc_mtl4"),
                         icb: optional(c"mangrove_msc_icb"),
+                        set_env: optional(c"mangrove_msc_set_env"),
                     })
                 }
             })
@@ -2087,10 +2154,37 @@ impl Msc {
         self.archive_call(&mut p)
     }
 
+    /// Mirrors one env entry into the C environ the unix library reads: an
+    /// env a parent set programmatically is in the process's PEB and not in
+    /// its C environ, and the unix library reads the C environ (the
+    /// archive's folder and the conversion key on the env). `Err` when this
+    /// mangrovemsc has no such call: an older one mirrors nothing.
+    pub fn set_env(&self, name: &str, value: &str) -> Result<(), String> {
+        let f = self
+            .set_env
+            .ok_or("this mangrovemsc mirrors no env into the unix library")?;
+        let c_name =
+            std::ffi::CString::new(name).map_err(|_| format!("the env name {name:?} has a NUL"))?;
+        let c_value = std::ffi::CString::new(value)
+            .map_err(|_| format!("the env value of {name:?} has a NUL"))?;
+        let mut p = SetEnvParams {
+            name: c_name.as_ptr(),
+            value: c_value.as_ptr(),
+        };
+        // SAFETY: mangrovemsc's call with a block that outlives it; the
+        // strings are the caller's, live for the call.
+        if unsafe { f((&raw mut p).cast()) } != 0 {
+            return Err(format!("the unix library refused the env entry {name:?}"));
+        }
+        Ok(())
+    }
+
     /// A compute pipeline of `function`, looked up in the archive and else
     /// compiled (and added to it), described as winemetal's
     /// `MTLDevice_newComputePipelineState` describes one; whether it was
-    /// found.
+    /// found. With a `hint` ([`tghint`]) the descriptor carries the
+    /// threadgroup size (kind 2: a mangrovemsc without it refuses, which
+    /// the caller sees as an error).
     ///
     /// # Safety
     /// `device` and `function` are live Metal objects.
@@ -2098,24 +2192,67 @@ impl Msc {
         &self,
         device: Handle,
         function: Handle,
+        hint: Option<tghint::Hint>,
     ) -> Result<(Handle, bool), String> {
         let f = self
             .archived_pipeline
             .ok_or("this mangrovemsc keeps no pipeline archive")?;
         let mut p = ArchivedParams {
-            kind: 0,
+            kind: if hint.is_some() { 2 } else { 0 },
             hit: 0,
             device,
             function,
             render: std::ptr::null_mut(),
             pso: 0,
             error: [0; 256],
+            max_threads: hint.map_or(0, |h| h.max_threads),
+            reserved: 0,
         };
         // SAFETY: by the caller; the block outlives the call.
         if unsafe { f((&raw mut p).cast()) } != 0 || p.pso == 0 {
             return Err(text_of(&p.error));
         }
         Ok((p.pso, p.hit != 0))
+    }
+
+    /// A compute pipeline of `function` of `library` carrying the threadgroup
+    /// size `hint` ([`tghint`]): made by mangrovemsc (with the archive when
+    /// it is on) so the descriptor has `maxTotalThreadsPerThreadgroup`; with
+    /// a mangrovemsc that cannot, through winemetal with only the
+    /// multiple-of-width flag (said once).
+    ///
+    /// # Safety
+    /// `device` and `library` are live Metal objects.
+    pub unsafe fn compute_hinted(
+        &self,
+        wm: &Winemetal,
+        device: Handle,
+        library: Handle,
+        function: &std::ffi::CStr,
+        hint: tghint::Hint,
+    ) -> Result<Handle, String> {
+        // SAFETY: winemetal calls on the caller's live objects.
+        let f = unsafe { (wm.MTLLibrary_newFunction)(library, function.as_ptr()) };
+        if f == 0 {
+            return Err("no such function in the library".into());
+        }
+        // SAFETY: the live device and the function made above.
+        let made = unsafe { self.archived_compute(device, f, Some(hint)) };
+        // SAFETY: the function made above, released once.
+        unsafe { (wm.NSObject_release)(f) };
+        match made {
+            Ok((pso, _)) => Ok(pso),
+            Err(why) => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    eprintln!(
+                        "mangrove: tg-hint: this mangrovemsc cannot set the largest size ({why}); only the multiple-of-width flag is set"
+                    );
+                });
+                wm.compute_pipeline_flagged(device, library, function, hint.multiple_of_width)
+                    .map_err(str::to_owned)
+            }
+        }
     }
 
     /// As [`Msc::render_pipeline`], looked up in the archive first and
@@ -2138,6 +2275,8 @@ impl Msc {
             render: &raw mut *r,
             pso: 0,
             error: [0; 256],
+            max_threads: 0,
+            reserved: 0,
         };
         // SAFETY: by the caller; the blocks outlive the call.
         if unsafe { f((&raw mut p).cast()) } != 0 {

@@ -345,7 +345,7 @@ mod tests {
 
     #[test]
     fn a_closed_menu_ignores_presses() {
-        let r = registry(&[]);
+        let r = registry(&[("MANGROVE_HUD", "off")]);
         let mut m = Menu::default();
         assert_eq!(m.press(&r, Key::Accept), Effect::Nothing);
         assert_eq!(r.get(Id::Hud), 0);
@@ -368,7 +368,7 @@ mod tests {
 
     #[test]
     fn left_right_and_accept_change_the_selected_setting() {
-        let r = registry(&[]);
+        let r = registry(&[("MANGROVE_HUD", "off")]);
         let mut m = Menu::default();
         m.open();
         assert_eq!(

@@ -17,11 +17,16 @@
 //! A mismatch is logged with the heap, the slot, the record and both
 //! entries; the frame report's line counts them (must be 0).
 
+#[cfg(windows)]
 use std::collections::HashMap;
+#[cfg(windows)]
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(windows)]
+use std::sync::{Arc, Mutex};
 
+#[cfg(windows)]
 use super::host::HostHeap;
 
 /// Whether `MANGROVE_GPU_VIEWS_HEAD=check` is set.
@@ -37,8 +42,10 @@ fn enabled_from(value: Option<&str>) -> bool {
 /// How many slots of one heap a head samples.
 const SAMPLE: usize = 24;
 /// How many heads wait for their landing at most.
+#[cfg(windows)]
 const PENDING_MAX: usize = 64;
 /// How many mismatches are logged one by one.
+#[cfg(windows)]
 const LOGGED: u64 = 200;
 
 /// Up to `n` slots of `runs` (first slot, end slot), spread evenly over
@@ -69,9 +76,11 @@ fn sample(runs: &[(u32, u32)], n: usize) -> Vec<u32> {
 }
 
 /// One heap's runs in a head: (heap address, title start, step, runs).
+#[cfg(windows)]
 pub(crate) type HeadRuns = (usize, u64, u64, Vec<(u32, u32)>);
 
 /// One head's sample of one heap, waiting for the head to land.
+#[cfg(windows)]
 struct Pending {
     heap: usize,
     fence: u64,
@@ -80,9 +89,11 @@ struct Pending {
     slots: Vec<(u32, [u32; 3])>,
 }
 
+#[cfg(windows)]
 static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
 
 /// The CPU-made twin of a heap, by the heap's address.
+#[cfg(windows)]
 static SCRATCH: Mutex<Option<HashMap<usize, Arc<HostHeap>>>> = Mutex::new(None);
 
 /// `[heads checked, slots compared, equal, skipped (rewritten or missed), mismatches]`.
@@ -91,6 +102,7 @@ static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// At a head's queueing: samples `runs` of the heap at `heap` (title slots
 /// from `start`, `step` bytes apart) and remembers their records, to be
 /// compared once `fence` has landed.
+#[cfg(windows)]
 pub(crate) fn queue(heap: usize, fence: u64, start: u64, step: u64, runs: &[(u32, u32)]) {
     let slots: Vec<(u32, [u32; 3])> = sample(runs, SAMPLE)
         .into_iter()
@@ -136,8 +148,11 @@ fn classify(gpu: [u64; 3], cpu: [u64; 3]) -> Option<usize> {
     None
 }
 
+#[cfg(windows)]
 type ReadFn = unsafe extern "system" fn(*mut c_void, u32, u32, *mut [u64; 3]) -> i32;
 
+/// The d3d12 export that reads the heap entries back (`MangroveReadHeapEntries`).
+#[cfg(windows)]
 fn read_api() -> Option<ReadFn> {
     static API: OnceLock<Option<ReadFn>> = OnceLock::new();
     *API.get_or_init(|| {
@@ -154,6 +169,7 @@ fn read_api() -> Option<ReadFn> {
     })
 }
 
+#[cfg(windows)]
 fn entry(heap: &HostHeap, slot: u32) -> Option<[u64; 3]> {
     let api = read_api()?;
     let mut out = [0u64; 3];
@@ -166,6 +182,7 @@ fn entry(heap: &HostHeap, slot: u32) -> Option<[u64; 3]> {
 /// pending head's sample whose submission has landed. `owed` is each
 /// heap's slots the heads left to the CPU: (title start, heap address,
 /// step, slots).
+#[cfg(windows)]
 pub(crate) fn drain(landed: u64, owed: &[(u64, usize, u64, Vec<u32>)]) {
     let ready: Vec<Pending> = {
         let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());

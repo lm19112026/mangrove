@@ -528,6 +528,9 @@ pub(crate) enum Cmd {
     /// What follows in the list is the title's work of this queue type
     /// (`queues`, `MANGROVE_QUEUE_TIMES`).
     Queue(u8),
+    /// The title's PIX event (`labels`, `MANGROVE_ENCODER_LABELS=1`): what
+    /// the Metal encoders after it are named under.
+    Event(labels::Event),
 }
 
 /// A command list's recorded commands plus metadata captured during recording.
@@ -564,6 +567,16 @@ pub struct Fence {
     pub(crate) asked: std::sync::atomic::AtomicU64,
     /// Its side on the GPU between lanes (`lanes`).
     pub(crate) gpu: Mutex<lanes::FenceGpu>,
+    /// `value.0` for `GetCompletedValue` without the lock
+    /// (`MANGROVE_FENCE_EARLY=poll`), set once a reach has set its events;
+    /// while `reaching`, the lock is taken instead.
+    pub(crate) completed: std::sync::atomic::AtomicU64,
+    pub(crate) reaching: std::sync::atomic::AtomicBool,
+    /// `MANGROVE_FENCE_LATENCY`: when the last reach that raised it set its
+    /// events (`fencetime::qpc_ns`), and the highest value a
+    /// `GetCompletedValue` has seen since.
+    pub(crate) set_ns: std::sync::atomic::AtomicU64,
+    pub(crate) polled: std::sync::atomic::AtomicU64,
 }
 
 #[implement(ID3D12DescriptorHeap)]
@@ -666,6 +679,7 @@ mod exact;
 mod exec;
 mod external;
 mod features;
+pub mod fencetime;
 mod formats;
 pub mod gpu_views;
 mod graphics;
@@ -675,6 +689,7 @@ mod icb;
 mod indirect;
 mod keeper;
 mod kernels;
+mod labels;
 mod lanes;
 mod memheap;
 mod msvc;
@@ -784,6 +799,50 @@ pub unsafe extern "system" fn MangroveRelease(queue: *mut c_void) -> HRESULT {
         S_OK
     } else {
         S_FALSE
+    }
+}
+
+/// `MangroveQueueWaitCpu`: the queue's work submitted from now on waits on
+/// the GPU until `fence` reaches `value`, where the fence is one only the
+/// CPU signals (`ID3D12Fence::Signal`). D3D12's `Wait` does nothing on the
+/// GPU for such a fence on one lane (the queues' work runs in submission
+/// order); this one holds the queue's later work on the GPU, so it can be
+/// encoded and committed before the CPU signals. `S_OK` where the wait holds
+/// on the GPU (or the fence reached the value already); `S_FALSE` where it
+/// cannot (no shared events, work waited for piece by piece): the caller
+/// waits on the CPU before it submits. mangrove-gpu's flights behind a
+/// landing (`MANGROVE_FLIGHTS_OVERLAP=1`) use it.
+///
+/// # Safety
+/// `queue` is a live `ID3D12CommandQueue` of ours and `fence` a live
+/// `ID3D12Fence` of ours.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn MangroveQueueWaitCpu(
+    queue: *mut c_void,
+    fence: *mut c_void,
+    value: u64,
+) -> HRESULT {
+    let Some(gpu) = gpu() else {
+        return E_FAIL;
+    };
+    if queue.is_null() || fence.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: by the caller.
+    let (Some(q), Some(f)) = (
+        unsafe { ID3D12CommandQueue::from_raw_borrowed(&queue) },
+        unsafe { ID3D12Fence::from_raw_borrowed(&fence) },
+    ) else {
+        return E_POINTER;
+    };
+    let Ok(ours) = q.cast_object_ref::<Queue>() else {
+        return E_INVALIDARG;
+    };
+    let at = std::ptr::from_ref(ours) as usize;
+    match lanes::wait_cpu(gpu, ours.lane, at, f, value) {
+        Ok(true) => S_OK,
+        Ok(false) => S_FALSE,
+        Err(e) => e.code(),
     }
 }
 
