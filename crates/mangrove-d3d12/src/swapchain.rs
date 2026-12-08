@@ -52,7 +52,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::{CreateSemaphoreW, GetCurrentProcess, ReleaseSemaphore};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-mod pacing;
+pub(crate) mod pacing;
 use pacing::Pacing;
 
 #[implement(IDXGISwapChain4)]
@@ -104,6 +104,9 @@ struct PendingPresent {
     /// Whether its end is a sample of the GPU's cadence (`pacing`): shown
     /// at once by its interval, its drawable not late.
     sample: bool,
+    /// Whether its drawable came late (shown at once by its interval, past
+    /// the pacing bound): no sample, but kept in the run with a hold.
+    late: bool,
 }
 
 impl Drop for PendingPresent {
@@ -738,6 +741,9 @@ impl SwapChain {
             submit::add(submit::S::PacedPresents, 1);
             submit::add(submit::S::PacedUs, (min_duration * 1e6) as u64);
         }
+        // The period held across a late present (`MANGROVE_PACING_HOLD`),
+        // read once; the late present's GPU end keeps the cadence's run.
+        let hold = pacing::hold_mode();
         // The present before, not waited for: how it ended, and its sample
         // of the cadence, if it is done. One still running a frame later
         // gives none (nothing waits for it).
@@ -754,10 +760,16 @@ impl SwapChain {
                         )
                     };
                     if let Pacing::Gpu(cadence) = &mut s.pacing
-                        && before.sample
                         && at != 0
                     {
-                        cadence.record(u64::from(before.n), at as f64 / 1e9);
+                        if before.sample {
+                            cadence.record(u64::from(before.n), at as f64 / 1e9);
+                        } else if before.late && hold != 0 {
+                            submit::add(submit::S::PacingHeld, 1);
+                            if hold == 1 {
+                                cadence.note_missed(u64::from(before.n), at as f64 / 1e9);
+                            }
+                        }
                     }
                 }
                 mangrove_metal::CommandBufferStatus::Error => {
@@ -767,20 +779,27 @@ impl SwapChain {
             }
         }
         // A present the interval shows at once is a sample of the GPU's
-        // cadence, unless its drawable was late (`pacing`).
+        // cadence, unless its drawable was late (`pacing`); a late one is
+        // kept in the run with a hold, its end noted but not sampled.
         let sample = shown_drawable && gpu_timed && drawable_wait < pacing::DRAWABLE_WAIT;
+        let late = shown_drawable && gpu_timed && drawable_wait >= pacing::DRAWABLE_WAIT;
         if unwaited != 0 {
             s.pending = Some(PendingPresent {
                 wm: gpu.wm,
                 cmdbuf: unwaited,
                 n,
                 sample,
+                late,
             });
-        } else if let Pacing::Gpu(cadence) = &mut s.pacing
-            && sample
-            && end != 0
-        {
-            cadence.record(u64::from(n), end as f64 / 1e9);
+        } else if let Pacing::Gpu(cadence) = &mut s.pacing {
+            if sample && end != 0 {
+                cadence.record(u64::from(n), end as f64 / 1e9);
+            } else if late && hold != 0 {
+                submit::add(submit::S::PacingHeld, 1);
+                if hold == 1 {
+                    cadence.note_missed(u64::from(n), end as f64 / 1e9);
+                }
+            }
         }
         if shown && copy_out {
             let presents = n;

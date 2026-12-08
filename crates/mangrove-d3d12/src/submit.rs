@@ -1149,6 +1149,10 @@ impl Batch {
         } else {
             (self.order().copy_conflicts(&reads, &writes), false)
         };
+        if noted {
+            // The copy runs on the open blit encoder's commands (`order`).
+            add(S::BlitsJoined, 1);
+        }
         if !can_join || conflicts {
             add(
                 match self.open {
@@ -3342,8 +3346,14 @@ pub(crate) enum S {
     /// and the least times their drawables were asked to wait.
     PacedPresents,
     PacedUs,
+    /// Presents whose drawable came late: the period holds across them
+    /// (`MANGROVE_PACING_HOLD=1`), or they are counted without holding
+    /// (`=check`).
+    PacingHeld,
     Barriers,
     BlitsKept,
+    /// Copies that joined an open blit encoder instead of one of their own.
+    BlitsJoined,
     FenceWaits,
     Joins,
     BlitAfterBlit,
@@ -3659,8 +3669,22 @@ pub(crate) fn report() {
     // Committed buffers made and taken again (`recycle`).
     let buffers = crate::recycle::report(per) + &crate::queues::report(per);
     let paced = if g(S::PacedPresents) > 0 {
+        let held = if g(S::PacingHeld) > 0 {
+            format!(
+                "; {:.1} presents whose drawable came late {} the period across them (MANGROVE_PACING_HOLD {})",
+                n(S::PacingHeld),
+                if crate::swapchain::pacing::hold_mode() == 1 {
+                    "held"
+                } else {
+                    "would have held"
+                },
+                std::env::var("MANGROVE_PACING_HOLD").unwrap_or_default(),
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "; presents paced from GPU completion {:.1}, at least {:.1} ms apart",
+            "; presents paced from GPU completion {:.1}, at least {:.1} ms apart{held}",
             n(S::PacedPresents),
             g(S::PacedUs) as f64 / 1e3 / g(S::PacedPresents) as f64
         )
@@ -3865,7 +3889,8 @@ pub(crate) fn report() {
          pass), attachments a pass need not load for a discard {:.1} (MANGROVE_D3D12_DISCARDS {}); geometry pipelines' groups worked out in {:.1} kernel runs (MANGROVE_D3D12_GROUPS_AHEAD {}), the look \
          aheads for them ended at a barrier of named resources {:.1}, at an aliasing barrier or one of every unordered \
          access {:.1}; clears taken by the next pass as its load action {:.1}, made passes that share them {:.1} \
-         (MANGROVE_D3D12_CLEARS_AHEAD {})",
+         (MANGROVE_D3D12_CLEARS_AHEAD {}); copies that shared an open blit encoder {:.1} \
+         (MANGROVE_D3D12_COPY_ENCODERS {})",
         n(S::ClearPasses),
         n(S::PassesAfterClear),
         n(S::PassesReopened),
@@ -3892,6 +3917,11 @@ pub(crate) fn report() {
         std::env::var("MANGROVE_D3D12_CLEARS_AHEAD")
             .ok()
             .filter(|_| crate::draw::clears_ahead())
+            .unwrap_or_else(|| "off".into()),
+        n(S::BlitsJoined),
+        std::env::var("MANGROVE_D3D12_COPY_ENCODERS")
+            .ok()
+            .filter(|_| order::copy_regions())
             .unwrap_or_else(|| "off".into()),
     );
     tracing::info!("{line}");
