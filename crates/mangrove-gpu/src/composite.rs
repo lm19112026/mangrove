@@ -74,8 +74,9 @@ Texture2D<float4> picture : register(t0);
 Texture2D<float4> overlay : register(t1);
 RWTexture2D<float4> result : register(u0);
 #ifdef HUD
-// The in-game overlay's words (mangrove-core's `overlay::screen::Screen::words`):
-// the header, the 16 colors, the font, the cells and the graph's values.
+// The menu's and the log console's words (mangrove-core's
+// `overlay::screen::Screen::words`): the header, the 16 colors, the font and
+// the cells.
 StructuredBuffer<uint> hud : register(t2);
 
 float3 hud_color(uint i) {
@@ -99,32 +100,6 @@ float4 hud_apply(uint2 px, float4 c) {
     if (q.x >= cols * 6 * scale || q.y >= rows * 9 * scale) return float4(shaded, c.a);
     uint2 cell = q / uint2(6 * scale, 9 * scale);
     uint2 inner = (q % uint2(6 * scale, 9 * scale)) / scale;
-    uint graph_cols = hud[7];
-    if (graph_cols != 0 && cell.x >= hud[5] && cell.x < hud[5] + graph_cols
-        && cell.y >= hud[6] && cell.y < hud[6] + hud[8]) {
-        uint width = graph_cols * 6 * scale;
-        uint height = hud[8] * 9 * scale;
-        uint x = q.x - hud[5] * 6 * scale;
-        uint y = q.y - hud[6] * 9 * scale;
-        uint count = hud[9];
-        uint top = max(hud[10], 1);
-        uint target = hud[11];
-        uint from_right = (width - 1 - x) / scale;
-        uint above = height - 1 - y;
-        uint mark = target * height / top;
-        if (above / scale == mark / scale && mark < height) return float4(hud_color(6), c.a);
-        if (from_right < count) {
-            uint idx = count - 1 - from_right;
-            uint pair = hud[hud[14] + idx / 2];
-            uint ms = (idx & 1) != 0 ? (pair >> 16) : (pair & 0xFFFF);
-            uint bar = max(min(ms, top) * height / top, scale);
-            if (above < bar) {
-                uint pick = ms <= target ? 3 : (ms <= 2 * target ? 4 : 5);
-                return float4(hud_color(pick), c.a);
-            }
-        }
-        return float4(shaded, c.a);
-    }
     uint v = hud[hud[13] + cell.y * cols + cell.x];
     uint code = v & 255;
     float3 color = shaded;
@@ -1194,7 +1169,7 @@ mod tests {
     /// The overlay's pass draws what the CPU drawing of the same words does.
     #[test]
     fn the_overlay_is_drawn_over_the_final_picture_as_the_cpu_drawing_is() {
-        use mangrove_core::overlay::screen::{Graph, Screen, color};
+        use mangrove_core::overlay::screen::{Screen, color};
         let Some(host) = crate::host::host() else {
             assert!(
                 !crate::switch::on("MANGROVE_TEST_NO_SKIP"),
@@ -1220,19 +1195,11 @@ mod tests {
         upload.close();
         host.execute(&[&upload]);
 
-        let mut screen = Screen::new(14, 6);
-        screen.put(0, 0, "Rendered 29.8", color::GREEN, 0);
+        let mut screen = Screen::new(14, 3);
+        screen.put(0, 0, "MANGROVE MENU", color::GREEN, 0);
         screen.put(0, 1, "g{[~|", color::WHITE, color::SELECT);
         screen.fill_row(2, color::SELECT);
         screen.put(1, 2, "AzQ09", color::YELLOW, color::SELECT);
-        screen.graph = Some(Graph {
-            col: 0,
-            row: 3,
-            cols: 14,
-            rows: 3,
-            values: vec![80, 200, 333, 400, 900, 1000, 50, 650],
-            top: 1000,
-        });
         for scale in [1, 2] {
             let origin = (8 * scale, 6 * scale);
             let words = screen.words(origin, scale);

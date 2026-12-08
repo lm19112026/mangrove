@@ -438,6 +438,23 @@ fn the_native_hud_panel_comes_up_over_the_window_and_goes_when_turned_off() {
     // SAFETY: relaxed stores.
     unsafe { facts(1, 0, 1, 1) };
     assert_eq!(wait_for(1), 1, "the panel comes up");
+    // The menu's corner and detail: a change takes the panel down and puts
+    // it up again with them (the call is absent from an older d3d12.dll).
+    // SAFETY: plain module query; the export has this signature.
+    let options: Option<unsafe extern "system" fn(u32, u32)> = unsafe {
+        let module = GetModuleHandleA(s!("d3d12.dll")).expect("our d3d12.dll");
+        GetProcAddress(module, s!("MangroveHudOptions"))
+            .map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, _>(f))
+    };
+    let options = options.expect("MangroveHudOptions");
+    // SAFETY: relaxed stores.
+    unsafe { options(0, 0) };
+    present_for(600);
+    assert_eq!(wait_for(1), 1, "up with the host's first options");
+    // SAFETY: relaxed stores.
+    unsafe { options(3, 1) };
+    assert_eq!(wait_for(0), 0, "the panel goes down for new options");
+    assert_eq!(wait_for(1), 1, "and comes up again with them");
     // SAFETY: relaxed stores.
     unsafe { facts(0, 0, 0, 0) };
     assert_eq!(wait_for(0), 0, "the panel goes when the HUD is off");

@@ -415,12 +415,19 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
-/// Like [`SUBMISSION_US`] but never reset, kept only while the in-game overlay
-/// is visible: what the HUD's host preparing and GPU figures are taken from.
-static HUD_SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-];
+/// Whether a present runs the compositor pass (an extra compute pass, a write
+/// and a copy of the output): never for a test pattern or a picture it cannot
+/// sample; else when the picture needs it (`needed`: a second plane, another
+/// output size, a grade) or the menu or the log console is drawn into it
+/// (`overlay_open`). The HUD is the native panel and never makes it run.
+fn present_uses_pass(
+    test_pattern: bool,
+    can_sample: bool,
+    needed: bool,
+    overlay_open: bool,
+) -> bool {
+    !test_pattern && can_sample && (needed || overlay_open)
+}
 
 /// What generates pictures between the title's own, for the HUD: its name and
 /// how many it makes to each frame.
@@ -3653,11 +3660,6 @@ impl Host {
     ) {
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
-        if mangrove_core::overlay::visible() {
-            HUD_SUBMISSION_US[0]
-                .fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
-            HUD_SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
-        }
         // The host resets a device whose submission runs for about 2 s.
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines = pipeline_names(runs.iter().map(|l| {
@@ -9825,22 +9827,11 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "mangrove_gpu::frame", token = crate::frame::current(), "present");
         self.frames += 1;
-        // The native HUD's facts (a macOS panel over the window; the
-        // in-frame one stays off while it is up).
+        // The native HUD's facts (a macOS panel over the window; nothing of
+        // the HUD is drawn into the frame).
         {
             let (fg_mode, fg_per_frame) = hud_frame_generation();
             crate::hud_native::frame(crate::external::framegen_generated(), fg_mode, fg_per_frame);
-        }
-        // The in-game overlay's statistics: one frame the title rendered.
-        if mangrove_core::overlay::visible() {
-            let (fg_mode, fg_per_frame) = hud_frame_generation();
-            mangrove_core::overlay::note_frame(&mangrove_core::overlay::FrameFacts {
-                generated: crate::external::framegen_generated(),
-                prepare_us: HUD_SUBMISSION_US[0].load(Ordering::Relaxed),
-                gpu_us: HUD_SUBMISSION_US[1].load(Ordering::Relaxed),
-                fg_mode,
-                fg_per_frame,
-            });
         }
         crate::caption::presented(hwnd);
         crate::memory::log_frame();
@@ -10358,12 +10349,17 @@ impl Host {
         // The grade works on what a UNORM view reads (`swap_format`).
         let grade =
             crate::composite::grade().filter(|_| crate::composite::gradable(picture_format));
-        // The in-game overlay (HUD or menu) draws in the pass, over the
-        // final picture; with it off nothing here runs.
+        // The menu (F10) or the log console (F8) draws in the pass, over the
+        // final picture, and only while one of them is open; with both shut
+        // nothing here runs. The HUD is the native panel: it never makes the
+        // pass run.
         let hud_on = !test_pattern && can_sample && mangrove_core::overlay::visible();
-        let use_pass = !test_pattern
-            && can_sample
-            && (overlay.is_some() || size != native || grade.is_some() || hud_on);
+        let use_pass = present_uses_pass(
+            test_pattern,
+            can_sample,
+            overlay.is_some() || size != native || grade.is_some(),
+            hud_on,
+        );
         let (width, height) = if use_pass { size } else { native };
         let format = if use_pass {
             crate::composite::result_format(picture_format)
@@ -12489,3 +12485,46 @@ mod waiting_on_tests {
 /// memory is read in place (`crate::tiled`).
 #[cfg(test)]
 mod tiled_tests;
+
+/// The HUD is the native panel: with it on and the menu and the console shut,
+/// a present takes the compositor pass for the same reasons it does with the
+/// HUD off, and for no other.
+#[cfg(test)]
+mod hud_pass_tests {
+    use super::present_uses_pass;
+    use mangrove_core::overlay::{self, Id};
+
+    // The process-wide overlay is shared, so one test walks through it.
+    #[test]
+    fn the_native_hud_never_makes_a_present_take_the_compositor_pass() {
+        let registry = overlay::registry();
+        let pass = |needed: bool| {
+            let hud_on = overlay::visible();
+            present_uses_pass(false, true, needed, hud_on)
+        };
+        let mut seen = Vec::new();
+        for hud in [0, 1] {
+            registry.set(Id::Hud, hud);
+            assert!(!overlay::visible(), "HUD {hud}, menu and console shut");
+            seen.push((pass(false), pass(true)));
+        }
+        assert_eq!(
+            seen[0], seen[1],
+            "HUD native takes the pass as HUD off does"
+        );
+        assert_eq!(
+            seen[1],
+            (false, true),
+            "no pass unless the picture needs it"
+        );
+        // The console, while it is shown, does force it, and only then.
+        registry.set(Id::ConsoleShow, 1);
+        assert!(pass(false));
+        registry.set(Id::ConsoleShow, 0);
+        assert!(!pass(false));
+        // Never for a test pattern or a picture the pass cannot sample.
+        assert!(!present_uses_pass(true, true, true, true));
+        assert!(!present_uses_pass(false, false, true, true));
+        registry.set(Id::Hud, 1);
+    }
+}
