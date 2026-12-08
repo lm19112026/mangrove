@@ -940,7 +940,15 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         // Where passes' attachments are counted (`actions`), the lists'
         // commands are taken first: what follows a pass's last draw in the
         // submission decides its store actions.
-        if actions::counting() {
+        // `MANGROVE_ENCODE_PARALLEL=<n>`: `MANGROVE_FRAME_BUDGET=1`'s counting
+        // alone does not need the walk in order (each part looks ahead in all
+        // the lists, `parallel::encode`); `check` keeps the walk.
+        let ordered = if parallel::config().relaxed && !parallel::config().check {
+            actions::counting_in_order()
+        } else {
+            actions::counting()
+        };
+        if ordered {
             let all: Vec<std::sync::Arc<Recorded>> = lists
                 .iter()
                 .flatten()
@@ -955,6 +963,10 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
                 })
                 .collect();
             batch.cursor.lists(&all);
+            // `check`: the plan of a walk that only counts.
+            let planned = (parallel::config().check && !actions::counting_in_order())
+                .then(|| parallel::plan(&all, &batch));
+            let began = std::time::Instant::now();
             for (i, recorded) in all.iter().enumerate() {
                 repeat::executed(&recorded.cmds);
                 let _t = prof::time(prof::P::Run);
@@ -962,12 +974,15 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
                 exec::run(recorded, &mut exec_state, &mut batch);
                 submit::add(submit::S::Lists, 1);
             }
+            if let Some(planned) = planned {
+                planned.observe(began.elapsed());
+            }
         }
         // Taken first, then encoded: in parts on several threads where the
         // submission is large enough (`parallel`, `MANGROVE_D3D12_ENCODE_THREADS`),
         // else one list after another as before.
         let mut all: Vec<std::sync::Arc<Recorded>> = Vec::with_capacity(lists.len());
-        for list in lists.iter().flatten().filter(|_| !actions::counting()) {
+        for list in lists.iter().flatten().filter(|_| !ordered) {
             if let Ok(list) = list.cast_object_ref::<List>() {
                 // A closed list may be executed again, so it keeps its
                 // commands: shared with this encoding where lean, else
@@ -987,14 +1002,21 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
             }
         }
         submit::add(submit::S::Lists, all.len() as u64);
-        if let Some(cuts) = parallel::plan(&all, &batch) {
+        let planned = parallel::plan(&all, &batch);
+        if let Some(cuts) = &planned.cuts {
             let _t = prof::time(prof::P::Run);
-            parallel::encode(&mut batch, all, &cuts);
+            parallel::encode(&mut batch, all, cuts);
         } else {
-            for recorded in &all {
+            let began = std::time::Instant::now();
+            // Counting without the walk above (`MANGROVE_ENCODE_PARALLEL`):
+            // the look ahead has the lists all the same.
+            batch.cursor.lists(&all);
+            for (i, recorded) in all.iter().enumerate() {
                 let _t = prof::time(prof::P::Run);
+                batch.cursor.list = i;
                 exec::run(recorded, &mut exec_state, &mut batch);
             }
+            planned.observe(began.elapsed());
         }
         // Commits what is left.
         let last = prof::time(prof::P::Last);

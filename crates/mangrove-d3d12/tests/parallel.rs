@@ -234,6 +234,15 @@ fn lists_encoded_on_several_threads_run_in_their_order() {
                 ..Default::default()
             })
             .expect("a compute pipeline");
+        // With `MANGROVE_ASYNC_QUEUE=1` a compute queue makes the second
+        // lane, which must not keep the first lane's submissions on one
+        // thread under `MANGROVE_ENCODE_PARALLEL`.
+        let _compute: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                ..Default::default()
+            })
+            .expect("a compute queue");
         let queue: ID3D12CommandQueue = device
             .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
             .expect("a queue");
@@ -294,9 +303,15 @@ fn lists_encoded_on_several_threads_run_in_their_order() {
             );
         }
         let parts = mangrove_d3d12::encoded_parts() - before;
-        assert!(
-            parts >= 8,
-            "the submissions were cut into parts ({parts} on threads)"
-        );
+        // `MANGROVE_ENCODE_PARALLEL=check`: planned and counted, not run.
+        let check = std::env::var("MANGROVE_ENCODE_PARALLEL").is_ok_and(|v| v.starts_with("check"));
+        if check {
+            assert_eq!(parts, 0, "check mode runs nothing in parallel");
+        } else {
+            assert!(
+                parts >= 8,
+                "the submissions were cut into parts ({parts} on threads)"
+            );
+        }
     }
 }
