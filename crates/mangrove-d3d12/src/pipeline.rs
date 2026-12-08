@@ -93,6 +93,7 @@ pub(crate) fn compute(
         args,
         args_len,
         static_samplers: static_samplers(root),
+        access: crate::g2::root_access(root),
         name,
         graphics: None,
     })

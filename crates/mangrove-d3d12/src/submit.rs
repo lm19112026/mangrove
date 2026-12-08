@@ -399,6 +399,9 @@ pub(crate) struct Batch {
     /// converter's heap and argument buffer indices (`bind`), none known
     /// after a kernel of ours set its own.
     pub compute_bound: [Option<(Handle, u64)>; 3],
+    /// `MANGROVE_G2_COUNT` / `MANGROVE_COMPUTE_CONCURRENT`: what the open
+    /// compute encoder's dispatches since its last memory barrier reached.
+    pub g2: crate::g2::Tracker,
     /// Where [`batched`]: dispatches not yet given to the open compute
     /// encoder ([`Batch::flush_compute`]).
     pub compute_pending: cmds::Cmds,
@@ -542,6 +545,7 @@ impl Batch {
             args: [None; 2],
             indirect_params: [None; 3],
             compute_bound: [None; 3],
+            g2: Default::default(),
             compute_pending: cmds::Cmds::default(),
             compute_scratch: cmds::Cmds::default(),
             render_pending: cmds::Cmds::default(),
@@ -617,6 +621,7 @@ impl Batch {
             args: [None; 2],
             indirect_params: [None; 3],
             compute_bound: [None; 3],
+            g2: Default::default(),
             compute_pending: cmds::Cmds::default(),
             compute_scratch: cmds::Cmds::default(),
             render_pending: cmds::Cmds::default(),
@@ -911,14 +916,20 @@ impl Batch {
             },
             1,
         );
+        if matches!(self.open, Open::Blit { .. } | Open::Render(_)) {
+            crate::g2::why(crate::g2::Why::Switch);
+        }
         self.end();
         let _t = prof::time(prof::P::OpenCompute);
         let cmdbuf = self.cmdbuf();
         let wm = self.gpu.wm;
         // SAFETY: winemetal calls on our command buffer; the encoder is
         // held by the batch's pool until it is ended.
-        let encoder =
-            unsafe { (wm.MTLCommandBuffer_computeCommandEncoder)(cmdbuf, concurrent_dispatches()) };
+        let concurrent = concurrent_dispatches() || crate::g2::concurrent() == crate::g2::Mode::On;
+        if concurrent && !concurrent_dispatches() {
+            crate::g2::opened_concurrent();
+        }
+        let encoder = unsafe { (wm.MTLCommandBuffer_computeCommandEncoder)(cmdbuf, concurrent) };
         self.begin(encoder, Kind::Compute, false, &[]);
         if let Some(m) = debug::msc(self.gpu) {
             let label = format!("compute {}", debug::next());
@@ -954,6 +965,9 @@ impl Batch {
     /// A render encoder for `info`, after what is open is ended; the caller
     /// keeps its pass in `open`.
     pub(crate) fn render(&mut self, info: &mut RenderPassInfo) -> Option<Handle> {
+        if !matches!(self.open, Open::Render(_)) {
+            crate::g2::why(crate::g2::Why::Switch);
+        }
         self.end();
         // D6: from here on the batch's compute and copy work stays on
         // Metal 3 (`mtl4`, D6's rest).
@@ -980,6 +994,9 @@ impl Batch {
     /// only where an encoder's commands are kept for it
     /// ([`Batch::batching_encoders`]), its fence waits first among them.
     pub(crate) fn render_later(&mut self, info: &RenderPassInfo) -> bool {
+        if !matches!(self.open, Open::Render(_)) {
+            crate::g2::why(crate::g2::Why::Switch);
+        }
         self.end();
         // D6: as [`Batch::render`], the batch stays on Metal 3.
         self.saw_render = true;
@@ -1248,6 +1265,9 @@ impl Batch {
             if conflicts {
                 self.full_barrier();
             } else {
+                if !matches!(self.open, Open::Blit { .. }) {
+                    crate::g2::why(crate::g2::Why::Switch);
+                }
                 self.end();
             }
             let _t = prof::time(prof::P::OpenBlit);
@@ -1493,6 +1513,7 @@ impl Batch {
             self.blit_kept_run = 0;
         }
         if self.order().barrier_if_kept(can_keep) {
+            crate::g2::why(crate::g2::Why::Barrier);
             self.end();
             self.order().barrier();
         } else if blit {
@@ -1519,6 +1540,7 @@ impl Batch {
     /// encoded before (as across a resource barrier). For GPU work of ours
     /// that later work reads, or that must run behind all earlier work.
     pub(crate) fn full_barrier(&mut self) {
+        crate::g2::why(crate::g2::Why::Barrier);
         self.end();
         self.order().barrier();
     }
@@ -1777,6 +1799,7 @@ impl Batch {
     fn end_encoder(&mut self) -> bool {
         if matches!(self.open, Open::None) {
             self.helper_wrote = false;
+            crate::g2::why(crate::g2::Why::Other);
             return false;
         }
         let _t = prof::time(prof::P::EndEncoder);
@@ -1800,7 +1823,8 @@ impl Batch {
         self.helper_wrote = false;
         match std::mem::replace(&mut self.open, Open::None) {
             Open::None => return false,
-            Open::Compute { encoder, .. } => {
+            Open::Compute { encoder, dispatches } => {
+                crate::g2::ended(0, dispatches);
                 if f != 0 {
                     self.compute_pending.push(CmdFence {
                         base: CmdBase::new(compute::UPDATE_FENCE),
@@ -1816,6 +1840,7 @@ impl Batch {
                 // its command buffer ends at the commit.
             }
             Open::Blit { encoder, .. } => {
+                crate::g2::ended(1, 0);
                 if f != 0 {
                     self.blit_pending.push(CmdFence {
                         base: CmdBase::new(blit::UPDATE_FENCE),
@@ -1829,6 +1854,7 @@ impl Batch {
                 }
             }
             Open::Render(pass) => {
+                crate::g2::ended(2, 0);
                 if f != 0 {
                     self.render_pending.push(rm::FenceOp {
                         base: CmdBase::new(rm::cmd::UPDATE_FENCE),
@@ -4053,6 +4079,7 @@ pub(crate) fn report() {
     );
     tracing::info!("{line}");
     eprintln!("{line}");
+    crate::g2::report(per, unit);
 }
 
 /// Submissions (`ExecuteCommandLists`) so far, which number them.

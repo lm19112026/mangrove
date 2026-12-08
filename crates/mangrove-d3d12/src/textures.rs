@@ -297,6 +297,7 @@ pub(crate) fn bases_kept() -> bool {
         || actions::counting()
         || crate::exec::dispatches_ahead_level() >= 2
         || crate::submit::clears_runs() != crate::submit::ClearsRuns::Off
+        || crate::g2::tracking()
 }
 
 /// The texture `h` views where it is a view of ours, else `h` (where
@@ -807,6 +808,7 @@ pub(crate) fn typed_buffer(
             (t, info.gpu_resource_id)
         }
     };
+    crate::g2::note_backing(tex, r.buffer);
     (
         DescriptorEntry {
             gpu_va: r.gpu + offset,

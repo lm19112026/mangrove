@@ -921,6 +921,11 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                     s.barrier = true;
                     s.barrier_why |= why::BARRIER;
                 }
+                // `MANGROVE_COMPUTE_CONCURRENT`: memory two resources share is
+                // not told apart by their handles.
+                if *aliasing {
+                    batch.g2.poison();
+                }
                 // `MANGROVE_D3D12_ENCODER_ORDER=exact`: transitions taken by
                 // their states.
                 if transitions.is_empty() || !order::exact() {
@@ -2070,6 +2075,7 @@ fn dispatch_with(
     if lean && !batching {
         batch.compute_scratch.clear();
     }
+    let on_mtl4 = batch.mtl4_is(encoder);
     let mut chain = if !lean {
         Out::Chain(Chain::default())
     } else if batching {
@@ -2078,7 +2084,16 @@ fn dispatch_with(
         Out::Cmds(&mut batch.compute_scratch)
     };
     let helper = std::mem::take(&mut batch.helper_wrote);
-    if before > 0 && (barrier || helper || submit::barrier_every_dispatch()) {
+    // `MANGROVE_G2_COUNT` / `MANGROVE_COMPUTE_CONCURRENT`: what this dispatch
+    // reaches decides whether a memory barrier stands before it (`g2`); our
+    // own work and the barriers a UAV clear or indirect records need stay.
+    let mut barrier_stands = before > 0 && (barrier || helper || submit::barrier_every_dispatch());
+    if crate::g2::tracking() {
+        let reach = crate::g2::access(p, &s.roots, &s.heaps, indirect.map(|i| i.0), icb.is_some());
+        let forced = helper || barrier_why & (why::CLEAR | why::INDIRECT) != 0;
+        barrier_stands = batch.g2.decide(&reach, before, barrier_stands, forced) && before > 0;
+    }
+    if barrier_stands {
         // By cause, the first that holds.
         submit::dispatch_barrier(if helper {
             submit::Cause::Ours
@@ -2102,9 +2117,17 @@ fn dispatch_with(
         if named {
             batch.named.clear();
         }
+        // `MANGROVE_BARRIER_PRECISE`: on a Metal 4 run, dispatch to dispatch.
+        let mut barrier_scope = scope::BUFFERS | scope::TEXTURES;
+        if crate::g2::precise() != crate::g2::Mode::Off && on_mtl4 {
+            crate::g2::narrowed();
+            if crate::g2::precise() == crate::g2::Mode::On {
+                barrier_scope |= crate::g2::DISPATCH_ONLY;
+            }
+        }
         chain.push(CmdMemoryBarrier {
             base: CmdBase::new(compute::MEMORY_BARRIER),
-            scope: scope::BUFFERS | scope::TEXTURES,
+            scope: barrier_scope,
         });
     }
     chain.push(CmdSetPso {

@@ -341,6 +341,13 @@ const _: () = {
 /// `MTLStages` of the encoder's own work (`MTLCommandEncoder.h`): every
 /// stage an `MTL4ComputeCommandEncoder` can encode, before every one of
 /// them, which is what D6 starts every barrier with.
+/// `MTLStageDispatch`: a barrier from dispatches to dispatches.
+const STAGE_DISPATCH: u64 = 1 << 27;
+
+/// `CmdMemoryBarrier::scope` bit (`mangrove-d3d12`'s `g2::DISPATCH_ONLY`):
+/// only dispatches before it and after it.
+const DISPATCH_ONLY: u8 = 0x10;
+
 const ENCODER_STAGES: u64 = (1 << 27) | (1 << 28) | (1 << 29); // Dispatch, Blit, AccelerationStructure
 
 /// `MTL4VisibilityOptionDevice`: the barrier's caches flush to the GPU's
@@ -713,11 +720,17 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
                 (false, compute::MEMORY_BARRIER) => {
                     let c = &*cmds.cast::<CmdMemoryBarrier>();
                     if c.scope & (scope::BUFFERS | scope::TEXTURES) != 0 {
+                        // `MANGROVE_BARRIER_PRECISE`: between two dispatches only.
+                        let stages = if c.scope & DISPATCH_ONLY != 0 {
+                            STAGE_DISPATCH
+                        } else {
+                            ENCODER_STAGES
+                        };
                         send!(
                             encoder,
                             c"barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:",
-                            ENCODER_STAGES => u64,
-                            ENCODER_STAGES => u64,
+                            stages => u64,
+                            stages => u64,
                             VISIBILITY_DEVICE => u64;
                             -> ()
                         );
