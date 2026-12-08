@@ -509,7 +509,7 @@ impl SwapChain {
         let bpp = layer_bytes(layer_format);
         let wm = gpu.wm;
         let headless_target = if self.layer == 0 {
-            offscreen(gpu, &mut s, w, h, layer_format)
+            offscreen(gpu, &mut s, w, h, layer_format, convert.is_some())
         } else {
             0
         };
@@ -881,8 +881,17 @@ impl SwapChain {
 }
 
 /// Headless: the texture of ours copies go to, at `width` x `height` in the
-/// layer format `format`, made again when those change.
-fn offscreen(gpu: &Gpu, s: &mut State, width: u32, height: u32, format: u32) -> Handle {
+/// layer format `format`, made again when those change. A present whose
+/// format converts writes it from a compute kernel (`shader_written`); a
+/// plain one only copies into it.
+fn offscreen(
+    gpu: &Gpu,
+    s: &mut State,
+    width: u32,
+    height: u32,
+    format: u32,
+    shader_written: bool,
+) -> Handle {
     if let Some((t, w, h, f)) = s.offscreen {
         if (w, h, f) == (width, height, format) {
             return t;
@@ -892,18 +901,28 @@ fn offscreen(gpu: &Gpu, s: &mut State, width: u32, height: u32, format: u32) -> 
         s.offscreen = None;
     }
     use mangrove_metal::{TextureInfo, texture_type, texture_usage};
+    let mut usage = texture_usage::SHADER_READ | texture_usage::RENDER_TARGET;
+    let tight = textures::usage_tight();
+    if shader_written || tight == textures::Tight::Off {
+        usage |= texture_usage::SHADER_WRITE;
+    } else {
+        let verb = if tight == textures::Tight::On {
+            "drops"
+        } else {
+            "would drop"
+        };
+        eprintln!(
+            "mangrove-d3d12: texture usage tight: the swapchain's offscreen: {verb} ShaderWrite \
+             (a plain present only copies into it, no shader writes it)"
+        );
+    }
     let mut info = TextureInfo {
         pixel_format: format,
         width,
         height,
         depth: 1,
         array_length: 1,
-        bits: TextureInfo::bits(
-            texture_type::D2,
-            1,
-            1,
-            texture_usage::SHADER_READ | texture_usage::SHADER_WRITE | texture_usage::RENDER_TARGET,
-        ),
+        bits: TextureInfo::bits(texture_type::D2, 1, 1, usage),
         options: mangrove_metal::STORAGE_PRIVATE | crate::untracked(),
         ..Default::default()
     };
