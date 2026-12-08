@@ -1104,12 +1104,8 @@ impl Writes {
             return Vec::new();
         }
         let mut spans = self.spans.clone();
-        let page = crate::watch::PAGE;
         for &(from, to) in &self.spans {
-            for alias in crate::watch::alias_pages(from, to.saturating_sub(from)) {
-                let start = alias.saturating_mul(page);
-                spans.push((start, start.saturating_add(page)));
-            }
+            spans.extend(crate::watch::alias_spans(from, to.saturating_sub(from)));
         }
         spans.sort_unstable();
         let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
@@ -1126,6 +1122,7 @@ impl Writes {
     /// shaders may mark (as of now: a copy made later has no bits the
     /// flight's shaders could mark).
     fn behind(&self) -> Self {
+        let started = std::time::Instant::now();
         let mut w = self.clone();
         if cpu_reads::active() {
             let mut known = self.clone();
@@ -1146,18 +1143,17 @@ impl Writes {
         // the same memory at other addresses (`crate::watch::alias_pages`)
         // are written with it, and a preparation behind it keeps off those
         // too.
-        let page = crate::watch::PAGE;
-        let mut elsewhere: Vec<usize> = Vec::new();
+        let mut elsewhere: Vec<(usize, usize)> = Vec::new();
+        let mut added = 0u64;
         for &(from, to) in &w.spans {
-            elsewhere.extend(crate::watch::alias_pages(from, to - from));
+            for (a, b) in crate::watch::alias_spans(from, to - from) {
+                added += ((b - a) / crate::watch::PAGE) as u64;
+                elsewhere.push((a, b));
+            }
         }
         if !elsewhere.is_empty() {
-            elsewhere.sort_unstable();
-            elsewhere.dedup();
-            ELSEWHERE[0].fetch_add(elsewhere.len() as u64, Ordering::Relaxed);
-            for p in elsewhere {
-                w.spans.push((p * page, (p + 1) * page));
-            }
+            ELSEWHERE[0].fetch_add(added, Ordering::Relaxed);
+            w.spans.extend(elsewhere);
             w.seal();
         }
         // A host copy lying over a page it writes (in place under the copy,
@@ -1170,10 +1166,14 @@ impl Writes {
         // behind it, at addresses known only at its landing: the settle
         // (`MANGROVE_SPEC_PREP=1`) asks again all it passed by once it has
         // landed; without the settle it lands first (`Host::execute_flight1_on`).
-        if w.unknown == 0
-            && copy_shown_enabled()
-            && let Some((copy, from, to)) = w.copy_shown()
-        {
+        let shown_started = std::time::Instant::now();
+        let shown = if w.unknown == 0 && copy_shown_enabled() {
+            w.copy_shown()
+        } else {
+            None
+        };
+        ELSEWHERE[3].fetch_add(shown_started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if let Some((copy, from, to)) = shown {
             w.unknown_for(Unknown::CopyShown);
             ELSEWHERE[1].fetch_add(1, Ordering::Relaxed);
             static NAMED: AtomicU64 = AtomicU64::new(0);
@@ -1187,6 +1187,7 @@ impl Writes {
                 );
             }
         }
+        ELSEWHERE[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         w
     }
 
@@ -1194,12 +1195,21 @@ impl Writes {
     /// itself, that holds a byte of what the flight writes (sealed spans,
     /// other addresses included), with the written range it meets.
     fn copy_shown(&self) -> Option<(Arc<crate::shadow::Shadow>, usize, usize)> {
+        let fits = |copy: &Arc<crate::shadow::Shadow>| {
+            let key = Arc::as_ptr(copy) as usize;
+            !copy.is_aliased() && !self.whole.contains(&key) && !self.written.contains(&key)
+        };
+        // Many spans (the pages at other addresses of a big write): one pass
+        // over the copies instead of a lookup per span.
+        if self.spans.len() > 32 {
+            return crate::shadow::over_spans(&self.spans)
+                .into_iter()
+                .find(|(copy, _, _)| fits(copy));
+        }
         self.spans.iter().find_map(|&(from, to)| {
-            crate::shadow::over(from, to).into_iter().find_map(|copy| {
-                let key = Arc::as_ptr(&copy) as usize;
-                (!copy.is_aliased() && !self.whole.contains(&key) && !self.written.contains(&key))
-                    .then_some((copy, from, to))
-            })
+            crate::shadow::over(from, to)
+                .into_iter()
+                .find_map(|copy| fits(&copy).then_some((copy, from, to)))
         })
     }
 }
@@ -1261,7 +1271,7 @@ impl Drop for CopyShownOff {
 /// showing, at another address, memory the flight writes, and footprints
 /// taken as writing at unknown addresses because a host copy shows pages
 /// they write ([`Writes::behind`]).
-static ELSEWHERE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static ELSEWHERE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Whether the current preparation has an in-flight footprint to check.
 pub(crate) fn has_ahead_footprint() -> bool {
@@ -3179,7 +3189,7 @@ pub(crate) fn log_frame(frames: f64) {
              what it writes {:.1}, CPU reads {:.1}, page tables it reads {:.1}, first reads it may make {:.1}, \
              its run done {:.1}, the settle of its writes at unknown addresses {:.1} (MANGROVE_SPEC_PREP); pages \
              at other addresses added to flights' writes {:.0}, preparations behind flights whose written pages a \
-             host copy shows {:.1} (settled with MANGROVE_SPEC_PREP, else landed first)",
+             host copy shows {:.1} (settled with MANGROVE_SPEC_PREP, else landed first); building those footprints took {:.2} ms per frame, of it looking for host copies over them {:.2} ms",
             per(ahead[0]),
             per(ahead[1]),
             per(ahead[2]),
@@ -3199,6 +3209,8 @@ pub(crate) fn log_frame(frames: f64) {
             per(ahead[2 + Early::Settle as usize]),
             per(elsewhere[0]),
             per(elsewhere[1]),
+            per(elsewhere[2]) / 1000.0,
+            per(elsewhere[3]) / 1000.0,
         );
         #[cfg(feature = "diagnostics")]
         {

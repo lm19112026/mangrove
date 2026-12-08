@@ -4701,6 +4701,49 @@ pub(crate) fn over(from: usize, to: usize) -> Vec<Arc<Shadow>> {
     found
 }
 
+/// Every host copy holding any byte of the sorted, merged `spans`, each with
+/// the first span it meets, in one pass over the copies under each lock
+/// once ([`over`] per span takes the locks and walks a map for every one:
+/// too much for thousands of spans).
+pub(crate) fn over_spans(spans: &[(usize, usize)]) -> Vec<(Arc<Shadow>, usize, usize)> {
+    let mut found: Vec<(Arc<Shadow>, usize, usize)> = Vec::new();
+    let meet = |start: u64, end: u64| -> Option<(usize, usize)> {
+        let (start, end) = (start as usize, end as usize);
+        let i = spans.partition_point(|&(_, e)| e <= start);
+        spans.get(i).copied().filter(|&(s, _)| s < end)
+    };
+    {
+        let map = buffers_read();
+        for (&(start, _), entry) in map.iter() {
+            if let Some(shadow) = &entry.shadow
+                && let Some((a, b)) = meet(start, entry.end)
+            {
+                found.push((shadow.clone(), a, b));
+            }
+        }
+    }
+    {
+        let map = loose_read();
+        for (&(start, slen), shadow) in map.iter() {
+            if let Some((a, b)) = meet(start, start.saturating_add(slen)) {
+                found.push((shadow.clone(), a, b));
+            }
+        }
+    }
+    {
+        let guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        for (&(start, slen, _), weak) in guard.1.iter() {
+            if let Some((a, b)) = meet(start, start.saturating_add(slen))
+                && let Some(shadow) = weak.upgrade()
+            {
+                found.push((shadow, a, b));
+            }
+        }
+    }
+    found.sort_by_key(|f| f.1);
+    found
+}
+
 impl Shadow {
     /// Whether the copy's bytes of title memory `[address, address +
     /// bytes.len())`, where it holds them, are `bytes` (a zero-copy alias

@@ -2951,6 +2951,29 @@ pub(crate) fn alias_pages(at: usize, len: usize) -> Vec<usize> {
         .collect()
 }
 
+/// [`alias_pages`] as byte ranges `[from, to)`, runs of consecutive pages
+/// joined as they come (aliases of consecutive pages mostly are), so a big
+/// aliased write is a few ranges and not one entry per page.
+pub(crate) fn alias_spans(at: usize, len: usize) -> Vec<(usize, usize)> {
+    if len == 0 || ALIAS_COUNT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    let mirror = ALIAS_MIRROR.read().unwrap_or_else(|e| e.into_inner());
+    if !mirror.overlaps_chunks(first, last) {
+        return Vec::new();
+    }
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for p in mirror.map.range(first..last).flat_map(|(_, o)| o.iter().copied()) {
+        let (from, to) = (p.saturating_mul(PAGE), p.saturating_add(1).saturating_mul(PAGE));
+        match out.last_mut() {
+            Some(last) if last.1 == from => last.1 = to,
+            _ => out.push((from, to)),
+        }
+    }
+    out
+}
+
 /// Alias links `(page, linked_pages)` for pages in `[at, at + len)` under
 /// one read lock on [`ALIAS_MIRROR`], without taking [`GUARDS`].
 pub(crate) fn alias_links(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
@@ -4997,6 +5020,12 @@ pub(crate) mod tests {
         assert_eq!(alias_pages(a, PAGE), vec![b / PAGE]);
         assert_eq!(alias_pages(b + 2 * PAGE, PAGE), vec![(a + 2 * PAGE) / PAGE]);
         assert_eq!(alias_links(a, 3 * PAGE).len(), 2);
+        // The same pages as byte ranges, consecutive ones joined.
+        assert_eq!(alias_spans(a, PAGE), vec![(b, b + PAGE)]);
+        assert_eq!(
+            alias_spans(a, 3 * PAGE),
+            vec![(b, b + PAGE), (b + 2 * PAGE, b + 3 * PAGE)]
+        );
 
         title_memory_remapped(a, PAGE);
         assert!(!aliased(a, PAGE));
