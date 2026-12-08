@@ -56,7 +56,7 @@ pub const DEFS: &[Def] = &[
         kind: Kind::Choice {
             names: &["off", "compact", "full"],
             aliases: &[("0", 0), ("1", 2), ("2", 2), ("on", 2), ("true", 2)],
-            default: 0,
+            default: 1,
         },
         scope: Scope::Live,
     },
@@ -382,7 +382,7 @@ mod tests {
     #[test]
     fn unset_variables_give_the_defaults() {
         let r = with(&[]);
-        assert_eq!(r.get(Id::Hud), 0);
+        assert_eq!(r.get(Id::Hud), 1, "the compact HUD is on by default");
         assert!(!r.get_bool(Id::Mvfg));
         assert_eq!(r.get(Id::MvfgFrames), 1);
         assert!(r.get_bool(Id::TitleFgFps));
@@ -416,14 +416,14 @@ mod tests {
                 "{value}"
             );
         }
-        // HUD: names and 1 for the full one.
+        // HUD: names and 1 for the full one; junk is the default (compact).
         for (value, n) in [
             ("1", 2),
             ("full", 2),
             ("Compact", 1),
             ("off", 0),
             ("0", 0),
-            ("what", 0),
+            ("what", 1),
         ] {
             assert_eq!(with(&[("MANGROVE_HUD", value)]).get(Id::Hud), n, "{value}");
         }
