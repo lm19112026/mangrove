@@ -569,11 +569,7 @@ pub(crate) fn encode(batch: &mut Batch, lists: Vec<Arc<Recorded>>, cuts: &[usize
     let gate = Arc::new(Gate::new());
     let lists = Arc::new(Lists(lists));
     let priority = priority();
-    let runs = mtl4::PartRuns::begin(
-        batch.gpu,
-        lanes::metal_queue(batch.gpu, batch.lane),
-        parts,
-    );
+    let runs = mtl4::PartRuns::begin(batch.gpu, lanes::metal_queue(batch.gpu, batch.lane), parts);
     submit::add(submit::S::Parallel, 1);
     submit::add(submit::S::Parts, parts as u64);
     add(St::Run, 1);

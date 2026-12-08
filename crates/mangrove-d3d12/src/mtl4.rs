@@ -126,7 +126,11 @@ impl PartRuns {
     /// The blocks for `parts` parts of a submission on Metal queue `queue`,
     /// with the queue's MTL4 queue made now (on this thread, before the
     /// parts begin). None without Metal 4.
-    pub(crate) fn begin(gpu: &Gpu, queue: Handle, parts: usize) -> Option<std::sync::Arc<PartRuns>> {
+    pub(crate) fn begin(
+        gpu: &Gpu,
+        queue: Handle,
+        parts: usize,
+    ) -> Option<std::sync::Arc<PartRuns>> {
         if !enabled() {
             return None;
         }
@@ -169,7 +173,9 @@ impl PartRuns {
         };
         // SAFETY: a winemetal call on our open command buffer, no encoder
         // open; the run queue's live event.
-        unsafe { (events.MTLCommandBuffer_encodeWaitForEvent)(cmdbuf, self.event, self.value(k, taken)) };
+        unsafe {
+            (events.MTLCommandBuffer_encodeWaitForEvent)(cmdbuf, self.event, self.value(k, taken))
+        };
     }
 
     /// Part `k` has made all its commits: the queue signals its end.

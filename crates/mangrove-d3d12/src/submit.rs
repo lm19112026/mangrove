@@ -769,7 +769,11 @@ impl Batch {
                     .unwrap_or_else(|| (wm.MTLCommandQueue_commandBuffer)(queue));
                 (wm.NSObject_retain)(c);
                 self.cmdbuf = c;
-                match self.part.as_ref().and_then(|p| p.runs.as_ref().map(|r| (r, p))) {
+                match self
+                    .part
+                    .as_ref()
+                    .and_then(|p| p.runs.as_ref().map(|r| (r, p)))
+                {
                     // In a part: the runs of its own and the end of the part
                     // before it (`mtl4::PartRuns`).
                     Some((runs, p)) => runs.wait(self.gpu, c, p.index, p.taken),
