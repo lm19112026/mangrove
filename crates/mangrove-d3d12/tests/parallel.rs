@@ -237,15 +237,24 @@ fn lists_encoded_on_several_threads_run_in_their_order() {
         // With `MANGROVE_ASYNC_QUEUE=1` a compute queue makes the second
         // lane, which must not keep the first lane's submissions on one
         // thread under `MANGROVE_ENCODE_PARALLEL`.
-        let _compute: ID3D12CommandQueue = device
+        let compute: ID3D12CommandQueue = device
             .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
                 ..Default::default()
             })
             .expect("a compute queue");
-        let queue: ID3D12CommandQueue = device
+        let direct: ID3D12CommandQueue = device
             .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
             .expect("a queue");
+        // `MANGROVE_TEST_LANE=1` (with `MANGROVE_ASYNC_QUEUE=1` and
+        // `MANGROVE_ENCODE_LANE_PARTS=1`): the lists are compute lists run on
+        // the compute queue, the second lane, and must come out the same.
+        let on_lane = std::env::var("MANGROVE_TEST_LANE").is_ok_and(|v| v == "1");
+        let (queue, list_type) = if on_lane {
+            (compute, D3D12_COMMAND_LIST_TYPE_COMPUTE)
+        } else {
+            (direct, D3D12_COMMAND_LIST_TYPE_DIRECT)
+        };
         let fence: ID3D12Fence = device
             .CreateFence(0, D3D12_FENCE_FLAG_NONE)
             .expect("a fence");
@@ -259,10 +268,10 @@ fn lists_encoded_on_several_threads_run_in_their_order() {
         let lists: Vec<Option<ID3D12CommandList>> = (0..LISTS)
             .map(|i| {
                 let allocator: ID3D12CommandAllocator = device
-                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .CreateCommandAllocator(list_type)
                     .expect("an allocator");
                 let l: ID3D12GraphicsCommandList = device
-                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                    .CreateCommandList(0, list_type, &allocator, None)
                     .expect("a list");
                 l.SetComputeRootSignature(&root);
                 l.SetPipelineState(&fold);
