@@ -54,9 +54,9 @@ pub const DEFS: &[Def] = &[
         env: "MANGROVE_HUD",
         label: "HUD",
         kind: Kind::Choice {
-            names: &["off", "compact", "full"],
+            names: &["off", "compact", "full", "native"],
             aliases: &[("0", 0), ("1", 2), ("2", 2), ("on", 2), ("true", 2)],
-            default: 1,
+            default: 3,
         },
         scope: Scope::Live,
     },
@@ -382,7 +382,7 @@ mod tests {
     #[test]
     fn unset_variables_give_the_defaults() {
         let r = with(&[]);
-        assert_eq!(r.get(Id::Hud), 1, "the compact HUD is on by default");
+        assert_eq!(r.get(Id::Hud), 3, "the native HUD is on by default");
         assert!(!r.get_bool(Id::Mvfg));
         assert_eq!(r.get(Id::MvfgFrames), 1);
         assert!(r.get_bool(Id::TitleFgFps));
@@ -416,14 +416,15 @@ mod tests {
                 "{value}"
             );
         }
-        // HUD: names and 1 for the full one; junk is the default (compact).
+        // HUD: names and 1 for the full one; junk is the default (native).
         for (value, n) in [
             ("1", 2),
             ("full", 2),
             ("Compact", 1),
+            ("Native", 3),
             ("off", 0),
             ("0", 0),
-            ("what", 1),
+            ("what", 3),
         ] {
             assert_eq!(with(&[("MANGROVE_HUD", value)]).get(Id::Hud), n, "{value}");
         }
@@ -437,9 +438,11 @@ mod tests {
         assert_eq!(r.step(Id::Hud, 1), Applied::Live);
         assert_eq!(r.get(Id::Hud), 2);
         r.step(Id::Hud, 1);
+        assert_eq!(r.get(Id::Hud), 3);
+        r.step(Id::Hud, 1);
         assert_eq!(r.get(Id::Hud), 0, "a choice goes round");
         r.step(Id::Hud, -1);
-        assert_eq!(r.get(Id::Hud), 2);
+        assert_eq!(r.get(Id::Hud), 3);
         assert!(!r.any_pending());
     }
 
@@ -523,7 +526,7 @@ mod tests {
     fn out_of_range_values_are_clamped() {
         let r = with(&[]);
         r.set(Id::Hud, 99);
-        assert_eq!(r.get(Id::Hud), 2);
+        assert_eq!(r.get(Id::Hud), 3);
         r.set(Id::Hud, -5);
         assert_eq!(r.get(Id::Hud), 0);
         r.set(Id::TitleFgFps, 7);

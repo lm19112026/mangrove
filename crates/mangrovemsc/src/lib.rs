@@ -252,3 +252,15 @@ pub unsafe extern "system" fn mangrove_msc_set_env(params: *mut c_void) -> i32 {
 pub unsafe extern "system" fn mangrove_msc_thread_cpu(params: *mut c_void) -> i32 {
     call(15, params)
 }
+
+/// The native HUD, unix call 16: `params` is a `HudParams`
+/// (`crates/mangrovemsc-unix`'s `hud`), whose `op` says what to do (attach
+/// the panel over a Metal view's window, update its figures, take it down).
+/// 0 on success.
+///
+/// # Safety
+/// `params` points to a `HudParams` whose stats pointer, if any, is live.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn mangrove_msc_hud(params: *mut c_void) -> i32 {
+    call(16, params)
+}

@@ -14,9 +14,10 @@
 //!
 //! The cost of the bookkeeping is on the line (`frame stats ... us/frame`).
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::submit::{self, S};
 
@@ -37,16 +38,25 @@ const PARTS: usize = 10;
 /// Frames kept per second (more are counted, not kept).
 const CAP: usize = 2048;
 
+#[derive(Clone, Copy)]
 struct Rec {
     us: u32,
     parts: [u32; PARTS],
 }
+
+/// How long the native HUD's window looks back, and the frames its ring
+/// keeps (a little over 5 s at 100 frames a second).
+pub(crate) const HUD_WINDOW: Duration = Duration::from_secs(5);
+const RING_CAP: usize = 640;
 
 struct State {
     last: Option<Instant>,
     seen: [u64; PARTS],
     recs: Vec<Rec>,
     dropped: u64,
+    /// The last few seconds' frames with their ends, for the native HUD
+    /// (only kept while it asks for them).
+    ring: VecDeque<(Instant, Rec)>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -54,6 +64,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     seen: [0; PARTS],
     recs: Vec::new(),
     dropped: 0,
+    ring: VecDeque::new(),
 });
 
 /// Whether the statistics are kept (`MANGROVE_FRAME_STATS`, on unless `0`).
@@ -92,7 +103,8 @@ fn read() -> [u64; PARTS] {
 
 /// A present began at `now`.
 pub(crate) fn present(now: Instant) {
-    if !enabled() {
+    let hud = crate::hud::wanted();
+    if !enabled() && !hud {
         return;
     }
     let cost = Instant::now();
@@ -104,20 +116,126 @@ pub(crate) fn present(now: Instant) {
                 .duration_since(last)
                 .as_micros()
                 .min(u128::from(u32::MAX)) as u32;
-            if st.recs.len() < CAP {
-                let parts = std::array::from_fn(|i| {
-                    // A count (the last part) is not microseconds.
-                    cur[i].saturating_sub(st.seen[i]).min(u64::from(u32::MAX)) as u32
-                });
-                st.recs.push(Rec { us, parts });
-            } else {
-                st.dropped += 1;
+            let parts = std::array::from_fn(|i| {
+                // A count (the last part) is not microseconds.
+                cur[i].saturating_sub(st.seen[i]).min(u64::from(u32::MAX)) as u32
+            });
+            if enabled() {
+                if st.recs.len() < CAP {
+                    st.recs.push(Rec { us, parts });
+                } else {
+                    st.dropped += 1;
+                }
+            }
+            if hud {
+                while st.ring.len() >= RING_CAP
+                    || st
+                        .ring
+                        .front()
+                        .is_some_and(|(end, _)| now.duration_since(*end) > HUD_WINDOW + HUD_WINDOW)
+                {
+                    st.ring.pop_front();
+                }
+                st.ring.push_back((now, Rec { us, parts }));
             }
         }
         st.last = Some(now);
         st.seen = cur;
     }
     submit::add(S::FrameStatsCpuNs, cost.elapsed().as_nanos() as u64);
+}
+
+/// The cause slot of a frame that took `excess` microseconds more than the
+/// median: the one part that took at least 30 % of the excess (the largest),
+/// else the pacer's rebuilds if any, else [`PARTS`] for "other".
+fn cause_slot(r: &Rec, excess: u64) -> usize {
+    let (i, biggest) = (0..PARTS)
+        .map(|i| {
+            // The rebuild count carries no time: it is the reason only when
+            // nothing else is.
+            let t = if i == PARTS - 1 {
+                u64::from(r.parts[i].min(1))
+            } else {
+                u64::from(r.parts[i])
+            };
+            (i, t)
+        })
+        .max_by_key(|&(_, t)| t)
+        .unwrap_or((0, 0));
+    if i == PARTS - 1 {
+        if biggest > 0 { i } else { PARTS }
+    } else if biggest * 10 >= excess * 3 {
+        i
+    } else if r.parts[PARTS - 1] > 0 {
+        PARTS - 1
+    } else {
+        PARTS
+    }
+}
+
+/// The words for a cause slot.
+pub(crate) fn cause_name(slot: usize) -> &'static str {
+    NAMES
+        .get(slot)
+        .copied()
+        .unwrap_or("the title's or the GPU's own work")
+}
+
+/// The last [`HUD_WINDOW`] of frames, for the native HUD.
+pub(crate) struct HudWindow {
+    /// Frame times in milliseconds, oldest first.
+    pub times_ms: Vec<f32>,
+    pub min_ms: f32,
+    pub median_ms: f32,
+    pub p95_ms: f32,
+    pub max_ms: f32,
+    /// Frames a second of the slowest 1 % of the frames (the mean of that
+    /// slice, as a rate), at least one frame.
+    pub low_fps: f32,
+    /// The longest frame, and its cause's slot (`None` when it is within
+    /// 1.5 times the median: no outlier to explain).
+    pub slowest_ms: f32,
+    pub slowest_cause: Option<usize>,
+}
+
+/// The ring's frames of the last [`HUD_WINDOW`] before `now`, `None` with
+/// fewer than three.
+pub(crate) fn hud_window(now: Instant) -> Option<HudWindow> {
+    let recs: Vec<Rec> = {
+        let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.ring
+            .iter()
+            .filter(|(end, _)| now.saturating_duration_since(*end) <= HUD_WINDOW)
+            .map(|(_, r)| *r)
+            .collect()
+    };
+    if recs.len() < 3 {
+        return None;
+    }
+    let mut sorted: Vec<u32> = recs.iter().map(|r| r.us).collect();
+    sorted.sort_unstable();
+    let n = sorted.len();
+    let median = sorted[n / 2];
+    let ms = |us: u32| us as f32 / 1e3;
+    let slice = n.div_ceil(100).max(1);
+    let low_mean = sorted[n - slice..]
+        .iter()
+        .map(|&u| f64::from(u))
+        .sum::<f64>()
+        / slice as f64;
+    let worst = recs.iter().max_by_key(|r| r.us)?;
+    let outlier = u64::from(worst.us) * 2 > u64::from(median) * 3;
+    Some(HudWindow {
+        times_ms: recs.iter().map(|r| ms(r.us)).collect(),
+        min_ms: ms(sorted[0]),
+        median_ms: ms(median),
+        p95_ms: ms(sorted[((n - 1) as f64 * 0.95).ceil() as usize]),
+        max_ms: ms(sorted[n - 1]),
+        low_fps: (1e6 / low_mean) as f32,
+        slowest_ms: ms(worst.us),
+        slowest_cause: outlier
+            .then(|| cause_slot(worst, u64::from(worst.us.saturating_sub(median)))),
+    })
 }
 
 /// The counters are about to be taken (zeroed) for the line.
@@ -153,28 +271,7 @@ pub(crate) fn take_line() -> Option<String> {
     let mut by = [(0u32, 0u64); PARTS + 1];
     for r in &recs {
         let excess = u64::from(r.us - median);
-        let (i, biggest) = (0..PARTS)
-            .map(|i| {
-                // The rebuild count carries no time: it is the reason only
-                // when nothing else is.
-                let t = if i == PARTS - 1 {
-                    u64::from(r.parts[i].min(1))
-                } else {
-                    u64::from(r.parts[i])
-                };
-                (i, t)
-            })
-            .max_by_key(|&(_, t)| t)
-            .unwrap_or((0, 0));
-        let slot = if i == PARTS - 1 {
-            if biggest > 0 { i } else { PARTS }
-        } else if biggest * 10 >= excess * 3 {
-            i
-        } else if r.parts[PARTS - 1] > 0 {
-            PARTS - 1
-        } else {
-            PARTS
-        };
+        let slot = cause_slot(r, excess);
         by[slot].0 += 1;
         by[slot].1 += excess;
     }

@@ -234,7 +234,7 @@ fn converted_timed(
         return Ok(c);
     }
     let c = convert()?;
-    submit::add(submit::S::CacheMisses, 1);
+    submit::add_kept(submit::S::CacheMisses, 1);
     write(&path, &c);
     Ok(c)
 }

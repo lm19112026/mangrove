@@ -25,7 +25,7 @@ pub mod registry;
 pub mod screen;
 pub mod stats;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
@@ -125,13 +125,50 @@ pub fn registry() -> &'static Registry {
     &overlay().registry
 }
 
-/// Whether the HUD is on or the menu open: whether the present pass draws
-/// anything. Two atomic loads; everything else in this module waits on it.
+/// The native HUD (`MANGROVE_HUD=native`) is a macOS panel over the window,
+/// not part of the frame: the host tells here whether it is up. Until it is
+/// known the in-frame HUD stays away (no flash of the old one at the start).
+pub const NATIVE_PENDING: u8 = 0;
+/// The native panel is up: the in-frame HUD draws nothing.
+pub const NATIVE_UP: u8 = 1;
+/// The native panel cannot be (an older Mac side, no window, the call
+/// failed): `native` falls back to the full in-frame HUD.
+pub const NATIVE_UNAVAILABLE: u8 = 2;
+
+static NATIVE_STATE: AtomicU8 = AtomicU8::new(NATIVE_PENDING);
+
+/// Tells the overlay what became of the native panel
+/// ([`NATIVE_PENDING`], [`NATIVE_UP`], [`NATIVE_UNAVAILABLE`]).
+pub fn set_native_state(state: u8) {
+    NATIVE_STATE.store(state, Ordering::Relaxed);
+}
+
+/// What the host last said of the native panel.
+pub fn native_state() -> u8 {
+    NATIVE_STATE.load(Ordering::Relaxed)
+}
+
+/// Whether the native HUD is the one asked for: the host then feeds it.
+pub fn native_wanted() -> bool {
+    overlay().registry.get(Id::Hud) == 3
+}
+
+/// Whether the in-frame HUD is the one that shows: `compact`, `full`, or
+/// `native` where the native panel cannot be.
+fn in_frame_hud() -> bool {
+    match overlay().registry.get(Id::Hud) {
+        1 | 2 => true,
+        3 => native_state() == NATIVE_UNAVAILABLE,
+        _ => false,
+    }
+}
+
+/// Whether the in-frame HUD is on or the menu open: whether the present pass
+/// draws anything. A few atomic loads; everything else in this module waits
+/// on it. (The native HUD draws nothing in the frame.)
 pub fn visible() -> bool {
     let o = overlay();
-    o.menu_open.load(Ordering::Relaxed)
-        || o.registry.get(Id::Hud) != 0
-        || o.registry.get(Id::ConsoleShow) != 0
+    o.menu_open.load(Ordering::Relaxed) || in_frame_hud() || o.registry.get(Id::ConsoleShow) != 0
 }
 
 /// Whether the menu is open.
@@ -143,6 +180,7 @@ fn detail(o: &Overlay) -> Option<Detail> {
     match o.registry.get(Id::Hud) {
         1 => Some(Detail::Compact),
         2 => Some(Detail::Full),
+        3 if native_state() == NATIVE_UNAVAILABLE => Some(Detail::Full),
         _ => None,
     }
 }
@@ -490,6 +528,20 @@ mod tests {
         // B is still down: still hidden; released: shown.
         assert!(input(&back));
         assert!(!input(&Held::default()));
+
+        // The native HUD: nothing in the frame while it is pending or up, the
+        // full in-frame HUD where it cannot be.
+        overlay().registry.set(Id::Hud, 3);
+        assert!(native_wanted());
+        set_native_state(NATIVE_PENDING);
+        assert!(!visible());
+        set_native_state(NATIVE_UP);
+        assert!(!visible());
+        assert!(detail(overlay()).is_none());
+        set_native_state(NATIVE_UNAVAILABLE);
+        assert!(visible());
+        assert_eq!(detail(overlay()), Some(Detail::Full));
+        set_native_state(NATIVE_PENDING);
         overlay().registry.set(Id::Hud, 0);
     }
 }

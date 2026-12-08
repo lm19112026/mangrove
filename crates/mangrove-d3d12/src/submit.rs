@@ -3477,6 +3477,10 @@ pub(crate) enum S {
     NoteLandingUs,
     NoteOtherUs,
     FrameStatsCpuNs,
+    /// The native HUD's feed: CPU on the frame's thread, in nanoseconds,
+    /// and updates sent (`hud`).
+    HudCpuNs,
+    HudUpdates,
     Barriers,
     BlitsKept,
     /// Copies that joined an open blit encoder instead of one of their own.
@@ -3944,6 +3948,18 @@ pub(crate) fn report() {
             g(S::FrameStatsCpuNs) as f64 / 1e3 / per
         )
     });
+    // The native HUD's feed (`MANGROVE_HUD=native`): its cost on the frame's
+    // thread, updates sent, and the main thread's cost of a refresh.
+    let hud = if g(S::HudUpdates) > 0 {
+        format!(
+            "; native HUD {:.2} us/{unit} on the frame's thread ({:.1} updates, {} us a refresh on the main thread, no GPU work)",
+            g(S::HudCpuNs) as f64 / 1e3 / per,
+            n(S::HudUpdates),
+            crate::hud::main_us()
+        )
+    } else {
+        String::new()
+    };
     let line = format!(
         "mangrove-d3d12: per {unit} ({presents} presents in {secs:.1} s): {:.1} submissions of {:.1} lists, \
          {:.1} command buffers (at most {} in flight), encoders {:.1} render {:.1} compute {:.1} blit; \
@@ -3951,7 +3967,7 @@ pub(crate) fn report() {
          ms: in ExecuteCommandLists {:.1}, GPU busy {:.1} (command buffers end to end {:.1}); CPU waits \
          for the GPU: {}; pipelines made at a draw {:.1} ({:.1} ms), made {:.1} ({:.1} ms: conversions {:.1}, \
          Metal functions {:.1}, Metal pipeline states {:.1}), shaders converted \
-         {:.1} and read from the cache {:.1}; {} failed{parted}{paced}{held}{patched}{buffers}{mtl4}{icb}{stats}",
+         {:.1} and read from the cache {:.1}; {} failed{parted}{paced}{held}{patched}{buffers}{mtl4}{icb}{stats}{hud}",
         n(S::Submissions),
         n(S::Lists),
         n(S::CommandBuffers),

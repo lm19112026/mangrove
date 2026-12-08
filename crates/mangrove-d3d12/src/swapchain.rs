@@ -543,6 +543,16 @@ impl SwapChain {
         let gpu_timed = s.pace <= 0.0 && interval <= 1;
         let entered = std::time::Instant::now();
         frametimes::present(entered);
+        let pacer = if s.pace > 0.0 {
+            (1, s.pace * 1000.0)
+        } else if let Some(p) = s.pacing.period() {
+            (1, p * 1000.0)
+        } else if pacing::free_mode() != 0 {
+            (2, 0.0)
+        } else {
+            (0, 0.0)
+        };
+        crate::hud::present(std::ptr::from_ref(self) as usize, self.view, entered, pacer);
         if gpu_timed
             && pacing::free_mode() != 0
             && let Some(cadence) = s.pacing.cadence()
@@ -1121,6 +1131,8 @@ impl Drop for SwapChain {
             // SAFETY: our texture, released once.
             unsafe { (gpu.wm.NSObject_release)(t) };
         }
+        // The native HUD's panel is in this view's window: it goes first.
+        crate::hud::detach(std::ptr::from_ref(self) as usize);
         if let Some(present) = Present::get().filter(|_| self.view != 0) {
             // SAFETY: our view, released once; the layer goes with it.
             unsafe { (present.ReleaseMetalView)(self.view) };

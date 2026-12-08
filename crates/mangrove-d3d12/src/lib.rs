@@ -687,6 +687,7 @@ pub mod gpu_views;
 mod graphics;
 pub mod hand;
 pub mod heaps;
+pub mod hud;
 mod icb;
 mod indirect;
 mod keeper;

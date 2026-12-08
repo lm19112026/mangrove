@@ -9784,6 +9784,12 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "mangrove_gpu::frame", token = crate::frame::current(), "present");
         self.frames += 1;
+        // The native HUD's facts (a macOS panel over the window; the
+        // in-frame one stays off while it is up).
+        {
+            let (fg_mode, fg_per_frame) = hud_frame_generation();
+            crate::hud_native::frame(crate::external::framegen_generated(), fg_mode, fg_per_frame);
+        }
         // The in-game overlay's statistics: one frame the title rendered.
         if mangrove_core::overlay::visible() {
             let (fg_mode, fg_per_frame) = hud_frame_generation();

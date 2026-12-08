@@ -382,6 +382,69 @@ fn cleared_back_buffers_are_presented_frame_after_frame() {
     assert_eq!(unsafe { chain.GetLastPresentCount() }.expect("a count"), 4);
 }
 
+/// The native HUD (`MANGROVE_HUD=native`): nothing happens until the host
+/// speaks (`MangroveHudFacts`), then the Mac side puts its panel over the
+/// window (`MangroveHudStatus` says 1 once it is up), and the panel goes when
+/// the host turns it off. Needs the Wine's mangrovemsc to have the HUD call
+/// (unix call 16): status 2 means it has not.
+#[test]
+fn the_native_hud_panel_comes_up_over_the_window_and_goes_when_turned_off() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(gpu) = gpu() else { return };
+    type Facts = unsafe extern "system" fn(u32, u64, u32, u32);
+    type Status = unsafe extern "system" fn() -> u32;
+    // SAFETY: plain module queries; the exports have these signatures.
+    let (facts, status): (Facts, Status) = unsafe {
+        let module = GetModuleHandleA(s!("d3d12.dll")).expect("our d3d12.dll");
+        (
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, Facts>(
+                GetProcAddress(module, s!("MangroveHudFacts")).expect("MangroveHudFacts"),
+            ),
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, Status>(
+                GetProcAddress(module, s!("MangroveHudStatus")).expect("MangroveHudStatus"),
+            ),
+        )
+    };
+    let chain = swap_chain(&gpu, 64, 48, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+    let present_for = |millis: u64| {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(millis);
+        while std::time::Instant::now() < until {
+            gpu.clear_and_present(&chain, [0.1, 0.4, 0.2, 1.0]);
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    };
+    let wait_for = |want: u32| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            gpu.clear_and_present(&chain, [0.1, 0.4, 0.2, 1.0]);
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            // SAFETY: a relaxed load.
+            let now = unsafe { status() };
+            assert_ne!(
+                now, 2,
+                "the panel cannot be: mangrovemsc has no HUD call, or no window"
+            );
+            if now == want || std::time::Instant::now() > until {
+                return now;
+            }
+        }
+    };
+    // The host has not spoken: no panel.
+    present_for(600);
+    // SAFETY: a relaxed load.
+    assert_eq!(unsafe { status() }, 0, "no panel before the host speaks");
+    // SAFETY: relaxed stores.
+    unsafe { facts(1, 0, 1, 1) };
+    assert_eq!(wait_for(1), 1, "the panel comes up");
+    // SAFETY: relaxed stores.
+    unsafe { facts(0, 0, 0, 0) };
+    assert_eq!(wait_for(0), 0, "the panel goes when the HUD is off");
+    // SAFETY: relaxed stores.
+    unsafe { facts(1, 0, 0, 0) };
+    assert_eq!(wait_for(1), 1, "and comes again");
+    drop(chain);
+}
+
 /// Presents whose result nothing reads: with
 /// `MANGROVE_D3D12_PRESENT_NO_WAIT=1` (run this file with it set) they
 /// return once committed and the next present reads how each ended. Frames

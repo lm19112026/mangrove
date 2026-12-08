@@ -52,6 +52,8 @@ mod slot_set;
 mod capture;
 #[cfg(windows)]
 pub mod frame_note;
+#[cfg(windows)]
+pub mod hud_native;
 #[cfg(any(windows, test))]
 mod slot_table;
 #[cfg(windows)]
