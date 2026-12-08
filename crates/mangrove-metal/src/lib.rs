@@ -1192,6 +1192,8 @@ pub struct Msc {
     /// Per-thread CPU times for the census: `None` from an older
     /// mangrovemsc.
     thread_cpu: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+    /// The native HUD: `None` from an older mangrovemsc.
+    hud: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
 }
 
 /// A request about the pipeline archive (`crates/mangrovemsc-unix`'s
@@ -1700,6 +1702,104 @@ pub struct ThreadCpuParams {
 
 const _: () = assert!(size_of::<ThreadCpuParams>() == 8 + 16 + 256);
 
+/// Frame times the native HUD's graph carries.
+pub const HUD_GRAPH_MAX: usize = 300;
+/// Bytes of the slowest frame's cause in [`HudStats`].
+pub const HUD_CAUSE_LEN: usize = 56;
+
+/// One native HUD update's figures (`crates/mangrovemsc-unix`'s
+/// `hud::HudStats`, field for field).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HudStats {
+    pub rendered_fps: f32,
+    pub shown_fps: f32,
+    pub frame_ms: f32,
+    pub low_fps: f32,
+    pub min_ms: f32,
+    pub median_ms: f32,
+    pub p95_ms: f32,
+    pub max_ms: f32,
+    pub gpu_busy_pct: f32,
+    pub gpu_busy_ms: f32,
+    pub gpu_wait_ms: f32,
+    pub translations_per_s: f32,
+    pub pacer_period_ms: f32,
+    pub slowest_ms: f32,
+    pub producer_us: f32,
+    pub fg_mode: u32,
+    pub fg_factor: u32,
+    pub pacer: u32,
+    pub graph_len: u32,
+    pub valid: u32,
+    pub slowest_cause: [u8; HUD_CAUSE_LEN],
+    pub graph: [f32; HUD_GRAPH_MAX],
+}
+
+const _: () = assert!(size_of::<HudStats>() == 15 * 4 + 5 * 4 + HUD_CAUSE_LEN + HUD_GRAPH_MAX * 4);
+
+impl HudStats {
+    pub const fn zeroed() -> HudStats {
+        HudStats {
+            rendered_fps: 0.0,
+            shown_fps: 0.0,
+            frame_ms: 0.0,
+            low_fps: 0.0,
+            min_ms: 0.0,
+            median_ms: 0.0,
+            p95_ms: 0.0,
+            max_ms: 0.0,
+            gpu_busy_pct: 0.0,
+            gpu_busy_ms: 0.0,
+            gpu_wait_ms: 0.0,
+            translations_per_s: 0.0,
+            pacer_period_ms: 0.0,
+            slowest_ms: 0.0,
+            producer_us: 0.0,
+            fg_mode: 0,
+            fg_factor: 0,
+            pacer: 0,
+            graph_len: 0,
+            valid: 0,
+            slowest_cause: [0; HUD_CAUSE_LEN],
+            graph: [0.0; HUD_GRAPH_MAX],
+        }
+    }
+}
+
+/// A request to mangrovemsc's native HUD call
+/// (`crates/mangrovemsc-unix`'s `hud::HudParams`, field for field).
+#[repr(C)]
+pub struct HudParams {
+    pub op: u32,
+    pub corner: u32,
+    pub view: u64,
+    pub detail: u32,
+    pub scale_milli: u32,
+    pub stats: *const HudStats,
+    pub state: u32,
+    pub main_us: u32,
+    pub error: [u8; 256],
+}
+
+const _: () = assert!(size_of::<HudParams>() == 8 + 8 + 8 + 8 + 8 + 256);
+
+/// `HudParams::op`.
+pub mod hud_op {
+    pub const ATTACH: u32 = 0;
+    pub const UPDATE: u32 = 1;
+    pub const DETACH: u32 = 2;
+    pub const QUERY: u32 = 3;
+}
+
+/// `HudParams::state` on the way back.
+pub mod hud_state {
+    pub const NONE: u32 = 0;
+    pub const ATTACHING: u32 = 1;
+    pub const UP: u32 = 2;
+    pub const FAILED: u32 = 3;
+}
+
 /// The bytes of the encode kernel's parameters
 /// (`crates/mangrovemsc-unix`'s `icb::EncodeParams`).
 pub const ICB_PARAMS_SIZE: usize = 32;
@@ -1889,6 +1989,7 @@ impl Msc {
                         icb: optional(c"mangrove_msc_icb"),
                         set_env: optional(c"mangrove_msc_set_env"),
                         thread_cpu: optional(c"mangrove_msc_thread_cpu"),
+                        hud: optional(c"mangrove_msc_hud"),
                     })
                 }
             })
@@ -2423,6 +2524,33 @@ impl Msc {
     pub unsafe fn thread_cpu(&self, p: &mut ThreadCpuParams) -> Result<(), String> {
         let Some(f) = self.thread_cpu else {
             return Err("this mangrovemsc has no thread CPU call".into());
+        };
+        // SAFETY: by the caller; the block outlives the call.
+        if unsafe { f((&raw mut *p).cast()) } != 0 {
+            let end = p
+                .error
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(p.error.len());
+            return Err(String::from_utf8_lossy(&p.error[..end]).into_owned());
+        }
+        Ok(())
+    }
+
+    /// Whether this mangrovemsc has the native HUD call ([`Msc::hud`]).
+    pub fn has_hud(&self) -> bool {
+        self.hud.is_some()
+    }
+
+    /// Runs the native HUD request `p`: attaches the panel over a Metal
+    /// view's window, updates its figures or takes it down. On success `p`
+    /// carries the panel's state and the main thread's cost.
+    ///
+    /// # Safety
+    /// `p.stats` is null or points at a live [`HudStats`].
+    pub unsafe fn hud(&self, p: &mut HudParams) -> Result<(), String> {
+        let Some(f) = self.hud else {
+            return Err("this mangrovemsc has no HUD call".into());
         };
         // SAFETY: by the caller; the block outlives the call.
         if unsafe { f((&raw mut *p).cast()) } != 0 {

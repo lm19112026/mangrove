@@ -656,6 +656,55 @@ struct StatusArray {
 
 type Array = *mut Instance<StatusArray>;
 
+/// The title's wait for a read, as the per-frame line's reason for a long
+/// frame (`MangroveFrameNote`): from its first poll of a pending status
+/// entry to the next poll that finds one done, when the polls follow each
+/// other the way a `Sleep(1)` loop's do (a poll long after the last pending
+/// one starts nothing). One relaxed load per poll, none when nothing waits.
+mod stream_wait {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    /// Nanoseconds since the first call: the first pending poll of a wait
+    /// (0: none) and the last one.
+    static FROM: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    /// A poll later than this after the last pending one ends no wait.
+    const GAP_NS: u64 = 20_000_000;
+
+    fn now() -> u64 {
+        static BASE: OnceLock<Instant> = OnceLock::new();
+        // Plus one second so that no time is 0.
+        BASE.get_or_init(Instant::now).elapsed().as_nanos() as u64 + 1_000_000_000
+    }
+
+    /// A poll found its entry pending.
+    pub(super) fn pending() {
+        let t = now();
+        if t.saturating_sub(LAST.load(Relaxed)) > GAP_NS {
+            FROM.store(t, Relaxed);
+        }
+        LAST.store(t, Relaxed);
+    }
+
+    /// A poll found its entry done.
+    pub(super) fn done() {
+        if FROM.load(Relaxed) == 0 {
+            return;
+        }
+        let t = now();
+        let from = FROM.swap(0, Relaxed);
+        if from != 0 && t.saturating_sub(LAST.load(Relaxed)) <= GAP_NS {
+            #[cfg(windows)]
+            mangrove_gpu::frame_note::note(
+                mangrove_gpu::frame_note::Kind::Streaming,
+                std::time::Duration::from_nanos(t - from),
+            );
+        }
+    }
+}
+
 /// The result of the requests before entry `index`: pending, the first
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
@@ -664,6 +713,11 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     let result = entries
         .get(index as usize)
         .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire));
+    if result == E_PENDING {
+        stream_wait::pending();
+    } else {
+        stream_wait::done();
+    }
     if result == E_PENDING
         && let Some(scheduler) = scheduler()
     {
