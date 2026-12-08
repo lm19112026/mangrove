@@ -411,7 +411,9 @@ fn part(cmd: &Cmd) -> prof::P {
         Cmd::ClearColor { .. } | Cmd::ClearDepth { .. } => P::Clear,
         Cmd::ClearUav { .. } => P::ClearUav,
         Cmd::Barrier { .. } => P::Barrier,
-        Cmd::Translate(_) | Cmd::Metal(_) | Cmd::Queue(_) | Cmd::Discard { .. } => P::Other,
+        Cmd::Translate(_) | Cmd::Metal(_) | Cmd::Queue(_) | Cmd::Event(_) | Cmd::Discard { .. } => {
+            P::Other
+        }
     }
 }
 
@@ -925,6 +927,7 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
             }
             Cmd::Metal(work) => external::run(batch, work),
             Cmd::Queue(kind) => batch.title_queue(*kind),
+            Cmd::Event(event) => batch.names.event(event),
             Cmd::Discard { texture } => batch.discard(*texture),
         }
         // `MANGROVE_EXACT_BARRIERS=1`: every other command of the list
@@ -953,6 +956,7 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                     | Cmd::StencilRef(_)
                     | Cmd::Barrier { .. }
                     | Cmd::Queue(_)
+                    | Cmd::Event(_)
             )
         {
             s.exact.note_other_work();
@@ -2007,6 +2011,8 @@ fn dispatch_with(
     };
     // Where lean, the commands go into the batch's buffers (kept for the
     // encoder's next dispatches where batched), else a chain of their own.
+    // `MANGROVE_ENCODER_LABELS=1`: the encoder is named by the shader.
+    batch.name_work(encoder, || p.name.clone());
     let batching = lean && submit::batched() && debug::msc(gpu).is_none();
     if lean && !batching {
         batch.compute_scratch.clear();

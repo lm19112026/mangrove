@@ -528,6 +528,9 @@ pub(crate) enum Cmd {
     /// What follows in the list is the title's work of this queue type
     /// (`queues`, `MANGROVE_QUEUE_TIMES`).
     Queue(u8),
+    /// The title's PIX event (`labels`, `MANGROVE_ENCODER_LABELS=1`): what
+    /// the Metal encoders after it are named under.
+    Event(labels::Event),
 }
 
 /// A command list's recorded commands plus metadata captured during recording.
@@ -686,6 +689,7 @@ mod icb;
 mod indirect;
 mod keeper;
 mod kernels;
+mod labels;
 mod lanes;
 mod memheap;
 mod msvc;

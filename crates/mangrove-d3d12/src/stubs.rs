@@ -1845,12 +1845,28 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
             }
             return;
         }
+        if labels::on() {
+            if let Some(name) = pix_name(metadata, pdata, size) {
+                self.push(Cmd::Event(labels::Event::Marker(name.into())));
+            }
+            return;
+        }
         stub("ID3D12GraphicsCommandList::SetMarker");
     }
     fn BeginEvent(&self, metadata: u32, pdata: *const core::ffi::c_void, size: u32) {
+        // `MANGROVE_ENCODER_LABELS=1`: kept to name the encoders after it.
+        if labels::on() {
+            let name = pix_name(metadata, pdata, size).unwrap_or_else(|| "event".into());
+            self.push(Cmd::Event(labels::Event::Begin(name.into())));
+            return;
+        }
         stub("ID3D12GraphicsCommandList::BeginEvent");
     }
     fn EndEvent(&self) {
+        if labels::on() {
+            self.push(Cmd::Event(labels::Event::End));
+            return;
+        }
         stub("ID3D12GraphicsCommandList::EndEvent");
     }
     fn ExecuteIndirect(
@@ -2418,4 +2434,14 @@ fn exact_transitions(barriers: &[D3D12_RESOURCE_BARRIER]) -> Vec<order::Transiti
         });
     }
     out
+}
+
+/// The name in a PIX event's data (`labels::decode_event`).
+fn pix_name(metadata: u32, pdata: *const core::ffi::c_void, size: u32) -> Option<String> {
+    if pdata.is_null() || size == 0 || size > 4096 {
+        return None;
+    }
+    // SAFETY: by the caller of the D3D12 method: `size` bytes at `pdata`.
+    let data = unsafe { std::slice::from_raw_parts(pdata.cast::<u8>(), size as usize) };
+    labels::decode_event(metadata, data)
 }
