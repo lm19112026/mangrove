@@ -559,7 +559,7 @@ pub(super) fn log(frames: f64, landed_by_preparing: f64) {
     tracing::info!(
         "MANGROVE_FLIGHT_LEDGER={}: effects queued per frame {:.1} ({}); landings that ran a ledger {:.1}, effects \
          run {:.1}, {:.2} MB of title memory read by fills and snapshots (staging uploads: see the staging line), {:.2} ms per frame at landing; stale reads {} (must be 0); \
-         repeated reads compared {:.1}, with a difference {:.1}; landings by a preparing thread {:.1} (must be 0), \
+         repeated reads compared {:.1}, with a difference {:.1}; landings by a preparing thread {:.1} ({}), \
          of them for: {}; texture read-backs kept a flight from launching behind: {}",
         if mode == Mode::On { "1" } else { "check" },
         per(counts[C::Queued as usize]),
@@ -572,6 +572,11 @@ pub(super) fn log(frames: f64, landed_by_preparing: f64) {
         per(counts[C::Rechecked as usize]),
         per(counts[C::Differences as usize]),
         landed_by_preparing,
+        if mode == Mode::On {
+            "must be 0"
+        } else {
+            "check lands as without the ledger; =1 must have 0"
+        },
         if named.is_empty() {
             "none".to_string()
         } else {
