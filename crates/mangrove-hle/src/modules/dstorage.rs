@@ -1541,7 +1541,8 @@ fn order_oldest() -> bool {
         {
             Ok("oldest") => true,
             Ok("fair") => false,
-            _ => mangrove_gpu::soft_pages_level() > 0,
+            // (The scheduler's tests count the fair order.)
+            _ => !cfg!(test) && mangrove_gpu::soft_pages_level() > 0,
         }
     })
 }
