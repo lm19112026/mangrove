@@ -1230,7 +1230,12 @@ fn reuse_single_tile_maps_a_range_onto_one_heap_tile() {
         );
     }
     check("one NULL range", &|got, n| {
-        assert!(got.iter().all(|&w| w == 0), "buffer tile {n}: zeros")
+        assert!(
+            got.iter().all(|&w| w == 0),
+            "buffer tile {n}: zeros, but word {} is {:#x}",
+            got.iter().position(|&w| w != 0).unwrap_or(0),
+            got.iter().find(|&&w| w != 0).copied().unwrap_or(0)
+        )
     });
     expect_tile(
         // SAFETY: the heap's mapped memory.
@@ -1242,7 +1247,12 @@ fn reuse_single_tile_maps_a_range_onto_one_heap_tile() {
     // The caller's own tile of zeros (heap tile 2, never written), reused.
     reuse(2);
     check("a tile of zeros, reused", &|got, n| {
-        assert!(got.iter().all(|&w| w == 0), "buffer tile {n}: zeros")
+        assert!(
+            got.iter().all(|&w| w == 0),
+            "buffer tile {n}: zeros, but word {} is {:#x}",
+            got.iter().position(|&w| w != 0).unwrap_or(0),
+            got.iter().find(|&&w| w != 0).copied().unwrap_or(0)
+        )
     });
 }
 
@@ -1603,6 +1613,17 @@ fn tiles_mapped_to_nothing_read_zeros_and_reach_no_heap_tile() {
     let other = k.reserved(T);
     k.map_null(&other, 0, 1);
     let elsewhere = k.gpu_words(&other, 1024, 16);
+    // Tier 1 leaves a write into a NULL tile undefined: the zero tile every
+    // NULL tile of the process shows may take it, and then every later read
+    // of a NULL tile in the process (the other tests') sees the bytes. Put
+    // zeros back through the same tiles, so the test leaves the shared tile
+    // as it found it (the flake this fixed: another test read 0xbad00001).
+    k.gpu_write(&r, T + 1024, &[0; 64]);
+    k.gpu_write(&r, 2 * T + 1024, &[0; 64]);
+    assert!(
+        k.gpu_words(&other, 1024, 64).iter().all(|&w| w == 0),
+        "the shared zero tile is zero again"
+    );
     if k.tier().0 >= D3D12_TILED_RESOURCES_TIER_2.0 {
         assert!(
             back.iter().all(|&w| w == 0),
