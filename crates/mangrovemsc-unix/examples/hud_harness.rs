@@ -7,6 +7,8 @@
 //!
 //! The screenshot goes where `<png>` says (keep it out of the repository).
 
+// Off macOS (the gnullvm clippy and build runs) the example is an empty program.
+#![cfg_attr(not(target_os = "macos"), no_main)]
 #![cfg(target_os = "macos")]
 // A throwaway test window: every call is an Objective-C message on live objects.
 #![allow(
