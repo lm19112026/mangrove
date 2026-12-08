@@ -187,6 +187,7 @@ pub(crate) extern "system" fn wait(
         }
         // The stall watcher starts with the first frame begun
         // (`MANGROVE_STALL_S`; no watcher and no notes with it 0).
+        #[cfg(windows)]
         crate::stall::start();
     }
     #[cfg(feature = "diagnostics")]

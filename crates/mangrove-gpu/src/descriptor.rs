@@ -16,6 +16,9 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 pub(crate) mod gpu;
 #[cfg(windows)]
 pub(crate) mod gpu_views;
+// The check's pure parts (the switch, the sample, the field compare) run
+// everywhere; the heap-reading parts are Windows-only (gated inside).
+#[cfg(any(windows, test))]
 pub(crate) mod head_check;
 #[cfg(windows)]
 pub(crate) mod host;
@@ -527,6 +530,7 @@ pub(crate) fn log_sync(frames: f64) {
     );
     #[cfg(windows)]
     gpu::log_stats(frames);
+    #[cfg(windows)]
     page_diff::log(frames);
     #[cfg(windows)]
     crate::port_descriptors::log(frames);
@@ -534,6 +538,7 @@ pub(crate) fn log_sync(frames: f64) {
     gpu_views::log_stats(frames);
     #[cfg(windows)]
     gpu_views::log_head_stats(frames);
+    #[cfg(any(windows, test))]
     if let Some(line) = head_check::line(frames) {
         tracing::info!("{line}");
     }
@@ -2041,6 +2046,7 @@ fn record(handle: u64, view: View) {
     put_record(handle, i, generation, &views.list[i as usize].0);
     // `MANGROVE_GPU_VIEWS_HEAD=1`: the row is made when the view is created,
     // by `mangrove-prep-next`, not when a slot meets it.
+    #[cfg(windows)]
     gpu_views::queue_pending_row(u64::from(generation) << 32 | u64::from(i));
     drop(views);
     #[cfg(windows)]
@@ -2352,8 +2358,10 @@ pub(crate) fn view(handle: u64) -> Option<ViewPin> {
 /// `None` no unordered view is recorded at all — a pipeline translated
 /// before the title binds its first heap knows nothing yet, and its marks
 /// stay as today (`shader_cache::per_pipeline_write_marks`, D2 step 3 of
-/// the plan).
-#[cfg(any(windows, test))]
+/// the plan). Its only caller is the shader cache, a windows-only module,
+/// and the host copies it asks about are windows-only, so the fact itself
+/// is windows-only (the host test build has no views with copies to ask).
+#[cfg(windows)]
 pub(crate) fn uav_host_copy_state() -> Option<bool> {
     let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     let mut seen = false;
@@ -2860,6 +2868,7 @@ pub(crate) mod tests {
     /// `MANGROVE_MIRROR_DEFER=1`: a heap's release makes its queued
     /// mirrors before the heap goes, so the release sees every descriptor
     /// written before it ([`HostHeap::drain_deferred`]).
+    #[cfg(windows)]
     #[test]
     fn a_released_heap_makes_its_queued_mirrors() {
         let _serialized = MIRROR_TESTS.lock().unwrap_or_else(|e| e.into_inner());
