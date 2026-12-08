@@ -1828,7 +1828,7 @@ fn protect_with_aliases(
     // contiguous `GetWriteWatch` batching (#510) and uncommitted-region skips
     // (#523).
     drop(partition_t);
-    let (succeeded, unmapped_found) = g.unlock_for(|| {
+    let (succeeded, unmapped_found, soft_found) = g.unlock_for(|| {
         let _syscall = {
             let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::ProtectLock);
             PROTECT_SYSCALL.lock().unwrap_or_else(|e| e.into_inner())
@@ -1903,6 +1903,27 @@ fn protect_with_aliases(
         let mut ok = BTreeSet::new();
         let mut unmapped_out = Vec::new();
         let mut run_taken = Vec::with_capacity(filtered.len());
+        // A page the runtime's table shows (`crate::soft`,
+        // MANGROVE_SOFT_PAGES) has no view at its address: nothing there
+        // to protect, and not unmapped either (it holds bytes, read
+        // through the table). Taken as it is; the table's changes, a fault
+        // that maps it and the writes the runtime tells of mark it changed.
+        let mut soft_out = Vec::new();
+        let (filtered, ends): (Vec<usize>, Vec<usize>) = if crate::soft::soft_any() {
+            filtered
+                .into_iter()
+                .zip(ends)
+                .filter(|&(page, _)| {
+                    let soft = crate::soft::any(page * PAGE, (page + 1) * PAGE);
+                    if soft {
+                        soft_out.push(page);
+                    }
+                    !soft
+                })
+                .unzip()
+        } else {
+            (filtered, ends)
+        };
         let mut i = 0;
         while i < filtered.len() {
             let first = i;
@@ -1923,7 +1944,7 @@ fn protect_with_aliases(
                 unmapped_region,
             );
         }
-        (ok, unmapped_out)
+        (ok, unmapped_out, soft_out)
     });
 
     let reconcile_t = time_in_refresh(Part::Reconcile);
@@ -1963,6 +1984,11 @@ fn protect_with_aliases(
         .filter(|p| !skip_commit_set.contains(p))
         .collect();
 
+    let soft_ok: BTreeSet<usize> = soft_found
+        .into_iter()
+        .filter(|p| !skip_commit_set.contains(p))
+        .collect();
+
     let mut newly_taken = Vec::with_capacity(pending_prim.len());
     for &p in &pending_prim {
         if skip_commit_set.contains(&p)
@@ -1973,7 +1999,7 @@ fn protect_with_aliases(
             continue;
         }
         let p_unmapped = unmapped_ok.contains(&p);
-        if !g.protected.contains(&p) && !p_unmapped {
+        if !g.protected.contains(&p) && !p_unmapped && !soft_ok.contains(&p) {
             continue;
         }
         if check_aliases
@@ -1983,7 +2009,9 @@ fn protect_with_aliases(
                     || is_busy(g, *a)
                     || is_opening(g, *a)
                     || g.guarding.contains_key(a)
-                    || (!g.protected.contains(a) && !unmapped_ok.contains(a))
+                    || (!g.protected.contains(a)
+                        && !unmapped_ok.contains(a)
+                        && !soft_ok.contains(a))
             })
         {
             continue;

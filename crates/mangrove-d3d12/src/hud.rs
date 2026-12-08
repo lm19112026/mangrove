@@ -10,10 +10,12 @@
 //!
 //! Nothing runs until the host has called [`MangroveHudFacts`], so test
 //! programs and hosts that are not Mangrove's never get a panel. With
-//! `show` 0 (the HUD is off or one of the old in-frame ones) the panel is
-//! taken down. [`MangroveHudStatus`] tells the host whether the panel is up
-//! (the host then draws no in-frame HUD) or cannot be (it falls back to the
-//! in-frame one).
+//! `show` 0 (`MANGROVE_HUD=off`) the panel is taken down.
+//! [`MangroveHudStatus`] tells the host whether the panel is up or cannot be,
+//! and [`MangroveHudWhy`] why not; the host then logs it once and shows
+//! nothing in the game's frame (there is no in-frame HUD to fall back to).
+//! [`MangroveHudOptions`] carries the panel's corner and detail from the
+//! host's settings (the F10 menu); a change puts the panel up again.
 //!
 //! Cost on the frame's thread: a ring push in `frametimes::present` and, four
 //! times a second, one sample (a sort of at most a few hundred frame times)
@@ -47,6 +49,15 @@ const STATUS_UNAVAILABLE: u32 = 2;
 static SEEN: AtomicBool = AtomicBool::new(false);
 static SHOW: AtomicBool = AtomicBool::new(false);
 static STATUS: AtomicU32 = AtomicU32::new(STATUS_PENDING);
+/// Why the status is [`STATUS_UNAVAILABLE`] ([`MangroveHudWhy`]): 0 not known,
+/// 1 the Mac side has no HUD call (an older `mangrovemsc`), 2 a call to it
+/// failed, 3 the panel could not be put up (no window or view).
+static WHY: AtomicU32 = AtomicU32::new(0);
+/// The host's corner and minimal flag ([`MangroveHudOptions`]); `NO_OPTIONS`
+/// until it says.
+static OPT_CORNER: AtomicU32 = AtomicU32::new(NO_OPTIONS);
+static OPT_MINIMAL: AtomicU32 = AtomicU32::new(0);
+const NO_OPTIONS: u32 = u32::MAX;
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 static FG_MODE: AtomicU32 = AtomicU32::new(0);
 static FG_FACTOR: AtomicU32 = AtomicU32::new(0);
@@ -71,10 +82,41 @@ pub extern "system" fn MangroveHudFacts(show: u32, generated: u64, fg_mode: u32,
 }
 
 /// Whether the native panel is up: 0 not yet, 1 up, 2 it cannot be (the
-/// host then draws its own in-frame HUD).
+/// host then shows no HUD at all).
 #[unsafe(no_mangle)]
 pub extern "system" fn MangroveHudStatus() -> u32 {
     STATUS.load(Ordering::Relaxed)
+}
+
+/// Why the panel cannot be (with [`MangroveHudStatus`] 2): 1 the Mac side has
+/// no HUD call, 2 a call to it failed (the error is on stderr), 3 the panel
+/// could not be put up (no window or view); 0 not known.
+#[unsafe(no_mangle)]
+pub extern "system" fn MangroveHudWhy() -> u32 {
+    WHY.load(Ordering::Relaxed)
+}
+
+/// The host's settings for the panel (relaxed stores, once per rendered
+/// frame): its `corner` (0 top left, 1 top right, 2 bottom left, 3 bottom
+/// right) and `minimal` (non-zero for the minimal view). Until the host
+/// calls this the environment (`MANGROVE_HUD_CORNER`, `MANGROVE_HUD_DETAIL`)
+/// decides. A change takes the panel down and puts it up again.
+#[unsafe(no_mangle)]
+pub extern "system" fn MangroveHudOptions(corner: u32, minimal: u32) {
+    OPT_MINIMAL.store(u32::from(minimal != 0), Ordering::Relaxed);
+    OPT_CORNER.store(corner & 3, Ordering::Relaxed);
+}
+
+/// The host's corner and minimal flag, once it has said.
+fn host_options() -> Option<(u32, u32)> {
+    let corner = OPT_CORNER.load(Ordering::Relaxed);
+    (corner != NO_OPTIONS).then(|| (corner, OPT_MINIMAL.load(Ordering::Relaxed)))
+}
+
+/// The panel is not to be had: the host is told through the status.
+fn unavailable(why: u32) {
+    WHY.store(why, Ordering::Relaxed);
+    STATUS.store(STATUS_UNAVAILABLE, Ordering::Relaxed);
 }
 
 /// Test hook: the encoders and command buffers made since the start, into
@@ -117,21 +159,29 @@ struct Hud {
     attached: bool,
     last: Option<Instant>,
     snaps: VecDeque<Snap>,
+    /// The corner and minimal flag the panel was put up with.
+    options: (u32, u32),
+    /// The panel was taken down to be put up again with other options: the
+    /// attach waits until the Mac side has finished taking it down.
+    reattach: bool,
 }
 
 static HUD: Mutex<Hud> = Mutex::new(Hud {
     owner: 0,
     attached: false,
+    options: (0, 0),
+    reattach: false,
     last: None,
     snaps: VecDeque::new(),
 });
 
-/// What the environment says of the panel's start: its corner
-/// (`MANGROVE_HUD_CORNER`: `tl`, `tr`, `bl`, `br`, or 0 to 3), its detail
-/// (`MANGROVE_HUD_DETAIL=min` for the minimal view) and its scale
+/// What the panel starts with: its corner and detail from the host's
+/// settings ([`MangroveHudOptions`]) or else the environment
+/// (`MANGROVE_HUD_CORNER`: `tl`, `tr`, `bl`, `br`, or 0 to 3;
+/// `MANGROVE_HUD_DETAIL=min` for the minimal view), and its scale
 /// (`MANGROVE_HUD_SCALE`, a number; `auto` follows the window's height).
 fn start_options() -> (u32, u32, u32) {
-    let corner = match std::env::var("MANGROVE_HUD_CORNER")
+    let env_corner = match std::env::var("MANGROVE_HUD_CORNER")
         .map(|v| v.to_ascii_lowercase())
         .as_deref()
     {
@@ -140,7 +190,9 @@ fn start_options() -> (u32, u32, u32) {
         Ok("br" | "3" | "bottom-right") => 3,
         _ => 0,
     };
-    let detail = u32::from(std::env::var("MANGROVE_HUD_DETAIL").map_or(true, |v| v != "min"));
+    let env_minimal = std::env::var("MANGROVE_HUD_DETAIL").is_ok_and(|v| v == "min");
+    let (corner, minimal) = host_options().unwrap_or((env_corner, u32::from(env_minimal)));
+    let detail = u32::from(minimal == 0);
     // `MANGROVE_HUD_BLUR=0`: a translucent fill instead of the backdrop blur.
     let detail = detail
         | if std::env::var("MANGROVE_HUD_BLUR").is_ok_and(|v| v == "0") {
@@ -233,7 +285,29 @@ pub(crate) fn present(owner: usize, view: u64, now: Instant, pacer: (u32, f64)) 
         h.snaps.pop_front();
     }
     let base = h.snaps.front().copied().unwrap_or(s);
+    // The host's settings changed (the F10 menu): take the panel down; it
+    // goes up again with them once the Mac side has finished.
+    if h.attached && host_options().is_some_and(|o| o != h.options) {
+        h.attached = false;
+        h.reattach = true;
+        h.snaps.clear();
+        let mut p = params(hud_op::DETACH);
+        call(&mut p);
+        STATUS.store(STATUS_PENDING, Ordering::Relaxed);
+        return;
+    }
     if !h.attached {
+        if h.reattach {
+            let mut p = params(hud_op::QUERY);
+            if !call(&mut p) {
+                unavailable(WHY.load(Ordering::Relaxed).max(2));
+                return;
+            }
+            if p.state != hud_state::NONE {
+                return;
+            }
+            h.reattach = false;
+        }
         let (corner, detail, scale_milli) = start_options();
         let mut p = params(hud_op::ATTACH);
         p.corner = corner;
@@ -241,26 +315,24 @@ pub(crate) fn present(owner: usize, view: u64, now: Instant, pacer: (u32, f64)) 
         p.detail = detail;
         p.scale_milli = scale_milli;
         if !call(&mut p) {
-            STATUS.store(STATUS_UNAVAILABLE, Ordering::Relaxed);
+            unavailable(WHY.load(Ordering::Relaxed).max(2));
             return;
         }
         h.attached = true;
+        h.options = (corner, u32::from(detail & 1 == 0));
     }
     drop(h);
     let stats = build(&base, &s, now, pacer);
     let mut p = params(hud_op::UPDATE);
     p.stats = &raw const stats;
     if !call(&mut p) {
-        STATUS.store(STATUS_UNAVAILABLE, Ordering::Relaxed);
+        unavailable(WHY.load(Ordering::Relaxed).max(2));
     } else {
-        STATUS.store(
-            match p.state {
-                hud_state::UP => STATUS_UP,
-                hud_state::FAILED => STATUS_UNAVAILABLE,
-                _ => STATUS_PENDING,
-            },
-            Ordering::Relaxed,
-        );
+        match p.state {
+            hud_state::UP => STATUS.store(STATUS_UP, Ordering::Relaxed),
+            hud_state::FAILED => unavailable(3),
+            _ => STATUS.store(STATUS_PENDING, Ordering::Relaxed),
+        }
         MAIN_US.store(p.main_us, Ordering::Relaxed);
     }
     submit::add_kept(S::HudCpuNs, cost.elapsed().as_nanos() as u64);
@@ -277,6 +349,7 @@ pub(crate) fn main_us() -> u32 {
 
 fn call(p: &mut HudParams) -> bool {
     let Some(msc) = Msc::get().filter(|m| m.has_hud()) else {
+        WHY.store(1, Ordering::Relaxed);
         return false;
     };
     // SAFETY: `p.stats` is null or a live stats struct for the call.
@@ -284,6 +357,7 @@ fn call(p: &mut HudParams) -> bool {
         Ok(()) => true,
         Err(why) => {
             eprintln!("mangrove-d3d12: native HUD: {why}");
+            WHY.store(2, Ordering::Relaxed);
             false
         }
     }
@@ -402,5 +476,18 @@ mod tests {
         assert_eq!(FG_MODE.load(Ordering::Relaxed), 1);
         MangroveHudFacts(0, 5, 1, 1);
         assert!(!wanted());
+    }
+
+    #[test]
+    fn the_host_options_are_a_corner_and_a_minimal_flag_once_given() {
+        // Nothing is given until the host says; then the corner is masked
+        // and any non-zero detail is the minimal view.
+        assert!(host_options().is_none() || OPT_CORNER.load(Ordering::Relaxed) <= 3);
+        MangroveHudOptions(7, 5);
+        assert_eq!(host_options(), Some((3, 1)));
+        MangroveHudOptions(1, 0);
+        assert_eq!(host_options(), Some((1, 0)));
+        OPT_CORNER.store(NO_OPTIONS, Ordering::Relaxed);
+        assert_eq!(host_options(), None);
     }
 }

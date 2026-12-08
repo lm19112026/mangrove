@@ -7,7 +7,7 @@
 //! ```toml
 //! # BEGIN mangrove in-game menu (rewritten by the menu; environment variables win)
 //! [overlay_switches]
-//! MANGROVE_HUD = "compact"
+//! MANGROVE_HUD = "off"
 //! # END mangrove in-game menu
 //! ```
 //!
@@ -202,7 +202,8 @@ mod tests {
                 hud,
                 load(&path).get("MANGROVE_HUD").map(String::as_str)
             ),
-            2
+            1,
+            "the removed in-frame value reads as native"
         );
         // Saving what is there changes nothing on disk.
         let before = std::fs::read(&path).unwrap();

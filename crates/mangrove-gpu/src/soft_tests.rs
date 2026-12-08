@@ -207,3 +207,62 @@ fn coming_marks_the_pages_bytes_come_into() {
     );
     assert!(!coming_since(base + PAGE, base + 2 * PAGE, before));
 }
+
+/// A texture's tracker over pages the table shows must take them as pages
+/// to read (through the table), not as unmapped ones that read as zeros
+/// (the black picture of MANGROVE_SOFT_PAGES=1: the guards could not
+/// protect a page with no view at its address and took it for a hole). A
+/// change of the table or a fault that maps the page marks it changed
+/// again, and the read through the remapped address sees the new bytes.
+#[test]
+fn a_tracker_over_the_tables_pages_takes_them_to_read_not_as_zeros() {
+    let _one = hooks();
+    use windows_sys::Win32::System::Memory::{
+        MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    // Three reserved pages: the table's, the table's, a hole.
+    // SAFETY: a plain reservation of our own.
+    let base =
+        unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+    assert_ne!(base, 0);
+    assert_eq!(base % PAGE, 0);
+    let set = |k: usize, byte: u8| {
+        FAKE.lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .insert(base + k * PAGE, vec![byte; PAGE]);
+    };
+    set(0, 5);
+    set(1, 6);
+    title_memory_soft(base, 2 * PAGE, true);
+    let tracked = crate::watch::track(base, 3 * PAGE, true).expect("tracked");
+    let (copy, zero) = tracked.take_split(base, base + 3 * PAGE);
+    assert_eq!(
+        copy,
+        vec![(base, base + 2 * PAGE)],
+        "the table's pages are read, through the table"
+    );
+    assert_eq!(zero, vec![(base + 2 * PAGE, base + 3 * PAGE)], "the hole");
+    let mut out = vec![0u8; 2 * PAGE];
+    crate::host::copy_mapped(out.as_mut_ptr(), base as *const u8, 2 * PAGE, false);
+    assert!(out[..PAGE].iter().all(|&b| b == 5));
+    assert!(out[PAGE..].iter().all(|&b| b == 6));
+    assert!(tracked.clean(), "taken");
+    // The table shows another page at the first address: the runtime tells
+    // as of a mapping, and the tracker holds it changed again.
+    set(0, 9);
+    crate::watch::title_memory_remapped(base, PAGE);
+    assert!(!tracked.clean());
+    let (copy, zero) = tracked.take_split(base, base + 3 * PAGE);
+    assert_eq!(copy, vec![(base, base + PAGE)], "only the changed page");
+    assert!(zero.is_empty());
+    crate::host::copy_mapped(out.as_mut_ptr(), base as *const u8, PAGE, false);
+    assert!(
+        out[..PAGE].iter().all(|&b| b == 9),
+        "the new page's bytes through the same address"
+    );
+    drop(tracked);
+    title_memory_soft(base, 2 * PAGE, false);
+    // SAFETY: our reservation.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+}

@@ -164,32 +164,25 @@ Listing the adapter in `EnableHidraw` instead, without SDL, does not work. Wine'
 
 To avoid triggering `try_map_free_area` scans across host Metal mappings when running under an unpatched CrossOver build as well, `xmem::low_guards` leaves 2.75 GiB of bottom-up slack below 4 GiB under Wine (keeping the top ~1 GiB below 4 GiB reserved for 32-bit `XMemVirtualAlloc` requests; `MANGROVE_LOW_GUARDS=0` disables the low-address guards), and DirectStorage's whole-section and fallback `xmem` views request addresses at or above 2 TiB via `MapViewOfFile3`.
 
-## The in-game overlay: HUD and menu
+## The in-game overlay: HUD, menu and console
 
-Mangrove can draw a HUD with frame statistics, and a settings menu, over the picture it presents. Both are drawn by the present pass at the output's resolution (4K output: 4K text) after the upscaler and frame generation, so the text is never scaled, and they appear on every picture shown, generated ones included. A 5 by 8 bitmap font embedded in `mangrove-core` (drawn for Mangrove) is scaled by a whole factor: 1 below 1440 pixels of output height, 2 from 1440, 3 from 2160, 4 from 2880. A picture the pass cannot sample (multisampled, or a shader-denied texture) gets no overlay. With the HUD off and the menu shut, nothing runs: the present pass is the one it always was.
+The HUD is a native macOS panel and is never drawn into the game's frame (the in-frame HUD that the present pass used to draw was removed on 8 December 2026). The F10 settings menu and the F8 log console are still drawn into the frame by the present pass, at the output's resolution (4K output: 4K text), after the upscaler and frame generation, so their text is never scaled; they appear on every picture shown, generated ones included, and **only while they are open**. A later step may move them into the native window too. A 5 by 8 bitmap font embedded in `mangrove-core` (drawn for Mangrove) is scaled by a whole factor: 1 below 1440 pixels of output height, 2 from 1440, 3 from 2160, 4 from 2880. A picture the pass cannot sample (multisampled, or a shader-denied texture) gets no menu or console.
+
+With the menu shut and the console hidden nothing is drawn and nothing extra runs: the present path is the one it always was, whether the HUD is `native` or `off`. In particular the HUD never makes the present take the compositor pass (an extra 4K compute pass, a 4K write and a 4K copy a present). Only an open menu or console does, for as long as it is open (`present_uses_pass` in `mangrove-gpu`'s `host.rs`, tested).
 
 | Switch | What it does |
 | --- | --- |
-| `MANGROVE_HUD=<native\|full\|compact\|off>` | `native` by default: a macOS panel (HUD material, rounded, soft shadow) that macOS adds over the game window, so nothing is drawn into the game's frame and the GPU does no work for it (see "The native HUD" below). `full` and `compact` are the old in-frame HUD (compact: one line; full: the figures below and a graph); `off` hides it (measurement runs). Where the native panel cannot be put up (no Mac side call, no window) `native` shows the full in-frame HUD. Changeable in the menu, and with F9 (off, compact, full, native). |
-| `MANGROVE_HUD_SCALE=<auto\|1\|2\|3\|4>` | The whole factor the overlay is drawn at; `auto` (the default) follows the output height as above and shrinks to fit a narrow window. |
-| `MANGROVE_HUD_CORNER=<tl\|tr\|bl\|br>` | The native panel's starting corner (top left by default); its corner button moves it. |
-| `MANGROVE_HUD_DETAIL=min` | Start the native panel in the minimal view (its `-`/`+` button toggles). |
-| `MANGROVE_HUD_BLUR=0` | The native panel with a translucent fill instead of the backdrop blur (the blur is compositor work that made `Present` about 1 ms slower in a small test). For the native panel `MANGROVE_HUD_SCALE` is a factor of 340 points width (`auto` follows the window height over 1080). |
+| `MANGROVE_HUD=<native\|off>` | `native` by default: a macOS panel (HUD material, rounded, soft shadow) that macOS adds over the game window, so nothing is drawn into the game's frame and the GPU does no work for it (see "The native HUD" below). `off` hides it (measurement runs). The removed in-frame HUD's values (`full`, `compact`, `1`, `on`, `true`) mean `native`; that is logged once at start. Where the native panel cannot be put up (the host D3D12 is not Mangrove's, no Mac side HUD call, no window) nothing is shown at all, and the reason is logged once; there is no fallback into the game's picture. Changeable in the menu, and with F9 (native, off). |
+| `MANGROVE_HUD_CORNER=<tl\|tr\|bl\|br>` | The native panel's corner (top left by default); its corner button moves it. Also in the menu ("HUD corner"): changing it there puts the panel up again in the new corner. |
+| `MANGROVE_HUD_DETAIL=<full\|min>` | The native panel's view (`full` by default); its `-`/`+` button toggles. Also in the menu ("HUD detail"), which puts the panel up again. |
+| `MANGROVE_HUD_SCALE=<auto\|number>` | The native panel's size, a factor of 340 points width (`auto` follows the window height over 1080; 0.5 to 6). Environment only; the old whole-number overlay scale of the in-frame HUD is gone, and the menu and console always draw at the automatic scale above. |
+| `MANGROVE_HUD_BLUR=0` | The native panel with a translucent fill instead of the backdrop blur (the blur is compositor work that made `Present` about 1 ms slower in a small test). |
 
 ### The native HUD
 
 `MANGROVE_HUD=native` (the default) puts an `NSVisualEffectView` panel over the game window's content view, from the Mac side of `mangrovemsc` (unix call 16, `crates/mangrovemsc-unix/src/hud`). `mangrove-d3d12`'s `hud.rs` hands it one fixed struct four times a second (frame times of the last 5 s with min, median, p95, max and the 1 % low, rendered and shown fps with frame generation, GPU busy share, ms busy and ms waiting for the next submission per frame, shader translations a second, the pacer, the slowest frame's cause); the Mac side adds the game's CPU share and memory and the machine line. Colours: fps 30 and over green, 20 and over yellow, else red; CPU, RAM and GPU load from 75 % yellow, from 90 % red. The panel never takes game input: its host view answers every hit test with nothing, and a local event monitor swallows only a left click on its two small buttons (corner, full or minimal). It is never drawn into the frame: no encoder, no command buffer, no sync (tested), about 5 us a present on the frame's thread (the per-second line says `native HUD ... us/frame`).
 
-The full HUD shows, each with its label:
-
-- **Rendered**: frames the title rendered a second, and ms per rendered frame (green within 33.3 ms, yellow within 66.7 ms, red beyond). **Shown**: pictures shown a second, frame generation's in-between ones included (the counter behind `MANGROVE_TITLE_FG_FPS`).
-- **FG**: what generates pictures (`MVFG`, `MetalFX` or `off`), `xN` how many pictures there are to each rendered frame as set, and the measured generated pictures to each rendered frame.
-- **Avg** and **1% low** over the last 10 seconds: the average is the frames over the time they took; the 1 % low is the frame rate of the mean of the slowest 1 % of the frames (at least one). The worst frame and the frame count are shown too.
-- **Prep**, **GPU**, **Rest**, per rendered frame, from the counters the frame-rate line already keeps (`SUBMISSION_US`): Prep is the host's work preparing submissions before they are sent, GPU is the time from the end of that preparing to the submission's fence, Rest is the frame time minus both and is not measured on its own. They are sums over submissions and can overlap other work, so Rest can be negative. The flight timeline (`MANGROVE_FLIGHT_TIMELINE=1`) stays the tool for host gaps.
-- A graph of the last 240 frame times (one pixel column to a frame at scale 1), 0 to 100 ms, with a line at 33.3 ms.
-- **Render** and **output** size and **upscaler**, as the title's upscale dispatch reports them (the MetalFX or FidelityFX path of `fidelityfx.rs`); `?` and `none seen` until one has run.
-- **Switches**: the `MANGROVE_*` variables set in the environment, without paths.
-- Lines other modules put up with `mangrove_core::overlay::set_line(source, text)` (the multiplayer module's `overlay:` text).
+Not in the native panel yet: the **Render** and **output** size and **upscaler** (still noted by `overlay::note_resolution` and `set_upscaler`), the list of **Switches**, and the lines other modules put up with `mangrove_core::overlay::set_line(source, text)` (the multiplayer module's `overlay:` text). They are kept, and shown nowhere, until the panel gets a place for them.
 
 ### Menu
 
@@ -197,8 +190,9 @@ Open and close it with **LB + RB + L3 + R3 held together** on a pad, or **F10** 
 
 | Entry | Variable | When it takes effect |
 | --- | --- | --- |
-| HUD | `MANGROVE_HUD` | at once |
-| HUD size | `MANGROVE_HUD_SCALE` | at once |
+| HUD (native or off) | `MANGROVE_HUD` | at once |
+| HUD corner | `MANGROVE_HUD_CORNER` | at once (the panel is put up again) |
+| HUD detail (full or min) | `MANGROVE_HUD_DETAIL` | at once (the panel is put up again) |
 | Frame generation (MVFG) | `MANGROVE_MVFG` | off at once; on only if it was on at the start, else after a restart |
 | MVFG generated per frame | `MANGROVE_MVFG_FRAMES` | lower at once; above the start's value after a restart (the swap chain's buffers were made for the start's) |
 | Frame generation (MetalFX) | `MANGROVE_FRAMEGEN` | as MVFG |
@@ -209,7 +203,7 @@ These settings are held in a registry of atomics (`mangrove_core::overlay::regis
 
 ### The log console
 
-A panel with the last 200 lines of the log, drawn like the HUD (semi-transparent, up to half the output, below the HUD, newest line at the bottom, long lines wrapped). **F8** or the menu's "Log console panel" shows and hides it; PgUp and PgDn scroll it, or choose "Console: D-pad scrolls it" in the menu and the D-pad scrolls it until B returns. A tracing layer in `mangrove-core` fills it; with capture off the layer costs one atomic load per event (nothing is formatted or allocated, tested by counting allocations).
+A panel with the last 200 lines of the log, drawn into the frame like the menu (semi-transparent, up to half the output, newest line at the bottom, long lines wrapped). **F8** or the menu's "Log console panel" shows and hides it; PgUp and PgDn scroll it, or choose "Console: D-pad scrolls it" in the menu and the D-pad scrolls it until B returns. A tracing layer in `mangrove-core` fills it; with capture off the layer costs one atomic load per event (nothing is formatted or allocated, tested by counting allocations).
 
 | Switch | What it does |
 | --- | --- |
@@ -228,7 +222,7 @@ The menu keeps what it changed in the config file (`MANGROVE_CONFIG`, else `./ma
 ```toml
 # BEGIN mangrove in-game menu (rewritten by the menu; environment variables win)
 [overlay_switches]
-MANGROVE_HUD = "compact"
+MANGROVE_HUD = "off"
 MANGROVE_MVFG = "1"
 # END mangrove in-game menu
 ```
