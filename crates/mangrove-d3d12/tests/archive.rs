@@ -240,8 +240,10 @@ fn run(env: &[(&str, String)]) -> Run {
         // The harness's `test archive_child ... ` comes first on the line.
         .find_map(|l| l.split_once("archive-child:").map(|(_, r)| r))
         .unwrap_or_else(|| panic!("no report from the child\n{stdout}{stderr}"));
-    let mut r = Run::default();
-    r.child = child;
+    let mut r = Run {
+        child,
+        ..Default::default()
+    };
     for field in line.split_whitespace() {
         let (k, v) = field.split_once('=').unwrap_or((field, ""));
         let n = || v.parse::<u64>().unwrap_or(0);

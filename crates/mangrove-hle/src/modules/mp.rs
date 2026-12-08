@@ -948,17 +948,10 @@ mod tests {
         }
         // SAFETY: the allocation is `2 * PAGE` readable/writable bytes.
         unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), base as *mut u8, 2 * PAGE) };
+        let second = (base as usize + PAGE) as *mut std::ffi::c_void;
         // SAFETY: decommitting the second page (the fault the repair takes).
-        assert_ne!(
-            unsafe {
-                VirtualFree(
-                    ((base as usize + PAGE) as *const std::ffi::c_void),
-                    PAGE,
-                    MEM_DECOMMIT,
-                )
-            },
-            0
-        );
+        let decommitted = unsafe { VirtualFree(second, PAGE, MEM_DECOMMIT) };
+        assert_ne!(decommitted, 0);
         let mut got = [0u8; 2 * PAGE];
         // SAFETY: reading across both pages; the handler re-commits the
         // released one, so the copy runs to its end.
@@ -966,9 +959,7 @@ mod tests {
         assert_eq!(&got[..PAGE], &src[..PAGE]);
         assert!(got[PAGE..].iter().all(|&b| b == 0));
         // SAFETY: releasing the allocation (the repair re-committed page two).
-        assert_ne!(
-            unsafe { VirtualFree(base as *const std::ffi::c_void, 0, MEM_RELEASE) },
-            0
-        );
+        let released = unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+        assert_ne!(released, 0);
     }
 }
