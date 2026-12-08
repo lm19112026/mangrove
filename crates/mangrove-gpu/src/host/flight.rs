@@ -1871,7 +1871,10 @@ thread_local! {
 /// Per `land_ahead` call site (line in this file) since the last frame
 /// report: landings, the preparation time spent before them, and the
 /// landings' own time, in microseconds.
-static LAND_SITES: std::sync::Mutex<Vec<(u32, Early, u64, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+static LAND_SITES: std::sync::Mutex<Vec<LandSite>> = std::sync::Mutex::new(Vec::new());
+
+/// One [`LAND_SITES`] entry: line, reason, landings, microseconds prepared before, microseconds landing.
+type LandSite = (u32, Early, u64, u64, u64);
 
 /// Whole preparations that began behind a flight in the air and ended up
 /// landing it (count, microseconds from the start to the end of the
@@ -1906,8 +1909,7 @@ fn report_land_sites(frames: f64) {
         .take(10)
         .map(|&(site, why, n, p, l)| {
             format!(
-                "flight.rs:{site} ({}) {:.2}x, {:.2} ms prepared before, {:.2} ms landing",
-                format!("{why:?}"),
+                "flight.rs:{site} ({why:?}) {:.2}x, {:.2} ms prepared before, {:.2} ms landing",
                 per(n),
                 ms(p),
                 ms(l)
@@ -6336,6 +6338,31 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert!(w.overlaps(20 * page + 77, 20 * page + 78));
         assert!(!w.overlaps(5, 5), "an empty range overlaps nothing");
         assert!(w.whole.contains(&2) && w.written.contains(&1) && !w.whole.contains(&1));
+    }
+
+    #[test]
+    fn over_spans_finds_the_copies_over_each_span_as_over_does() {
+        let page = crate::watch::PAGE;
+        let (_, a, shadow_a) = title_page();
+        let (_, b, shadow_b) = title_page();
+        let (a, b) = (a as usize, b as usize);
+        let key = |s: &Arc<crate::shadow::Shadow>| Arc::as_ptr(s) as usize;
+        let mut spans = vec![(a + 8, a + 16), (b + page - 4, b + page + 4)];
+        spans.sort_unstable();
+        let found = crate::shadow::over_spans(&spans);
+        for (copy, from, to) in &found {
+            // The span reported is one the copy holds a byte of.
+            assert!(spans.contains(&(*from, *to)));
+            assert!(crate::shadow::over(*from, *to).iter().any(|c| key(c) == key(copy)));
+        }
+        // What `over` finds is what `over_spans` has to find.
+        assert!(crate::shadow::over(a + 8, a + 16).iter().any(|c| key(c) == key(&shadow_a)));
+        // Each copy is reported with the first of the spans it meets.
+        let has = |s: &Arc<crate::shadow::Shadow>| found.iter().any(|(c, _, _)| key(c) == key(s));
+        assert!(has(&shadow_a) && has(&shadow_b));
+        // Memory no copy holds finds nothing.
+        assert!(crate::shadow::over_spans(&[(page, page + 8)]).iter().all(|(_, f, _)| *f != page));
+        assert!(crate::shadow::over_spans(&[]).is_empty());
     }
 
     /// 64 KiB of zeroed title memory on its own pages (never freed: see
