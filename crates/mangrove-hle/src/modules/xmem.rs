@@ -1534,6 +1534,16 @@ pub extern "system" fn XMemMapPhysicalPages(
             .collect()
     });
     let mut physical = physical();
+    // `MANGROVE_SOFT_PAGES=2`: the title's own maps are noted in the table
+    // too (every page known, the range in one reservation of ours); else
+    // the old path below.
+    if let Some(slices) = slices
+        .as_ref()
+        .and_then(|s| s.iter().cloned().collect::<Option<Vec<Slice>>>())
+        && soft::maps(&mut physical, base, &slices)
+    {
+        return address;
+    }
     // Pages shown by the table of streamed pages (`soft`) are shown by it
     // no longer: the old path maps or unmaps them as before.
     soft::take(&mut physical, base, n * PAGE);
