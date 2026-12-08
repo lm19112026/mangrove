@@ -1519,9 +1519,10 @@ fn queued_reads_overlap(from: usize, to: usize) -> bool {
     // SAFETY: as in `land_ahead`.
     let host = unsafe { &*host };
     let state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
-    state.flights.back().is_some_and(|f| {
-        f.ledger.reads_overlap(from, to)
-    })
+    state
+        .flights
+        .back()
+        .is_some_and(|f| f.ledger.reads_overlap(from, to))
 }
 
 /// Whether `[from, to)` shares a byte with sorted, non-overlapping `spans`.
@@ -2536,7 +2537,8 @@ pub(crate) fn land_tables() -> bool {
 
 /// Tests: `MANGROVE_MARKS_LAND_TABLES` (0: as the environment, 1: off, 2: on).
 #[cfg(test)]
-pub(crate) static TEST_LAND_TABLES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub(crate) static TEST_LAND_TABLES: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
 
 /// `MANGROVE_OWING_EXACT=1` (with `MANGROVE_MARKS_BEHIND`; on with
 /// `MANGROVE_FLY_BEHIND=1` unless `0`): which flights a heap owing first
@@ -3015,7 +3017,10 @@ pub(crate) fn log_frame(frames: f64) {
     super::overlap::log(frames);
     cpu_reads::log(frames);
     staging_behind::log(frames);
-    ledger::log(frames, LAND_US[1][LAND_PHASES].load(Ordering::Relaxed) as f64 / frames.max(f64::MIN_POSITIVE));
+    ledger::log(
+        frames,
+        LAND_US[1][LAND_PHASES].load(Ordering::Relaxed) as f64 / frames.max(f64::MIN_POSITIVE),
+    );
     log_landings(frames);
     log_overlap_cost(frames);
     split::log_frame(frames);
@@ -4199,7 +4204,10 @@ impl Host {
         } else {
             (None, None, false)
         };
-        COST_US[4].fetch_add(writes_started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        COST_US[4].fetch_add(
+            writes_started.elapsed().as_micros() as u64,
+            Ordering::Relaxed,
+        );
         let split_count = native_boundaries.len();
         let reads_heaps = marks && !prep.heaps.is_empty();
         // `MANGROVE_EARLY_PUMP=1`: what these lists write bottom-of-pipe at

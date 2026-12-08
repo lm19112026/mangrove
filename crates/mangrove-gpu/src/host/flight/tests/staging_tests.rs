@@ -718,7 +718,16 @@ fn ledger_on_a_heap_texture_in_another_state_is_moved_and_staged_at_the_landing(
     ));
     let _mode = StagingMode::new(Mode::On);
     if needs_gpu_wait(host) {
-        until_taken(|| once(host, Mode::On, TEXTURE_2D, Writes::TheTexture, true, Via::HeapAway));
+        until_taken(|| {
+            once(
+                host,
+                Mode::On,
+                TEXTURE_2D,
+                Writes::TheTexture,
+                true,
+                Via::HeapAway,
+            )
+        });
     }
 }
 
@@ -745,7 +754,10 @@ fn ledger_on_a_flight_on_the_second_queue_never_waits_for_a_landing_that_stages_
         Ordering::AcqRel,
     ));
     let _mode = StagingMode::new(Mode::On);
-    if !needs_gpu_wait(host) || !staging_behind::available(host) || !crate::host::gpu_copies::async_queue() {
+    if !needs_gpu_wait(host)
+        || !staging_behind::available(host)
+        || !crate::host::gpu_copies::async_queue()
+    {
         return;
     }
     let forced = || overlap::counts()[overlap::Count::Forced as usize];

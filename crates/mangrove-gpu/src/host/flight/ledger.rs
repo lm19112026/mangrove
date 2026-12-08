@@ -235,7 +235,8 @@ impl Ledger {
     /// Drops the staging (run early by the mark probe of a landing: it must
     /// not run again), keeps the reads (which run again after it).
     pub(crate) fn drop_stages(&mut self) {
-        self.entries.retain(|e| matches!(e.effect, Effect::Read(..)));
+        self.entries
+            .retain(|e| matches!(e.effect, Effect::Read(..)));
     }
 
     #[cfg(test)]
@@ -523,9 +524,12 @@ pub(super) fn activate(host: &super::Host, ledger: &Ledger) {
 pub(super) fn log(frames: f64, landed_by_preparing: f64) {
     let per = |n: u64| n as f64 / frames.max(f64::MIN_POSITIVE);
     let counts = COUNTERS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    let by_kind = BY_KIND
-        .each_ref()
-        .map(|k| [k[0].swap(0, Ordering::Relaxed), k[1].swap(0, Ordering::Relaxed)]);
+    let by_kind = BY_KIND.each_ref().map(|k| {
+        [
+            k[0].swap(0, Ordering::Relaxed),
+            k[1].swap(0, Ordering::Relaxed),
+        ]
+    });
     let queued = QUEUED_KIND.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let holds = HOLDS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let backs = BACK_HOLDS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));

@@ -115,7 +115,13 @@ fn a_host_step_touching_nothing_leaves_the_ledger_empty() {
     let _mode = LedgerMode::new(Mode::On);
     if needs_gpu_wait(host) {
         let run = ledger::effects_run();
-        until_taken(|| once(host, ReadsMode::On, Reads::Host(super::super::cpu_reads::Touch::Nothing)));
+        until_taken(|| {
+            once(
+                host,
+                ReadsMode::On,
+                Reads::Host(super::super::cpu_reads::Touch::Nothing),
+            )
+        });
         // A host step is no effect; the flight behind may arm at the landing.
         assert!(ledger::effects_run() - run <= 1, "a host step is no effect");
     }
@@ -234,14 +240,38 @@ fn frame_pattern(mode: Mode) {
             unsafe {
                 if one == 1 {
                     assert_eq!((a as *const u32).read_volatile(), v, "frame {frame}: copy");
-                    assert_eq!((a2 as *const u32).read_volatile(), v + 6, "frame {frame}: copy again");
+                    assert_eq!(
+                        (a2 as *const u32).read_volatile(),
+                        v + 6,
+                        "frame {frame}: copy again"
+                    );
                 }
-                assert_eq!((b as *const u32).read_volatile(), v + 1, "frame {frame}: in place");
-                assert_eq!((c as *const u32).read_volatile(), v + 2, "frame {frame}: owing");
-                assert_eq!((d as *const u32).read_volatile(), v + 4, "frame {frame}: cut");
-                assert_eq!(out_ptr.cast::<u32>().read_volatile(), v + 3, "frame {frame}: quiet");
+                assert_eq!(
+                    (b as *const u32).read_volatile(),
+                    v + 1,
+                    "frame {frame}: in place"
+                );
+                assert_eq!(
+                    (c as *const u32).read_volatile(),
+                    v + 2,
+                    "frame {frame}: owing"
+                );
+                assert_eq!(
+                    (d as *const u32).read_volatile(),
+                    v + 4,
+                    "frame {frame}: cut"
+                );
+                assert_eq!(
+                    out_ptr.cast::<u32>().read_volatile(),
+                    v + 3,
+                    "frame {frame}: quiet"
+                );
             }
-            assert_eq!(word(out2_ptr), v + 5, "frame {frame}: the fill read what the landing wrote");
+            assert_eq!(
+                word(out2_ptr),
+                v + 5,
+                "frame {frame}: the fill read what the landing wrote"
+            );
             writer.reset();
             drop((copy, other, ocean));
         }
@@ -293,7 +323,10 @@ fn same_copy_once(host: &Host, ledger_on: bool) -> bool {
     );
     let first = flights_in_air(host) == 1;
     assert!(crate::shadow::mark_written_for_test(&copy, a as u64));
-    host.execute_flight1(vec![heap_write(host, &copy, p, b, 0x4444_0004, true)], vec![]);
+    host.execute_flight1(
+        vec![heap_write(host, &copy, p, b, 0x4444_0004, true)],
+        vec![],
+    );
     let in_air = flights_in_air(host);
     let after = land_waits();
     let landed_here = landed_by_preparing();
@@ -306,8 +339,16 @@ fn same_copy_once(host: &Host, ledger_on: bool) -> bool {
     host.finish_flight_now();
     // SAFETY: the flights have landed; valid memory.
     unsafe {
-        assert_eq!((a as *const u32).read_volatile(), 0x3333_0003, "first went back");
-        assert_eq!((b as *const u32).read_volatile(), 0x4444_0004, "second went back");
+        assert_eq!(
+            (a as *const u32).read_volatile(),
+            0x3333_0003,
+            "first went back"
+        );
+        assert_eq!(
+            (b as *const u32).read_volatile(),
+            0x4444_0004,
+            "second went back"
+        );
     }
     assert!(
         crate::shadow::peek_marks().is_empty(),
@@ -317,7 +358,10 @@ fn same_copy_once(host: &Host, ledger_on: bool) -> bool {
     assert_eq!(ledger::stale(), stale, "no stale read");
     if ledger_on && decided {
         assert_eq!(landed_here, preparing, "no landing by a preparing thread");
-        assert!(ledger::effects_run() > run, "the landing armed for the flight behind");
+        assert!(
+            ledger::effects_run() > run,
+            "the landing armed for the flight behind"
+        );
     }
     drop(copy);
     first && decided
@@ -356,7 +400,12 @@ fn off_two_flights_marking_the_same_host_copy_land_the_first() {
 
 /// A list whose GPU copy writes `value` at `at` of host copy `copy` and
 /// declares the write (`Shadow::writing` at preparation).
-fn declared_write(host: &Host, copy: &Arc<crate::shadow::Shadow>, at: usize, value: u32) -> Arc<HostList> {
+fn declared_write(
+    host: &Host,
+    copy: &Arc<crate::shadow::Shadow>,
+    at: usize,
+    value: u32,
+) -> Arc<HostList> {
     let (src, src_ptr) = host.upload_buffer(64).expect("upload buffer");
     // SAFETY: mapped 64-byte upload buffer.
     unsafe { src_ptr.cast::<u32>().write_volatile(value) };
@@ -377,7 +426,11 @@ fn declared_once(host: &Host, ledger_on: bool) -> bool {
     let (p, copy) = host_copy();
     let (a, b) = (p + 0x80, p + 0x4000);
     crate::shadow::copy_back_marks(&[], false);
-    let (run, preparing, stale) = (ledger::effects_run(), landed_by_preparing(), ledger::stale());
+    let (run, preparing, stale) = (
+        ledger::effects_run(),
+        landed_by_preparing(),
+        ledger::stale(),
+    );
     TEST_PAUSE_LANDING.store(true, Ordering::Release);
     host.execute_flight1(vec![declared_write(host, &copy, a, 0x5555_0005)], vec![]);
     let first = flights_in_air(host) == 1;
@@ -389,13 +442,24 @@ fn declared_once(host: &Host, ledger_on: bool) -> bool {
     host.finish_flight_now();
     // SAFETY: the flights have landed; valid memory.
     unsafe {
-        assert_eq!((a as *const u32).read_volatile(), 0x5555_0005, "first went back");
-        assert_eq!((b as *const u32).read_volatile(), 0x6666_0006, "second went back");
+        assert_eq!(
+            (a as *const u32).read_volatile(),
+            0x5555_0005,
+            "first went back"
+        );
+        assert_eq!(
+            (b as *const u32).read_volatile(),
+            0x6666_0006,
+            "second went back"
+        );
     }
     assert_eq!(ledger::stale(), stale, "no stale read");
     if ledger_on && decided {
         assert_eq!(landed_here, preparing, "no landing by a preparing thread");
-        assert!(ledger::effects_run() > run, "the landing made the declared writes");
+        assert!(
+            ledger::effects_run() > run,
+            "the landing made the declared writes"
+        );
     }
     drop(copy);
     first && decided

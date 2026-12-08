@@ -3394,6 +3394,7 @@ impl HostHeap {
                                     None,
                                     strides[kidx],
                                     is_tex[kidx],
+                                    Some(resolved_buf.proof()),
                                 );
                             }
                             copies.push_one(self.cpu(index), src);
@@ -3474,6 +3475,7 @@ impl HostHeap {
                                 m,
                                 strides[kidx],
                                 is_tex[kidx],
+                                None,
                             );
                         }
                         copies.push_one(self.cpu(index), src);
@@ -8195,6 +8197,191 @@ mod tests {
             "a stale stamp is a miss"
         );
         assert_eq!(view_cache_stat(view_cache::HITS), hits, "and no hit");
+    }
+
+    /// `MANGROVE_VIEW_CACHE_REVALIDATE` on or off for this thread while held.
+    struct Revalidate;
+    impl Revalidate {
+        fn new(on: bool) -> Self {
+            view_cache::set_test_revalidate(Some(on));
+            Revalidate
+        }
+    }
+    impl Drop for Revalidate {
+        fn drop(&mut self) {
+            view_cache::set_test_revalidate(None);
+        }
+    }
+
+    /// A registered test buffer, a heap of `slots`, and the record of a
+    /// constant buffer view of 64 bytes at `offset` in it. Quick syncs of
+    /// slots keep their descriptors in the cache.
+    struct Rig {
+        heap: HostHeap,
+        resource: crate::object::This,
+        start: u64,
+        record: [u32; 3],
+        mem: &'static mut [u8],
+    }
+
+    impl Rig {
+        fn new(slots: u32) -> Option<Rig> {
+            let heap = HostHeap::new(false, slots)?;
+            view_cache::Cache::of(false)?;
+            let resource = crate::resource::test_buffer(4096);
+            let (start, len) = crate::resource::buffer_bytes(resource)?;
+            let start = start as u64;
+            crate::shadow::register(resource as usize, start, len);
+            let record = cbv_record(start + 256, 64);
+            let mem = private_memory(slots as usize * 32);
+            Some(Rig {
+                heap,
+                resource,
+                start,
+                record,
+                mem,
+            })
+        }
+
+        /// Writes the record into `slot` and syncs all slots, quick.
+        fn sync(&mut self, slot: u32) {
+            write_record(self.mem, slot, self.record);
+            let at = self.mem.as_ptr() as u64;
+            self.heap.sync_slots_bytes_mode(
+                0..self.heap.count,
+                at,
+                32,
+                (at, &*self.mem),
+                true,
+                true,
+                None,
+            );
+            assert!(self.heap.made(slot), "slot {slot}");
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            crate::shadow::unregister(self.resource as usize, self.start);
+            crate::object::release_ref(self.resource);
+        }
+    }
+
+    /// An epoch that moves for a buffer elsewhere leaves a kept buffer view
+    /// exact: it is resolved again, found on the same shadow, and copied.
+    #[test]
+    fn revalidation_keeps_a_buffer_view_when_unrelated_memory_registers() {
+        let _turn = VIEW_CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _on = ViewCacheOn::new(64);
+        let _re = Revalidate::new(true);
+        let Some(mut rig) = Rig::new(8) else { return };
+        rig.sync(0);
+        let other = crate::resource::test_buffer(4096);
+        let (other_at, other_len) = crate::resource::buffer_bytes(other).expect("bytes");
+        crate::shadow::register(other as usize, other_at as u64, other_len);
+        let (kept, hits, stale) = (
+            view_cache_stat(view_cache::REVALIDATED),
+            view_cache_stat(view_cache::HITS),
+            view_cache_stat(view_cache::STALE),
+        );
+        rig.sync(1);
+        assert_eq!(rig.heap.kept_raw.get(1), rig.heap.kept_raw.get(0));
+        assert_eq!(
+            rig.heap.viewed.range_at(1),
+            rig.heap.viewed.range_at(0),
+            "the same shadow range"
+        );
+        assert!(
+            view_cache_stat(view_cache::REVALIDATED) > kept,
+            "revalidated"
+        );
+        assert!(view_cache_stat(view_cache::HITS) > hits, "and copied");
+        assert_eq!(view_cache_stat(view_cache::STALE), stale, "not a miss");
+        crate::shadow::unregister(other as usize, other_at as u64);
+        crate::object::release_ref(other);
+    }
+
+    /// With revalidation off the same epoch move is a miss, as before.
+    #[test]
+    fn without_revalidation_an_epoch_move_is_a_miss() {
+        let _turn = VIEW_CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _on = ViewCacheOn::new(64);
+        let _re = Revalidate::new(false);
+        let Some(mut rig) = Rig::new(8) else { return };
+        rig.sync(0);
+        let other = crate::resource::test_buffer(4096);
+        let (other_at, other_len) = crate::resource::buffer_bytes(other).expect("bytes");
+        crate::shadow::register(other as usize, other_at as u64, other_len);
+        let (kept, stale) = (
+            view_cache_stat(view_cache::REVALIDATED),
+            view_cache_stat(view_cache::STALE),
+        );
+        rig.sync(1);
+        assert_eq!(view_cache_stat(view_cache::REVALIDATED), kept);
+        assert!(view_cache_stat(view_cache::STALE) > stale);
+        crate::shadow::unregister(other as usize, other_at as u64);
+        crate::object::release_ref(other);
+    }
+
+    /// A buffer registered inside the view's range (an inner window) changes
+    /// what the view resolves to: not kept, made afresh on the inner shadow.
+    #[test]
+    fn revalidation_drops_a_view_whose_range_resolves_elsewhere() {
+        let _turn = VIEW_CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _on = ViewCacheOn::new(64);
+        let _re = Revalidate::new(true);
+        let Some(mut rig) = Rig::new(8) else { return };
+        rig.sync(0);
+        let outer = rig.heap.viewed.range_at(0);
+        let address = rig.start + 256;
+        crate::shadow::register(address as usize, address, 256);
+        let inner = crate::shadow::find(address, 64).expect("inner shadow");
+        let (kept, stale) = (
+            view_cache_stat(view_cache::REVALIDATED),
+            view_cache_stat(view_cache::STALE),
+        );
+        rig.sync(1);
+        assert_eq!(
+            view_cache_stat(view_cache::REVALIDATED),
+            kept,
+            "not the same"
+        );
+        assert!(view_cache_stat(view_cache::STALE) > stale);
+        let now = rig.heap.viewed.range_at(1);
+        assert_ne!(now, outer);
+        assert_eq!(now.map(|n| n.0), Some(Arc::as_ptr(&inner) as usize));
+        crate::shadow::unregister(address as usize, address);
+    }
+
+    /// The buffer released and another registered at the same address (a
+    /// different identity): the kept view is not copied; the slot views the
+    /// new one.
+    #[test]
+    fn revalidation_drops_a_view_whose_buffer_was_released_and_registered_again() {
+        let _turn = VIEW_CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _on = ViewCacheOn::new(64);
+        let _re = Revalidate::new(true);
+        let Some(mut rig) = Rig::new(8) else { return };
+        rig.sync(0);
+        let old = rig.heap.viewed.range_at(0);
+        crate::shadow::unregister(rig.resource as usize, rig.start);
+        let again = crate::resource::test_buffer(4096);
+        // The same address range, another resource: a new identity.
+        crate::shadow::register(again as usize, rig.start, 4096);
+        let (kept, stale) = (
+            view_cache_stat(view_cache::REVALIDATED),
+            view_cache_stat(view_cache::STALE),
+        );
+        rig.sync(1);
+        assert_eq!(view_cache_stat(view_cache::REVALIDATED), kept);
+        assert!(view_cache_stat(view_cache::STALE) > stale);
+        let now = rig.heap.viewed.range_at(1);
+        let found = crate::shadow::find(rig.start + 256, 64).expect("new shadow");
+        assert_eq!(now.map(|n| n.0), Some(Arc::as_ptr(&found) as usize));
+        assert_ne!(now.map(|n| n.0), old.map(|o| o.0), "another shadow");
+        crate::shadow::unregister(again as usize, rig.start);
+        crate::object::release_ref(again);
+        crate::shadow::register(rig.resource as usize, rig.start, 4096);
     }
 
     /// A full cache lets its oldest go: each key copies back what was kept
