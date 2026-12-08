@@ -278,7 +278,8 @@ pub(super) fn note(kind: Kind, range: Option<(usize, usize)>, label: &'static st
         // are decided where they are made, [`note_hold`]).
         let held = match kind {
             Kind::Fill | Kind::Snapshot => met == Meets::Unknown,
-            Kind::HostUnknown | Kind::TextureStaging | Kind::TextureHeaps => true,
+            Kind::TextureStaging => !super::staging_behind::on(),
+            Kind::HostUnknown | Kind::TextureHeaps => true,
             Kind::HostNothing | Kind::HostBudget | Kind::HostReads => false,
         };
         if held {

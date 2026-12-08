@@ -1,0 +1,457 @@
+//! `MANGROVE_STAGING_BEHIND` (`super::super::staging_behind`): a flight behind
+//! one in the air whose landing writes the title memory a texture it reads
+//! is staged from. Off and with `check` the preparation lands the flight
+//! first; with `1` the staging is queued on it and run by its landing, the
+//! copies run on a queue of our own, and the new flight waits on the GPU for
+//! that landing: two in the air, and the GPU reads exactly the texels a landing
+//! first gives, never the texels from before the landing.
+//! Need the host GPU (Wine), as the other flight tests.
+
+use super::*;
+use crate::backend::HostTextures;
+use crate::host::flight::staging_behind::{self, Mode, TEST_MODE};
+use crate::host::overlap;
+use windows::Win32::Graphics::Direct3D12::*;
+
+/// The test's modes: Flight-1 with `MANGROVE_PREP_AHEAD=ranges`,
+/// `MANGROVE_BOTTOM_OF_PIPE_KNOWN`, `MANGROVE_FLIGHTS_OVERLAP=1` and the mode
+/// under test. Lands everything and puts the modes back when dropped.
+struct StagingMode {
+    prev: u8,
+    overlap_prev: u8,
+    _known: KnownGuard,
+    _mode: ModeGuard,
+}
+
+impl StagingMode {
+    fn new(mode: Mode) -> StagingMode {
+        let guard = ModeGuard::with_prep_ranges();
+        let known = KnownGuard::set(&[Known::BottomOfPipe]);
+        let overlap_prev = overlap::TEST_MODE.swap(1 + overlap::Mode::On as u8, Ordering::AcqRel);
+        let prev = TEST_MODE.swap(1 + mode as u8, Ordering::AcqRel);
+        StagingMode {
+            prev,
+            overlap_prev,
+            _known: known,
+            _mode: guard,
+        }
+    }
+}
+
+impl Drop for StagingMode {
+    fn drop(&mut self) {
+        TEST_PAUSE_LANDING.store(false, Ordering::Release);
+        if let Some(h) = host() {
+            h.finish_flight_now();
+        }
+        TEST_MODE.store(self.prev, Ordering::Release);
+        overlap::TEST_MODE.store(self.overlap_prev, Ordering::Release);
+    }
+}
+
+/// A page of memory read in place, as the overlap tests make one.
+fn in_place_page(host: &Host) -> Option<(Arc<crate::shadow::Shadow>, usize)> {
+    let page = crate::watch::PAGE;
+    let (buffer, data) = host.shared_buffer(page as u64)?;
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let span = crate::shadow::Shadow::new_in_place(
+        crate::backend::TitleBuffer {
+            buffer,
+            cpu: data,
+            offset: 0,
+            gpu,
+            residency: crate::host::HostResidency::default(),
+        },
+        data as u64,
+        page as u64,
+    );
+    assert!(span.is_aliased());
+    crate::shadow::register_aliased(span.clone());
+    Some((span, data as usize))
+}
+
+/// Waits up to `limit` for `done`.
+fn until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    while !done() {
+        if start.elapsed() > limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// A texture shape: the D3D12 resource dimension, width, height, and the
+/// array size or depth. Widths are 64 texels of 4 bytes, rows of 256 bytes,
+/// the pitch the staging buffer has too.
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    dimension: u32,
+    width: u32,
+    height: u32,
+    slices: u32,
+}
+
+const TEXTURE_2D: Shape = Shape {
+    dimension: 3,
+    width: 64,
+    height: 16,
+    slices: 1,
+};
+const TEXTURE_2D_ARRAY: Shape = Shape {
+    dimension: 3,
+    width: 64,
+    height: 8,
+    slices: 3,
+};
+const TEXTURE_3D: Shape = Shape {
+    dimension: 4,
+    width: 64,
+    height: 8,
+    slices: 4,
+};
+const TEXTURE_1D: Shape = Shape {
+    dimension: 2,
+    width: 64,
+    height: 1,
+    slices: 1,
+};
+/// DXGI_FORMAT_R8G8B8A8_UNORM.
+const RGBA8: u32 = 28;
+
+/// A texture over `address`: its title object, staging and host texture,
+/// brought up to date with the memory as it is.
+struct Fixture {
+    object: crate::object::This,
+    staging: Arc<crate::texture::Staging>,
+    copy: Arc<crate::resource::HostTexture>,
+}
+
+impl Fixture {
+    fn new(host: &Host, address: usize, shape: Shape) -> Option<Fixture> {
+        let (object, staging) = crate::texture::tests::linear_staging_dimension(
+            address,
+            shape.dimension,
+            shape.width,
+            shape.height,
+            shape.slices,
+            RGBA8,
+        )?;
+        let copy = crate::resource::host_copy(object).expect("host texture");
+        let fixture = Fixture {
+            object,
+            staging,
+            copy,
+        };
+        fixture.upload_now(host);
+        Some(fixture)
+    }
+
+    /// What a submission's upload list does, run on its own and waited for.
+    fn upload_now(&self, host: &Host) {
+        let work = [(self.staging.clone(), self.copy.clone())];
+        let refreshed = crate::texture::refresh_all(&work);
+        let list = host.new_list().expect("upload list");
+        let mut barriers = Vec::new();
+        for upload in refreshed.iter().flatten() {
+            barriers.extend(crate::texture::record_upload(
+                &list,
+                &self.copy,
+                &self.staging,
+                upload,
+            ));
+        }
+        let barriers: Vec<_> = barriers.iter().map(|(r, b, a)| (r, *b, *a)).collect();
+        list.texture_barriers(&barriers);
+        list.close();
+        host.execute(&[&list]);
+    }
+
+    /// A closed list that reads the texture on the GPU: its staging is
+    /// brought up to date by the submission (`defer_texture`) and every
+    /// subresource is copied into `out` at its footprint.
+    fn reader(&self, host: &Host, out: &ID3D12Resource) -> Arc<HostList> {
+        let list = Arc::new(host.new_list().expect("reader list"));
+        list.defer_texture(self.staging.clone(), self.copy.clone());
+        if let Some(barrier) =
+            list.move_texture(&self.copy, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32)
+        {
+            // SAFETY: an open list and a retained texture.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        }
+        for i in 0..self.staging.subresource_count() {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: a borrowed pointer the location never releases.
+                pResource: unsafe { std::mem::transmute_copy(out) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: self.staging.footprint(i),
+                },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: a borrowed pointer the location never releases.
+                pResource: unsafe { std::mem::transmute_copy(&self.copy.texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: i as u32,
+                },
+            };
+            // SAFETY: the footprint lies in `out`; both resources are kept.
+            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+        list.keep(out);
+        list.keep(&self.copy.texture);
+        list.close();
+        list
+    }
+
+    /// The texels the GPU holds in `out` (subresource by subresource, only
+    /// the bytes of each row), and those the memory holds now, read through
+    /// a fresh staging of the same memory.
+    fn texels(&self, out: *const u8) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for i in 0..self.staging.subresource_count() {
+            let f = self.staging.footprint(i);
+            let (width, rows, depth) = (
+                f.Footprint.Width as usize * 4,
+                self.staging.rows_of(i) as usize,
+                f.Footprint.Depth as usize,
+            );
+            let pitch = f.Footprint.RowPitch as usize;
+            for slice in 0..depth {
+                for row in 0..rows {
+                    let at = f.Offset as usize + (slice * rows + row) * pitch;
+                    // SAFETY: inside the readback buffer, as the footprint says.
+                    bytes.extend_from_slice(unsafe {
+                        std::slice::from_raw_parts(out.add(at), width)
+                    });
+                }
+            }
+        }
+        bytes
+    }
+
+    fn release(self) {
+        crate::texture::tests::release_staging(self.object, self.staging);
+        crate::object::release_ref(self.object);
+    }
+}
+
+/// What the test makes the landing do to the texture's memory.
+#[derive(Clone, Copy, Debug)]
+enum Writes {
+    /// The flight in the air writes the first word of the texture's memory.
+    TheTexture,
+    /// It writes a word of a page the texture does not lie in.
+    ElsewhereInPlace,
+}
+
+/// A writes `value` bottom-of-pipe, its landing paused; B reads a texture
+/// over memory as `writes` says. Returns whether the flights were as the
+/// decision under test wants (false: another thread landed A first, try
+/// again). What B's GPU read is checked against the memory every time.
+fn once(host: &Host, mode: Mode, shape: Shape, writes: Writes, pause: bool) -> bool {
+    crate::resource::evict_unused();
+    let Some((span, page)) = in_place_page(host) else {
+        return true;
+    };
+    let Some((other_span, other)) = in_place_page(host) else {
+        return true;
+    };
+    // The texture lies at the start of its page; what is in the page is
+    // the title's, made to differ by byte.
+    let size = crate::watch::PAGE;
+    // SAFETY: the page is ours, mapped.
+    unsafe {
+        let bytes = std::slice::from_raw_parts_mut(page as *mut u8, size);
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i % 251) as u8 ^ 0x5A;
+        }
+    }
+    let fixture = Fixture::new(host, page, shape).expect("texture");
+    let (out, out_ptr) = host
+        .readback_buffer(fixture.staging.size_bytes())
+        .expect("out");
+    // SAFETY: our mapped buffer.
+    unsafe { out_ptr.write_bytes(0, fixture.staging.size_bytes() as usize) };
+    let value = 0xA1B2_C3D4_u32 ^ (mode as u32) << 8;
+    let at = match writes {
+        Writes::TheTexture => page,
+        Writes::ElsewhereInPlace => other + 0x40,
+    };
+
+    TEST_PAUSE_LANDING.store(pause, Ordering::Release);
+    let a = Arc::new(host.new_list().expect("a list"));
+    a.defer_write(at as *mut u8, Written::Value(u64::from(value)), 4);
+    a.close();
+    host.execute_flight1(vec![a.clone()], vec![]);
+    let first = flights_in_air(host) == 1;
+
+    let b = fixture.reader(host, &out);
+    host.execute_flight1(vec![b], vec![]);
+    let in_air = flights_in_air(host);
+    let queued = host
+        .flight
+        .lock()
+        .unwrap()
+        .flights
+        .back()
+        .map_or(0, |f| f.late_uploads.len());
+    // On, a texture the flight writes is queued for its landing and the
+    // flight behind it waits for that landing on the GPU; one it does not
+    // write is staged at once, and the flight is behind it all the same.
+    let expected_in_air = match (mode, writes) {
+        (Mode::On, _) | (_, Writes::ElsewhereInPlace) => 2,
+        _ => 1,
+    };
+    let expected_queued = usize::from(mode == Mode::On && matches!(writes, Writes::TheTexture));
+    let taken = first && in_air == expected_in_air;
+    if taken {
+        assert_eq!(
+            queued, expected_queued,
+            "textures queued on the newest flight ({mode:?}, {writes:?}, {shape:?})"
+        );
+    }
+    if taken && pause && expected_in_air == 2 {
+        // A ran on the GPU; its landing is paused: B waits for it on the
+        // GPU and nothing it reads was staged or copied yet.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            fixture.texels(out_ptr).iter().all(|&b| b == 0),
+            "the flight behind ran before the landing ({mode:?}, {writes:?}, {shape:?})"
+        );
+        TEST_PAUSE_LANDING.store(false, Ordering::Release);
+        assert!(
+            until(Duration::from_secs(5), || !host.has_in_flight()),
+            "the finisher landed both"
+        );
+    } else {
+        TEST_PAUSE_LANDING.store(false, Ordering::Release);
+        host.finish_flight_now();
+    }
+    // Whatever the flights did, the texels the GPU read are those of a
+    // staging made after the landing: the oracle brings the whole texture up
+    // from the memory as it is now and reads it back the same way.
+    let got = fixture.texels(out_ptr);
+    if matches!(writes, Writes::TheTexture) {
+        assert_eq!(
+            u32::from_le_bytes(got[..4].try_into().unwrap()),
+            value,
+            "a stale texel ({mode:?}, {shape:?}, taken {taken})"
+        );
+    }
+    fixture.staging.invalidate();
+    fixture.upload_now(host);
+    // SAFETY: our mapped buffer.
+    unsafe { out_ptr.write_bytes(0, fixture.staging.size_bytes() as usize) };
+    let oracle = fixture.reader(host, &out);
+    host.execute(&[&*oracle]);
+    let want = fixture.texels(out_ptr);
+    assert!(
+        got == want,
+        "the GPU read texels other than a staging after the landing gives ({mode:?}, {writes:?}, {shape:?}, \
+         taken {taken}): first difference at {:?}",
+        got.iter().zip(&want).position(|(a, b)| a != b)
+    );
+    drop(out);
+    fixture.release();
+    crate::shadow::unregister_aliased(span.range().0);
+    crate::shadow::unregister_aliased(other_span.range().0);
+    a.reset();
+    taken
+}
+
+/// With the host's queue wait for a landing on the GPU (else skipped, or
+/// failing where `MANGROVE_TEST_NO_SKIP` is set).
+fn needs_gpu_wait(host: &Host) -> bool {
+    if overlap::gpu_wait_available(host) {
+        return true;
+    }
+    assert!(
+        std::env::var_os("MANGROVE_TEST_NO_SKIP").is_none_or(|v| v == "0"),
+        "SKIPPED GPU TEST: no queue wait for a landing on the GPU"
+    );
+    eprintln!("SKIPPED GPU TEST: no queue wait for a landing on the GPU");
+    false
+}
+
+fn run(mode: Mode, shape: Shape, writes: Writes) {
+    let Some(host) = host() else {
+        return;
+    };
+    let _mode = StagingMode::new(mode);
+    if needs_gpu_wait(host) {
+        until_taken(|| once(host, mode, shape, writes, true));
+    }
+}
+
+#[test]
+fn off_staging_a_texture_the_flight_writes_lands_the_flight_first() {
+    run(Mode::Off, TEXTURE_2D, Writes::TheTexture);
+}
+
+#[test]
+fn check_staging_still_lands_the_flight_first() {
+    run(Mode::Check, TEXTURE_2D, Writes::TheTexture);
+}
+
+#[test]
+fn on_a_2d_texture_is_staged_at_the_landing_with_the_texels_a_landing_first_gives() {
+    run(Mode::On, TEXTURE_2D, Writes::TheTexture);
+}
+
+#[test]
+fn on_a_2d_array_is_staged_at_the_landing_with_every_slice_exact() {
+    run(Mode::On, TEXTURE_2D_ARRAY, Writes::TheTexture);
+}
+
+#[test]
+fn on_a_3d_texture_is_staged_at_the_landing_with_every_slice_exact() {
+    run(Mode::On, TEXTURE_3D, Writes::TheTexture);
+}
+
+#[test]
+fn on_a_1d_texture_is_staged_at_the_landing_exactly() {
+    run(Mode::On, TEXTURE_1D, Writes::TheTexture);
+}
+
+#[test]
+fn on_a_texture_the_flight_does_not_write_is_staged_at_once_and_not_queued() {
+    run(Mode::On, TEXTURE_2D, Writes::ElsewhereInPlace);
+}
+
+#[test]
+fn off_a_texture_the_flight_does_not_write_is_staged_at_once() {
+    run(Mode::Off, TEXTURE_2D, Writes::ElsewhereInPlace);
+}
+
+/// The landings of the flights run without a pause: the staging, its copies
+/// on the queue of our own and the landing signal never hold each other, the
+/// watchdog (a wait it has to let go) stays at zero, and no texel is ever
+/// stale.
+#[test]
+fn on_many_flights_with_staged_landings_never_hang_and_never_read_a_stale_texel() {
+    let Some(host) = host() else {
+        return;
+    };
+    let _mode = StagingMode::new(Mode::On);
+    if !needs_gpu_wait(host) {
+        return;
+    }
+    let forced = || overlap::counts()[overlap::Count::Forced as usize];
+    let before = forced();
+    let mut taken = 0;
+    for i in 0..60 {
+        let shape = [TEXTURE_2D, TEXTURE_2D_ARRAY, TEXTURE_3D, TEXTURE_1D][i % 4];
+        if once(host, Mode::On, shape, Writes::TheTexture, false) {
+            taken += 1;
+        }
+    }
+    assert!(taken > 0, "some flights were behind one in the air");
+    assert_eq!(forced(), before, "the watchdog let go of a wait");
+    // The mode is read once per process outside tests: the unit module checks
+    // its parsing; here only that the type is used.
+    assert!(staging_behind::on());
+}

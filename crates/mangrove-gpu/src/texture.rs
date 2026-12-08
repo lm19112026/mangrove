@@ -748,6 +748,27 @@ pub(crate) fn record_upload(
         .map(|(before, after)| (copy.texture.clone(), before, after))
 }
 
+/// Records into `list` the copy of `upload` (laid out as `staging` says)
+/// into host texture `copy`, which the caller has moved to the copy
+/// destination state and moves back (`MANGROVE_STAGING_BEHIND`: the landing's
+/// own list, which leaves every texture in the state it found it in).
+pub(crate) fn record_late_copy(
+    list: &HostList,
+    copy: &Arc<crate::resource::HostTexture>,
+    staging: &Staging,
+    (buffer, at, subresources): &Upload,
+) {
+    copies(list, &copy.texture, staging, (buffer, *at), subresources);
+    list.keep(buffer);
+    staging
+        .uploads
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    staging.copied.fetch_add(
+        subresources.len() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 fn host_footprint(footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> TextureFootprint {
     let f = footprint.Footprint;
     TextureFootprint {
@@ -1000,6 +1021,56 @@ impl Staging {
     /// The title memory read to prepare this texture, before detiling.
     pub(crate) fn memory_range(&self) -> (usize, usize) {
         (self.memory as usize, self.layout.size as usize)
+    }
+
+    /// Tests: how many subresources it has.
+    #[cfg(test)]
+    pub(crate) fn subresource_count(&self) -> usize {
+        self.footprints.len()
+    }
+
+    /// Tests: the placed footprint of subresource `i` in a staging buffer.
+    #[cfg(test)]
+    pub(crate) fn footprint(&self, i: usize) -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+        self.footprints[i]
+    }
+
+    /// Tests: the rows of subresource `i`.
+    #[cfg(test)]
+    pub(crate) fn rows_of(&self, i: usize) -> u32 {
+        self.rows[i]
+    }
+
+    /// What kind of texture this is, for reports: 1, 2 or 3 for its
+    /// dimension, and its DXGI format.
+    pub(crate) fn kind(&self) -> (u8, u32) {
+        use mangrove_formats::texture::Dimension;
+        let dimension = match self.layout.desc.dimension {
+            Dimension::Tex1d => 1,
+            Dimension::Tex2d => 2,
+            Dimension::Tex3d => 3,
+        };
+        let format = self
+            .footprints
+            .first()
+            .map_or(0, |f| f.Footprint.Format.0 as u32);
+        (dimension, format)
+    }
+
+    /// The bytes of the staging buffer `upload` fills (rows of a band only
+    /// where it is one).
+    pub(crate) fn upload_bytes(&self, upload: &Upload) -> u64 {
+        upload
+            .2
+            .iter()
+            .map(|(i, band)| {
+                let f = self.footprints[*i as usize].Footprint;
+                let rows = band
+                    .as_ref()
+                    .map_or(self.rows[*i as usize], |r| r.end.saturating_sub(r.start));
+                u64::from(f.RowPitch) * u64::from(rows) * u64::from(f.Depth)
+            })
+            .sum()
     }
 
     /// Bytes required in a staging buffer for this texture.
@@ -3044,9 +3115,23 @@ pub(crate) mod tests {
         slices: u32,
         format: u32,
     ) -> Option<(This, Arc<Staging>)> {
+        linear_staging_dimension(address, 3, width, height, slices, format)
+    }
+
+    /// [`linear_staging`] of a texture of resource dimension `dimension` (the
+    /// D3D12 value: 2 one-dimensional, 3 two-dimensional, 4 three-dimensional;
+    /// `slices` are the array size or the depth).
+    pub(crate) fn linear_staging_dimension(
+        address: usize,
+        dimension: u32,
+        width: u32,
+        height: u32,
+        slices: u32,
+        format: u32,
+    ) -> Option<(This, Arc<Staging>)> {
         let _host = host()?;
         let words: [u32; 14] = [
-            3,
+            dimension,
             0,
             0,
             0,
@@ -3083,7 +3168,7 @@ pub(crate) mod tests {
         Some((out, s))
     }
 
-    fn release_staging(object: This, s: Arc<Staging>) {
+    pub(crate) fn release_staging(object: This, s: Arc<Staging>) {
         if let Some(copy) = crate::resource::host_copy(object) {
             copy.staging
                 .lock()

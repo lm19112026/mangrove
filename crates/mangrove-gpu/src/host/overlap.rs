@@ -455,7 +455,7 @@ pub(crate) fn gpu_wait(host: &Host, queue: &ID3D12CommandQueue, value: u64) -> b
 /// its value, which lets the flights waiting for it run on the GPU.
 /// `gpu_done`: when the GPU was done with it. Nothing with the switch off.
 pub(crate) fn landed(value: u64, gpu_done: Instant) {
-    if !on() && !super::flight::cpu_reads::on() {
+    if !on() && !super::flight::cpu_reads::on() && !super::flight::staging_behind::on() {
         return;
     }
     // Landings are in order; a value the watchdog signalled ahead stays.

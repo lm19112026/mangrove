@@ -3442,8 +3442,14 @@ impl Host {
         // submission staged) age on each one (`uploads`), and so do the
         // idle spare lists. The last submission has run.
         crate::list::trim_idle();
-        let (landed_for_uploads, checked_uploads) =
-            flight::before_texture_uploads(&heaps, &textures);
+        let flight::TextureUploads {
+            landed: landed_for_uploads,
+            checked: checked_uploads,
+            now: staged_now,
+        } = flight::before_texture_uploads(&heaps, &textures);
+        // `MANGROVE_STAGING_BEHIND=1`: the textures left for the landing of
+        // the flight in the air are staged by it, not here.
+        let textures = staged_now.unwrap_or(textures);
         if landed_for_uploads {
             clock.lap(Phase::LandingEarly);
         }
