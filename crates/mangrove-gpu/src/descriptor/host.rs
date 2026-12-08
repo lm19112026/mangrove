@@ -8325,6 +8325,9 @@ mod tests {
             let (start, len) = crate::resource::buffer_bytes(resource)?;
             let start = start as u64;
             crate::shadow::register(resource as usize, start, len);
+            // Warm: the first lookup of a registered buffer makes its
+            // shadow, which moves the epoch (and keeps nothing).
+            let _ = crate::shadow::find(start + 256, 64)?;
             let record = cbv_record(start + 256, 64);
             let mem = private_memory(slots as usize * 32);
             Some(Rig {
