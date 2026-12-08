@@ -1,8 +1,8 @@
 # Why `CLEARS_AHEAD` and `COPY_ENCODERS=merge` measure slower (P-B1/P-B2)
 
 Interpretation draft of the 8 Dec A/B (branch `night/slowswitch`), written before the
-fix is measured. The measurement method and the numbers are in
-`scratch/dev-push/measure-ab7.sh` and its log (notes side); this file keeps the
+fix is measured. The measurement method and the numbers are in the
+measurement script and its log (kept outside the repo); this file keeps the
 reading and the fix plan in the repo.
 
 ## 1. What was compared
