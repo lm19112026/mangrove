@@ -2215,6 +2215,36 @@ impl Known {
     }
 }
 
+/// Tests: `MANGROVE_TEXTURE_BACK_KNOWN` (0: as the environment, 1: off, 2: on).
+#[cfg(test)]
+pub(crate) static TEST_TEXTURE_BACK_KNOWN: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// `MANGROVE_TEXTURE_BACK_KNOWN=1` (off by default; needs
+/// `MANGROVE_PREP_AHEAD=ranges`): a closed list's texture read-backs
+/// (`MANGROVE_TEXTURE_BACK`, the ocean's maps tiled back into title memory at
+/// the landing) are landing writes of the bytes of their title ranges, held
+/// and spanned as a footprint read-back's are, instead of writes at unknown
+/// addresses that keep the next flight from being prepared behind.
+pub(crate) fn texture_back_known() -> bool {
+    #[cfg(test)]
+    match TEST_TEXTURE_BACK_KNOWN.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return prep_ranges_enabled(),
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MANGROVE_TEXTURE_BACK_KNOWN");
+        if on && !prep_ranges_enabled() {
+            tracing::warn!("MANGROVE_TEXTURE_BACK_KNOWN needs MANGROVE_PREP_AHEAD=ranges (and Flight-1): off");
+        } else if on {
+            tracing::info!("MANGROVE_TEXTURE_BACK_KNOWN on: a texture read-back is a landing write of its title range");
+        }
+        on
+    }) && prep_ranges_enabled()
+}
+
 /// Whether `MANGROVE_FLY_BEHIND=1` was asked for.
 fn fly_behind_asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2415,7 +2445,39 @@ pub(crate) fn land_wait() -> LandWait {
 /// Since the last frame report: flights launched behind for it, those it
 /// would have (`check`), and those it kept from it by why: a reason it does
 /// not cover, a reach not known, reaches that meet, no GPU wait here.
-static LAND_WAITS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Since the last frame report: marking flights whose programs use title
+/// memory through page tables, launched with none in the air and with one.
+static TITLE_FLIGHTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+static LAND_WAITS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// `MANGROVE_MARKS_LAND_TABLES=1` (off by default; with
+/// `MANGROVE_MARKS_LAND_WAIT`): a flight whose programs use title memory
+/// through page tables reaches the host copies the tables name (a superset of
+/// what their shaders write, as [`arm_undeclared`] arms them), so it can be
+/// launched behind flights with the wait for their landing where those copies
+/// are not the ones they reach, and flights behind one such are held by that
+/// reach instead of by not knowing it.
+pub(crate) fn land_tables() -> bool {
+    #[cfg(test)]
+    match TEST_LAND_TABLES.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MANGROVE_MARKS_LAND_TABLES");
+        if on {
+            tracing::info!("MANGROVE_MARKS_LAND_TABLES=1: programs using title memory reach the copies their page tables name");
+        }
+        on
+    })
+}
+
+/// Tests: `MANGROVE_MARKS_LAND_TABLES` (0: as the environment, 1: off, 2: on).
+#[cfg(test)]
+pub(crate) static TEST_LAND_TABLES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// `MANGROVE_OWING_EXACT=1` (with `MANGROVE_MARKS_BEHIND`; on with
 /// `MANGROVE_FLY_BEHIND=1` unless `0`): which flights a heap owing first
@@ -2528,6 +2590,9 @@ pub(super) fn host_reach(
     let mut through_heap = false;
     for list in segments.iter().filter(|s| s.marks_writes()) {
         list.host_copy_reach(&mut reach);
+        if land_tables() {
+            list.table_copy_reach(&mut reach);
+        }
         through_heap |= list.writes_through_heap();
     }
     if through_heap {
@@ -2646,7 +2711,10 @@ fn reach_report(frames: f64) -> String {
     } else {
         format!(
             "; MANGROVE_MARKS_LAND_WAIT={}: launched behind with the wait for the newest landing {:.1}, would have {:.1}; \
-             kept off by: a reason it does not cover {:.1}, a reach not known {:.1}, reaches that meet {:.1}, no GPU wait {:.1}",
+             kept off by: a reason it does not cover {:.1}, a reach not known {:.1} (its own, programs using title memory with \
+             MANGROVE_MARKS_LAND_TABLES {}: {:.1}; a flight ahead's, it reaching copies: {:.1}), reaches that meet {:.1}, no GPU \
+             wait {:.1}; of those launched behind: indexing a heap owing first reads {:.1}, reaching no copy behind a flight \
+             whose reach is not known {:.1}",
             if land_wait() == LandWait::On {
                 "1"
             } else {
@@ -2656,13 +2724,24 @@ fn reach_report(frames: f64) -> String {
             waits[1],
             waits[2],
             waits[3],
+            if land_tables() { "on" } else { "off" },
+            waits[6],
+            waits[7],
             waits[4],
             waits[5],
+            waits[8],
+            waits[9],
         )
     };
+    let title = TITLE_FLIGHTS
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(f64::MIN_POSITIVE));
     format!(
-        "{waits}; marking flights that landed the flights ahead for host copies: whose copies none of those flights \
-         reached {:.1}, others {:.1}; most reached: {}",
+        "{waits}; marking flights with programs using title memory through page tables launched with none in the air \
+         {:.1}, behind flights in the air {:.1}; marking flights that landed the flights ahead for host copies: whose \
+         copies none of those flights reached {:.1}, others {:.1}; most reached: {}",
+        title[0],
+        title[1],
         disjoint[0] as f64 / frames.max(f64::MIN_POSITIVE),
         disjoint[1] as f64 / frames.max(f64::MIN_POSITIVE),
         if names.is_empty() {
@@ -3617,11 +3696,17 @@ impl Host {
             && segments.iter().any(|s| split::is_compute(s))
             && !(use_async_queue && crate::host::async_compute_direct());
         let in_place_marks = marks_behind_enabled().then(|| marks_in_place(&segments, &prep.heaps));
+        if marks && matches!(in_place_marks, Some(Err(NotBehind::TitleMemory))) {
+            TITLE_FLIGHTS[usize::from(self.has_in_flight())].fetch_add(1, Ordering::Relaxed);
+        }
         let mut hold = false;
         // The host copies its marked writes reach where they are not memory
         // read in place: reported by `MANGROVE_MARKS_BEHIND`, and what
         // `MANGROVE_MARKS_LAND_WAIT` keeps apart from the flights ahead.
-        let reach = if marks && matches!(in_place_marks, Some(Err(NotBehind::HostCopy))) {
+        let reach = if marks
+            && (matches!(in_place_marks, Some(Err(NotBehind::HostCopy)))
+                || matches!(in_place_marks, Some(Err(NotBehind::TitleMemory))) && land_tables())
+        {
             host_reach(&segments, &prep.heaps)
         } else {
             Vec::new()
@@ -3631,6 +3716,9 @@ impl Host {
             _ if !marks => Some(Vec::new()),
             Some(Ok(())) => Some(Vec::new()),
             Some(Err(NotBehind::HostCopy)) => {
+                Some(reach.iter().map(|(c, _)| Arc::as_ptr(c) as usize).collect())
+            }
+            Some(Err(NotBehind::TitleMemory)) if land_tables() => {
                 Some(reach.iter().map(|(c, _)| Arc::as_ptr(c) as usize).collect())
             }
             _ => None,
@@ -3688,14 +3776,25 @@ impl Host {
             .max(marks_wait);
         if landed_wait.is_some() {
             super::overlap::add(super::overlap::Count::Behind, 1);
+            let cut_waits = splitting && super::overlap::split_landed_wait();
             if hold {
                 landed_wait = None;
-            } else if splitting || !super::overlap::gpu_wait_available(self) {
+            } else if (splitting && !cut_waits) || !super::overlap::gpu_wait_available(self) {
                 if self.has_in_flight() {
                     super::overlap::add(super::overlap::Count::LandedFirst, 1);
+                    super::overlap::add(
+                        if splitting {
+                            super::overlap::Count::SplitLanded
+                        } else {
+                            super::overlap::Count::NoWaitLanded
+                        },
+                        1,
+                    );
                     land_ahead(Early::InPlace);
                 }
                 landed_wait = None;
+            } else if cut_waits {
+                super::overlap::add(super::overlap::Count::SplitWaits, 1);
             }
         }
         PREPARING_AHEAD.with(|c| c.set(None));
@@ -3871,7 +3970,9 @@ impl Host {
                         tracing::warn!(error = %e, "early-pump fence wait failed");
                     }
                 }
-                // `MANGROVE_FLIGHTS_OVERLAP=1` (never split, see above).
+                // `MANGROVE_FLIGHTS_OVERLAP=1`: the host queue waits first; a cut flight
+                // (`MANGROVE_SPLIT_LANDED_WAIT=1`) hands the second queue its
+                // work after that wait.
                 if let Some(v) = landed_wait {
                     super::overlap::gpu_wait(self, &queue, v);
                 }
@@ -4057,30 +4158,51 @@ impl Host {
             return None;
         }
         let count = |i: usize| LAND_WAITS[i].fetch_add(1, Ordering::Relaxed);
-        if !matches!(why, Early::Marks)
-            || !matches!(
-                cause,
-                NotBehind::HostCopy | NotBehind::Ahead | NotBehind::Forgets
-            )
-        {
+        // The reasons the wait covers: a marking flight kept behind by the
+        // host copies it reaches or the flights ahead's, and one that
+        // indexes a heap owing first reads (its first reads and the views
+        // the landings ahead make are in the order of the landings, as it
+        // runs after them all).
+        let covered = match why {
+            Early::Marks => {
+                matches!(
+                    cause,
+                    NotBehind::HostCopy | NotBehind::Ahead | NotBehind::Forgets
+                ) || (cause == NotBehind::TitleMemory && land_tables())
+            }
+            Early::Owing => true,
+            _ => false,
+        };
+        if !covered {
             count(2);
             return None;
         }
         let Some(new_reach) = new_reach else {
+            // Its own reach is not known (programs using title memory
+            // through page tables, `MANGROVE_MARKS_LAND_TABLES` off).
             count(3);
+            count(6);
             return None;
         };
-        if air.iter().any(Option::is_none) {
-            count(3);
-            return None;
-        }
-        if air
-            .iter()
-            .flatten()
-            .any(|theirs| theirs.iter().any(|c| new_reach.contains(c)))
-        {
-            count(4);
-            return None;
+        // A flight that reaches no host copy shares none with the flights
+        // ahead, whatever they reach: it keeps no per-copy state of its own
+        // (arming, bytes kept) for a landing ahead to disturb.
+        if !new_reach.is_empty() {
+            if air.iter().any(Option::is_none) {
+                count(3);
+                count(7);
+                return None;
+            }
+            if air
+                .iter()
+                .flatten()
+                .any(|theirs| theirs.iter().any(|c| new_reach.contains(c)))
+            {
+                count(4);
+                return None;
+            }
+        } else if air.iter().any(Option::is_none) {
+            count(9);
         }
         if !super::overlap::gpu_wait_available(self) {
             count(5);
@@ -4090,6 +4212,9 @@ impl Host {
             let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
             state.flights.back().map(|f| f.fence_value)
         };
+        if matches!(why, Early::Owing) {
+            count(8);
+        }
         count(if mode == LandWait::On { 0 } else { 1 });
         if mode == LandWait::On { newest } else { None }
     }
@@ -4872,6 +4997,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     mod cpu_reads_tests;
+    mod frame_pattern_tests;
     mod known_tests;
     mod marks_behind_tests;
     mod overlap_tests;

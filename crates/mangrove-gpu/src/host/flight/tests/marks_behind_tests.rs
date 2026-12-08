@@ -10,7 +10,7 @@ use crate::host::overlap;
 /// Eight pages of memory read in place through a host buffer of ours (the
 /// title address is the buffer's own mapping), and the address of each
 /// page's first byte. None where in-place copies take no mark bits.
-fn in_place_pages(host: &Host) -> Option<(Arc<crate::shadow::Shadow>, usize)> {
+pub(super) fn in_place_pages(host: &Host) -> Option<(Arc<crate::shadow::Shadow>, usize)> {
     let page = crate::watch::PAGE;
     let (buffer, data) = host.shared_buffer(8 * page as u64)?;
     // SAFETY: a live buffer.
@@ -32,7 +32,7 @@ fn in_place_pages(host: &Host) -> Option<(Arc<crate::shadow::Shadow>, usize)> {
 
 /// A list writing `value` at `at` of `copy` on the GPU, declared as a
 /// marked shader write there (its shaders mark the pages they write).
-fn marked_write(
+pub(super) fn marked_write(
     host: &Host,
     copy: &Arc<crate::shadow::Shadow>,
     at: usize,
@@ -52,7 +52,7 @@ fn marked_write(
 
 /// A marking list copying the word at `at` of `copy` into `out`, and
 /// writing `value` at `mine` of it (marked).
-fn marked_read(
+pub(super) fn marked_read(
     host: &Host,
     copy: &Arc<crate::shadow::Shadow>,
     at: usize,
@@ -75,7 +75,7 @@ fn marked_read(
     seg
 }
 
-fn marks_counts() -> Vec<u64> {
+pub(super) fn marks_counts() -> Vec<u64> {
     MARKS_BEHIND
         .iter()
         .map(|a| a.load(Ordering::Relaxed))
@@ -217,7 +217,7 @@ fn marked_writes_into_host_copies_or_by_title_memory_programs_are_not_in_place()
 /// A page of write-tracked memory registered as a title buffer, and its
 /// host copy (not memory read in place), taken. Never released, as the
 /// other flight tests' title memory.
-fn host_copy() -> (usize, Arc<crate::shadow::Shadow>) {
+pub(super) fn host_copy() -> (usize, Arc<crate::shadow::Shadow>) {
     let page = crate::watch::PAGE;
     let p = crate::watch::tests::pool(1);
     crate::shadow::register(p, p as u64, page as u64);
@@ -399,14 +399,14 @@ fn a_flight_indexing_an_owing_heap_flies_behind_only_flights_marking_no_heap_rea
 /// `MANGROVE_MARKS_LAND_WAIT`: the switch's modes for a test, with
 /// `MANGROVE_FLIGHTS_OVERLAP=1` (the GPU wait for a landing), put back when
 /// dropped.
-struct LandWaitMode {
+pub(super) struct LandWaitMode {
     prev: u8,
     overlap_prev: u8,
     reads_prev: u8,
 }
 
 impl LandWaitMode {
-    fn new(mode: LandWait) -> Self {
+    pub(super) fn new(mode: LandWait) -> Self {
         let overlap_prev = overlap::TEST_MODE.swap(1 + overlap::Mode::On as u8, Ordering::AcqRel);
         // As the game runs: host steps with a declared footprint do not
         // land the flight in the air.
@@ -438,7 +438,7 @@ impl Drop for LandWaitMode {
 /// (`start`: its first address, one page) through a heap's own unordered view
 /// of it, which no list declares: it marks the page, and the copy is what
 /// the heap's views reach.
-fn heap_write(
+pub(super) fn heap_write(
     host: &Host,
     copy: &Arc<crate::shadow::Shadow>,
     start: usize,
@@ -470,7 +470,7 @@ fn heap_write(
     seg
 }
 
-fn land_waits() -> Vec<u64> {
+pub(super) fn land_waits() -> Vec<u64> {
     LAND_WAITS
         .iter()
         .map(|a| a.load(Ordering::Relaxed))

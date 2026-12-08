@@ -114,7 +114,11 @@ impl HostList {
                 Err(why)
             }
         };
-        if reasons & (1 << N::ReadBack as u8) != 0 {
+        // `MANGROVE_TEXTURE_BACK_KNOWN=1`: a list's texture read-backs, once
+        // it is closed (`back_wanted` empty), write their title ranges at the
+        // landing, bytes known as for a footprint read-back (below).
+        let backs_known = d.back_wanted.is_empty() && flight::texture_back_known();
+        if reasons & (1 << N::ReadBack as u8) != 0 && !backs_known {
             unknown(Unknown::TextureBacks, w)?;
         }
         if reasons & (1 << N::After as u8) != 0 {
@@ -178,6 +182,15 @@ impl HostList {
         let d = &mut *d;
         // `dry`: nothing is held.
         let mut holds = (!dry).then_some(&mut d.landing_holds);
+        if backs_known && !d.texture_backs.is_empty() {
+            let known = d.texture_backs.iter().all(|b| {
+                let (from, to) = b.range();
+                Self::known_landing_write(holds.as_deref_mut(), from, to, w, false).is_ok()
+            });
+            if !known {
+                unknown(Unknown::TextureBacks, w)?;
+            }
+        }
         if !d.footprint_backs.is_empty() {
             let known = d.footprint_backs.iter().all(|&(from, to)| {
                 Self::known_landing_write(holds.as_deref_mut(), from, to, w, false).is_ok()
@@ -435,6 +448,23 @@ impl HostList {
             {
                 out.push((copy.clone(), "declared by a list"));
             }
+        }
+    }
+
+    /// The copies the page tables of the list's programs using title memory
+    /// name, that are not memory read in place with no widened views
+    /// (`MANGROVE_MARKS_LAND_TABLES`): what such programs may write.
+    pub(crate) fn table_copy_reach(
+        &self,
+        out: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, &'static str)>,
+    ) {
+        let keys = self.deferred().memory_keys.clone();
+        for key in keys {
+            crate::memory::copies(key, |copy| {
+                if !(copy.is_aliased() && !copy.has_widened()) {
+                    out.push((copy.clone(), "named by a page table"));
+                }
+            });
         }
     }
 

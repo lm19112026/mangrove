@@ -99,6 +99,38 @@ pub(crate) fn mode() -> Mode {
     })
 }
 
+/// Tests: `MANGROVE_SPLIT_LANDED_WAIT` (0: as the environment, 1: off, 2: on).
+#[cfg(test)]
+pub(crate) static TEST_SPLIT_WAIT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `MANGROVE_SPLIT_LANDED_WAIT=1` (off by default; needs
+/// `MANGROVE_FLIGHTS_OVERLAP=1` or the other switches that wait for a
+/// landing on the GPU): a flight cut over both host queues
+/// (`MANGROVE_ASYNC_QUEUE`) waits for the landing it is behind on the GPU
+/// like one on a single queue, instead of landing it first on the CPU. The
+/// wait is taken on the host queue ahead of the cut's first step; every step
+/// of the second queue follows a hand-off the host queue signals after it
+/// (`split::plan`), so no list of either queue runs before the landing.
+pub(crate) fn split_landed_wait() -> bool {
+    #[cfg(test)]
+    match TEST_SPLIT_WAIT.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MANGROVE_SPLIT_LANDED_WAIT");
+        if on {
+            tracing::info!(
+                "MANGROVE_SPLIT_LANDED_WAIT=1: a flight cut over both host queues waits on the GPU for the landing \
+                 it is behind, ahead of its first step"
+            );
+        }
+        on
+    })
+}
+
 /// `=1`: bottom-of-pipe writes into memory read in place are known.
 pub(crate) fn on() -> bool {
     mode() == Mode::On
@@ -173,9 +205,17 @@ pub(crate) enum Count {
     Landings,
     /// Waits the watchdog let go.
     Forced,
+    /// Of the flights prepared behind a landing to wait for: those cut over
+    /// both host queues that took the wait on the GPU
+    /// (`MANGROVE_SPLIT_LANDED_WAIT=1`), those cut over both queues that
+    /// landed it first for being cut, and those landed first for no GPU wait
+    /// here.
+    SplitWaits,
+    SplitLanded,
+    NoWaitLanded,
 }
 
-const COUNTS: usize = Count::Forced as usize + 1;
+const COUNTS: usize = Count::NoWaitLanded as usize + 1;
 
 static COUNTERS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -549,7 +589,9 @@ pub(crate) fn log(frames: f64) {
                 "MANGROVE_FLIGHTS_OVERLAP=1: {writes}; flights prepared behind them {:.1}: launched with a GPU wait \
                  for the landing {:.1}, after it had landed {:.1}, landed it first on the CPU {:.1}; from the GPU \
                  done with a flight to its landing signal {:.2} ms per landing ({} landings); waits let go by the \
-                 watchdog {}",
+                 watchdog {}; of the flights prepared behind them, cut over both host queues: waiting on the GPU \
+                 {:.1}, landed first for being cut {:.1} (MANGROVE_SPLIT_LANDED_WAIT {}); landed first for no GPU \
+                 wait here {:.1}",
                 per(Count::Behind as usize),
                 per(Count::GpuWaits as usize),
                 per(Count::Landed as usize),
@@ -557,6 +599,10 @@ pub(crate) fn log(frames: f64) {
                 c[Count::LandingUs as usize] as f64 / 1e3 / landings.max(1) as f64,
                 landings,
                 c[Count::Forced as usize],
+                per(Count::SplitWaits as usize),
+                per(Count::SplitLanded as usize),
+                if split_landed_wait() { "on" } else { "off" },
+                per(Count::NoWaitLanded as usize),
             )
         }
     };
