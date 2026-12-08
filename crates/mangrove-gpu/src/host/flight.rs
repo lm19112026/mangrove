@@ -3837,10 +3837,38 @@ impl Host {
         } else {
             None
         };
+        let async_here = use_async_queue
+            && !splitting
+            && crate::host::async_compute_enabled()
+            && (!crate::direct::active() || crate::host::async_compute_direct())
+            && self.async_queue().is_some()
+            && self.async_fence().is_some();
         let mut landed_wait = landed_wait
             .filter(|_| behind)
             .max(queued_wait)
             .max(marks_wait);
+        // The texture staging copies of a landing run on a compute queue,
+        // which is the second Metal lane (`staging_behind`): a wait for that
+        // landing queued on the second lane (a flight flown there, or a cut
+        // one's second queue) would stand ahead of them while the landing
+        // waits for them to finish. Such a flight lands the one it is behind
+        // first.
+        let waits_on_second_lane = async_here || (splitting && super::overlap::split_landed_wait());
+        if let Some(v) = landed_wait
+            && waits_on_second_lane
+            && !hold
+            && self
+                .flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .flights
+                .iter()
+                .any(|f| f.fence_value <= v && f.ledger.has_stages())
+        {
+            super::overlap::add(super::overlap::Count::LandedFirst, 1);
+            land_ahead(Early::InPlace);
+            landed_wait = None;
+        }
         if landed_wait.is_some() {
             super::overlap::add(super::overlap::Count::Behind, 1);
             let cut_waits = splitting && super::overlap::split_landed_wait();
@@ -3972,12 +4000,7 @@ impl Host {
         // `crate::direct::launching` takes the queue, the batch waits on
         // the host fence's value (`apply`), and the ordering between the
         // two queues comes from the title's own fences (Signal/Wait).
-        let is_async = use_async_queue
-            && !splitting
-            && crate::host::async_compute_enabled()
-            && (!crate::direct::active() || crate::host::async_compute_direct())
-            && self.async_queue().is_some()
-            && self.async_fence().is_some();
+        let is_async = async_here;
         if is_async {
             ASYNC_LAUNCHED.fetch_add(1, Ordering::Relaxed);
             ASYNC_THIS_FRAME.fetch_add(1, Ordering::Relaxed);

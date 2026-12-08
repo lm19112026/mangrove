@@ -289,6 +289,11 @@ impl Fixture {
     }
 }
 
+/// Whether the flight behind flies whole on the second host queue
+/// (`MANGROVE_ASYNC_COMPUTE_DIRECT=1`), where the staging copies of the
+/// landing it waits for run too.
+static B_ON_SECOND_QUEUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// How a list's texture is brought up to date.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Via {
@@ -369,7 +374,12 @@ fn once(host: &Host, mode: Mode, shape: Shape, writes: Writes, pause: bool, via:
 
     let b = fixture.reader_via(host, &out, via);
     let by_preparing = super::super::landed_by_preparing();
-    host.execute_flight1(vec![b], vec![]);
+    let second = B_ON_SECOND_QUEUE.load(Ordering::Acquire);
+    if second {
+        host.execute_flight1_on(vec![b], vec![], true, &[]);
+    } else {
+        host.execute_flight1(vec![b], vec![]);
+    }
     let by_preparing = super::super::landed_by_preparing() - by_preparing;
     let in_air = flights_in_air(host);
     let queued = host
@@ -385,13 +395,18 @@ fn once(host: &Host, mode: Mode, shape: Shape, writes: Writes, pause: bool, via:
     // Without the second Metal queue of our D3D12 (`MANGROVE_ASYNC_QUEUE=1`)
     // there is nowhere to run the copies, and the flight lands first.
     let queued_on = mode == Mode::On && staging_behind::available(host);
+    // A flight on the second host queue cannot wait there for a landing
+    // whose staging copies run on that queue: it lands it first.
+    let lands_first = second && queued_on && matches!(writes, Writes::TheTexture);
     let expected_in_air = match (queued_on, writes) {
+        _ if lands_first => 1,
         (true, _) | (_, Writes::Elsewhere) => 2,
         _ => 1,
     };
-    let expected_queued = usize::from(queued_on && matches!(writes, Writes::TheTexture));
+    let expected_queued =
+        usize::from(queued_on && !lands_first && matches!(writes, Writes::TheTexture));
     let taken = first && in_air == expected_in_air;
-    if taken && queued_on && matches!(writes, Writes::TheTexture) {
+    if taken && queued_on && !lands_first && matches!(writes, Writes::TheTexture) {
         assert_eq!(
             by_preparing, 0,
             "the preparation landed the flight in the air ({mode:?}, {writes:?}, {shape:?}, {via:?})"
@@ -707,4 +722,47 @@ fn ledger_on_a_heap_texture_in_another_state_is_moved_and_staged_at_the_landing(
     if needs_gpu_wait(host) {
         until_taken(|| once(host, Mode::On, TEXTURE_2D, Writes::TheTexture, true, Via::HeapAway));
     }
+}
+
+/// A flight flown whole on the second host queue behind a landing with
+/// staging copies: the queue would wait for the landing ahead of the very
+/// copies the landing waits for (both on the second Metal lane), and only
+/// the watchdog's let-go (3 s) ended it. It lands that flight first now:
+/// no wait let go, the texels a landing first gives, and fast.
+#[test]
+fn ledger_on_a_flight_on_the_second_queue_never_waits_for_a_landing_that_stages_there() {
+    let Some(host) = host() else {
+        return;
+    };
+    struct Ledger(u8);
+    impl Drop for Ledger {
+        fn drop(&mut self) {
+            crate::host::flight::ledger::TEST_MODE.store(self.0, Ordering::Release);
+            B_ON_SECOND_QUEUE.store(false, Ordering::Release);
+        }
+    }
+    let _ledger = Ledger(crate::host::flight::ledger::TEST_MODE.swap(
+        1 + crate::host::flight::ledger::Mode::On as u8,
+        Ordering::AcqRel,
+    ));
+    let _mode = StagingMode::new(Mode::On);
+    if !needs_gpu_wait(host) || !staging_behind::available(host) || !crate::host::gpu_copies::async_queue() {
+        return;
+    }
+    let forced = || overlap::counts()[overlap::Count::Forced as usize];
+    let before = forced();
+    B_ON_SECOND_QUEUE.store(true, Ordering::Release);
+    crate::host::with_async_compute(true, || {
+        crate::host::with_async_compute_direct(true, || {
+            let started = Instant::now();
+            for via in [Via::List, Via::Heap] {
+                until_taken(|| once(host, Mode::On, TEXTURE_2D, Writes::TheTexture, true, via));
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "the flights waited for each other"
+            );
+        });
+    });
+    assert_eq!(forced(), before, "the watchdog let go of a wait");
 }

@@ -199,6 +199,12 @@ impl Ledger {
         self.entries.is_empty()
     }
 
+    /// Whether a texture staging is queued (it runs on the second lane at
+    /// the landing).
+    pub(crate) fn has_stages(&self) -> bool {
+        !self.staged.is_empty()
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
