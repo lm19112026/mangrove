@@ -598,6 +598,34 @@ mod map_count {
     pub(super) const MAPPED: usize = 6;
     pub(super) const UNMAPPED: usize = 8;
 
+    /// Nanoseconds in: the page-mapping copies (`map_alias`) in all, the
+    /// `MapViewOfFile3` calls, the `UnmapViewOfFile2` calls, and the rest
+    /// of a mapped view's bookkeeping (commit, sharing, notifications).
+    pub(super) static NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    pub(super) const T_ALIAS: usize = 0;
+    pub(super) const T_MAP_VIEW: usize = 1;
+    pub(super) const T_UNMAP_VIEW: usize = 2;
+    pub(super) const T_BOOKKEEPING: usize = 3;
+    /// Parts of the bookkeeping: the commit, the sharing with the host
+    /// heap, the note of what the address shows and the GPU side's
+    /// notifications, the retiling of tiles and the direct arena.
+    pub(super) const T_COMMIT: usize = 4;
+    pub(super) const T_SHARE: usize = 5;
+    pub(super) const T_NOTIFY: usize = 6;
+    pub(super) const T_RETILE: usize = 7;
+
+    /// Runs `f`, adding its time to `NS[which]` with the counts on.
+    #[inline]
+    pub(super) fn timed<R>(which: usize, f: impl FnOnce() -> R) -> R {
+        if !*ON {
+            return f();
+        }
+        let started = Instant::now();
+        let r = f();
+        NS[which].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        r
+    }
+
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
     static LAST: AtomicU64 = AtomicU64::new(0);
     static LAST_FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -624,6 +652,24 @@ mod map_count {
             .iter()
             .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames)
             .collect();
+        let ms: Vec<f64> = NS
+            .iter()
+            .map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames)
+            .collect();
+        tracing::info!(
+            "page-mapping copies, ms per frame: in all {:.2}, MapViewOfFile3 {:.2}, UnmapViewOfFile2 {:.2}, view bookkeeping (commit, sharing, notifications to the GPU side) {:.2}",
+            ms[0],
+            ms[1],
+            ms[2],
+            ms[3]
+        );
+        tracing::info!(
+            "view bookkeeping by part, ms per frame: commit {:.2}, sharing with the host heap {:.2}, notes and notifications to the GPU side {:.2}, retiling tiles and the arena {:.2}",
+            ms[4],
+            ms[5],
+            ms[6],
+            ms[7]
+        );
         tracing::info!(
             "physical mappings per frame ({frames} frames): XMemMapPhysicalPages {:.1} calls {:.1} pages, Scatter {:.1} calls {:.1} pages, GPU page-mapping copies {:.1} calls {:.1} pages; views mapped {:.1} ({:.1} pages), views unmapped {:.1} ({:.1} pages)",
             n[0],
@@ -1620,15 +1666,17 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let mut physical = physical();
     // The churn counters note the copies' view operations only: the flag
     // scopes [`map`] and [`unmap`] below to this call's aliasing.
-    ALIAS_CHURN.with(|f| {
-        let was = f.replace(true);
-        let mapped = if map_runs() {
-            alias_in_runs(&mut physical, to, from, len)
-        } else {
-            alias_pages(&mut physical, to, from, len)
-        };
-        f.set(was);
-        mapped
+    map_count::timed(map_count::T_ALIAS, || {
+        ALIAS_CHURN.with(|f| {
+            let was = f.replace(true);
+            let mapped = if map_runs() {
+                alias_in_runs(&mut physical, to, from, len)
+            } else {
+                alias_pages(&mut physical, to, from, len)
+            };
+            f.set(was);
+            mapped
+        })
     })
 }
 
@@ -1796,7 +1844,7 @@ fn try_map_placeholder(
         vm_op(tests::VM_MAPS);
         // SAFETY: maps the section over a placeholder of `len` bytes, or
         // fails harmlessly if `[base, base + len)` is not one placeholder.
-        unsafe {
+        map_count::timed(map_count::T_MAP_VIEW, || unsafe {
             MapViewOfFile3(
                 slice.section.handle,
                 GetCurrentProcess(),
@@ -1808,7 +1856,7 @@ fn try_map_placeholder(
                 std::ptr::null_mut(),
                 0,
             )
-        }
+        })
     };
     let own = physical.holes.remove(&base) == Some(len) && lean();
     let mut view = MEMORY_MAPPED_VIEW_ADDRESS {
@@ -1839,23 +1887,39 @@ fn finish_map(
     slice: Slice,
     view: MEMORY_MAPPED_VIEW_ADDRESS,
 ) -> bool {
+    map_count::timed(map_count::T_BOOKKEEPING, || {
+        finish_map_now(physical, base, len, slice, view)
+    })
+}
+
+fn finish_map_now(
+    physical: &mut Physical,
+    base: usize,
+    len: usize,
+    slice: Slice,
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+) -> bool {
     #[cfg(test)]
     tests::MAPS.with(|m| m.set(m.get() + 1));
     map_count::add(map_count::MAPPED, len / PAGE);
-    let mapped = slice.section.commit_shown(slice.index, base, len);
+    let mapped = map_count::timed(map_count::T_COMMIT, || {
+        slice.section.commit_shown(slice.index, base, len)
+    });
     let mapped = mapped
-        && slice.section.shared.as_ref().is_none_or(|shared| {
-            // SAFETY: this live view is ours. The slice will hold the
-            // backing heap until the view is unmapped.
-            let aliased = unsafe { shared.alias_view(base, slice.index * PAGE, len) };
-            if !aliased {
-                tracing::warn!(
-                    address = format_args!("{base:#x}"),
-                    len,
-                    "sharing the mapped XMem view with the host heap failed"
-                );
-            }
-            aliased
+        && map_count::timed(map_count::T_SHARE, || {
+            slice.section.shared.as_ref().is_none_or(|shared| {
+                // SAFETY: this live view is ours. The slice will hold the
+                // backing heap until the view is unmapped.
+                let aliased = unsafe { shared.alias_view(base, slice.index * PAGE, len) };
+                if !aliased {
+                    tracing::warn!(
+                        address = format_args!("{base:#x}"),
+                        len,
+                        "sharing the mapped XMem view with the host heap failed"
+                    );
+                }
+                aliased
+            })
         });
     if !mapped {
         #[cfg(test)]
@@ -1870,31 +1934,35 @@ fn finish_map(
     // Record in `SHOWN` before notifying `mangrove_gpu` (and drop `SHOWN`
     // before acquiring `GUARDS`) so concurrent DirectStorage completions never
     // miss a newly mapped view.
-    let aliased = shown_mut().note(base, len, &slice);
-    // New contents, read-write: the GPU side's copies no longer guard it.
-    mangrove_gpu::title_memory_remapped(base, len);
-    for (at, others) in aliased {
-        // Pages shown elsewhere already: guarded here too if they are there.
-        mangrove_gpu::title_memory_aliased(at, &others);
-    }
+    map_count::timed(map_count::T_NOTIFY, || {
+        let aliased = shown_mut().note(base, len, &slice);
+        // New contents, read-write: the GPU side's copies no longer guard it.
+        mangrove_gpu::title_memory_remapped(base, len);
+        for (at, others) in aliased {
+            // Pages shown elsewhere already: guarded here too if they are there.
+            mangrove_gpu::title_memory_aliased(at, &others);
+        }
+    });
     // Copies of title buffers reading these pages in place map them now,
     // as does the arena of direct title memory. Pages of a section with no
     // GPU heap cannot be mirrored: their lookups keep their copies.
-    if mangrove_gpu::direct_memory() {
-        mangrove_gpu::direct_foreign(base, len, slice.section.shared.is_none());
-    }
-    if mangrove_gpu::physical_tiles() || mangrove_gpu::direct_memory() {
-        let tiles: Vec<Option<mangrove_gpu::Tile>> = (0..len / PAGE)
-            .map(|k| {
-                slice
-                    .section
-                    .shared
-                    .as_ref()?
-                    .tile((slice.index + k) * PAGE)
-            })
-            .collect();
-        mangrove_gpu::physical_retiled(base, len, &tiles);
-    }
+    map_count::timed(map_count::T_RETILE, || {
+        if mangrove_gpu::direct_memory() {
+            mangrove_gpu::direct_foreign(base, len, slice.section.shared.is_none());
+        }
+        if mangrove_gpu::physical_tiles() || mangrove_gpu::direct_memory() {
+            let tiles: Vec<Option<mangrove_gpu::Tile>> = (0..len / PAGE)
+                .map(|k| {
+                    slice
+                        .section
+                        .shared
+                        .as_ref()?
+                        .tile((slice.index + k) * PAGE)
+                })
+                .collect();
+            mangrove_gpu::physical_retiled(base, len, &tiles);
+        }
+    });
     physical.views.insert(base, (len, slice));
     true
 }
@@ -2112,7 +2180,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         #[cfg(test)]
         vm_op(tests::VM_UNMAPS);
         // SAFETY: a view we mapped; it becomes a placeholder again.
-        let gone = unsafe {
+        let gone = map_count::timed(map_count::T_UNMAP_VIEW, || unsafe {
             UnmapViewOfFile2(
                 GetCurrentProcess(),
                 MEMORY_MAPPED_VIEW_ADDRESS {
@@ -2120,7 +2188,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 },
                 MEM_PRESERVE_PLACEHOLDER,
             )
-        };
+        });
         churn(mangrove_gpu::churn::UNMAPS, 1, size / PAGE);
         if gone != 0 && covered {
             physical.holes.insert(at, size);
