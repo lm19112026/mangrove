@@ -1836,7 +1836,9 @@ fn defer_staging(met: &[&crate::bindless::UploadItem], to_readable: bool) -> boo
 
 /// Lands the flights in the air first if this thread prepares one behind
 /// them and `why` needs the GPU done with them; nothing otherwise.
+#[track_caller]
 pub(crate) fn land_ahead(why: Early) {
+    let site = std::panic::Location::caller().line();
     let Some((host, submitted)) = PREPARING_AHEAD.with(std::cell::Cell::get) else {
         return;
     };
@@ -1851,9 +1853,79 @@ pub(crate) fn land_ahead(why: Early) {
         PREPARING_AHEAD.with(|c| c.set(None));
         AHEAD_OF.with(|w| w.borrow_mut().take());
         let landing = std::time::Instant::now();
+        let prepared = PREP_AT.with(|c| c.get()).map(|at| landing.duration_since(at));
         host.finish_flight_locked_for(submitted, None, None, Some(why));
         crate::frame_note::note(crate::frame_note::Kind::Landing, landing.elapsed());
+        PREP_LANDING_US.with(|c| c.set(c.get() + landing.elapsed().as_micros() as u64));
+        note_land_site(site, why, prepared.unwrap_or_default(), landing.elapsed());
     }
+}
+
+thread_local! {
+    /// When this thread began preparing behind the flights in the air.
+    static PREP_AT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    /// Microseconds this preparation spent landing flights (`land_ahead`).
+    static PREP_LANDING_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Per `land_ahead` call site (line in this file) since the last frame
+/// report: landings, the preparation time spent before them, and the
+/// landings' own time, in microseconds.
+static LAND_SITES: std::sync::Mutex<Vec<(u32, Early, u64, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Whole preparations that began behind a flight in the air and ended up
+/// landing it (count, microseconds from the start to the end of the
+/// preparation, landing time inside that), and those that stayed behind.
+static BEHIND_PREPS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn note_land_site(site: u32, why: Early, prepared: std::time::Duration, landing: std::time::Duration) {
+    let mut sites = LAND_SITES.lock().unwrap_or_else(|e| e.into_inner());
+    let (p, l) = (prepared.as_micros() as u64, landing.as_micros() as u64);
+    match sites.iter_mut().find(|e| e.0 == site) {
+        Some(e) => {
+            e.2 += 1;
+            e.3 += p;
+            e.4 += l;
+        }
+        None => sites.push((site, why, 1, p, l)),
+    }
+}
+
+/// The per-site landing lines of the frame report.
+fn report_land_sites(frames: f64) {
+    let mut sites = std::mem::take(&mut *LAND_SITES.lock().unwrap_or_else(|e| e.into_inner()));
+    let b = BEHIND_PREPS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if sites.is_empty() && b[0] + b[3] == 0 {
+        return;
+    }
+    sites.sort_by_key(|e| std::cmp::Reverse(e.4));
+    let per = |n: u64| n as f64 / frames.max(f64::MIN_POSITIVE);
+    let ms = |us: u64| per(us) / 1000.0;
+    let list = sites
+        .iter()
+        .take(10)
+        .map(|&(site, why, n, p, l)| {
+            format!(
+                "flight.rs:{site} ({}) {:.2}x, {:.2} ms prepared before, {:.2} ms landing",
+                format!("{why:?}"),
+                per(n),
+                ms(p),
+                ms(l)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    tracing::info!(
+        "preparations behind a flight that landed it first per frame: {:.2}, {:.2} ms whole (of it landing {:.2} ms, \
+         the rest, {:.2} ms, is preparation redone or run after the landing); stayed behind {:.2}, {:.2} ms; \
+         landings by site: {list}",
+        per(b[0]),
+        ms(b[1]),
+        ms(b[2]),
+        ms(b[1].saturating_sub(b[2])),
+        per(b[3]),
+        ms(b[4]),
+    );
 }
 
 /// Before a preparation's title copies (buffer copies the title recorded,
@@ -3212,6 +3284,7 @@ pub(crate) fn log_frame(frames: f64) {
             per(elsewhere[2]) / 1000.0,
             per(elsewhere[3]) / 1000.0,
         );
+        report_land_sites(frames);
         #[cfg(feature = "diagnostics")]
         {
             let title_copy = ahead_wait[Early::TitleCopy as usize];
@@ -3714,6 +3787,8 @@ impl Host {
             AHEAD[0].fetch_add(1, Ordering::Relaxed);
             LANDED_FOR.with(|c| c.set(None));
             let counter: *mut u64 = &mut *submitted;
+            PREP_AT.with(|c| c.set(Some(std::time::Instant::now())));
+            PREP_LANDING_US.with(|c| c.set(0));
             PREPARING_AHEAD.with(|c| c.set(Some((self as *const Host, counter))));
             if ahead_of.is_some() {
                 BEHIND_BY_RANGES.fetch_add(1, Ordering::Relaxed);
@@ -3912,6 +3987,18 @@ impl Host {
         PREPARING_AHEAD.with(|c| c.set(None));
         AHEAD_OF.with(|w| w.borrow_mut().take());
         let still_behind = behind && self.has_in_flight();
+        if behind && let Some(at) = PREP_AT.with(std::cell::Cell::take) {
+            let whole = at.elapsed().as_micros() as u64;
+            let landing = PREP_LANDING_US.with(|c| c.replace(0));
+            if LANDED_FOR.with(std::cell::Cell::get).is_some() && !still_behind {
+                BEHIND_PREPS[0].fetch_add(1, Ordering::Relaxed);
+                BEHIND_PREPS[1].fetch_add(whole, Ordering::Relaxed);
+                BEHIND_PREPS[2].fetch_add(landing, Ordering::Relaxed);
+            } else {
+                BEHIND_PREPS[3].fetch_add(1, Ordering::Relaxed);
+                BEHIND_PREPS[4].fetch_add(whole, Ordering::Relaxed);
+            }
+        }
         if still_behind {
             AHEAD[1].fetch_add(1, Ordering::Relaxed);
         }
