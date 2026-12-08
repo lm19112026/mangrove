@@ -647,6 +647,8 @@ pub struct Pipeline {
     /// The table of the root signature's static samplers and where the
     /// argument buffer points to it: (byte offset, GPU address, buffer).
     pub(crate) static_samplers: Option<(u64, u64, Handle)>,
+    /// What its root signature lets a dispatch reach (`g2`).
+    pub(crate) access: g2::RootAccess,
     /// Its stages by DXIL digest (`cs 0123…`, `vs … ps …`), for the log.
     pub(crate) name: String,
     /// A graphics pipeline's drawing state (`None` for compute).
@@ -682,6 +684,7 @@ mod features;
 pub mod fencetime;
 mod fencewake;
 mod formats;
+mod g2;
 pub mod gpu_views;
 mod graphics;
 pub mod hand;
@@ -1019,6 +1022,28 @@ pub(crate) fn indirect_scope() -> bool {
 pub fn dispatch_barriers_by_cause() -> [u64; 7] {
     submit::dispatch_barriers_ever()
 }
+
+/// The G2 counters since the start (`MANGROVE_G2_COUNT=1`), for tests, in
+/// the order of `g2::C`; [`G2_INDEX`] names the ones tests read.
+pub fn g2_counts() -> Vec<u64> {
+    g2::snapshot()
+}
+
+/// Indices into [`g2_counts`]: compute encoders ended, dispatches in them,
+/// dispatches after the first of an encoder, barriers called for and not,
+/// none before and called for, none before and not called for, dispatches
+/// that overlap the one before, encoders opened concurrent.
+pub const G2_INDEX: [usize; 9] = [
+    g2::C::Encoders as usize,
+    g2::C::Dispatches as usize,
+    g2::C::Second as usize,
+    g2::C::Needed as usize,
+    g2::C::Unneeded as usize,
+    g2::C::Missing as usize,
+    g2::C::Independent as usize,
+    g2::C::Overlapped as usize,
+    g2::C::ConcurrentEncoders as usize,
+];
 
 /// The render passes' counts so far, for tests: clear-only passes, clears a
 /// pass took as its load action and kept clears made passes that share them

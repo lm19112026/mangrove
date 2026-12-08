@@ -228,6 +228,7 @@ pub(crate) fn pipeline(
         args,
         args_len,
         static_samplers: pipeline::static_samplers(root),
+        access: crate::g2::root_access(root),
         icb_pso: 0,
         name: format!("hand {digest}"),
         graphics: None,
