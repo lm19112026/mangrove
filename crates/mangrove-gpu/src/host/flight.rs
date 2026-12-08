@@ -4590,6 +4590,28 @@ impl Host {
                 .any(|s| s.lands_into(from, to))
     }
 
+    /// For the page-mapping report: how the flights in the air relate to
+    /// pages shown at two addresses: 0 none in the air (and none landing),
+    /// 1 some, none of whose shaders may write such pages
+    /// ([`HostList::writes_shared_direct`]), 2 some may.
+    pub(crate) fn flights_shared_footprint(&self) -> u8 {
+        let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+        if state.flights.is_empty() && !state.landing {
+            return 0;
+        }
+        if state.landing
+            || state
+                .flights
+                .iter()
+                .flat_map(|f| &f.segments)
+                .any(|s| s.writes_shared_direct())
+        {
+            2
+        } else {
+            1
+        }
+    }
+
     /// Waits for and lands the flights in the air whose fence values are
     /// `through` or less, oldest first, and for a landing under way
     /// (`MANGROVE_MAP_BEHIND=1`: a page mapping lands the flights holding its

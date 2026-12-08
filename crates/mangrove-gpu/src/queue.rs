@@ -919,6 +919,10 @@ fn pump_ready_under_drain(why: Why) -> bool {
                     && mapping
                 {
                     MAPPING_REFUSALS[why as usize].fetch_add(1, Ordering::Relaxed);
+                    if matches!(why, Refusal::ShownTwice) {
+                        SHOWN_TWICE[host.flights_shared_footprint() as usize]
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 let run = if !map_behind() {
                     if refusal.is_some() {
@@ -3305,6 +3309,12 @@ const REFUSAL_NAMES: [&str; 9] = [
 static MAPPING_REFUSALS: [AtomicU64; REFUSAL_NAMES.len()] =
     [const { AtomicU64::new(0) }; REFUSAL_NAMES.len()];
 
+/// Of the mappings refused for a page shown twice, by what the flights in
+/// the air may write ([`Host::flights_shared_footprint`]): none in the air,
+/// some but none writing shared pages (a skip candidate), some that may.
+#[cfg(windows)]
+static SHOWN_TWICE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// [`MAPPING_REFUSALS`] per frame over `frames`, the reasons that had any,
 /// cleared: "none" if no mapping landed the flights.
 #[cfg(windows)]
@@ -3319,10 +3329,22 @@ pub(crate) fn take_mapping_refusals(frames: f64) -> String {
         .filter(|&(_, n)| n > 0)
         .map(|(why, n)| format!("{why} {:.1}", n as f64 / frames))
         .collect();
+    let shown = SHOWN_TWICE.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+    let twice = if shown.iter().sum::<u64>() > 0 {
+        format!(
+            "; of the pages shown twice: no flight in the air {:.1}, flights none of which may write shared pages {:.1}, \
+             some that may {:.1}",
+            shown[0] as f64 / frames,
+            shown[1] as f64 / frames,
+            shown[2] as f64 / frames
+        )
+    } else {
+        String::new()
+    };
     if parts.is_empty() {
         "none".into()
     } else {
-        parts.join(", ")
+        format!("{}{twice}", parts.join(", "))
     }
 }
 
