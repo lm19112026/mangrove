@@ -2957,6 +2957,7 @@ pub(crate) fn log_frame(frames: f64) {
     cpu_reads::log(frames);
     staging_behind::log(frames);
     log_landings(frames);
+    log_overlap_cost(frames);
     split::log_frame(frames);
     let (flights, us) = take_flight_times();
     let worker = crate::queue::take_worker_us();
@@ -3685,6 +3686,8 @@ impl Host {
         // `MANGROVE_MARKS_BEHIND`: unless its marked writes and theirs reach
         // memory read in place only, and it reads no view a landing ahead
         // of it could make ([`Host::stays_behind`]).
+        let book_started = std::time::Instant::now();
+        let air_before = self.has_in_flight();
         let marks = segments.iter().any(|s| s.marks_writes());
         // `MANGROVE_ASYNC_QUEUE=1` under direct title memory: its title
         // compute queues' segments go to the second host queue (`split`),
@@ -3752,6 +3755,9 @@ impl Host {
         }
         if behind && self.has_in_flight() && self.mark_for_slot(slot).is_none() {
             land_ahead(Early::NoMark);
+        }
+        if behind && air_before && self.has_in_flight() {
+            COST_US[3].fetch_add(book_started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         // `MANGROVE_FLIGHTS_OVERLAP=1`: behind a flight whose landing writes
         // into memory read in place, the queue waits for that landing on the
@@ -4021,6 +4027,18 @@ impl Host {
             Step::Preparing,
             (launched - landed).saturating_sub(prep_wait),
         );
+        {
+            let outcome = match (behind, still_behind) {
+                (false, _) => 0,
+                (true, false) => 1,
+                (true, true) => 2,
+            };
+            COST_N[outcome].fetch_add(1, Ordering::Relaxed);
+            COST_US[outcome].fetch_add(
+                (launched - landed).saturating_sub(prep_wait).as_micros() as u64,
+                Ordering::Relaxed,
+            );
+        }
         add_step(Step::Launching, sent - launched);
         if crate::timeline::enabled() {
             crate::timeline::flight(
@@ -4040,6 +4058,7 @@ impl Host {
         // `MANGROVE_SPEC_PREP=1`: writes at addresses known only at its
         // landing are taken too (`Writes::unknown`); the preparation behind
         // it settles.
+        let writes_started = std::time::Instant::now();
         let (writes, unknown, would_overlap) = if !quiet && prep_ranges_enabled() {
             let mut w = Writes::default();
             let spec = spec_prep_enabled();
@@ -4067,6 +4086,7 @@ impl Host {
         } else {
             (None, None, false)
         };
+        COST_US[4].fetch_add(writes_started.elapsed().as_micros() as u64, Ordering::Relaxed);
         let split_count = native_boundaries.len();
         let reads_heaps = marks && !prep.heaps.is_empty();
         // `MANGROVE_EARLY_PUMP=1`: what these lists write bottom-of-pipe at
@@ -4859,6 +4879,41 @@ impl LandClock {
         LAND_US[who][LAND_PHASES + 1]
             .fetch_add(self.started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
+}
+
+/// Since the last frame report: preparation microseconds and flights by what
+/// became of the preparation (landed the flight in the air before it began
+/// or no flight was there; prepared behind one that was then landed inside
+/// the preparation; prepared behind one and launched behind it), and the
+/// microseconds of the launch-side bookkeeping that only the overlap
+/// machinery needs (the marks/reach decision with no landing in it; the
+/// landing writes of the launched flight). Step 3.0 of the structural CPU
+/// design: what the overlap path costs when it cannot overlap.
+static COST_US: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static COST_N: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn log_overlap_cost(frames: f64) {
+    let us = COST_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let n = COST_N.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if n.iter().all(|&x| x == 0) {
+        return;
+    }
+    let f = frames.max(f64::MIN_POSITIVE);
+    let ms = |i: usize| us[i] as f64 / 1e3 / f;
+    let per = |i: usize| n[i] as f64 / f;
+    tracing::info!(
+        "overlap cost per frame (preparation ms excluding the landing wait; flights): no flight in the air to prepare behind {:.1} flights {:.2} ms, \
+         prepared behind then landed inside the preparation {:.1} flights {:.2} ms, prepared behind and launched behind it {:.1} flights {:.2} ms; \
+         launch-side bookkeeping: marks and reach decision without a landing {:.2} ms, the launched flight's landing writes {:.2} ms",
+        per(0),
+        ms(0),
+        per(1),
+        ms(1),
+        per(2),
+        ms(2),
+        ms(3),
+        ms(4),
+    );
 }
 
 /// The frame report's landing breakdown, per frame over `frames`.
