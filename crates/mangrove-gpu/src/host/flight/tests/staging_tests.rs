@@ -217,7 +217,7 @@ impl Fixture {
         }
         match via {
             Via::List => list.defer_texture(self.staging.clone(), self.copy.clone()),
-            Via::Heap => {
+            Via::Heap | Via::HeapAway => {
                 let viewed = Arc::new(crate::bindless::Viewed::default());
                 viewed.set_texture_slot(3, self.object as usize);
                 // What shaders read lately is what a heap brings up.
@@ -294,6 +294,9 @@ impl Fixture {
 enum Via {
     List,
     Heap,
+    /// As `Heap`, the host texture left in a state shaders do not read it
+    /// in (the landing moves it, `MANGROVE_FLIGHT_LEDGER`).
+    HeapAway,
 }
 
 /// What the test makes the landing do to the texture's memory.
@@ -679,4 +682,29 @@ fn on_a_chain_of_flights_reading_what_the_one_before_writes_lands_none_in_a_prep
     });
     assert!(ok, "the chain was always landed by another thread first");
     assert_eq!(forced(), forced_before, "the watchdog let go of a wait");
+}
+
+/// With the ledger on, a heap's texture in another state than the one shaders
+/// read it in is staged at the landing and moved there by the landing's own
+/// list: no landing in the preparation, the texels as a landing first gives,
+/// and the host texture ends in the readable state.
+#[test]
+fn ledger_on_a_heap_texture_in_another_state_is_moved_and_staged_at_the_landing() {
+    let Some(host) = host() else {
+        return;
+    };
+    struct Ledger(u8);
+    impl Drop for Ledger {
+        fn drop(&mut self) {
+            crate::host::flight::ledger::TEST_MODE.store(self.0, Ordering::Release);
+        }
+    }
+    let _ledger = Ledger(crate::host::flight::ledger::TEST_MODE.swap(
+        1 + crate::host::flight::ledger::Mode::On as u8,
+        Ordering::AcqRel,
+    ));
+    let _mode = StagingMode::new(Mode::On);
+    if needs_gpu_wait(host) {
+        until_taken(|| once(host, Mode::On, TEXTURE_2D, Writes::TheTexture, true, Via::HeapAway));
+    }
 }

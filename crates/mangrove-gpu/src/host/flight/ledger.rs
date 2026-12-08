@@ -111,10 +111,35 @@ pub(crate) enum Kind {
     Fill,
     Snapshot,
     TextureStage,
+    /// The arming of the pages a flight's shaders write undeclared.
+    Arm,
+    /// The declared writes of a flight (`Shadow::writing`: the bytes kept
+    /// or the pages armed) into a host copy the flight ahead writes too.
+    Writing,
 }
 
-const KINDS: usize = 3;
-const NAMES: [&str; KINDS] = ["fills", "snapshots", "texture staging"];
+const KINDS: usize = 5;
+const NAMES: [&str; KINDS] = [
+    "fills",
+    "snapshots",
+    "texture staging",
+    "armings",
+    "declared writes",
+];
+
+/// A declared write of a host copy: (copy, address, bytes, marked).
+pub(crate) type DeclaredWrite = (std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool);
+
+/// The arming a flight waiting for the landing of the flight ahead leaves
+/// for that landing (`Effect::Arm`): the copies its shaders may write are
+/// armed after the copy-back of the flight ahead and before its landing is
+/// signalled, so no copy is armed by two flights, whatever both reach.
+pub(crate) struct ArmWork {
+    pub(crate) segments: Vec<std::sync::Arc<crate::host::HostList>>,
+    pub(crate) heaps: Vec<std::sync::Arc<crate::bindless::Viewed>>,
+    /// Where the copies armed go, for the new flight to disarm when it lands.
+    pub(crate) sink: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<crate::shadow::Shadow>>>>,
+}
 
 /// What a preparation left for a landing.
 pub(crate) enum Effect {
@@ -122,6 +147,11 @@ pub(crate) enum Effect {
     Read(cpu_reads::Kind, cpu_reads::Queued),
     /// A texture staged and copied.
     Stage(staging_behind::Late),
+    /// The arming of the new flight.
+    Arm(ArmWork),
+    /// Declared writes of the new flight into copies the flight ahead
+    /// writes.
+    Writing(Vec<DeclaredWrite>),
 }
 
 impl Effect {
@@ -130,6 +160,8 @@ impl Effect {
             Effect::Read(cpu_reads::Kind::Snapshot, _) => Kind::Snapshot,
             Effect::Read(..) => Kind::Fill,
             Effect::Stage(_) => Kind::TextureStage,
+            Effect::Arm(_) => Kind::Arm,
+            Effect::Writing(_) => Kind::Writing,
         }
     }
 
@@ -138,6 +170,7 @@ impl Effect {
         match self {
             Effect::Read(_, q) => (q.src, q.len),
             Effect::Stage(l) => l.range(),
+            Effect::Arm(_) | Effect::Writing(_) => (0, 0),
         }
     }
 }
@@ -361,7 +394,7 @@ pub(super) fn activate(host: &super::Host, ledger: &Ledger) {
         .iter()
         .filter_map(|e| match &e.effect {
             Effect::Read(_, q) => Some((*q, e.epoch)),
-            Effect::Stage(_) => None,
+            Effect::Stage(_) | Effect::Arm(_) | Effect::Writing(_) => None,
         })
         .collect();
     let stages: Vec<&staging_behind::Late> = ledger
@@ -369,7 +402,7 @@ pub(super) fn activate(host: &super::Host, ledger: &Ledger) {
         .iter()
         .filter_map(|e| match &e.effect {
             Effect::Stage(l) => Some(l),
-            Effect::Read(..) => None,
+            Effect::Read(..) | Effect::Arm(_) | Effect::Writing(_) => None,
         })
         .collect();
     if on {
@@ -397,7 +430,7 @@ pub(super) fn activate(host: &super::Host, ledger: &Ledger) {
             match e.effect.kind() {
                 Kind::Fill => fills += 1,
                 Kind::Snapshot => snaps += 1,
-                Kind::TextureStage => {}
+                Kind::TextureStage | Kind::Arm | Kind::Writing => {}
             }
         }
         time(Kind::Fill, &mut || cpu_reads::run(&plain));
@@ -433,6 +466,43 @@ pub(super) fn activate(host: &super::Host, ledger: &Ledger) {
             BY_KIND[Kind::TextureStage as usize][0]
                 .fetch_add(owned.len() as u64, Ordering::Relaxed);
         }
+    }
+    // The declared writes of flights waiting for this landing: the bytes
+    // kept or pages armed now, after the copy-back of this flight.
+    let mut writings = 0u64;
+    for e in &ledger.entries {
+        if let Effect::Writing(list) = &e.effect {
+            let t = std::time::Instant::now();
+            for (shadow, address, len, marked) in list {
+                shadow.writing(*address, *len, *marked);
+            }
+            writings += 1;
+            if on {
+                BY_KIND[Kind::Writing as usize][1]
+                    .fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+        }
+    }
+    if on && writings > 0 {
+        BY_KIND[Kind::Writing as usize][0].fetch_add(writings, Ordering::Relaxed);
+    }
+    // The armings of flights waiting for this landing: their copies are
+    // armed now, after everything this landing wrote into them.
+    let mut armings = 0u64;
+    for e in &ledger.entries {
+        if let Effect::Arm(work) = &e.effect {
+            let t = std::time::Instant::now();
+            let armed = super::arm_undeclared(&work.segments, &work.heaps);
+            *work.sink.lock().unwrap_or_else(|e| e.into_inner()) = armed;
+            armings += 1;
+            if on {
+                BY_KIND[Kind::Arm as usize][1]
+                    .fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+        }
+    }
+    if on && armings > 0 {
+        BY_KIND[Kind::Arm as usize][0].fetch_add(armings, Ordering::Relaxed);
     }
     if on {
         add(C::Landings, 1);

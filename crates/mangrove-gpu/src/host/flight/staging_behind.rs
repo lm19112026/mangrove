@@ -122,6 +122,11 @@ pub(crate) struct Late {
     /// The state its host texture is in on the GPU when the landing runs
     /// its copies (the state the preparation found it in).
     pub(crate) rest: u32,
+    /// The state it is left in once the landing's copies (and, with none,
+    /// the transition alone) are done: `rest` for a list's texture, the
+    /// state shaders read a heap's texture in for one that was in another
+    /// (`MANGROVE_FLIGHT_LEDGER`; its recorded state is that one already).
+    pub(crate) after: u32,
 }
 
 impl Late {
@@ -340,7 +345,8 @@ pub(super) fn run(host: &Host, late: &[Late]) {
         .enumerate()
         .filter_map(|(i, u)| u.as_ref().map(|u| (i, u)))
         .collect();
-    if uploads.is_empty() {
+    let moved = late.iter().any(|l| l.after != l.rest);
+    if uploads.is_empty() && !moved {
         return;
     }
     add(C::Uploaded, uploads.len() as u64);
@@ -371,12 +377,12 @@ pub(super) fn run(host: &Host, late: &[Late]) {
         }
     };
     let dest = |l: &Late| TextureState(l.copy.legal_state(TextureState::COPY_DEST.0));
-    let rest = |l: &Late| TextureState(l.rest);
+    let rest = |l: &Late| TextureState(l.after);
     let before: Vec<_> = uploads
         .iter()
         .filter_map(|&(i, _)| {
             let l = &late[i];
-            (rest(l) != dest(l)).then(|| (&l.copy.texture, rest(l), dest(l)))
+            (TextureState(l.rest) != dest(l)).then(|| (&l.copy.texture, TextureState(l.rest), dest(l)))
         })
         .collect();
     list.texture_barriers(&before);
@@ -384,11 +390,19 @@ pub(super) fn run(host: &Host, late: &[Late]) {
         let l = &late[i];
         crate::texture::record_late_copy(&list, &l.copy, &l.staging, u);
     }
-    let after: Vec<_> = uploads
+    let uploaded: std::collections::HashSet<usize> = uploads.iter().map(|&(i, _)| i).collect();
+    let after: Vec<_> = late
         .iter()
-        .filter_map(|&(i, _)| {
-            let l = &late[i];
-            (rest(l) != dest(l)).then(|| (&l.copy.texture, dest(l), rest(l)))
+        .enumerate()
+        .filter_map(|(i, l)| {
+            // Staged: from the copy destination to where it is left; not
+            // staged but left elsewhere than found: the transition alone.
+            let from = if uploaded.contains(&i) {
+                dest(l)
+            } else {
+                TextureState(l.rest)
+            };
+            (from != rest(l)).then(|| (&l.copy.texture, from, rest(l)))
         })
         .collect();
     list.texture_barriers(&after);

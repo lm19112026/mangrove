@@ -7761,8 +7761,15 @@ impl Batch {
     /// Lands any conflicting in-flight submission, flushes any remaining
     /// refreshes, and runs deferred `Step::GpuWrite` snapshots.
     fn finish_gpu_writes(&mut self) {
-        let writes = std::mem::take(&mut self.deferred_gpu_writes);
+        let mut writes = std::mem::take(&mut self.deferred_gpu_writes);
         if writes.is_empty() {
+            return;
+        }
+        // `MANGROVE_FLIGHT_LEDGER`: the writes are made by the landing of the
+        // flight in the air, after its copy-back; refreshes that meet what it
+        // writes land it as ever (`flush_work`).
+        if flight::defer_declared_writes(&mut writes) {
+            self.flush();
             return;
         }
         flight::land_ahead(flight::Early::Overlap);

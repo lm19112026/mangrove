@@ -11,7 +11,9 @@
 //! flight tests.
 
 use super::cpu_reads_tests::{Reads, needs_gpu_wait, once, word};
-use super::marks_behind_tests::{LandWaitMode, heap_write, host_copy, in_place_pages, marked_write};
+use super::marks_behind_tests::{
+    LandWaitMode, heap_write, host_copy, in_place_pages, land_waits, marked_write, marks_counts,
+};
 use super::*;
 use crate::host::flight::cpu_reads::Mode as ReadsMode;
 use crate::host::flight::ledger::{self, Mode, TEST_MODE};
@@ -154,7 +156,7 @@ fn frame_pattern(mode: Mode) {
         ledger::effects_run(),
     );
     let mut flew = 0;
-    with_max_flights(8, || {
+    with_max_flights(9, || {
         for frame in 0..30u32 {
             crate::resource::evict_unused();
             crate::shadow::copy_back_marks(&[], false);
@@ -191,6 +193,9 @@ fn frame_pattern(mode: Mode) {
             if one == 1 {
                 assert!(crate::shadow::mark_written_for_test(&copy, a as u64));
             }
+            // The same host copy again, at another page: arms at the landing.
+            let a2 = p + 0x4000;
+            host.execute_flight1(vec![heap_write(host, &copy, p, a2, v + 6, true)], vec![]);
             host.execute_flight1(vec![marked_write(host, &span, b, v + 1)], vec![]);
             host.execute_flight1(vec![indexing(&owing, c, v + 2)], vec![]);
             host.execute_flight1(vec![ocean.list.clone()], vec![]);
@@ -228,6 +233,7 @@ fn frame_pattern(mode: Mode) {
             unsafe {
                 if one == 1 {
                     assert_eq!((a as *const u32).read_volatile(), v, "frame {frame}: copy");
+                    assert_eq!((a2 as *const u32).read_volatile(), v + 6, "frame {frame}: copy again");
                 }
                 assert_eq!((b as *const u32).read_volatile(), v + 1, "frame {frame}: in place");
                 assert_eq!((c as *const u32).read_volatile(), v + 2, "frame {frame}: owing");
@@ -265,4 +271,160 @@ fn the_frame_pattern_with_a_ledger_effect_flies_behind_on() {
 #[test]
 fn the_frame_pattern_with_a_ledger_effect_flies_behind_in_check() {
     frame_pattern(Mode::Check);
+}
+
+/// Two flights marking the SAME host copy (a heap's own views reach it, at
+/// other pages): with the ledger the second arms at the landing of the first
+/// and flies behind it with the wait for that landing (two in the air, an
+/// arming run at the landing); off, it lands the first. Both ways every
+/// marked page goes back once with its value, nothing peeked.
+fn same_copy_once(host: &Host, ledger_on: bool) -> bool {
+    crate::resource::evict_unused();
+    let (p, copy) = host_copy();
+    let (a, b) = (p + 0x80, p + 0x4000);
+    crate::shadow::copy_back_marks(&[], false);
+    let (counts, waits, run) = (marks_counts(), land_waits(), ledger::effects_run());
+    let (preparing, stale) = (landed_by_preparing(), ledger::stale());
+    TEST_PAUSE_LANDING.store(true, Ordering::Release);
+    host.execute_flight1(
+        vec![heap_write(host, &copy, p, a, 0x3333_0003, false)],
+        vec![],
+    );
+    let first = flights_in_air(host) == 1;
+    assert!(crate::shadow::mark_written_for_test(&copy, a as u64));
+    host.execute_flight1(vec![heap_write(host, &copy, p, b, 0x4444_0004, true)], vec![]);
+    let in_air = flights_in_air(host);
+    let after = land_waits();
+    let landed_here = landed_by_preparing();
+    let decided = if ledger_on {
+        in_air == 2 && after[0] - waits[0] == 1
+    } else {
+        in_air == 1
+    };
+    TEST_PAUSE_LANDING.store(false, Ordering::Release);
+    host.finish_flight_now();
+    // SAFETY: the flights have landed; valid memory.
+    unsafe {
+        assert_eq!((a as *const u32).read_volatile(), 0x3333_0003, "first went back");
+        assert_eq!((b as *const u32).read_volatile(), 0x4444_0004, "second went back");
+    }
+    assert!(
+        crate::shadow::peek_marks().is_empty(),
+        "the bitmap is empty after the takes"
+    );
+    assert_eq!(marks_counts()[6], counts[6], "no landing peeked");
+    assert_eq!(ledger::stale(), stale, "no stale read");
+    if ledger_on && decided {
+        assert_eq!(landed_here, preparing, "no landing by a preparing thread");
+        assert!(ledger::effects_run() > run, "the landing armed for the flight behind");
+    }
+    drop(copy);
+    first && decided
+}
+
+fn same_copy(mode: Mode) {
+    let Some(host) = host() else {
+        return;
+    };
+    let _mode = LedgerMode::new(mode);
+    let _rules = KnownGuard::with_marks(&[], true, true);
+    let _shown = CopyShownOff::new();
+    let _wait = LandWaitMode::new(LandWait::On);
+    if !needs_gpu_wait(host) {
+        return;
+    }
+    with_max_flights(4, || {
+        until_taken(|| same_copy_once(host, mode != Mode::Off))
+    });
+}
+
+#[test]
+fn on_two_flights_marking_the_same_host_copy_fly_behind_each_other() {
+    same_copy(Mode::On);
+}
+
+#[test]
+fn check_two_flights_marking_the_same_host_copy_fly_behind_each_other() {
+    same_copy(Mode::Check);
+}
+
+#[test]
+fn off_two_flights_marking_the_same_host_copy_land_the_first() {
+    same_copy(Mode::Off);
+}
+
+/// A list whose GPU copy writes `value` at `at` of host copy `copy` and
+/// declares the write (`Shadow::writing` at preparation).
+fn declared_write(host: &Host, copy: &Arc<crate::shadow::Shadow>, at: usize, value: u32) -> Arc<HostList> {
+    let (src, src_ptr) = host.upload_buffer(64).expect("upload buffer");
+    // SAFETY: mapped 64-byte upload buffer.
+    unsafe { src_ptr.cast::<u32>().write_volatile(value) };
+    let seg = Arc::new(host.new_list().expect("host list"));
+    seg.copy_buffer(&copy.buffer, copy.offset(at as u64), &src, 0, 4);
+    seg.keep(&src);
+    copy.gpu_writes(&seg, at as u64, 4, false);
+    seg.close();
+    seg
+}
+
+/// Two flights declaring writes into the same host copy: with the ledger the
+/// second's writes are made by the landing of the first and it flies behind
+/// with the wait for it; off, it lands the first. Both ways both words go
+/// back.
+fn declared_once(host: &Host, ledger_on: bool) -> bool {
+    crate::resource::evict_unused();
+    let (p, copy) = host_copy();
+    let (a, b) = (p + 0x80, p + 0x4000);
+    crate::shadow::copy_back_marks(&[], false);
+    let (run, preparing, stale) = (ledger::effects_run(), landed_by_preparing(), ledger::stale());
+    TEST_PAUSE_LANDING.store(true, Ordering::Release);
+    host.execute_flight1(vec![declared_write(host, &copy, a, 0x5555_0005)], vec![]);
+    let first = flights_in_air(host) == 1;
+    host.execute_flight1(vec![declared_write(host, &copy, b, 0x6666_0006)], vec![]);
+    let in_air = flights_in_air(host);
+    let landed_here = landed_by_preparing();
+    let decided = if ledger_on { in_air == 2 } else { in_air == 1 };
+    TEST_PAUSE_LANDING.store(false, Ordering::Release);
+    host.finish_flight_now();
+    // SAFETY: the flights have landed; valid memory.
+    unsafe {
+        assert_eq!((a as *const u32).read_volatile(), 0x5555_0005, "first went back");
+        assert_eq!((b as *const u32).read_volatile(), 0x6666_0006, "second went back");
+    }
+    assert_eq!(ledger::stale(), stale, "no stale read");
+    if ledger_on && decided {
+        assert_eq!(landed_here, preparing, "no landing by a preparing thread");
+        assert!(ledger::effects_run() > run, "the landing made the declared writes");
+    }
+    drop(copy);
+    first && decided
+}
+
+fn declared(mode: Mode) {
+    let Some(host) = host() else {
+        return;
+    };
+    let _mode = LedgerMode::new(mode);
+    let _rules = KnownGuard::with_marks(&[], true, true);
+    let _shown = CopyShownOff::new();
+    let _wait = LandWaitMode::new(LandWait::On);
+    if !needs_gpu_wait(host) {
+        return;
+    }
+    with_max_flights(4, || until_taken(|| declared_once(host, mode != Mode::Off)));
+}
+
+#[test]
+fn on_declared_writes_into_the_same_host_copy_are_made_by_the_landing_ahead() {
+    declared(Mode::On);
+}
+
+#[test]
+fn check_declared_writes_into_the_same_host_copy_are_made_by_the_landing_ahead() {
+    declared(Mode::Check);
+}
+
+#[test]
+fn off_declared_writes_into_the_same_host_copy_land_the_flight_ahead() {
+    declared(Mode::Off);
 }

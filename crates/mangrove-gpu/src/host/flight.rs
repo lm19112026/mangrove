@@ -636,7 +636,7 @@ impl Drop for ModeGuard {
 /// console both land, byte by byte). Armed, the first title write to such
 /// a page saves its bytes from before, and the copy-back keeps both. The
 /// copies armed, to disarm when it lands.
-fn arm_undeclared(
+pub(super) fn arm_undeclared(
     segments: &[Arc<HostList>],
     heaps: &[Arc<crate::bindless::Viewed>],
 ) -> Vec<Arc<crate::shadow::Shadow>> {
@@ -1481,6 +1481,35 @@ pub(crate) fn defer_cpu_read(
     queued
 }
 
+/// `MANGROVE_FLIGHT_LEDGER`: the declared writes of this preparation into
+/// host copies the flight in the air writes too (`Shadow::writing`) are
+/// queued on the newest flight in the air, whose landing makes them after
+/// its copy-back; the new flight waits for that landing on the GPU. True
+/// where queued (the caller lands nothing); false where the flight is to be
+/// landed as ever.
+pub(crate) fn defer_declared_writes(writes: &mut Vec<ledger::DeclaredWrite>) -> bool {
+    if !ledger::active() || writes.is_empty() {
+        return false;
+    }
+    let Some((host, _)) = PREPARING_AHEAD.with(std::cell::Cell::get) else {
+        return false;
+    };
+    // SAFETY: as in `land_ahead`.
+    let host = unsafe { &*host };
+    let mut state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
+    if state.flights.is_empty() {
+        return false;
+    }
+    let epoch = ledger::epoch_for(state.flights.len() - 1, state.landing);
+    let effect = ledger::Effect::Writing(std::mem::take(writes));
+    let probe = ledger::note_probe(&effect);
+    if let Some(newest) = state.flights.back_mut() {
+        newest.ledger.push(effect, epoch);
+    }
+    ledger::note_queued_kind(probe);
+    true
+}
+
 /// Whether a read queued for the landing of the newest flight in the air
 /// has a source overlapping `[from, to)`: a write there lands it first.
 fn queued_reads_overlap(from: usize, to: usize) -> bool {
@@ -1627,7 +1656,7 @@ pub(super) fn before_texture_uploads(
             staging_behind::note_prep(&stagings, bound_only, changed);
         }
         if behind == staging_behind::Mode::On && !met.is_empty() {
-            let queued = defer_staging(&met);
+            let queued = defer_staging(&met, false);
             if queued {
                 staging_behind::note_queued(met.len());
                 list_late = met.iter().map(|(s, _)| Arc::as_ptr(s) as usize).collect();
@@ -1687,7 +1716,12 @@ pub(super) fn before_texture_uploads(
                 copy.state.load(Ordering::Relaxed)
                     == copy.legal_state(crate::backend::TextureState::SHADER_RESOURCE.0)
             };
-            if !met.iter().all(readable) {
+            // `MANGROVE_FLIGHT_LEDGER`: a texture in another state is moved to
+            // the readable one by the landing's own list (its recorded state
+            // is that one from now: nothing of the flights behind the
+            // landing runs before it), as the normal upload leaves it.
+            let unreadable = !met.iter().all(readable);
+            if unreadable && !ledger::active() {
                 staging_behind::note_held(Held::Heaps);
                 cpu_reads::note_landed(cpu_reads::Kind::TextureHeaps);
                 land_ahead(Early::CpuRead);
@@ -1696,7 +1730,7 @@ pub(super) fn before_texture_uploads(
                     checked: None,
                     now,
                 }
-            } else if met.is_empty() || defer_staging(&met) {
+            } else if met.is_empty() || defer_staging(&met, unreadable) {
                 staging_behind::note_queued(met.len());
                 TextureUploads {
                     landed: false,
@@ -1740,7 +1774,7 @@ pub(super) fn before_texture_uploads(
 /// the air, whose landing stages them. True where it was queued; false where
 /// the flight is to be landed as ever (no flight to queue on, or no queue for
 /// the copies).
-fn defer_staging(met: &[&crate::bindless::UploadItem]) -> bool {
+fn defer_staging(met: &[&crate::bindless::UploadItem], to_readable: bool) -> bool {
     let Some((host, _)) = PREPARING_AHEAD.with(std::cell::Cell::get) else {
         return false;
     };
@@ -1749,17 +1783,32 @@ fn defer_staging(met: &[&crate::bindless::UploadItem]) -> bool {
     if !staging_behind::available(host) {
         return false;
     }
-    let late = met.iter().map(|(staging, copy)| staging_behind::Late {
-        staging: staging.clone(),
-        copy: copy.clone(),
-        // Where the preparation found the texture: the state the new
-        // flight's prelude moves it from.
-        rest: copy.state.load(Ordering::Relaxed),
-    });
+    let readable = |copy: &Arc<crate::resource::HostTexture>| {
+        copy.legal_state(crate::backend::TextureState::SHADER_RESOURCE.0)
+    };
+    let late: Vec<staging_behind::Late> = met
+        .iter()
+        .map(|(staging, copy)| {
+            let rest = copy.state.load(Ordering::Relaxed);
+            staging_behind::Late {
+                staging: staging.clone(),
+                copy: copy.clone(),
+                // Where the preparation found the texture: the state the new
+                // flight's prelude moves it from.
+                rest,
+                after: if to_readable { readable(copy) } else { rest },
+            }
+        })
+        .collect();
     let mut state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
     match state.flights.back_mut() {
         Some(_) => {
             let epoch = ledger::epoch_for(state.flights.len() - 1, state.landing);
+            if to_readable {
+                for l in &late {
+                    l.copy.state.store(l.after, Ordering::Relaxed);
+                }
+            }
             if let Some(newest) = state.flights.back_mut() {
                 for l in late {
                     let effect = ledger::Effect::Stage(l);
@@ -3385,6 +3434,9 @@ struct InFlight {
     /// Copies whose pages it armed for its shaders' undeclared writes
     /// ([`arm_undeclared`]), disarmed once it has landed.
     armed: Vec<Arc<crate::shadow::Shadow>>,
+    /// `MANGROVE_FLIGHT_LEDGER`: the copies the landing of the flight ahead
+    /// armed for it ([`ledger::Effect::Arm`]), disarmed as `armed` is.
+    armed_late: Option<Arc<Mutex<Vec<Arc<crate::shadow::Shadow>>>>>,
     uploads: Option<crate::bindless::Uploads>,
     batch: Batch,
     heaps: Vec<Arc<crate::bindless::Viewed>>,
@@ -3884,7 +3936,31 @@ impl Host {
         // Armed before the GPU may write: a title write from here on saves
         // its page. Held, once the flights ahead landed and disarmed what
         // they armed (the same copies, often), before the release.
-        let armed = if holding {
+        // `MANGROVE_FLIGHT_LEDGER`: a flight that waits on the GPU for the
+        // landing of the newest flight in the air arms at that landing
+        // (after its copy-back, before its signal: the order a landing first
+        // gives), so the copies both reach are never armed by two flights.
+        let late_arm = if !holding && ledger::active() && still_behind {
+            landed_wait
+        } else {
+            None
+        };
+        let armed_late = late_arm.and_then(|v| {
+            let sink = Arc::new(Mutex::new(Vec::new()));
+            let mut state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+            let epoch = ledger::epoch_for(state.flights.len().saturating_sub(1), state.landing);
+            let newest = state.flights.back_mut().filter(|f| f.fence_value == v)?;
+            let effect = ledger::Effect::Arm(ledger::ArmWork {
+                segments: segments.clone(),
+                heaps: prep.heaps.clone(),
+                sink: sink.clone(),
+            });
+            let probe = ledger::note_probe(&effect);
+            newest.ledger.push(effect, epoch);
+            ledger::note_queued_kind(probe);
+            Some(sink)
+        });
+        let armed = if holding || armed_late.is_some() {
             Vec::new()
         } else {
             arm_undeclared(&segments, &prep.heaps)
@@ -4126,6 +4202,7 @@ impl Host {
             segments,
             bop_writes,
             armed,
+            armed_late,
             uploads: prep.uploads,
             batch: prep.batch,
             heaps: prep.heaps,
@@ -4196,7 +4273,7 @@ impl Host {
                 matches!(
                     cause,
                     NotBehind::HostCopy | NotBehind::Ahead | NotBehind::Forgets
-                ) || (cause == NotBehind::TitleMemory && land_tables())
+                ) || (cause == NotBehind::TitleMemory && (land_tables() || ledger::active()))
             }
             Early::Owing => true,
             _ => false,
@@ -4205,32 +4282,37 @@ impl Host {
             count(2);
             return None;
         }
-        let Some(new_reach) = new_reach else {
-            // Its own reach is not known (programs using title memory
-            // through page tables, `MANGROVE_MARKS_LAND_TABLES` off).
-            count(3);
-            count(6);
-            return None;
-        };
-        // A flight that reaches no host copy shares none with the flights
-        // ahead, whatever they reach: it keeps no per-copy state of its own
-        // (arming, bytes kept) for a landing ahead to disturb.
-        if !new_reach.is_empty() {
-            if air.iter().any(Option::is_none) {
+        // `MANGROVE_FLIGHT_LEDGER`: the arming of this flight is left for the
+        // landing it waits for (`ledger::Effect::Arm`), so what the flights
+        // reach is no reason to land them: no copy is armed by two.
+        if !ledger::active() {
+            let Some(new_reach) = new_reach else {
+                // Its own reach is not known (programs using title memory
+                // through page tables, `MANGROVE_MARKS_LAND_TABLES` off).
                 count(3);
-                count(7);
+                count(6);
                 return None;
+            };
+            // A flight that reaches no host copy shares none with the flights
+            // ahead, whatever they reach: it keeps no per-copy state of its own
+            // (arming, bytes kept) for a landing ahead to disturb.
+            if !new_reach.is_empty() {
+                if air.iter().any(Option::is_none) {
+                    count(3);
+                    count(7);
+                    return None;
+                }
+                if air
+                    .iter()
+                    .flatten()
+                    .any(|theirs| theirs.iter().any(|c| new_reach.contains(c)))
+                {
+                    count(4);
+                    return None;
+                }
+            } else if air.iter().any(Option::is_none) {
+                count(9);
             }
-            if air
-                .iter()
-                .flatten()
-                .any(|theirs| theirs.iter().any(|c| new_reach.contains(c)))
-            {
-                count(4);
-                return None;
-            }
-        } else if air.iter().any(Option::is_none) {
-            count(9);
         }
         if !super::overlap::gpu_wait_available(self) {
             count(5);
@@ -4743,6 +4825,11 @@ impl Host {
         // Its copy-back is done: what it armed is as anything else again.
         for copy in &flight.armed {
             copy.disarm_undeclared();
+        }
+        if let Some(late) = &flight.armed_late {
+            for copy in late.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                copy.disarm_undeclared();
+            }
         }
         // Reads the preparation of a flight behind it queued: its writes are
         // in title memory now, and the GPU of that flight starts after this
