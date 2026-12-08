@@ -37,7 +37,6 @@ fn fake_fault(_: usize, _: bool, _: usize) -> bool {
 /// dropped inside this function let `soft_counts_count_what_the_table_did`
 /// read 3 where it had made 1 read, the 2 others from
 /// `a_copy_around_a_hole_reads_the_table_pages_beside_it`).
-#[must_use]
 fn hooks() -> std::sync::MutexGuard<'static, ()> {
     let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let _ = HOOKS.set(SoftHooks {
