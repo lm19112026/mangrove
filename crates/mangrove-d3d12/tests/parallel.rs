@@ -315,3 +315,162 @@ fn lists_encoded_on_several_threads_run_in_their_order() {
         }
     }
 }
+
+/// The root signature (constants, a UAV, an SRV) and the fold pipeline.
+///
+/// # Safety
+/// Plain D3D12 calls on `device`.
+unsafe fn fold_pipeline(device: &ID3D12Device) -> (ID3D12RootSignature, ID3D12PipelineState) {
+    let constants = D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0,
+                RegisterSpace: 0,
+                Num32BitValues: 4,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let uav = D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                ShaderRegister: 0,
+                RegisterSpace: 0,
+                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let srv = D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+        ..uav
+    };
+    let params = [constants, uav, srv];
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: 0,
+                pStaticSamplers: std::ptr::null(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            },
+        },
+    };
+    let mut blob: Option<ID3DBlob> = None;
+    // SAFETY: the description and the out-pointer live through the call.
+    unsafe {
+        mangrove_d3d12::D3D12SerializeVersionedRootSignature(
+            &desc,
+            &mut blob,
+            std::ptr::null_mut(),
+        )
+        .ok()
+        .expect("a root signature");
+    }
+    let blob = blob.expect("a root signature");
+    // SAFETY: the blob's bytes live through the calls.
+    unsafe {
+        let root: ID3D12RootSignature = device
+            .CreateRootSignature(
+                0,
+                std::slice::from_raw_parts(
+                    blob.GetBufferPointer().cast::<u8>(),
+                    blob.GetBufferSize(),
+                ),
+            )
+            .expect("a root signature");
+        let code = compile(FOLD);
+        let fold: ID3D12PipelineState = device
+            .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.GetBufferPointer(),
+                    BytecodeLength: code.GetBufferSize(),
+                },
+                ..Default::default()
+            })
+            .expect("a compute pipeline");
+        (root, fold)
+    }
+}
+
+/// A measurement, not a check: one `ExecuteCommandLists` of a frame-shaped
+/// submission (24 lists, each 40 dispatches and 6 copies behind barriers:
+/// ~1,100 encoders), the best of 30 rounds, in ms. Run alone, once per
+/// setting, with `--ignored --nocapture --test-threads=1`:
+/// no `MANGROVE_ENCODE_PARALLEL` (one thread), `=2`, `=3`, `=4`, with
+/// `MANGROVE_D3D12_ENCODE_PART_MIN=64`.
+#[test]
+#[ignore = "a measurement: run alone"]
+fn a_frame_shaped_submission_encodes_faster_in_parts() {
+    let Some(device) = device() else {
+        eprintln!("no Metal device (winemetal not installed): skipped");
+        return;
+    };
+    // SAFETY: plain D3D12 calls; the objects outlive them.
+    unsafe {
+        let (root, fold) = fold_pipeline(&device);
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
+            .expect("a queue");
+        let fence: ID3D12Fence = device
+            .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+            .expect("a fence");
+        let bufs = [
+            buffer(&device, D3D12_HEAP_TYPE_DEFAULT),
+            buffer(&device, D3D12_HEAP_TYPE_DEFAULT),
+        ];
+        const LISTS: u32 = 24;
+        let lists: Vec<Option<ID3D12CommandList>> = (0..LISTS)
+            .map(|i| {
+                let allocator: ID3D12CommandAllocator = device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .expect("an allocator");
+                let l: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                    .expect("a list");
+                l.SetComputeRootSignature(&root);
+                l.SetPipelineState(&fold);
+                let (from, to) = (&bufs[(i % 2) as usize], &bufs[((i + 1) % 2) as usize]);
+                for k in 0..40u32 {
+                    let args = [i + 1 + k, 0, 0, N];
+                    l.SetComputeRoot32BitConstants(0, 4, args.as_ptr().cast(), 0);
+                    l.SetComputeRootUnorderedAccessView(1, from.GetGPUVirtualAddress());
+                    l.SetComputeRootShaderResourceView(2, from.GetGPUVirtualAddress());
+                    l.Dispatch(N / 64, 1, 1);
+                    l.ResourceBarrier(&[uav_barrier()]);
+                    if k % 7 == 0 {
+                        l.CopyBufferRegion(to, 0, from, 0, u64::from(N) * 4);
+                        l.ResourceBarrier(&[uav_barrier()]);
+                    }
+                }
+                l.Close().expect("closed");
+                Some(l.cast().expect("a command list"))
+            })
+            .collect();
+        let mut best = f64::MAX;
+        let mut round = 0u64;
+        for _ in 0..30 {
+            round += 1;
+            fill(&bufs[0], 5);
+            fill(&bufs[1], 0);
+            let began = Instant::now();
+            queue.ExecuteCommandLists(&lists);
+            best = best.min(began.elapsed().as_secs_f64() * 1e3);
+            queue.Signal(&fence, round).expect("signalled");
+            let waited = Instant::now();
+            while fence.GetCompletedValue() < round {
+                assert!(waited.elapsed().as_secs() < 30, "round {round} is done");
+                std::thread::yield_now();
+            }
+        }
+        eprintln!(
+            "BENCH ExecuteCommandLists of {LISTS} lists: best {best:.2} ms (MANGROVE_ENCODE_PARALLEL={:?})",
+            std::env::var("MANGROVE_ENCODE_PARALLEL").ok()
+        );
+    }
+}
