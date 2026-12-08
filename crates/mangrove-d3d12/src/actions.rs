@@ -63,6 +63,14 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Whether the submission's lists are walked in order for the passes'
+/// attachments' sake: [`counting`] but for `MANGROVE_FRAME_BUDGET=1` alone,
+/// which only adds up what passes there are (no command waits for another
+/// part's, so the lists may be encoded in parts).
+pub(crate) fn counting_in_order() -> bool {
+    on() || memoryless() || g3_count() || pass_actions() != PassActions::Off || pass_merge() != PassActions::Off
+}
+
 /// Whether passes' attachments are counted ([`on`] or [`memoryless`] or
 /// [`g3_count`] or `MANGROVE_FRAME_BUDGET=1`).
 pub(crate) fn counting() -> bool {

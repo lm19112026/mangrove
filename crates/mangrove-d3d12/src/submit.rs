@@ -4089,6 +4089,7 @@ pub(crate) fn report() {
     eprintln!("{line}");
     for line in [
         prof::report(per, unit),
+        parallel::report(per, unit),
         repeat::report(per, unit, presents > 0),
     ]
     .into_iter()
