@@ -2128,6 +2128,7 @@ impl ID3D12Fence_Impl for Fence_Impl {
             CreateEventW, INFINITE, SetEvent, WaitForSingleObject,
         };
         fencetime::touch();
+        crate::waitsites::note(hevent.0 as isize);
         let mut v = self.value.lock().unwrap_or_else(|e| e.into_inner());
         if v.0 >= value {
             if !hevent.is_invalid() {

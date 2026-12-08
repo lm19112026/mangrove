@@ -712,6 +712,7 @@ mod textures;
 mod tiles;
 pub mod timeline;
 mod views;
+mod waitsites;
 
 /// Hands `object` out as the interface `riid` names into `out`.
 pub(crate) fn hand_out<I: Interface>(

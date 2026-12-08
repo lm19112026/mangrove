@@ -36,6 +36,8 @@ pub mod read_stats;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
+#[cfg(windows)]
+pub mod wait_hooks;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;
@@ -90,6 +92,11 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::virtual_free_module());
     #[cfg(windows)]
     all.push(xsystem::module());
+    // `MANGROVE_WAIT_SITES=1|spin`: the title's blocking calls are timed.
+    #[cfg(windows)]
+    if crate::wait_sites::enabled() {
+        all.push(wait_hooks::module());
+    }
     // `MANGROVE_DESCRIPTOR_STORES`: the title's memcpy, memmove and memset
     // mark the slots of the adopted descriptor heap they write.
     #[cfg(windows)]

@@ -211,6 +211,7 @@ mod title_priority;
 // (MANGROVE_THREAD_CENSUS=1, MANGROVE_THREAD_NAMES=1; D5 step 1).
 #[cfg_attr(not(windows), allow(dead_code))]
 mod thread_census;
+pub use thread_census::current_name as current_thread_name;
 // Which kinds of core our busy threads run on, from the Mac's kernel, and
 // the submit worker raised onto the fastest (`MANGROVE_CORES`).
 pub mod cores;
