@@ -4124,7 +4124,7 @@ impl Host {
     fn land(
         &self,
         submitted: &mut u64,
-        flight: InFlight,
+        mut flight: InFlight,
         waited_at: Option<std::time::Instant>,
         _reason: Option<Early>,
     ) -> std::time::Instant {
@@ -4208,7 +4208,7 @@ impl Host {
                 // title memory yet (a mark lost: the GPU never ran the
                 // marks), which the reads cannot wait for here.
                 cpu_reads::run(&flight.deferred_reads);
-                staging_behind::run(self, &flight.late_uploads);
+                staging_behind::run(self, &std::mem::take(&mut flight.late_uploads));
                 super::overlap::landed(flight.fence_value, gpu_done);
                 self.wait_for_queue(is_async, v);
             }

@@ -232,10 +232,22 @@ unsafe impl Sync for Aux {}
 fn aux(host: &Host) -> Option<&'static Aux> {
     static AUX: OnceLock<Option<Aux>> = OnceLock::new();
     AUX.get_or_init(|| {
+        // On our D3D12 all queues share one Metal queue and run in the order
+        // they were submitted: the copies could not run while the host queue
+        // waits at the head of the new flight for this very landing. A
+        // compute queue gets a Metal queue of its own with
+        // `MANGROVE_ASYNC_QUEUE=1`.
+        if crate::host::gpu_copies::ours() && !crate::host::gpu_copies::async_queue() {
+            tracing::info!(
+                "MANGROVE_STAGING_BEHIND needs MANGROVE_ASYNC_QUEUE=1 on our D3D12 (a Metal queue for the staging \
+                 copies): the flight in the air lands first, as without the switch"
+            );
+            return None;
+        }
         // SAFETY: plain object creation on our live device.
         let made = (|| unsafe {
             let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
                 ..Default::default()
             })?;
             let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -268,7 +280,7 @@ fn aux(host: &Host) -> Option<&'static Aux> {
 
 /// Whether the copies of a landing have a queue to run on (made on first
 /// ask).
-pub(super) fn available(host: &Host) -> bool {
+pub(crate) fn available(host: &Host) -> bool {
     aux(host).is_some()
 }
 
