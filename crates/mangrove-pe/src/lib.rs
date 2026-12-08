@@ -5,6 +5,7 @@
 //! host binaries alike. This crate never modifies anything; patching lives in
 //! `mangrove-loader`, which uses the raw offsets exported from [`layout`].
 
+pub mod builder;
 mod image;
 pub mod implib;
 pub mod layout;

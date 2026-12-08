@@ -375,6 +375,26 @@ pub fn run(
             Err(why) => println!("map budget     not applied: {why}"),
         }
     }
+    // Small changes to the title's code from a file outside the repository
+    // (mangrove_loader::title_patches): `MANGROVE_TITLE_PATCHES=<file>`
+    // applies them, `<file>;check` only says what it would do; off unless
+    // asked for. Before the title's entry runs.
+    #[cfg(windows)]
+    if let Some((path, check)) = mangrove_loader::title_patches::wanted(
+        std::env::var(mangrove_loader::title_patches::SWITCH)
+            .ok()
+            .as_deref(),
+    ) {
+        for line in mangrove_loader::title_patches::apply_live(
+            image.base() as u64,
+            image.info().size_of_image,
+            &path,
+            check,
+            mangrove_hle::modules::title_poll::address(),
+        ) {
+            println!("title patch    {line}");
+        }
+    }
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()
     } else {

@@ -36,6 +36,10 @@ pub mod read_stats;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
+#[cfg(windows)]
+pub mod title_poll;
+#[cfg(windows)]
+pub mod wait_hooks;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;
@@ -90,6 +94,11 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::virtual_free_module());
     #[cfg(windows)]
     all.push(xsystem::module());
+    // `MANGROVE_WAIT_SITES=1|spin`: the title's blocking calls are timed.
+    #[cfg(windows)]
+    if crate::wait_sites::enabled() {
+        all.push(wait_hooks::module());
+    }
     // `MANGROVE_DESCRIPTOR_STORES`: the title's memcpy, memmove and memset
     // mark the slots of the adopted descriptor heap they write.
     #[cfg(windows)]
@@ -103,7 +112,7 @@ pub(crate) fn all() -> Vec<HleModule> {
     // `MANGROVE_MWAITX_WAKE=1` (with `MANGROVE_PATCH_AMD`): the patched fence
     // waits sleep until a fence value is written.
     #[cfg(windows)]
-    if mangrove_loader::amd::wake_mode() {
+    if mangrove_loader::amd::wake_mode() || title_poll::wanted() {
         mangrove_gpu::fence::on_moved(mangrove_loader::amd::fence_moved);
     }
     all

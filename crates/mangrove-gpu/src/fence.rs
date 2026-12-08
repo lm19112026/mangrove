@@ -62,6 +62,40 @@ pub(crate) extern "system" fn create(
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
 
+/// `MANGROVE_WAIT_SITES` is set: the events handed to `SetEventOnCompletion`
+/// are remembered, so the wait-site log can tell a wait for the GPU from a
+/// wait on the title's own events (mangrove-hle's `wait_sites`).
+fn wait_sites_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("MANGROVE_WAIT_SITES").is_ok_and(|v| !matches!(v.as_str(), "" | "0" | "off"))
+    })
+}
+
+static FENCE_EVENTS: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+/// Whether `event` (a handle as an integer) was given to a fence's
+/// `SetEventOnCompletion` since the start, with `MANGROVE_WAIT_SITES` set.
+/// A handle the title closed and reused stays listed.
+pub fn is_fence_event(event: usize) -> bool {
+    FENCE_EVENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|events| events.contains(&event))
+}
+
+fn note_event(event: usize) {
+    if !wait_sites_on() || event == 0 {
+        return;
+    }
+    let mut events = FENCE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    let events = events.get_or_insert_with(Default::default);
+    if events.len() < 4096 {
+        events.insert(event);
+    }
+}
+
 fn set_event(event: usize) {
     #[cfg(windows)]
     // SAFETY: the title passed an event handle.
@@ -91,6 +125,7 @@ extern "system" fn completed(this: This) -> u64 {
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     crate::queue::pump_held_if_free(crate::queue::Why::Fence);
     let fence = fence(this);
+    note_event(event as usize);
     if wait_probe_enabled() && !event.is_null() {
         note_wait(this, value, fence.value.load(Ordering::Acquire));
     }

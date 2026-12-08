@@ -475,8 +475,10 @@ dependencies = [
  "blake3",
  "mangrove-core",
  "mangrove-pe",
+ "serde",
  "tempfile",
  "thiserror",
+ "toml",
  "tracing",
  "windows-sys",
 ]
@@ -520,6 +522,15 @@ dependencies = [
  "thiserror",
  "windows",
  "windows-sys",
+]
+
+[[package]]
+name = "mangrove-wait-sites"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "mangrove-pe",
 ]
 
 [[package]]

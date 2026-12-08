@@ -239,7 +239,7 @@ mod os {
     ///
     /// # Safety
     /// `handle` is a thread handle with limited query access.
-    unsafe fn description(handle: *mut core::ffi::c_void) -> String {
+    pub(super) unsafe fn description(handle: *mut core::ffi::c_void) -> String {
         let mut text: *mut u16 = std::ptr::null_mut();
         // SAFETY: by the caller; the system's string is freed with LocalFree.
         unsafe {
@@ -415,6 +415,28 @@ mod os {
 
 #[cfg(windows)]
 use os::{name_current, snapshot};
+
+/// The calling thread's name for reports: the one it was started or
+/// described with, else `title-<start address>` (the census's role name),
+/// else empty.
+pub fn current_name() -> String {
+    if let Some(name) = std::thread::current().name().filter(|n| !n.is_empty()) {
+        return name.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        // SAFETY: the calling thread's pseudo-handle.
+        let described =
+            unsafe { os::description(windows_sys::Win32::System::Threading::GetCurrentThread()) };
+        if !described.is_empty() {
+            return described;
+        }
+    }
+    match current_start() {
+        0 => String::new(),
+        start => role_name(start),
+    }
+}
 
 /// The calling thread's Win32 start address (0: unknown).
 pub(crate) fn current_start() -> u64 {

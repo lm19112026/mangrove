@@ -35,6 +35,7 @@ pub mod modules;
 mod registry;
 pub mod runtime;
 mod stream_watch;
+pub mod wait_sites;
 
 pub use host::HostPolicy;
 pub use mangrove_gpu::console;

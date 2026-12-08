@@ -40,6 +40,7 @@ pub mod resolve;
 mod stacks;
 pub mod target_pool;
 pub mod time_step;
+pub mod title_patches;
 pub mod title_spin;
 pub mod wide;
 // Plain std, so its tests run everywhere.
