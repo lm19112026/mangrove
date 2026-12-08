@@ -445,9 +445,17 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
     // (`dispatches_ahead`), by command.
     let mut hoisted: Vec<usize> = Vec::new();
     let counting = actions::counting();
+    // Where the cheap proof runs, a copy of a texture takes it out of the
+    // memoryless set as the replay meets it (`actions::note_copy`), instead
+    // of a walk of the submission's lists at its start.
+    let mark_copies =
+        counting && actions::memoryless() && actions::memproof() != actions::Memproof::Off;
     for (at, cmd) in cmds.iter().enumerate() {
         if counting {
             batch.cursor.at = at;
+        }
+        if mark_copies {
+            actions::note_copy(cmd);
         }
         let draw_like = matches!(
             cmd,

@@ -95,6 +95,56 @@ pub(crate) fn memoryless() -> bool {
     })
 }
 
+/// What [`MANGROVE_D3D12_MEMPROOF`](memproof) says (off by default; with
+/// `MANGROVE_D3D12_MEMORYLESS=1`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Memproof {
+    Off,
+    /// Count and log where the cheap proof would decide differently; the old
+    /// proof decides.
+    Check,
+    On,
+}
+
+/// `MANGROVE_D3D12_MEMPROOF=1|check` (off by default; P-D1 of
+/// `plan-30fps-2026-12-07.md`, with `MANGROVE_D3D12_MEMORYLESS=1`): what the
+/// memoryless proof costs. [`note_copies`] walks every command of a
+/// submission's lists at its start to build the sticky [`Proof::copied`] set
+/// — a copy of any submission so far takes a texture out for good — and
+/// [`targeted_later`] walks up to [`SCAN_MAX`] more commands per candidate.
+/// The cheap proof marks the copies where the list replays
+/// ([`note_copy`], in `exec::run`'s walk, which passes every command anyway)
+/// and asks one forward walk per attachment at its pass's end
+/// ([`next_event`], which has the later pass and the copies after the pass in
+/// it); the proof reaches the same textures the same way (a copy before a
+/// pass read what an earlier pass wrote, and is marked when the replay meets
+/// it). `1` decides with the cheap proof; `check` decides with the old one
+/// and logs per attachment where the cheap one would differ.
+pub(crate) fn memproof() -> Memproof {
+    static ON: OnceLock<Memproof> = OnceLock::new();
+    *ON.get_or_init(
+        || match std::env::var("MANGROVE_D3D12_MEMPROOF").as_deref() {
+            Ok("1") => {
+                let line = "mangrove-d3d12: the memoryless proof is the cheap one \
+                            (MANGROVE_D3D12_MEMPROOF=1): copies are marked where the list \
+                            replays, one forward walk per attachment at its pass's end";
+                eprintln!("{line}");
+                tracing::info!("{line}");
+                Memproof::On
+            }
+            Ok("check") => {
+                let line = "mangrove-d3d12: the memoryless proof is the cheap one \
+                            (check: MANGROVE_D3D12_MEMPROOF=check — the old proof decides, \
+                            the differences are logged)";
+                eprintln!("{line}");
+                tracing::info!("{line}");
+                Memproof::Check
+            }
+            _ => Memproof::Off,
+        },
+    )
+}
+
 /// What the memoryless proof keeps per texture, by its base handle.
 #[derive(Default)]
 struct Proof {
@@ -121,22 +171,28 @@ fn with_proof<R>(f: impl FnOnce(&mut Proof) -> R) -> R {
 fn copied_by(lists: &[Arc<Recorded>]) -> Vec<Handle> {
     let mut out = Vec::new();
     for cmd in lists.iter().flat_map(|r| r.cmds.iter()) {
-        let mut put = |h: Handle| {
-            if h != 0 {
-                out.push(textures::base_of(h));
-            }
-        };
-        match cmd {
-            Cmd::TextureToBuffer { src, .. } => put(*src),
-            Cmd::TextureToTexture { src, dst, .. } => {
-                put(*src);
-                put(*dst);
-            }
-            Cmd::BufferToTexture { dst, .. } => put(*dst),
-            _ => {}
-        }
+        copy_names(cmd, &mut |h| out.push(h));
     }
     out
+}
+
+/// The base handles of the textures a copy command names (its source and
+/// the texture it fills); none for any other command.
+fn copy_names(cmd: &Cmd, put: &mut impl FnMut(Handle)) {
+    let mut put = |h: Handle| {
+        if h != 0 {
+            put(textures::base_of(h));
+        }
+    };
+    match cmd {
+        Cmd::TextureToBuffer { src, .. } => put(*src),
+        Cmd::TextureToTexture { src, dst, .. } => {
+            put(*src);
+            put(*dst);
+        }
+        Cmd::BufferToTexture { dst, .. } => put(*dst),
+        _ => {}
+    }
 }
 
 /// Takes a submission's copies into the proof (every submission, where
@@ -187,6 +243,18 @@ pub(crate) fn is_memoryless(base: Handle) -> bool {
         && base != 0
         && !crate::maybe_viewed(base)
         && with_proof(|p| !p.copied.contains(&base) && !p.reloaded.contains(&base))
+}
+
+/// One command of a replaying list: a copy of a texture takes it out of the
+/// memoryless set from here on ([`Proof::copied`]). Where [`memproof`] is not
+/// off, the set is built here — `exec::run`'s walk passes every command
+/// anyway, so a copy before a pass's end is in the set when the pass ends and
+/// a copy after it is [`next_event`]'s `Copy` — instead of
+/// [`note_copies`]'s walk of the submission's lists at its start.
+pub(crate) fn note_copy(cmd: &Cmd) {
+    copy_names(cmd, &mut |h| {
+        with_proof(|p| p.copied.insert(h));
+    });
 }
 
 /// Commands [`next_overwrite`] looks at, at most, after a pass.
@@ -317,9 +385,16 @@ pub(crate) struct Cursor {
     pub lists: Vec<Arc<Recorded>>,
     pub list: usize,
     pub at: usize,
+    /// What the lists name, built at the first question of the cheap proof.
+    index: std::cell::OnceCell<Index>,
 }
 
 impl Cursor {
+    /// The submission's [`Index`].
+    fn index(&self) -> &Index {
+        self.index.get_or_init(|| Index::build(&self.lists))
+    }
+
     /// The command being run: (list, command).
     pub(crate) fn here(&self) -> (usize, usize) {
         (self.list, self.at)
@@ -329,7 +404,11 @@ impl Cursor {
     pub(crate) fn lists(&mut self, lists: &[Arc<Recorded>]) {
         if counting() {
             self.lists = lists.to_vec();
-            if memoryless() {
+            self.index = std::cell::OnceCell::new();
+            // Where the cheap proof runs, the copies are marked where the
+            // list replays (`note_copy`), not walked at the submission's
+            // start.
+            if memoryless() && memproof() != Memproof::On {
                 note_copies(lists);
             }
         }
@@ -341,6 +420,191 @@ impl Cursor {
 enum Why {
     Discarded,
     Cleared,
+}
+
+/// What the lists hold after a pass's last draw, for one of its
+/// attachments ([`next_event`]): the three answers the old proof gives with
+/// its three walks ([`next_overwrite`], [`targeted_later`] and the sticky
+/// copy set), kept apart so that none hides another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Next {
+    /// How its contents are replaced before anything could read them
+    /// ([`next_overwrite`]).
+    overwrite: Option<Why>,
+    /// A later pass of the lists targets it again (that pass could load what
+    /// this one wrote), or the look gives up ([`SCAN_MAX`]), as
+    /// [`targeted_later`] takes the unknown for a target. A clear or a draw
+    /// after the later pass does not hide it.
+    retarget: bool,
+    /// A copy anywhere in the submission reads it or fills it: its contents
+    /// matter (the old proof's sticky [`Proof::copied`] has it from the
+    /// submission's start; the replay marks it only as it meets it, and a
+    /// clear-only pass's `last` can be ahead of the replay). A fill still does
+    /// not stop the scan for an overwrite: it writes the texture and reads
+    /// nothing.
+    copied: bool,
+}
+
+/// A submission's commands that name a texture, by texture, in order, and
+/// where its draws are: what [`next_event`] asks instead of walking the
+/// lists again for every attachment. Built once per submission, on the
+/// first question ([`Cursor::index`]); a question costs a search and the
+/// commands that name the texture.
+#[derive(Default)]
+pub(crate) struct Index {
+    /// The ordinal (over all lists) of each list's first command.
+    starts: Vec<usize>,
+    /// Commands in all lists.
+    total: usize,
+    /// Ordinals of the draws, dispatches and recorded Metal work.
+    draws: Vec<usize>,
+    /// Textures a copy of the submission names.
+    copied: std::collections::HashSet<Handle>,
+    /// (ordinal, list, command) of each command naming the texture.
+    named: std::collections::HashMap<Handle, Vec<(usize, usize, usize)>>,
+}
+
+impl Index {
+    fn build(lists: &[Arc<Recorded>]) -> Index {
+        let mut ix = Index::default();
+        for (l, recorded) in lists.iter().enumerate() {
+            ix.starts.push(ix.total);
+            for (i, cmd) in recorded.cmds.iter().enumerate() {
+                let at = (ix.total + i, l, i);
+                let mut put = |h: Handle| {
+                    if h != 0 {
+                        ix.named.entry(h).or_default().push(at);
+                    }
+                };
+                copy_names(cmd, &mut |h| {
+                    ix.copied.insert(h);
+                });
+                match cmd {
+                    Cmd::TextureToBuffer { src, .. } => put(textures::base_of(*src)),
+                    Cmd::TextureToTexture { src, dst, .. } => {
+                        put(textures::base_of(*src));
+                        if textures::base_of(*dst) != textures::base_of(*src) {
+                            put(textures::base_of(*dst));
+                        }
+                    }
+                    Cmd::BufferToTexture { dst, .. } => put(textures::base_of(*dst)),
+                    Cmd::ClearUav { resource, .. } => {
+                        if let Some(r) = resource::of(Some(resource)) {
+                            put(r.texture);
+                        }
+                    }
+                    Cmd::ClearColor { target, .. } | Cmd::ClearDepth { target, .. } => {
+                        put(textures::base_of(target.texture));
+                    }
+                    Cmd::Discard { texture } => put(*texture),
+                    Cmd::Targets { colors, depth } => {
+                        let mut seen: Vec<Handle> = Vec::new();
+                        for t in colors.iter().chain(depth.as_ref()) {
+                            let h = textures::base_of(t.texture);
+                            if !seen.contains(&h) {
+                                seen.push(h);
+                                put(h);
+                            }
+                        }
+                    }
+                    Cmd::Draw { .. }
+                    | Cmd::DrawIndexed { .. }
+                    | Cmd::DispatchMesh(_)
+                    | Cmd::Indirect { .. }
+                    | Cmd::Dispatch(_)
+                    | Cmd::Metal(_) => ix.draws.push(at.0),
+                    _ => {}
+                }
+            }
+            ix.total += recorded.cmds.len();
+        }
+        add(C::MEMPROOF_INDEXED, ix.total as u64);
+        ix
+    }
+}
+
+/// What the lists hold after command `from`, for the attachment `a`
+/// ([`Next`]): what [`next_overwrite`], [`targeted_later`] and the copy set
+/// answer together, from the submission's [`Index`] (the cheap proof,
+/// [`memproof`]). The old walks look at the next [`SCAN_MAX`] commands
+/// (`next_overwrite` stops at the first draw too); the copies are the whole
+/// submission's, as the old set had them.
+fn next_event(c: &Cursor, from: (usize, usize), a: &Att) -> Next {
+    let ix = c.index();
+    add(C::MEMPROOF_QUERIES, 1);
+    let mut next = Next {
+        copied: ix.copied.contains(&a.texture),
+        ..Next::default()
+    };
+    let from_ord = ix.starts.get(from.0).copied().unwrap_or(ix.total) + from.1;
+    // The old walks give up at their SCAN_MAX-th command.
+    let end = from_ord + SCAN_MAX;
+    let first_draw = ix
+        .draws
+        .get(ix.draws.partition_point(|&d| d <= from_ord))
+        .copied()
+        .unwrap_or(usize::MAX);
+    let overwrite_end = first_draw.min(end);
+    let mut deciding = true;
+    if let Some(events) = ix.named.get(&a.texture) {
+        for &(ord, l, i) in &events[events.partition_point(|e| e.0 <= from_ord)..] {
+            add(C::MEMPROOF_STEPS, 1);
+            let cmd = &c.lists[l].cmds[i];
+            if matches!(cmd, Cmd::Targets { .. }) && ord < end {
+                next.retarget = true;
+            }
+            if deciding && ord < overwrite_end {
+                match cmd {
+                    Cmd::TextureToBuffer { src, .. } | Cmd::TextureToTexture { src, .. } => {
+                        if textures::base_of(*src) == a.texture {
+                            deciding = false;
+                        }
+                    }
+                    Cmd::ClearUav { .. } => deciding = false,
+                    Cmd::ClearColor { target, .. } => {
+                        if a.plane == Plane::Color && a.cleared_by(target) {
+                            next.overwrite = Some(Why::Cleared);
+                            deciding = false;
+                        }
+                    }
+                    Cmd::ClearDepth {
+                        target,
+                        depth,
+                        stencil,
+                    } => {
+                        if a.plane != Plane::Color && a.touched_by(target) {
+                            let clears = if a.plane == Plane::Depth {
+                                depth.is_some()
+                            } else {
+                                stencil.is_some()
+                            };
+                            // Its clear-only pass loads the plane it leaves.
+                            if !clears {
+                                deciding = false;
+                            } else if a.cleared_by(target) {
+                                next.overwrite = Some(Why::Cleared);
+                                deciding = false;
+                            }
+                        }
+                    }
+                    Cmd::Discard { texture } if *texture == a.texture => {
+                        next.overwrite = Some(Why::Discarded);
+                        deciding = false;
+                    }
+                    _ => {}
+                }
+            }
+            if !deciding && next.retarget {
+                break;
+            }
+        }
+    }
+    // Past the look: not known, taken for a target.
+    if ix.total > end {
+        next.retarget = true;
+        // The old overwrite walk gave up too, before any decision beyond.
+    }
+    next
 }
 
 /// How the contents of `a` are next replaced after command `from` of the
@@ -510,10 +774,32 @@ pub(crate) fn ended(c: &Cursor, pass: &draw::Pass, info: &mut RenderPassInfo, en
     if end == End::Early {
         add(C::EARLY, 1);
     }
+    let memproof = memproof();
     for (slot, a, k, size) in attachments(&pass.colors, pass.depth.as_ref(), info) {
-        // D4 step 2: a texture nothing reads after its pass is a memoryless
-        // candidate (decided once, cached by identity); counted per plane.
-        let candidate = memoryless() && is_memoryless(a.texture);
+        // Clear-only passes store (a kept clear's pass is made later than
+        // its command); our scratch depth is in no list.
+        let (why, next) = if c.lists.is_empty() || (pass.clear_only && memproof != Memproof::On) {
+            (None, Next::default())
+        } else {
+            match memproof {
+                Memproof::Off => (next_overwrite(c, pass.last, &a), Next::default()),
+                Memproof::Check => (
+                    next_overwrite(c, pass.last, &a),
+                    next_event(c, pass.last, &a),
+                ),
+                Memproof::On => {
+                    // A clear-only pass stores whatever follows, but a copy
+                    // after it still takes its texture out of the candidates
+                    // (the old proof's set has it).
+                    let n = next_event(c, pass.last, &a);
+                    (if pass.clear_only { None } else { n.overwrite }, n)
+                }
+            }
+        };
+        // The cheap proof has the copies after the pass here (`Next::copied`)
+        // where the old one's set had them from the submission's start.
+        let candidate =
+            memoryless() && is_memoryless(a.texture) && !(memproof == Memproof::On && next.copied);
         if candidate {
             add(C::MEMORYLESS, 1);
             add(C::MEMORYLESS_BYTES, size);
@@ -522,29 +808,64 @@ pub(crate) fn ended(c: &Cursor, pass: &draw::Pass, info: &mut RenderPassInfo, en
         } else if memoryless() && a.texture != 0 {
             with_proof(|p| p.ended.insert(a.texture));
         }
-        // Clear-only passes store (a kept clear's pass is made later than
-        // its command); our scratch depth is in no list.
-        let why = if pass.clear_only || c.lists.is_empty() {
-            None
-        } else {
-            next_overwrite(c, pass.last, &a)
-        };
         // D4 step 2: where nothing replaces it, a candidate that no pass
         // after this one in the lists targets again is left unstored: no
         // pass loads it, no descriptor or copy reads it. Not of a
-        // multisampled pass (its resolves are not ours to judge).
-        if why.is_none()
-            && candidate
-            && end == End::Now
+        // multisampled pass (its resolves are not ours to judge). The old
+        // proof asks [`targeted_later`] beside [`next_overwrite`]; the cheap
+        // one's walk has the later pass in it (`Next::retarget`), and the
+        // copies after the pass in it (`Next::copied`).
+        let gated = end == End::Now
             && !pass.clear_only
             && !c.lists.is_empty()
             && !pass
                 .colors
                 .iter()
                 .chain(pass.depth.as_ref())
-                .any(|t| t.samples > 1)
-            && !targeted_later(c, pass.last, a.texture)
-        {
+                .any(|t| t.samples > 1);
+        let unstored = match memproof {
+            Memproof::Off => {
+                gated && why.is_none() && candidate && !targeted_later(c, pass.last, a.texture)
+            }
+            Memproof::Check => {
+                let old =
+                    gated && why.is_none() && candidate && !targeted_later(c, pass.last, a.texture);
+                let new = gated
+                    && next.overwrite.is_none()
+                    && !next.retarget
+                    && !next.copied
+                    && candidate;
+                if next.overwrite != why {
+                    add(C::MEMPROOF_DIFF, 1);
+                    eprintln!(
+                        "mangrove-d3d12: memproof check: texture {:#x}: the old proof says {why:?}, \
+                         the cheap one {:?}",
+                        a.texture, next.overwrite,
+                    );
+                }
+                if old != new {
+                    add(C::MEMPROOF_DIFF, 1);
+                    eprintln!(
+                        "mangrove-d3d12: memproof check: texture {:#x}: the old proof {}, the \
+                         cheap one {}",
+                        a.texture,
+                        if old {
+                            "leaves it unstored"
+                        } else {
+                            "stores it"
+                        },
+                        if new {
+                            "would leave it unstored"
+                        } else {
+                            "would store it"
+                        },
+                    );
+                }
+                old
+            }
+            Memproof::On => gated && why.is_none() && !next.retarget && !next.copied && candidate,
+        };
+        if unstored {
             *store_of(info, slot) = STORE_DONT_CARE;
             add(C::MEMORYLESS_NOT_STORED, 1);
             MEMORYLESS_LEFT.fetch_add(1, Relaxed);
@@ -623,7 +944,11 @@ mod c {
     pub const MEMORYLESS_RELOADED: usize = 33;
     pub const MEMORYLESS_NOT_STORED: usize = 34;
     pub const MEMORYLESS_NOT_STORED_BYTES: usize = 35;
-    pub const N: usize = 36;
+    pub const MEMPROOF_DIFF: usize = 36;
+    pub const MEMPROOF_INDEXED: usize = 37;
+    pub const MEMPROOF_QUERIES: usize = 38;
+    pub const MEMPROOF_STEPS: usize = 39;
+    pub const N: usize = 40;
 }
 use c as C;
 
@@ -654,7 +979,9 @@ fn line(per: f64, unit: &str) -> String {
          ({:.1} MB if whole), not loaded {}; stored {} ({:.1} MB if whole); stores nothing reads before \
          a discard {} or a clear {} ({:.1} MB if whole), left out {}; memoryless candidates {} \
          ({:.1} MB if whole), of them left unstored {} ({:.1} MB if whole), taken out again by a \
-         later load {}; stencil planes in passes that \
+         later load {}; decisions where the cheap proof differs (check) {:.1}; the cheap proof \
+         indexed {:.1} commands, asked {:.1} times, looked at {:.1} commands; stencil planes in \
+         passes that \
          neither test nor write nor clear stencil {:.1}; passes whose encoder a draw needed before their \
          end {:.1}; resolves {:.1} (not implemented)",
         if on() { "on" } else { "off" },
@@ -678,6 +1005,10 @@ fn line(per: f64, unit: &str) -> String {
         n(C::MEMORYLESS_NOT_STORED),
         mb(C::MEMORYLESS_NOT_STORED_BYTES),
         n(C::MEMORYLESS_RELOADED),
+        n(C::MEMPROOF_DIFF),
+        n(C::MEMPROOF_INDEXED),
+        n(C::MEMPROOF_QUERIES),
+        n(C::MEMPROOF_STEPS),
         n(C::STENCIL_IDLE),
         n(C::EARLY),
         n(C::RESOLVES),
@@ -768,6 +1099,7 @@ mod tests {
             })],
             list: 0,
             at: 0,
+            index: Default::default(),
         }
     }
 
@@ -842,5 +1174,198 @@ mod tests {
         assert!(!targeted_later(&c, (0, 2), a), "nothing after it");
         assert!(!targeted_later(&c, (0, 0), 0x8888_0000), "never set");
         assert!(targeted_later(&c, (0, 0), b));
+    }
+
+    fn draw() -> Cmd {
+        Cmd::Draw {
+            vertices: 3,
+            instances: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        }
+    }
+
+    fn clear(t: Handle) -> Cmd {
+        Cmd::ClearColor {
+            target: target(t, 0, 1),
+            color: [0.0; 4],
+        }
+    }
+
+    /// The cheap proof's walk ([`next_event`]): a copy after the pass, a
+    /// later pass over the texture, a discard, a clear, a draw or the end of
+    /// the lists, and the give-up. `from` is the pass's last draw; the walk
+    /// starts after it. The answers are kept apart: none hides another.
+    #[test]
+    fn the_lists_after_a_pass_bind_its_contents() {
+        let (t, other) = (0x1234_0000u64, 0x5678_0000u64);
+        let a = Att::of(&target(t, 0, 1), Plane::Color);
+        let after = |cmd: Cmd| cursor(vec![draw(), cmd]);
+        let ask = |cmds: Vec<Cmd>| next_event(&cursor(cmds), (0, 0), &a);
+        let open = Next::default();
+        // A copy after the pass reads or fills it: its contents matter.
+        for cmds in [
+            vec![draw(), ttt(t, other)],
+            vec![draw(), ttt(other, t)],
+            vec![draw(), btt(t)],
+        ] {
+            assert_eq!(
+                ask(cmds),
+                Next {
+                    copied: true,
+                    ..open
+                }
+            );
+        }
+        // A later pass over the texture could load what the pass wrote.
+        assert_eq!(
+            next_event(&after(targets(t)), (0, 0), &a),
+            Next {
+                retarget: true,
+                ..open
+            }
+        );
+        // A discard replaces the contents before anything reads them.
+        assert_eq!(
+            next_event(&after(Cmd::Discard { texture: t }), (0, 0), &a).overwrite,
+            Some(Why::Discarded)
+        );
+        // A draw, the end of the lists: nothing binds the contents.
+        assert_eq!(ask(vec![draw(), draw()]), open);
+        assert_eq!(ask(vec![draw()]), open);
+        assert_eq!(ask(vec![]), open);
+        // A copy before the pass's last draw is the submission's too: the
+        // replay may not have met it where a pass's `last` is ahead of it.
+        assert_eq!(
+            next_event(&cursor(vec![btt(t), draw()]), (0, 1), &a),
+            Next {
+                copied: true,
+                ..open
+            }
+        );
+        // The look gives up: as [`targeted_later`] takes it, for a target.
+        let many: Vec<Cmd> = (0..=SCAN_MAX).map(|_| targets(other)).collect();
+        assert_eq!(
+            ask(many),
+            Next {
+                retarget: true,
+                ..open
+            }
+        );
+    }
+
+    /// A fill of the texture after the pass writes it and reads nothing: a
+    /// clear behind it still replaces the contents (what the old proof says),
+    /// and the fill still takes the texture out of the candidates.
+    #[test]
+    fn a_fill_does_not_stop_the_overwrite_scan() {
+        let t = 0x1234_0000u64;
+        let a = Att::of(&target(t, 0, 1), Plane::Color);
+        let n = next_event(&cursor(vec![draw(), btt(t), clear(t)]), (0, 0), &a);
+        assert_eq!(n.overwrite, Some(Why::Cleared));
+        assert!(n.copied);
+        // A read does stop it.
+        let n = next_event(&cursor(vec![draw(), ttt(t, 0x99), clear(t)]), (0, 0), &a);
+        assert_eq!(n.overwrite, None);
+        assert!(n.copied);
+    }
+
+    /// A later pass over the texture does not hide a clear behind it, and a
+    /// draw does not stop the look for the later pass or the copy.
+    #[test]
+    fn a_later_pass_hides_neither_the_clear_nor_is_hidden_by_a_draw() {
+        let (t, other) = (0x1234_0000u64, 0x5678_0000u64);
+        let a = Att::of(&target(t, 0, 1), Plane::Color);
+        let n = next_event(&cursor(vec![draw(), targets(t), clear(t)]), (0, 0), &a);
+        assert_eq!(n.overwrite, Some(Why::Cleared));
+        assert!(n.retarget);
+        // The draw ends the overwrite scan only.
+        let n = next_event(
+            &cursor(vec![
+                draw(),
+                draw(),
+                targets(other),
+                draw(),
+                targets(t),
+                clear(t),
+            ]),
+            (0, 0),
+            &a,
+        );
+        assert_eq!(n.overwrite, None);
+        assert!(n.retarget, "the pass after the draw loads it");
+        let n = next_event(&cursor(vec![draw(), draw(), ttt(t, other)]), (0, 0), &a);
+        assert!(n.copied, "a copy behind a draw");
+    }
+
+    /// The cheap proof answers what the old walks answer ([`next_overwrite`],
+    /// [`targeted_later`], the copies of the lists) on random lists.
+    #[test]
+    fn the_cheap_proof_agrees_with_the_old_walks_on_random_lists() {
+        let (t, other, third) = (0x1234_0000u64, 0x5678_0000u64, 0x9abc_0000u64);
+        let a = Att::of(&target(t, 0, 1), Plane::Color);
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for round in 0..4000 {
+            let len = 1 + rnd(if round % 50 == 0 { 9000 } else { 14 }) as usize;
+            let mut lists: Vec<Vec<Cmd>> = vec![Vec::new()];
+            for _ in 0..len {
+                let h = [t, other, third][rnd(3) as usize];
+                let cmd = match rnd(14) {
+                    0 | 1 => draw(),
+                    2 => targets(h),
+                    3 => ttt(h, [t, other][rnd(2) as usize]),
+                    4 => btt(h),
+                    5 => Cmd::Discard { texture: h },
+                    6 | 7 => clear(h),
+                    8 => Cmd::Dispatch([1, 1, 1]),
+                    _ => Cmd::BlendFactor([0.0; 4]),
+                };
+                if rnd(40) == 0 {
+                    lists.push(Vec::new());
+                }
+                lists.last_mut().unwrap().push(cmd);
+            }
+            let c = Cursor {
+                lists: lists
+                    .into_iter()
+                    .map(|cmds| {
+                        std::sync::Arc::new(Recorded {
+                            cmds,
+                            ..Default::default()
+                        })
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let l = rnd(c.lists.len() as u64) as usize;
+            if c.lists[l].cmds.is_empty() {
+                continue;
+            }
+            let from = (l, rnd(c.lists[l].cmds.len() as u64) as usize);
+            let n = next_event(&c, from, &a);
+            assert_eq!(n.overwrite, next_overwrite(&c, from, &a), "round {round}");
+            assert_eq!(n.retarget, targeted_later(&c, from, t), "round {round}");
+            assert_eq!(n.copied, copied_by(&c.lists).contains(&t), "round {round}");
+        }
+    }
+
+    /// The cheap proof's copy marking ([`note_copy`]): a copy of a texture
+    /// takes it out of the memoryless set where the replay meets it, as
+    /// [`note_copies`] takes it out at a submission's start.
+    #[test]
+    fn a_copy_marks_its_textures_out_where_the_replay_meets_it() {
+        let (t, other) = (0x9abc_0000u64, 0xdef0_0000u64);
+        note_copy(&btt(t));
+        note_copy(&ttt(t, other));
+        let marked = |h: Handle| with_proof(|p| p.copied.contains(&h));
+        assert!(marked(t), "a fill names its destination");
+        assert!(marked(other), "a texture-to-texture copy names both");
+        assert!(!marked(0x1234_5678u64), "a copy names nothing else");
     }
 }
