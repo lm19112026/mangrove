@@ -138,8 +138,18 @@ fn key_with(parts: &[&[u8]], env: &dyn Fn(&str) -> Option<String>) -> u128 {
     // The threadgroup-size hint (`MANGROVE_TG_HINT=1`) changes the pipelines
     // made of a conversion: on and off keep their own entries. Off, and
     // `check` (which changes nothing), add nothing.
-    if env("MANGROVE_TG_HINT").is_some_and(|v| v == "1") {
+    // `MANGROVE_REG_BUDGET=1` asks for the same hint (the older switch wins
+    // where both are set), `MANGROVE_REG_BUDGET_SKIP` takes shaders out.
+    let hint_off = env("MANGROVE_TG_HINT").is_some_and(|v| v != "1" && v != "check");
+    if env("MANGROVE_TG_HINT").is_some_and(|v| v == "1")
+        || (!hint_off
+            && env("MANGROVE_TG_HINT").is_none()
+            && env("MANGROVE_REG_BUDGET").is_some_and(|v| v == "1"))
+    {
         eat(b"MANGROVE_TG_HINT=1");
+        if let Some(skip) = env("MANGROVE_REG_BUDGET_SKIP") {
+            eat(skip.as_bytes());
+        }
     }
     for p in parts {
         eat(&(p.len() as u64).to_le_bytes());
@@ -282,6 +292,10 @@ mod key_tests {
         });
         assert_ne!(off, on, "on and off do not share entries");
         assert_eq!(off, check, "check changes nothing");
+        let budget = key_with(&parts, &|n| {
+            (n == "MANGROVE_REG_BUDGET").then(|| "1".into())
+        });
+        assert_eq!(on, budget, "the register budget switch is the hint");
         assert_eq!(
             off,
             key_with(&parts, &|n| (n == "MANGROVE_TG_HINT").then(|| "0".into()))

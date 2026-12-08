@@ -835,7 +835,10 @@ pub(crate) unsafe fn threadgroup_hint(desc: Id, max_threads: u32) {
 /// The folder suffix of the threadgroup-size hint (`MANGROVE_TG_HINT=1`):
 /// pipelines made with it are not the ones made without. Empty when off.
 pub(crate) fn hint_tag() -> &'static str {
-    hint_tag_of(std::env::var("MANGROVE_TG_HINT").ok().as_deref())
+    // `MANGROVE_REG_BUDGET=1` is the same hint where the older switch is unset.
+    let hint = std::env::var("MANGROVE_TG_HINT").ok();
+    let budget = std::env::var("MANGROVE_REG_BUDGET").ok();
+    hint_tag_of(hint.as_deref().or(budget.as_deref()))
 }
 
 fn hint_tag_of(value: Option<&str>) -> &'static str {
