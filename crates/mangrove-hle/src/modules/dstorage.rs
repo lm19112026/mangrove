@@ -3076,21 +3076,32 @@ mod tests {
 
     #[test]
     fn staging_bounds_compressed_bytes_in_flight() {
-        with_order(|_| staging_bounds());
+        with_order(staging_bounds);
     }
 
-    fn staging_bounds() {
+    fn staging_bounds(oldest: bool) {
         let mut l = lanes(100);
         l.lanes.insert(0, Lane::new(0, 64));
         read(&mut l, 0, ZLIB, 60);
         read(&mut l, 0, ZLIB, 60);
         read(&mut l, 0, 0, 1000); // raw: straight to its destination
         l.submit(0);
-        let first = l.start().unwrap();
-        assert!(l.start().is_none(), "60 + 60 > 100");
-        l.finish(&first, Ok(()));
-        let second = l.start().unwrap();
-        let raw = l.start().unwrap();
+        // Oldest first starts a batch's costliest read first: the raw one
+        // (1000 bytes read) before the small zlib ones.
+        let (first, second, raw);
+        if oldest {
+            raw = l.start().unwrap();
+            first = l.start().unwrap();
+            assert!(l.start().is_none(), "60 + 60 > 100");
+            l.finish(&first, Ok(()));
+            second = l.start().unwrap();
+        } else {
+            first = l.start().unwrap();
+            assert!(l.start().is_none(), "60 + 60 > 100");
+            l.finish(&first, Ok(()));
+            second = l.start().unwrap();
+            raw = l.start().unwrap();
+        }
         assert_eq!((second.staging, raw.staging), (60, 0));
         // Alone, a request larger than the buffer still runs.
         read(&mut l, 0, ZLIB, 500);
