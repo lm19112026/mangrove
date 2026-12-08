@@ -8411,7 +8411,13 @@ mod tests {
         );
         rig.sync(1);
         assert_eq!(view_cache_stat(view_cache::REVALIDATED), kept);
-        assert!(view_cache_stat(view_cache::STALE) > stale);
+        assert!(
+            view_cache_stat(view_cache::STALE) > stale,
+            "stats {:?}",
+            view_cache::STATS
+                .each_ref()
+                .map(|c| c.load(Ordering::Relaxed))
+        );
         crate::shadow::unregister(other as usize, other_at as u64);
         crate::object::release_ref(other);
     }
@@ -8470,7 +8476,13 @@ mod tests {
         );
         rig.sync(1);
         assert_eq!(view_cache_stat(view_cache::REVALIDATED), kept);
-        assert!(view_cache_stat(view_cache::STALE) > stale);
+        assert!(
+            view_cache_stat(view_cache::STALE) > stale,
+            "stats {:?}",
+            view_cache::STATS
+                .each_ref()
+                .map(|c| c.load(Ordering::Relaxed))
+        );
         let now = rig.heap.viewed.range_at(1);
         let found = crate::shadow::find(rig.start + 256, 64).expect("new shadow");
         assert_eq!(
