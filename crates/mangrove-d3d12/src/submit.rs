@@ -923,12 +923,12 @@ impl Batch {
         let _t = prof::time(prof::P::OpenCompute);
         let cmdbuf = self.cmdbuf();
         let wm = self.gpu.wm;
-        // SAFETY: winemetal calls on our command buffer; the encoder is
-        // held by the batch's pool until it is ended.
         let concurrent = concurrent_dispatches() || crate::g2::concurrent() == crate::g2::Mode::On;
         if concurrent && !concurrent_dispatches() {
             crate::g2::opened_concurrent();
         }
+        // SAFETY: winemetal calls on our command buffer; the encoder is held
+        // by the batch's pool until it is ended.
         let encoder = unsafe { (wm.MTLCommandBuffer_computeCommandEncoder)(cmdbuf, concurrent) };
         self.begin(encoder, Kind::Compute, false, &[]);
         if let Some(m) = debug::msc(self.gpu) {

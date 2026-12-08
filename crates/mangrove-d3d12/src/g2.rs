@@ -187,7 +187,10 @@ pub(crate) fn report(per: f64, unit: &str) {
     if !count() {
         return;
     }
-    let v: Vec<u64> = COUNTS.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+    let v: Vec<u64> = COUNTS
+        .iter()
+        .map(|a| a.swap(0, Ordering::Relaxed))
+        .collect();
     let n = |c: C| v[c as usize] as f64 / per;
     let line = format!(
         "mangrove-d3d12: G2 per {unit}: compute encoders {:.1} with {:.1} dispatches (1: {:.1}, 2-3: {:.1}, 4-7: {:.1}, \
@@ -576,8 +579,14 @@ mod tests {
         t.decide(&acc(&[], &[1]), 0, true, false);
         assert!(t.decide(&acc(&[1], &[]), 1, true, false));
         // After the barrier only the dispatch that stood behind it is held.
-        assert!(!t.decide(&acc(&[1], &[]), 2, false, false), "read after read");
-        assert!(t.decide(&acc(&[], &[1]), 3, false, false), "write after read");
+        assert!(
+            !t.decide(&acc(&[1], &[]), 2, false, false),
+            "read after read"
+        );
+        assert!(
+            t.decide(&acc(&[], &[1]), 3, false, false),
+            "write after read"
+        );
         t.decide(&acc(&[], &[7]), 0, true, false);
         assert!(!t.conflicts(&acc(&[1], &[1])), "a new encoder");
     }
