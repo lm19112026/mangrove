@@ -1596,6 +1596,7 @@ pub(super) fn before_texture_uploads(
         spans_overlap(&expanded, address, address.saturating_add(len))
     };
     let mut now = None;
+    let mut list_late: std::collections::HashSet<usize> = std::collections::HashSet::new();
     if behind != staging_behind::Mode::Off {
         // The textures of this submission that meet what the flights write,
         // each once; those the title's CPU never uploads (`host_written`)
@@ -1629,12 +1630,11 @@ pub(super) fn before_texture_uploads(
             let queued = defer_staging(&met);
             if queued {
                 staging_behind::note_queued(met.len());
-                let late: std::collections::HashSet<usize> =
-                    met.iter().map(|(s, _)| Arc::as_ptr(s) as usize).collect();
+                list_late = met.iter().map(|(s, _)| Arc::as_ptr(s) as usize).collect();
                 now = Some(
                     textures
                         .iter()
-                        .filter(|(s, _)| !late.contains(&(Arc::as_ptr(s) as usize)))
+                        .filter(|(s, _)| !list_late.contains(&(Arc::as_ptr(s) as usize)))
                         .cloned()
                         .collect::<Vec<_>>(),
                 );
@@ -1662,9 +1662,41 @@ pub(super) fn before_texture_uploads(
             now,
         };
     }
-    match crate::bindless::collect_checked_work(heaps, rest, |address, len| {
-        spans_overlap(&expanded, address, address.saturating_add(len))
-    }) {
+    // `MANGROVE_STAGING_BEHIND=1`: a texture a heap views that meets the
+    // writes is queued for the landing like a list's, instead of landing the
+    // flight.
+    let mut heap_late: Vec<crate::bindless::UploadItem> = Vec::new();
+    let queue_heaps = behind == staging_behind::Mode::On;
+    match crate::bindless::collect_checked_work(
+        heaps,
+        rest,
+        |address, len| spans_overlap(&expanded, address, address.saturating_add(len)),
+        queue_heaps.then_some(&mut heap_late),
+    ) {
+        Ok(work) if !heap_late.is_empty() => {
+            // A texture the lists read as well is queued already.
+            heap_late.retain(|(s, _)| !list_late.contains(&(Arc::as_ptr(s) as usize)));
+            let met: Vec<&crate::bindless::UploadItem> = heap_late.iter().collect();
+            let stagings: Vec<&crate::texture::Staging> = met.iter().map(|(s, _)| &**s).collect();
+            staging_behind::note_heap_prep(&stagings);
+            if met.is_empty() || defer_staging(&met) {
+                staging_behind::note_queued(met.len());
+                TextureUploads {
+                    landed: false,
+                    checked: Some(work),
+                    now,
+                }
+            } else {
+                staging_behind::note_held(Held::NoQueue);
+                cpu_reads::note_landed(cpu_reads::Kind::TextureHeaps);
+                land_ahead(Early::CpuRead);
+                TextureUploads {
+                    landed: true,
+                    checked: None,
+                    now,
+                }
+            }
+        }
         Ok(work) => TextureUploads {
             landed: false,
             checked: Some(work),
@@ -4332,6 +4364,13 @@ impl Host {
         clock.done();
         gpu_done
     }
+}
+
+/// Landings made by a preparing thread so far (tests: the flights landed
+/// first inside a preparation).
+#[cfg(test)]
+pub(crate) fn landed_by_preparing() -> u64 {
+    LAND_US[1][LAND_PHASES].load(Ordering::Relaxed)
 }
 
 /// The parts of a landing, for the frame report's timing line.

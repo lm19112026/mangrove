@@ -27,9 +27,14 @@
 //! back, and leaves the others alone, so the new flight's preludes, which were
 //! made from those states at its preparation, stay valid.
 //!
+//! The textures the heaps of the submission's lists view (bindless reads) that
+//! meet the writes are queued the same way (`bindless::collect_checked_work`
+//! collects them instead of failing): they are read by shaders of the new
+//! flight, which waits for the landing on the GPU, and by nothing else.
+//!
 //! Anything not placed this way lands the flight, as before: writes at
-//! unknown addresses, textures of heaps that meet the writes, the heap worker,
-//! and a title copy over a queued texture's memory.
+//! unknown addresses, the heap worker, and a title copy over a queued
+//! texture's memory.
 //!
 //! With `=check` nothing changes: the frame line says how many textures met
 //! what the flights write, how many of them had changed pages already, which
@@ -172,8 +177,12 @@ enum C {
     WaitUs,
     /// Landings that ran the list on the queue of our own.
     Lists,
+    /// Textures of heaps queued for a landing (also counted in `Queued`),
+    /// and the preparations that queued any.
+    HeapQueued,
+    HeapPreps,
 }
-const COUNTS: usize = C::Lists as usize + 1;
+const COUNTS: usize = C::HeapPreps as usize + 1;
 static COUNTERS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static HELD_COUNTS: [AtomicU64; HELD] = [const { AtomicU64::new(0) }; HELD];
 
@@ -192,6 +201,22 @@ pub(super) fn note_prep(met: &[&crate::texture::Staging], bound_only: usize, cha
     add(C::Met, met.len() as u64);
     add(C::MetBound, bound_only as u64);
     add(C::MetChanged, changed_now as u64);
+    let mut kinds = KINDS.lock().unwrap_or_else(|e| e.into_inner());
+    let kinds = kinds.get_or_insert_with(HashMap::new);
+    for s in met {
+        let (_, len) = s.memory_range();
+        add(C::MetBytes, len as u64);
+        let e = kinds.entry(s.kind()).or_default();
+        e.0 += 1;
+        e.1 += len as u64;
+    }
+}
+
+/// A preparation behind a flight in the air met textures a heap views
+/// (`met`: those meeting the writes) and queues them for the landing.
+pub(super) fn note_heap_prep(met: &[&crate::texture::Staging]) {
+    add(C::HeapPreps, 1);
+    add(C::HeapQueued, met.len() as u64);
     let mut kinds = KINDS.lock().unwrap_or_else(|e| e.into_inner());
     let kinds = kinds.get_or_insert_with(HashMap::new);
     for s in met {
@@ -423,7 +448,7 @@ pub(super) fn log(frames: f64) {
     tracing::info!(
         "MANGROVE_STAGING_BEHIND={}: preparations behind flights with textures meeting what they write {:.1}; \
          textures per frame {:.1} (only the mark bound {:.1}; pages already changed {:.1}), covering {:.2} MB; by \
-         kind: {}; queued for a landing {:.1}; landings that staged {:.1} ({:.1} textures, {:.1} uploaded: {:.1} \
+         kind: {}; queued for a landing {:.1} (of them heap textures {:.1} in {:.1} preparations); landings that staged {:.1} ({:.1} textures, {:.1} uploaded: {:.1} \
          subresources, {:.2} MB of staging); CPU cost per frame: refresh {:.2} ms, record and submit {:.2} ms in \
          {:.1} lists, wait for them {:.2} ms; still landing the flight for: {}",
         if mode == Mode::On { "1" } else { "check" },
@@ -434,6 +459,8 @@ pub(super) fn log(frames: f64) {
         mb(counts[C::MetBytes as usize]),
         kinds.join(", "),
         per(C::Queued),
+        per(C::HeapQueued),
+        per(C::HeapPreps),
         per(C::Landings),
         per(C::Run),
         per(C::Uploaded),

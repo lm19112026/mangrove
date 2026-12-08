@@ -182,8 +182,39 @@ impl Fixture {
     /// brought up to date by the submission (`defer_texture`) and every
     /// subresource is copied into `out` at its footprint.
     fn reader(&self, host: &Host, out: &ID3D12Resource) -> Arc<HostList> {
+        self.reader_via(host, out, Via::List)
+    }
+
+    /// [`Fixture::reader`], the texture brought up to date as the list's own
+    /// (`Via::List`) or as one a heap views (`Via::Heap`: the list takes
+    /// views from the heap, as a bindless draw does).
+    fn reader_via(&self, host: &Host, out: &ID3D12Resource, via: Via) -> Arc<HostList> {
+        self.reader_writing(host, out, via, None)
+    }
+
+    /// [`Fixture::reader_via`], the same list also writing `value` into the
+    /// first word of memory at `address` at its landing (bottom of pipe).
+    fn reader_writing(
+        &self,
+        host: &Host,
+        out: &ID3D12Resource,
+        via: Via,
+        write: Option<(usize, u32)>,
+    ) -> Arc<HostList> {
         let list = Arc::new(host.new_list().expect("reader list"));
-        list.defer_texture(self.staging.clone(), self.copy.clone());
+        if let Some((address, value)) = write {
+            list.defer_write(address as *mut u8, Written::Value(u64::from(value)), 4);
+        }
+        match via {
+            Via::List => list.defer_texture(self.staging.clone(), self.copy.clone()),
+            Via::Heap => {
+                let viewed = Arc::new(crate::bindless::Viewed::default());
+                viewed.set_texture_slot(3, self.object as usize);
+                // What shaders read lately is what a heap brings up.
+                self.copy.stamp();
+                list.defer_heap(&viewed);
+            }
+        }
         if let Some(barrier) =
             list.move_texture(&self.copy, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32)
         {
@@ -248,6 +279,13 @@ impl Fixture {
     }
 }
 
+/// How a list's texture is brought up to date.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Via {
+    List,
+    Heap,
+}
+
 /// What the test makes the landing do to the texture's memory.
 #[derive(Clone, Copy, Debug)]
 enum Writes {
@@ -261,7 +299,7 @@ enum Writes {
 /// over memory as `writes` says. Returns whether the flights were as the
 /// decision under test wants (false: another thread landed A first, try
 /// again). What B's GPU read is checked against the memory every time.
-fn once(host: &Host, mode: Mode, shape: Shape, writes: Writes, pause: bool) -> bool {
+fn once(host: &Host, mode: Mode, shape: Shape, writes: Writes, pause: bool, via: Via) -> bool {
     crate::resource::evict_unused();
     let (texture_pages, other_pages) = (
         Pages::new(crate::watch::PAGE),
@@ -313,8 +351,10 @@ fn once(host: &Host, mode: Mode, shape: Shape, writes: Writes, pause: bool) -> b
     host.execute_flight1(vec![a.clone()], vec![]);
     let first = flights_in_air(host) == 1;
 
-    let b = fixture.reader(host, &out);
+    let b = fixture.reader_via(host, &out, via);
+    let by_preparing = super::super::landed_by_preparing();
     host.execute_flight1(vec![b], vec![]);
+    let by_preparing = super::super::landed_by_preparing() - by_preparing;
     let in_air = flights_in_air(host);
     let queued = host
         .flight
@@ -335,6 +375,12 @@ fn once(host: &Host, mode: Mode, shape: Shape, writes: Writes, pause: bool) -> b
     };
     let expected_queued = usize::from(queued_on && matches!(writes, Writes::TheTexture));
     let taken = first && in_air == expected_in_air;
+    if taken && queued_on && matches!(writes, Writes::TheTexture) {
+        assert_eq!(
+            by_preparing, 0,
+            "the preparation landed the flight in the air ({mode:?}, {writes:?}, {shape:?}, {via:?})"
+        );
+    }
     if taken {
         assert_eq!(
             queued, expected_queued,
@@ -404,12 +450,16 @@ fn needs_gpu_wait(host: &Host) -> bool {
 }
 
 fn run(mode: Mode, shape: Shape, writes: Writes) {
+    run_via(mode, shape, writes, Via::List);
+}
+
+fn run_via(mode: Mode, shape: Shape, writes: Writes, via: Via) {
     let Some(host) = host() else {
         return;
     };
     let _mode = StagingMode::new(mode);
     if needs_gpu_wait(host) {
-        until_taken(|| once(host, mode, shape, writes, true));
+        until_taken(|| once(host, mode, shape, writes, true, via));
     }
 }
 
@@ -471,7 +521,8 @@ fn on_many_flights_with_staged_landings_never_hang_and_never_read_a_stale_texel(
     let mut taken = 0;
     for i in 0..60 {
         let shape = [TEXTURE_2D, TEXTURE_2D_ARRAY, TEXTURE_3D, TEXTURE_1D][i % 4];
-        if once(host, Mode::On, shape, Writes::TheTexture, false) {
+        let via = [Via::List, Via::Heap][(i / 4) % 2];
+        if once(host, Mode::On, shape, Writes::TheTexture, false, via) {
             taken += 1;
         }
     }
@@ -480,4 +531,132 @@ fn on_many_flights_with_staged_landings_never_hang_and_never_read_a_stale_texel(
     // The mode is read once per process outside tests: the unit module checks
     // its parsing; here only that the type is used.
     assert!(staging_behind::on());
+}
+
+#[test]
+fn off_a_heap_texture_the_flight_writes_lands_the_flight_first() {
+    run_via(Mode::Off, TEXTURE_2D, Writes::TheTexture, Via::Heap);
+}
+
+#[test]
+fn on_a_heap_texture_is_staged_at_the_landing_with_the_texels_a_landing_first_gives() {
+    run_via(Mode::On, TEXTURE_2D, Writes::TheTexture, Via::Heap);
+}
+
+#[test]
+fn on_a_heap_3d_texture_is_staged_at_the_landing_with_every_slice_exact() {
+    run_via(Mode::On, TEXTURE_3D, Writes::TheTexture, Via::Heap);
+}
+
+#[test]
+fn on_a_heap_texture_the_flight_does_not_write_is_staged_at_once_and_not_queued() {
+    run_via(Mode::On, TEXTURE_2D, Writes::Elsewhere, Via::Heap);
+}
+
+/// A frame's worth of flights: each writes the memory the next one reads as
+/// a texture (through its own list or a heap), and all stay in the air (the
+/// landings are paused). With the switch on no preparation lands the flight
+/// ahead of it: the staging of every texture is queued on it, the flights
+/// behind wait for the landings on the GPU, and when all are let go each
+/// read exactly the texels a landing first gives.
+#[test]
+fn on_a_chain_of_flights_reading_what_the_one_before_writes_lands_none_in_a_preparation() {
+    let Some(host) = host() else {
+        return;
+    };
+    let _mode = StagingMode::new(Mode::On);
+    if !needs_gpu_wait(host) || !staging_behind::available(host) {
+        return;
+    }
+    const FLIGHTS: usize = 4;
+    let forced = || overlap::counts()[overlap::Count::Forced as usize];
+    let forced_before = forced();
+    let ok = (0..20).any(|_| {
+        crate::resource::evict_unused();
+        let pages: Vec<Pages> = (0..FLIGHTS).map(|_| Pages::new(crate::watch::PAGE)).collect();
+        for p in &pages {
+            // SAFETY: the page is ours, mapped.
+            unsafe {
+                let bytes = std::slice::from_raw_parts_mut(p.0 as *mut u8, crate::watch::PAGE);
+                for (i, b) in bytes.iter_mut().enumerate() {
+                    *b = (i % 247) as u8 ^ 0x33;
+                }
+            }
+        }
+        let fixtures: Vec<Fixture> = pages
+            .iter()
+            .map(|p| Fixture::new(host, p.0, TEXTURE_2D).expect("texture"))
+            .collect();
+        let outs: Vec<_> = fixtures
+            .iter()
+            .map(|f| {
+                let (out, ptr) = host.readback_buffer(f.staging.size_bytes()).expect("out");
+                // SAFETY: our mapped buffer.
+                unsafe { ptr.write_bytes(0, f.staging.size_bytes() as usize) };
+                (out, ptr)
+            })
+            .collect();
+        TEST_PAUSE_LANDING.store(true, Ordering::Release);
+        let before = super::super::landed_by_preparing();
+        // Flight 0 writes page 0; flight i reads texture i - 1 (page i - 1,
+        // written by the flight before it) and writes page i.
+        let first = Arc::new(host.new_list().expect("first list"));
+        first.defer_write(pages[0].0 as *mut u8, Written::Value(0x1000_0001), 4);
+        first.close();
+        host.execute_flight1(vec![first.clone()], vec![]);
+        for i in 1..FLIGHTS {
+            let via = if i % 2 == 0 { Via::Heap } else { Via::List };
+            let list = fixtures[i - 1].reader_writing(
+                host,
+                &outs[i].0,
+                via,
+                Some((pages[i].0, 0x1000_0001 + i as u32)),
+            );
+            host.execute_flight1(vec![list], vec![]);
+        }
+        let in_air = flights_in_air(host);
+        let landed = super::super::landed_by_preparing() - before;
+        let queued: usize = host
+            .flight
+            .lock()
+            .unwrap()
+            .flights
+            .iter()
+            .map(|f| f.late_uploads.len())
+            .sum();
+        let taken = in_air == FLIGHTS;
+        if taken {
+            assert_eq!(landed, 0, "a preparation landed a flight in the air");
+            assert_eq!(queued, FLIGHTS - 1, "one staging queued behind each flight");
+        }
+        TEST_PAUSE_LANDING.store(false, Ordering::Release);
+        assert!(
+            until(Duration::from_secs(10), || !host.has_in_flight()),
+            "the finisher landed every flight"
+        );
+        if taken {
+            for i in 1..FLIGHTS {
+                let f = &fixtures[i - 1];
+                let got = f.texels(outs[i].1);
+                f.staging.invalidate();
+                f.upload_now(host);
+                // SAFETY: our mapped buffer.
+                unsafe { outs[i].1.write_bytes(0, f.staging.size_bytes() as usize) };
+                let oracle = f.reader(host, &outs[i].0);
+                host.execute(&[&*oracle]);
+                assert!(
+                    got == f.texels(outs[i].1),
+                    "flight {i} read texels other than a staging after the landing gives"
+                );
+            }
+        }
+        drop(outs);
+        for f in fixtures {
+            f.release();
+        }
+        first.reset();
+        taken
+    });
+    assert!(ok, "the chain was always landed by another thread first");
+    assert_eq!(forced(), forced_before, "the watchdog let go of a wait");
 }
