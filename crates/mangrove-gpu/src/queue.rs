@@ -3048,6 +3048,10 @@ fn show(
     } else {
         crate::replay::record::present(frame, None, drawn);
     }
+    // The GPU capture's frames (`MANGROVE_GPU_CAPTURE`): a presented frame
+    // counts, shown or not, as the recorder's own presents do.
+    #[cfg(windows)]
+    crate::gpu_capture::present(frame);
     crate::bench::on_present(drawn, black_frame);
 }
 /// Diagnostics: logs a presented frame that is black after one that was

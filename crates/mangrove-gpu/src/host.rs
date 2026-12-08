@@ -987,6 +987,10 @@ fn create() -> windows::core::Result<Host> {
         // The frame recorder (`MANGROVE_RECORD`, docs/replay.md), before
         // anything is made with the device: it sees what the device makes.
         crate::replay::record::from_env(&device);
+        // The GPU capture (`MANGROVE_GPU_CAPTURE`), like the recorder: the
+        // folder and the frame count are read before anything is captured.
+        #[cfg(windows)]
+        crate::gpu_capture::from_env();
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
         let depth_bounds_supported = device
             .CheckFeatureSupport(

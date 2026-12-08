@@ -59,6 +59,9 @@ mod stall;
 mod caption;
 #[cfg(any(all(windows, feature = "diagnostics"), test))]
 mod capture_after;
+// Metal's GPU capture of presented frames, off without the switch. Public:
+// the end-to-end test (`tests/gpu_capture.rs`) asks its own proof of it.
+pub mod gpu_capture;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod census_fast;
