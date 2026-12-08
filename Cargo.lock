@@ -523,6 +523,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mangrove-wait-sites"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "mangrove-pe",
+]
+
+[[package]]
 name = "mangrovefx"
 version = "0.1.0"
 dependencies = [
