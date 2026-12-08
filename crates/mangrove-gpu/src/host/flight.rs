@@ -35,6 +35,7 @@ use super::{Batch, Holding, Host, HostList, Mark};
 use crate::object::This;
 
 pub(crate) mod cpu_reads;
+pub(crate) mod ledger;
 pub(crate) mod split;
 pub(crate) mod staging_behind;
 pub(crate) mod sync_lands;
@@ -1460,10 +1461,13 @@ pub(crate) fn defer_cpu_read(
     let queued = {
         let mut state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
         match state.flights.back_mut() {
-            Some(newest) => {
-                newest
-                    .deferred_reads
-                    .push(cpu_reads::Queued { dst, src, len });
+            Some(_) => {
+                let epoch = ledger::epoch_for(state.flights.len() - 1, state.landing);
+                let effect = ledger::Effect::Read(kind, cpu_reads::Queued { dst, src, len });
+                ledger::note_queued(&effect);
+                if let Some(newest) = state.flights.back_mut() {
+                    newest.ledger.push(effect, epoch);
+                }
                 true
             }
             None => false,
@@ -1485,13 +1489,7 @@ fn queued_reads_overlap(from: usize, to: usize) -> bool {
     let host = unsafe { &*host };
     let state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
     state.flights.back().is_some_and(|f| {
-        f.deferred_reads
-            .iter()
-            .any(|r| r.src < to && from < r.src.saturating_add(r.len))
-            || f.late_uploads.iter().any(|l| {
-                let (at, len) = l.range();
-                at < to && from < at.saturating_add(len)
-            })
+        f.ledger.reads_overlap(from, to)
     })
 }
 
@@ -1758,8 +1756,15 @@ fn defer_staging(met: &[&crate::bindless::UploadItem]) -> bool {
     });
     let mut state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
     match state.flights.back_mut() {
-        Some(newest) => {
-            newest.late_uploads.extend(late);
+        Some(_) => {
+            let epoch = ledger::epoch_for(state.flights.len() - 1, state.landing);
+            if let Some(newest) = state.flights.back_mut() {
+                for l in late {
+                    let effect = ledger::Effect::Stage(l);
+                    ledger::note_queued(&effect);
+                    newest.ledger.push(effect, epoch);
+                }
+            }
             true
         }
         None => false,
@@ -1778,6 +1783,7 @@ pub(crate) fn land_ahead(why: Early) {
     let (host, submitted) = unsafe { (&*host, &mut *submitted) };
     if host.has_in_flight() {
         AHEAD[2 + why as usize].fetch_add(1, Ordering::Relaxed);
+        ledger::note_hold(why);
         LANDED_FOR.with(|c| c.set(Some(why)));
         PREPARING_AHEAD.with(|c| c.set(None));
         AHEAD_OF.with(|w| w.borrow_mut().take());
@@ -2956,6 +2962,7 @@ pub(crate) fn log_frame(frames: f64) {
     super::overlap::log(frames);
     cpu_reads::log(frames);
     staging_behind::log(frames);
+    ledger::log(frames, LAND_US[1][LAND_PHASES].load(Ordering::Relaxed) as f64 / frames.max(f64::MIN_POSITIVE));
     log_landings(frames);
     log_overlap_cost(frames);
     split::log_frame(frames);
@@ -3418,14 +3425,12 @@ struct InFlight {
     /// only for bottom-of-pipe writes into memory read in place; with the
     /// switch on they would be.
     would_overlap: bool,
-    /// `MANGROVE_CPU_READS_BEHIND=1`: reads of title memory the preparation
-    /// of the flight behind it queued, which its landing runs after its own
-    /// writes ([`cpu_reads::run`]).
-    deferred_reads: Vec<cpu_reads::Queued>,
-    /// `MANGROVE_STAGING_BEHIND=1`: textures whose staging the preparation
-    /// of the flight behind it queued, which its landing runs after its own
-    /// writes ([`staging_behind::run`]).
-    late_uploads: Vec<staging_behind::Late>,
+    /// What the preparations of the flights behind it left for its landing
+    /// (`MANGROVE_CPU_READS_BEHIND=1` reads of title memory,
+    /// `MANGROVE_STAGING_BEHIND=1` texture staging, `MANGROVE_FLIGHT_LEDGER`
+    /// both): its landing runs them after its own writes
+    /// ([`ledger::activate`]).
+    ledger: ledger::Ledger,
 }
 
 impl HostList {
@@ -3771,7 +3776,7 @@ impl Host {
             state
                 .flights
                 .back()
-                .filter(|f| !f.deferred_reads.is_empty() || !f.late_uploads.is_empty())
+                .filter(|f| !f.ledger.is_empty())
                 .map(|f| f.fence_value)
         } else {
             None
@@ -4136,8 +4141,7 @@ impl Host {
             host_reach: new_reach,
             reads_heaps,
             would_overlap,
-            deferred_reads: Vec::new(),
-            late_uploads: Vec::new(),
+            ledger: ledger::Ledger::default(),
         };
         if holding {
             HELD_IN_AIR.fetch_add(1, Ordering::AcqRel);
@@ -4685,8 +4689,8 @@ impl Host {
                 // Its queued reads are made first: its writes are not in
                 // title memory yet (a mark lost: the GPU never ran the
                 // marks), which the reads cannot wait for here.
-                cpu_reads::run(&flight.deferred_reads);
-                staging_behind::run(self, &std::mem::take(&mut flight.late_uploads));
+                ledger::activate(self, &flight.ledger);
+                flight.ledger.drop_stages();
                 super::overlap::landed(flight.fence_value, gpu_done);
                 self.wait_for_queue(is_async, v);
             }
@@ -4739,11 +4743,10 @@ impl Host {
         // Reads the preparation of a flight behind it queued: its writes are
         // in title memory now, and the GPU of that flight starts after this
         // landing is signalled.
-        cpu_reads::run(&flight.deferred_reads);
-        clock.lap(LandPhase::Reads);
         // Textures the preparation of a flight behind it left for its landing
         // are staged now, and their copies done, before the landing is signalled.
-        staging_behind::run(self, &flight.late_uploads);
+        ledger::activate(self, &flight.ledger);
+        clock.lap(LandPhase::Reads);
         clock.lap(LandPhase::Staging);
         // Its writes are in title memory: flights waiting on the GPU for
         // this landing run (`MANGROVE_FLIGHTS_OVERLAP=1`).
@@ -4799,6 +4802,7 @@ impl Host {
         // (`MANGROVE_MWAITX_WAKE=1`).
         crate::fence::moved();
         state.landing = false;
+        ledger::landed();
         drop(state);
         crate::back_split::landing_done(gpu_done);
         clock.lap(LandPhase::Tail);
@@ -5054,6 +5058,7 @@ mod tests {
     mod cpu_reads_tests;
     mod frame_pattern_tests;
     mod known_tests;
+    mod ledger_tests;
     mod marks_behind_tests;
     mod overlap_tests;
     mod staging_tests;

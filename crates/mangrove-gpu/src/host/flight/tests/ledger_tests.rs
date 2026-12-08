@@ -1,0 +1,268 @@
+//! `MANGROVE_FLIGHT_LEDGER=check|1` (`super::super::ledger`): the effects a
+//! preparation behind a flight in the air leaves for its landing run on the
+//! landing thread, after its copy-back and before its landing is signalled;
+//! the flight behind waits for it on the GPU. Off: the flight in the air
+//! lands first. Every effect runs at the epoch it was queued for (stale
+//! reads 0), `check` repeats and compares the reads (no difference), and
+//! the game's frame pattern (host copy through a heap, memory read in place,
+//! a heap owing first reads, the ocean's read-back, a flight cut over both
+//! queues, a fill of what a bottom-of-pipe write lands) flies behind with no
+//! landing by a preparing thread. Need the host GPU (Wine), as the other
+//! flight tests.
+
+use super::cpu_reads_tests::{Reads, needs_gpu_wait, once, word};
+use super::marks_behind_tests::{LandWaitMode, heap_write, host_copy, in_place_pages, marked_write};
+use super::*;
+use crate::host::flight::cpu_reads::Mode as ReadsMode;
+use crate::host::flight::ledger::{self, Mode, TEST_MODE};
+use crate::host::overlap;
+
+/// The test's modes: Flight-1 with `MANGROVE_PREP_AHEAD=ranges`,
+/// `MANGROVE_BOTTOM_OF_PIPE_KNOWN`, `MANGROVE_FLIGHTS_OVERLAP=1`, and the
+/// ledger in `mode`. Lands everything and puts the modes back when dropped.
+struct LedgerMode {
+    prev: u8,
+    overlap_prev: u8,
+    _known: KnownGuard,
+    _mode: ModeGuard,
+}
+
+impl LedgerMode {
+    fn new(mode: Mode) -> LedgerMode {
+        let guard = ModeGuard::with_prep_ranges();
+        let known = KnownGuard::set(&[Known::BottomOfPipe]);
+        let overlap_prev = overlap::TEST_MODE.swap(1 + overlap::Mode::On as u8, Ordering::AcqRel);
+        let prev = TEST_MODE.swap(1 + mode as u8, Ordering::AcqRel);
+        LedgerMode {
+            prev,
+            overlap_prev,
+            _known: known,
+            _mode: guard,
+        }
+    }
+}
+
+impl Drop for LedgerMode {
+    fn drop(&mut self) {
+        TEST_PAUSE_LANDING.store(false, Ordering::Release);
+        if let Some(h) = host() {
+            h.finish_flight_now();
+        }
+        TEST_MODE.store(self.prev, Ordering::Release);
+        overlap::TEST_MODE.store(self.overlap_prev, Ordering::Release);
+    }
+}
+
+fn reads_mode(mode: Mode) -> ReadsMode {
+    if mode == Mode::Off {
+        ReadsMode::Off
+    } else {
+        ReadsMode::On
+    }
+}
+
+#[test]
+fn off_a_fill_lands_the_flight_in_the_air_first() {
+    let Some(host) = host() else {
+        return;
+    };
+    let _mode = LedgerMode::new(Mode::Off);
+    if needs_gpu_wait(host) {
+        let run = ledger::effects_run();
+        until_taken(|| once(host, reads_mode(Mode::Off), Reads::Fill));
+        assert_eq!(ledger::effects_run(), run, "off: no ledger ran");
+    }
+}
+
+#[test]
+fn on_a_fill_runs_at_the_landing_at_its_epoch() {
+    let Some(host) = host() else {
+        return;
+    };
+    let _mode = LedgerMode::new(Mode::On);
+    if needs_gpu_wait(host) {
+        let (run, stale) = (ledger::effects_run(), ledger::stale());
+        until_taken(|| once(host, reads_mode(Mode::On), Reads::Fill));
+        assert!(ledger::effects_run() > run, "the landing ran the ledger");
+        assert_eq!(ledger::stale(), stale, "no stale read");
+    }
+}
+
+#[test]
+fn check_repeats_the_read_and_finds_no_difference() {
+    let Some(host) = host() else {
+        return;
+    };
+    let _mode = LedgerMode::new(Mode::Check);
+    if needs_gpu_wait(host) {
+        let (rechecked, differences) = ledger::checks();
+        let stale = ledger::stale();
+        until_taken(|| once(host, reads_mode(Mode::Check), Reads::Fill));
+        let after = ledger::checks();
+        assert!(after.0 > rechecked, "the read was repeated");
+        assert_eq!(after.1, differences, "the repeated read found other bytes");
+        assert_eq!(ledger::stale(), stale, "no stale read");
+    }
+}
+
+#[test]
+fn a_host_step_touching_nothing_leaves_the_ledger_empty() {
+    let Some(host) = host() else {
+        return;
+    };
+    let _mode = LedgerMode::new(Mode::On);
+    if needs_gpu_wait(host) {
+        let run = ledger::effects_run();
+        until_taken(|| once(host, ReadsMode::On, Reads::Host(super::super::cpu_reads::Touch::Nothing)));
+        assert_eq!(ledger::effects_run(), run, "a host step is no effect");
+    }
+}
+
+/// The frame of the game with every kind the ledger carries: a host copy
+/// written through a heap, memory read in place, a heap owing first reads,
+/// the ocean's read-back, a flight cut over both queues, and a bottom-of-pipe
+/// write whose word the next flight fills from (a ledger effect), each frame
+/// with its landings paused until all are launched. Over 30 frames: flights
+/// launched behind, the watchdog at zero, no stale read, every value back.
+fn frame_pattern(mode: Mode) {
+    let Some(host) = host() else {
+        return;
+    };
+    let _mode = LedgerMode::new(mode);
+    let _rules = KnownGuard::with_marks(&[Known::BottomOfPipe], true, true);
+    let _shown = CopyShownOff::new();
+    let _wait = LandWaitMode::new(LandWait::On);
+    let _back = super::frame_pattern_tests::BackKnown::set(true);
+    let _switches = super::frame_pattern_tests::Switches::set(false, true);
+    let _any = super::frame_pattern_tests::AnyMemory::on();
+    if !needs_gpu_wait(host) {
+        return;
+    }
+    let Some((span, start)) = in_place_pages(host) else {
+        eprintln!("in-place buffers take no mark bits here: skipped");
+        return;
+    };
+    let Some((fill_span, fill_page)) = super::cpu_reads_tests::in_place_page(host) else {
+        return;
+    };
+    let owing = Arc::new(crate::bindless::Viewed::new(false));
+    owing.owe(9);
+    let before = (
+        overlap::counts()[overlap::Count::Forced as usize],
+        BLOCKED[Blocked::Behind as usize].load(Ordering::Relaxed),
+        ledger::stale(),
+        ledger::effects_run(),
+    );
+    let mut flew = 0;
+    with_max_flights(8, || {
+        for frame in 0..30u32 {
+            crate::resource::evict_unused();
+            crate::shadow::copy_back_marks(&[], false);
+            let (p, copy) = host_copy();
+            let (q, other) = host_copy();
+            let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+            let (out2, out2_ptr) = host.mapped_buffer(64, true).expect("out2");
+            let (scratch, scratch_ptr) = host.mapped_buffer(64, true).expect("scratch");
+            // SAFETY: our mapped buffer.
+            unsafe { scratch_ptr.cast::<u32>().write_volatile(0xDEAD_BEEF) };
+            let ocean = crate::texback::test_ocean(host);
+            let preparing = landed_by_preparing();
+            let (a, b, c) = (p + 0x80, start + 0x500, start + 0x600);
+            let (d, fill_at) = (q + 0x80, fill_page + 0x40);
+            // SAFETY: the page is ours, mapped.
+            unsafe { (fill_at as *mut u32).write_volatile(0x0BAD_0BAD) };
+            let v = 0x2000_0000 + frame;
+            let indexing = |heap: &Arc<crate::bindless::Viewed>, at: usize, value: u32| {
+                let seg = Arc::new(host.new_list().expect("host list"));
+                seg.note_marks();
+                seg.defer_heap(heap);
+                let (src, src_ptr) = host.upload_buffer(64).expect("upload buffer");
+                // SAFETY: mapped 64-byte upload buffer.
+                unsafe { src_ptr.cast::<u32>().write_volatile(value) };
+                seg.copy_buffer(&span.buffer, span.offset(at as u64), &src, 0, 4);
+                seg.keep(&src);
+                span.gpu_writes(&seg, at as u64, 4, true);
+                seg.close();
+                seg
+            };
+            TEST_PAUSE_LANDING.store(true, Ordering::Release);
+            host.execute_flight1(vec![heap_write(host, &copy, p, a, v, false)], vec![]);
+            let one = flights_in_air(host);
+            if one == 1 {
+                assert!(crate::shadow::mark_written_for_test(&copy, a as u64));
+            }
+            host.execute_flight1(vec![marked_write(host, &span, b, v + 1)], vec![]);
+            host.execute_flight1(vec![indexing(&owing, c, v + 2)], vec![]);
+            host.execute_flight1(vec![ocean.list.clone()], vec![]);
+            let cut = heap_write(host, &other, q, d, v + 4, true);
+            super::super::split::note_queue(&cut, true);
+            host.execute_flight1(vec![cut.clone()], vec![]);
+            super::super::split::note_queue(&cut, false);
+            let writer = Arc::new(host.new_list().expect("writer"));
+            writer.defer_write(fill_at as *mut u8, Written::Value(u64::from(v + 5)), 4);
+            writer.close();
+            host.execute_flight1(vec![writer.clone()], vec![]);
+            let filler = Arc::new(host.new_list().expect("filler"));
+            filler.defer_fill(scratch_ptr, fill_at as *const u8, 4);
+            filler.copy_buffer(&out2, 0, &scratch, 0, 4);
+            filler.keep(&scratch);
+            filler.keep(&out2);
+            filler.close();
+            host.execute_flight1(vec![filler], vec![]);
+            let in_air = flights_in_air(host);
+            let landed_here = landed_by_preparing();
+            if one == 1 && in_air >= 2 {
+                flew += 1;
+                assert_eq!(
+                    landed_here, preparing,
+                    "frame {frame}: a preparing thread landed a flight (in the air {in_air})"
+                );
+            }
+            assert!(crate::shadow::mark_written_for_test(&span, b as u64));
+            assert!(crate::shadow::mark_written_for_test(&span, c as u64));
+            assert!(crate::shadow::mark_written_for_test(&other, d as u64));
+            TEST_PAUSE_LANDING.store(false, Ordering::Release);
+            host.execute_flight1(vec![quiet_copy(host, v + 3, &out)], vec![]);
+            host.finish_flight_now();
+            // SAFETY: the flights have landed; valid memory.
+            unsafe {
+                if one == 1 {
+                    assert_eq!((a as *const u32).read_volatile(), v, "frame {frame}: copy");
+                }
+                assert_eq!((b as *const u32).read_volatile(), v + 1, "frame {frame}: in place");
+                assert_eq!((c as *const u32).read_volatile(), v + 2, "frame {frame}: owing");
+                assert_eq!((d as *const u32).read_volatile(), v + 4, "frame {frame}: cut");
+                assert_eq!(out_ptr.cast::<u32>().read_volatile(), v + 3, "frame {frame}: quiet");
+            }
+            assert_eq!(word(out2_ptr), v + 5, "frame {frame}: the fill read what the landing wrote");
+            writer.reset();
+            drop((copy, other, ocean));
+        }
+    });
+    owing.owed_made(9);
+    crate::shadow::unregister_aliased(fill_span.range().0);
+    assert_eq!(
+        overlap::counts()[overlap::Count::Forced as usize],
+        before.0,
+        "the watchdog let go of a wait"
+    );
+    assert!(
+        BLOCKED[Blocked::Behind as usize].load(Ordering::Relaxed) > before.1,
+        "flights were launched behind the one in the air"
+    );
+    assert_eq!(ledger::stale(), before.2, "stale reads");
+    if mode != Mode::Off {
+        assert!(ledger::effects_run() > before.3, "the ledger ran effects");
+    }
+    assert!(flew > 0, "some frames chained flights in the air");
+}
+
+#[test]
+fn the_frame_pattern_with_a_ledger_effect_flies_behind_on() {
+    frame_pattern(Mode::On);
+}
+
+#[test]
+fn the_frame_pattern_with_a_ledger_effect_flies_behind_in_check() {
+    frame_pattern(Mode::Check);
+}

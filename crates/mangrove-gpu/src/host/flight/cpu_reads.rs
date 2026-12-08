@@ -66,6 +66,10 @@ pub(crate) fn mode() -> Mode {
         3 => return Mode::On,
         _ => {}
     }
+    // The effect ledger carries these reads: `MANGROVE_FLIGHT_LEDGER` on is as `=1` here.
+    if super::ledger::active() {
+        return Mode::On;
+    }
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let mode = parse(std::env::var("MANGROVE_CPU_READS_BEHIND").ok().as_deref());

@@ -119,6 +119,7 @@ impl HostList {
         // landing, bytes known as for a footprint read-back (below).
         let backs_known = d.back_wanted.is_empty() && flight::texture_back_known();
         if reasons & (1 << N::ReadBack as u8) != 0 && !backs_known {
+            flight::ledger::note_back_hold(if d.back_wanted.is_empty() { 1 } else { 0 });
             unknown(Unknown::TextureBacks, w)?;
         }
         if reasons & (1 << N::After as u8) != 0 {
@@ -183,9 +184,27 @@ impl HostList {
         // `dry`: nothing is held.
         let mut holds = (!dry).then_some(&mut d.landing_holds);
         if backs_known && !d.texture_backs.is_empty() {
+            // `MANGROVE_FLIGHT_LEDGER`: a read-back into memory the GPU reads
+            // in place (direct title memory, the ocean's maps) is a known
+            // landing write the flight behind waits for on the GPU, as a
+            // bottom-of-pipe write there is; else it is unknown, as before.
+            let back_in_place = in_place && flight::ledger::active();
             let known = d.texture_backs.iter().all(|b| {
                 let (from, to) = b.range();
-                Self::known_landing_write(holds.as_deref_mut(), from, to, w, false).is_ok()
+                match Self::known_landing_write(holds.as_deref_mut(), from, to, w, back_in_place) {
+                    Ok(None) => true,
+                    Ok(Some(_)) => {
+                        w.in_place();
+                        true
+                    }
+                    Err(why) => {
+                        flight::ledger::note_back_hold(match why {
+                            super::overlap::InPlace::Copy { .. } => 2,
+                            _ => 3,
+                        });
+                        false
+                    }
+                }
             });
             if !known {
                 unknown(Unknown::TextureBacks, w)?;

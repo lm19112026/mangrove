@@ -50,7 +50,7 @@ impl Drop for ReadsMode {
 }
 
 /// A page of memory read in place, as the overlap tests make one.
-fn in_place_page(host: &Host) -> Option<(Arc<crate::shadow::Shadow>, usize)> {
+pub(super) fn in_place_page(host: &Host) -> Option<(Arc<crate::shadow::Shadow>, usize)> {
     let page = crate::watch::PAGE;
     let (buffer, data) = host.shared_buffer(page as u64)?;
     // SAFETY: a live buffer.
@@ -72,13 +72,13 @@ fn in_place_page(host: &Host) -> Option<(Arc<crate::shadow::Shadow>, usize)> {
 }
 
 /// The first word of a mapped buffer.
-fn word(ptr: *mut u8) -> u32 {
+pub(super) fn word(ptr: *mut u8) -> u32 {
     // SAFETY: a mapped buffer of at least 4 bytes, alive for the test.
     unsafe { ptr.cast::<u32>().read_volatile() }
 }
 
 /// Waits up to `limit` for `done`.
-fn until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+pub(super) fn until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
     while !done() {
         if start.elapsed() > limit {
@@ -91,7 +91,7 @@ fn until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
 
 /// What the flight behind (B) does on the CPU while it is prepared.
 #[derive(Clone, Copy, Debug)]
-enum Reads {
+pub(super) enum Reads {
     /// A fill of the word the flight in the air writes, into upload
     /// memory its GPU work copies out.
     Fill,
@@ -105,7 +105,7 @@ enum Reads {
 /// the GPU. Returns whether the flights were as the decision under test
 /// wants (false: another thread landed A first, try again). What B's GPU
 /// read is checked every time.
-fn once(host: &Host, mode: Mode, reads: Reads) -> bool {
+pub(super) fn once(host: &Host, mode: Mode, reads: Reads) -> bool {
     crate::resource::evict_unused();
     let Some((span, page)) = in_place_page(host) else {
         return true;
@@ -189,7 +189,7 @@ fn once(host: &Host, mode: Mode, reads: Reads) -> bool {
 
 /// With the host's queue wait for a landing on the GPU (else skipped, or
 /// failing where `MANGROVE_TEST_NO_SKIP` is set).
-fn needs_gpu_wait(host: &Host) -> bool {
+pub(super) fn needs_gpu_wait(host: &Host) -> bool {
     if overlap::gpu_wait_available(host) {
         return true;
     }

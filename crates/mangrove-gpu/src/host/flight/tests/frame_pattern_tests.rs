@@ -38,10 +38,10 @@ fn behind_total() -> u64 {
 }
 
 /// `MANGROVE_TEXTURE_BACK_KNOWN` as given while it lives.
-struct BackKnown(u8);
+pub(super) struct BackKnown(u8);
 
 impl BackKnown {
-    fn set(on: bool) -> Self {
+    pub(super) fn set(on: bool) -> Self {
         Self(TEST_TEXTURE_BACK_KNOWN.swap(if on { 2 } else { 1 }, Ordering::AcqRel))
     }
 }
@@ -58,10 +58,10 @@ impl Drop for BackKnown {
 
 /// `MANGROVE_MARKS_LAND_TABLES`, `MANGROVE_SPLIT_LANDED_WAIT` as given while
 /// it lives.
-struct Switches(u8, u8);
+pub(super) struct Switches(u8, u8);
 
 impl Switches {
-    fn set(tables: bool, split: bool) -> Self {
+    pub(super) fn set(tables: bool, split: bool) -> Self {
         Self(
             TEST_LAND_TABLES.swap(if tables { 2 } else { 1 }, Ordering::AcqRel),
             overlap::TEST_SPLIT_WAIT.swap(if split { 2 } else { 1 }, Ordering::AcqRel),
@@ -353,10 +353,10 @@ fn a_flight_cut_over_both_queues_waits_for_the_landing_on_the_gpu_with_the_switc
 }
 
 /// [`split::TEST_ANY_MEMORY`] on while it lives.
-struct AnyMemory;
+pub(super) struct AnyMemory;
 
 impl AnyMemory {
-    fn on() -> AnyMemory {
+    pub(super) fn on() -> AnyMemory {
         super::super::split::TEST_ANY_MEMORY.store(true, Ordering::Release);
         AnyMemory
     }

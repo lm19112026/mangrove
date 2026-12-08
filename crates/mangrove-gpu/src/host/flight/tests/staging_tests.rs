@@ -375,7 +375,7 @@ fn once(host: &Host, mode: Mode, shape: Shape, writes: Writes, pause: bool, via:
         .unwrap()
         .flights
         .front()
-        .map_or(0, |f| f.late_uploads.len());
+        .map_or(0, |f| f.ledger.stages());
     // On, a texture the flight writes is queued for its landing and the
     // flight behind it waits for that landing on the GPU; one it does not
     // write is staged at once, and the flight is behind it all the same.
@@ -641,7 +641,7 @@ fn on_a_chain_of_flights_reading_what_the_one_before_writes_lands_none_in_a_prep
                 .unwrap()
                 .flights
                 .iter()
-                .map(|f| f.late_uploads.len())
+                .map(|f| f.ledger.stages())
                 .sum();
             let taken = in_air == FLIGHTS;
             if taken {
