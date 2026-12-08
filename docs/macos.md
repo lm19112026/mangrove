@@ -170,7 +170,7 @@ Mangrove can draw a HUD with frame statistics, and a settings menu, over the pic
 
 | Switch | What it does |
 | --- | --- |
-| `MANGROVE_HUD=<off\|compact\|full\|1>` | `compact` by default (`off` hides it, e.g. for measurement runs). Sets the HUD at the start: `compact` is one line (rendered and shown fps, ms per rendered frame, frame generation, 1 % low), `full` (and `1`) adds the figures below and a graph. Changeable in the menu, and with F9 (off, compact, full). |
+| `MANGROVE_HUD=<off\|compact\|full\|1>` | `full` by default (`off` hides it; measurement runs keep it on too). Sets the HUD at the start: `compact` is one line (rendered and shown fps, ms per rendered frame, frame generation, 1 % low), `full` (and `1`) adds the figures below and a graph. Changeable in the menu, and with F9 (off, compact, full). |
 | `MANGROVE_HUD_SCALE=<auto\|1\|2\|3\|4>` | The whole factor the overlay is drawn at; `auto` (the default) follows the output height as above and shrinks to fit a narrow window. |
 
 The full HUD shows, each with its label:
