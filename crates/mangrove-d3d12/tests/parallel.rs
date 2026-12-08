@@ -305,8 +305,18 @@ fn lists_encoded_on_several_threads_run_in_their_order() {
         let parts = mangrove_d3d12::encoded_parts() - before;
         // `MANGROVE_ENCODE_PARALLEL=check`: planned and counted, not run.
         let check = std::env::var("MANGROVE_ENCODE_PARALLEL").is_ok_and(|v| v.starts_with("check"));
+        // The older `MANGROVE_D3D12_ENCODE_THREADS` switch is strict: with
+        // Metal 4 runs (`MANGROVE_METAL4=1`) it keeps a submission on one
+        // thread (`parallel::plan`); only `MANGROVE_ENCODE_PARALLEL` cuts them.
+        let strict_metal4 = std::env::var("MANGROVE_METAL4").is_ok_and(|v| v != "0")
+            && std::env::var_os("MANGROVE_ENCODE_PARALLEL").is_none();
         if check {
             assert_eq!(parts, 0, "check mode runs nothing in parallel");
+        } else if strict_metal4 {
+            assert_eq!(
+                parts, 0,
+                "strict threads and Metal 4 runs stay on one thread"
+            );
         } else {
             assert!(
                 parts >= 8,

@@ -349,6 +349,8 @@ pub(crate) fn wait(
     if f.value.lock().unwrap_or_else(|e| e.into_inner()).0 >= value {
         return Ok(true);
     }
+    // The lane's Metal 4 runs are on a queue of their own: they wait too.
+    crate::mtl4::hold_runs_for_event(metal_queue(gpu, lane), event, value);
     batch.metal(None, |cmdbuf, chain| {
         encode_wait(gpu, cmdbuf, chain, event, value)
     });

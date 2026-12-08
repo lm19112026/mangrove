@@ -483,9 +483,31 @@ pub(crate) struct Part {
     /// (`mtl4::PartRuns`), and how many runs this part took.
     runs: Option<Arc<mtl4::PartRuns>>,
     taken: u64,
+    /// The end was signalled ([`Part::end`]).
+    ended: bool,
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        self.end();
+    }
 }
 
 impl Part {
+    /// The part's end: the Metal 4 queue signals it, behind its commits and
+    /// before the part after it begins to commit, and the gate lets the next
+    /// part commit. Once; [`Drop`] does it for a part that never got here
+    /// (a panic), so a GPU wait for its end always gets its signal.
+    pub(crate) fn end(&mut self) {
+        if std::mem::replace(&mut self.ended, true) {
+            return;
+        }
+        if let Some(runs) = &self.runs {
+            runs.end_of(self.index);
+        }
+        self.gate.done(self.index);
+    }
+
     pub(crate) fn set_runs(&mut self, runs: Option<Arc<mtl4::PartRuns>>) {
         self.runs = runs;
     }
@@ -499,6 +521,7 @@ impl Part {
             held: Vec::new(),
             runs: None,
             taken: 0,
+            ended: false,
         }
     }
 }
@@ -714,13 +737,9 @@ impl Batch {
         }
         self.commit_as(true);
         self.take_turn();
-        if let Some(part) = self.part.take() {
-            // The Metal 4 queue's signal of the part's end, behind its
-            // commits and before the part after it begins to commit.
-            if let Some(runs) = &part.runs {
-                runs.end_of(self.gpu, part.index);
-            }
-            part.gate.done(part.index);
+        // Its drop signals the end of the part (`Part::end`).
+        if let Some(mut part) = self.part.take() {
+            part.end();
         }
     }
 
@@ -2368,7 +2387,12 @@ impl Drop for Batch {
         // Where encoders overlap, the submission ends behind the one fence.
         self.join();
         let first = self._lock.is_some();
-        if self.part.is_some() {
+        if self.part.is_some() && std::thread::panicking() {
+            // A part that panicked commits nothing more; dropping it signals
+            // its end (`Part::drop`), so the parts after it and the Metal 4
+            // queue's waits for it do not wait for good.
+            self.part = None;
+        } else if self.part.is_some() {
             self.finish_part();
         } else {
             self.commit_as(true);
@@ -3184,6 +3208,10 @@ fn finish(gpu: &Gpu, done: Done, report: bool) -> Option<(CommandBufferStatus, S
     if let Some(m) = &mtl4 {
         m.wait(gpu);
         DONE_SEQ.fetch_max(done.meta.seq, Ordering::Release);
+        if let Some((start, end)) = m.times(gpu) {
+            queues::ran(done.meta.tag, start, end);
+            queues::lane_ran(done.meta.lane, start, end);
+        }
         m.release(gpu);
     }
     // SAFETY: winemetal calls on our retained command buffer, released once

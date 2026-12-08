@@ -98,6 +98,25 @@ pub(crate) fn mapping_after_runs(gpu: &Gpu) {
     }
 }
 
+/// Waits on the GPU that a queue's work from now on has to reach, for events
+/// of another lane (`lanes::wait`): per Metal queue, its event and value.
+/// A Metal 4 run is on a queue of its own, which a Metal 3 command buffer's
+/// event wait does not hold back, so the next run taken on the queue takes
+/// them as waits of its queue ([`Committed::take`]).
+static EVENT_WAITS: Mutex<Vec<(Handle, Handle, u64)>> = Mutex::new(Vec::new());
+
+/// The Metal 4 runs taken on Metal queue `queue` from now on start behind
+/// `event` reaching `value`.
+pub(crate) fn hold_runs_for_event(queue: Handle, event: Handle, value: u64) {
+    if !enabled() {
+        return;
+    }
+    EVENT_WAITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((queue, event, value));
+}
+
 /// Event values a part of a submission encoded beside others takes
 /// ([`PartRuns`]): each part's runs and its end signal sit in a block of
 /// their own, ahead of the parts after it.
@@ -120,6 +139,9 @@ pub(crate) struct PartRuns {
     queue: Handle,
     base: u64,
     parts: usize,
+    /// The converter, which the end signals ([`PartRuns::end_of`]) go through
+    /// without the `Gpu` (a part's guard signals from its drop).
+    msc: &'static mangrove_metal::Msc,
 }
 
 impl PartRuns {
@@ -149,6 +171,7 @@ impl PartRuns {
             queue,
             base,
             parts,
+            msc,
         }))
     }
 
@@ -179,10 +202,8 @@ impl PartRuns {
     }
 
     /// Part `k` has made all its commits: the queue signals its end.
-    pub(crate) fn end_of(&self, gpu: &Gpu, k: usize) {
-        let Some(msc) = gpu.msc else {
-            return;
-        };
+    pub(crate) fn end_of(&self, k: usize) {
+        let msc = self.msc;
         let mut p = Mtl4Params::new(mtl4_op::SIGNAL);
         p.mtl4 = self.mtl4;
         p.event = self.event;
@@ -504,7 +525,15 @@ pub(crate) struct Committed {
     tiles: u64,
     /// The Metal queue whose tile mappings the run is ordered against.
     tiles_queue: Handle,
+    /// Events (and values) the queue waits for before the commit's work
+    /// ([`hold_runs_for_event`]).
+    /// With the commit's feedback cell (0: none asked for, for
+    /// [`Committed::times`]); boxed, most runs have neither.
+    extra: Option<Box<Extra>>,
 }
+
+/// A commit's event waits and its feedback cell ([`Committed::extra`]).
+type Extra = (Vec<(Handle, u64)>, AtomicU64);
 
 impl Committed {
     /// Ends the run's open encoder and command buffer (if any) and takes
@@ -564,6 +593,18 @@ impl Committed {
             waited: run.value,
             tiles: crate::tiles::reserved::last_signal(),
             tiles_queue: gpu.queue,
+            extra: {
+                let mut all = EVENT_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+                let mut mine = Vec::new();
+                all.retain(|&(q, event, value)| {
+                    let ours = q == run.queue;
+                    if ours {
+                        mine.push((event, value));
+                    }
+                    !ours
+                });
+                Some(Box::new((mine, AtomicU64::new(0))))
+            },
         };
         // The runs of a part are told at the submission's end (`PartRuns::finish`).
         if !in_part {
@@ -596,15 +637,32 @@ impl Committed {
                 failed(&format!("wait for tiles: {}", why));
             }
         }
+        for &(event, value) in self.extra.iter().flat_map(|e| e.0.iter()) {
+            let mut p = Mtl4Params::new(mtl4_op::WAIT_EVENT);
+            p.mtl4 = self.mtl4;
+            p.event = event;
+            p.value = value;
+            // SAFETY: the run's queue and the fence's live event.
+            if let Err(why) = unsafe { msc.mtl4(&mut p) } {
+                failed(&format!("wait for an event: {}", why));
+            }
+        }
         let mut p = Mtl4Params::new(mtl4_op::COMMIT);
         p.mtl4 = self.mtl4;
         p.event = self.event;
         p.cmdbuf = self.cmdbuf;
         p.value = self.waited;
+        // A Metal 4 command buffer has no GPU times of its own: the commit's
+        // feedback gives them where the lanes' or the queues' report asks.
+        p.space = u32::from(crate::lanes::active() || crate::queues::on());
         // SAFETY: the queue and the command buffer are live until the
         // commit takes them.
         if let Err(why) = unsafe { msc.mtl4(&mut p) } {
             failed(&format!("commit: {}", why));
+        } else if p.space == 1
+            && let Some(extra) = &self.extra
+        {
+            extra.1.store(p.encoded, Ordering::Relaxed);
         }
         let mut p = Mtl4Params::new(mtl4_op::SIGNAL);
         p.mtl4 = self.mtl4;
@@ -631,6 +689,22 @@ impl Committed {
         while unsafe { msc.mtl4(&mut p) }.is_err() {
             eprintln!("mangrove-d3d12: a Metal 4 run's work is late (its event stayed behind)");
         }
+    }
+
+    /// The commit's GPU start and end in nanoseconds, once its work is done
+    /// (None where no feedback was asked for or came).
+    pub(crate) fn times(&self, gpu: &Gpu) -> Option<(u64, u64)> {
+        let cell = self.extra.as_ref()?.1.swap(0, Ordering::Relaxed);
+        if cell == 0 {
+            return None;
+        }
+        let msc = gpu.msc?;
+        let mut p = Mtl4Params::new(mtl4_op::TIMES);
+        p.encoded = cell;
+        p.timeout_ms = 100;
+        // SAFETY: the cell the commit gave back, read once.
+        unsafe { msc.mtl4(&mut p) }.ok()?;
+        (p.value != 0 && p.skipped > p.value).then_some((p.value, p.skipped))
     }
 
     /// Gives the command buffer and its allocator back, after their work.
