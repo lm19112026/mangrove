@@ -909,6 +909,10 @@ pub(crate) fn host() -> Option<&'static Host> {
             Some(host)
         }
         Err(e) => {
+            // Tests have no log subscriber: without this a run on a Wine
+            // without winemetal skips every host test in silence.
+            #[cfg(test)]
+            eprintln!("no host D3D12 device ({e}): host tests skip");
             tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
             None
         }

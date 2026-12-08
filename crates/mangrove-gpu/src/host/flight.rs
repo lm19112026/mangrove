@@ -692,6 +692,26 @@ impl Gate {
         Self::hold_after(host, None)
     }
 
+    /// Whether a gate holds the host queue's work on the GPU here: D3DMetal
+    /// does; our D3D12 runs work behind a queue's `Wait` at once, except
+    /// with `MANGROVE_ASYNC_QUEUE=1`, where it orders the wait on the GPU
+    /// for a fence the async queue signalled first
+    /// ([`Gate::hold_in_the_air`]).
+    pub(crate) fn holds_here() -> bool {
+        !crate::host::gpu_copies::ours() || crate::host::gpu_copies::async_queue()
+    }
+
+    /// A gate that keeps the host queue's next flights in the air wherever
+    /// [`Gate::holds_here`]: signalled first by the async queue where our
+    /// D3D12 orders waits on the GPU.
+    pub(crate) fn hold_in_the_air(host: &Host) -> Gate {
+        if crate::host::gpu_copies::async_queue() {
+            Self::hold_after(host, host.async_queue().as_ref())
+        } else {
+            Self::hold(host)
+        }
+    }
+
     /// As [`Gate::hold`], the gate's fence signalled (to 0) by `signaller`
     /// first: our D3D12 with `MANGROVE_ASYNC_QUEUE=1` holds a queue on the
     /// GPU only for a fence a queue of the other Metal queue signalled last.
