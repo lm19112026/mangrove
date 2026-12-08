@@ -577,16 +577,11 @@ mod tests {
     fn a_new_encoder_forgets_and_a_barrier_clears() {
         let mut t = Tracker::default();
         t.decide(&acc(&[], &[1]), 0, true, false);
-        assert!(t.decide(&acc(&[1], &[]), 1, true, false));
+        assert!(t.conflicts(&acc(&[1], &[])));
+        t.decide(&acc(&[1], &[]), 1, true, false);
         // After the barrier only the dispatch that stood behind it is held.
-        assert!(
-            !t.decide(&acc(&[1], &[]), 2, false, false),
-            "read after read"
-        );
-        assert!(
-            t.decide(&acc(&[], &[1]), 3, false, false),
-            "write after read"
-        );
+        assert!(!t.conflicts(&acc(&[1], &[])), "read after read");
+        assert!(t.conflicts(&acc(&[], &[1])), "write after read");
         t.decide(&acc(&[], &[7]), 0, true, false);
         assert!(!t.conflicts(&acc(&[1], &[1])), "a new encoder");
     }
