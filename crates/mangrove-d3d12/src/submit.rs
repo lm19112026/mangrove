@@ -1113,6 +1113,10 @@ impl Batch {
         } else {
             (self.order().copy_conflicts(&reads, &writes), false)
         };
+        if noted {
+            // The copy runs on the open blit encoder's commands (`order`).
+            add(S::BlitsJoined, 1);
+        }
         if !can_join || conflicts {
             add(
                 match self.open {
@@ -3078,6 +3082,8 @@ pub(crate) enum S {
     PacingHeld,
     Barriers,
     BlitsKept,
+    /// Copies that joined an open blit encoder instead of one of their own.
+    BlitsJoined,
     FenceWaits,
     Joins,
     BlitAfterBlit,
@@ -3599,7 +3605,8 @@ pub(crate) fn report() {
          pass), attachments a pass need not load for a discard {:.1} (MANGROVE_D3D12_DISCARDS {}); geometry pipelines' groups worked out in {:.1} kernel runs (MANGROVE_D3D12_GROUPS_AHEAD {}), the look \
          aheads for them ended at a barrier of named resources {:.1}, at an aliasing barrier or one of every unordered \
          access {:.1}; clears taken by the next pass as its load action {:.1}, made passes that share them {:.1} \
-         (MANGROVE_D3D12_CLEARS_AHEAD {})",
+         (MANGROVE_D3D12_CLEARS_AHEAD {}); copies that shared an open blit encoder {:.1} \
+         (MANGROVE_D3D12_COPY_ENCODERS {})",
         n(S::ClearPasses),
         n(S::PassesAfterClear),
         n(S::PassesReopened),
@@ -3626,6 +3633,11 @@ pub(crate) fn report() {
         std::env::var("MANGROVE_D3D12_CLEARS_AHEAD")
             .ok()
             .filter(|_| crate::draw::clears_ahead())
+            .unwrap_or_else(|| "off".into()),
+        n(S::BlitsJoined),
+        std::env::var("MANGROVE_D3D12_COPY_ENCODERS")
+            .ok()
+            .filter(|_| order::copy_regions())
             .unwrap_or_else(|| "off".into()),
     );
     tracing::info!("{line}");
