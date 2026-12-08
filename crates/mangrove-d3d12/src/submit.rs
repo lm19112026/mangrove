@@ -396,8 +396,10 @@ pub(crate) struct Batch {
     /// D6 (`MANGROVE_METAL4`): the batch's Metal 4 run, begun at its first
     /// dispatch or copy while no render pass has been seen (`mtl4::Run`).
     mtl4: Option<mtl4::Run>,
-    /// The Metal 4 run failed or was refused: the batch's work stays on
-    /// Metal 3 for good (`mtl4::failed`).
+    /// The Metal 4 run failed or was refused, or the batch began behind a
+    /// queue's wait for a CPU-signalled fence not reached yet
+    /// (`mtl4::hold_runs_for`): the batch's work stays on Metal 3 for good
+    /// (`mtl4::failed`).
     mtl4_off: bool,
     /// A render pass has been opened in this batch: its compute and copy
     /// work stays on Metal 3 too (`mtl4`, D6's rest).
@@ -510,7 +512,9 @@ impl Batch {
             tag: 0,
             lane,
             mtl4: None,
-            mtl4_off: false,
+            // Behind a queue's wait for a CPU-signalled fence not reached
+            // yet, the batch's work stays on Metal 3 (`mtl4::hold_runs_for`).
+            mtl4_off: mtl4::cpu_waits_pending(),
             saw_render: false,
             _encoding: encoding,
         }
@@ -581,7 +585,9 @@ impl Batch {
             tag,
             lane,
             mtl4: None,
-            mtl4_off: false,
+            // Behind a queue's wait for a CPU-signalled fence not reached
+            // yet, the batch's work stays on Metal 3 (`mtl4::hold_runs_for`).
+            mtl4_off: mtl4::cpu_waits_pending(),
             saw_render: false,
             _encoding: encoding,
         }
@@ -3365,6 +3371,9 @@ pub(crate) enum S {
     LaneFenceWaits,
     LaneMarkers,
     LaneWaits,
+    /// Queue waits on the GPU for a fence only the CPU signals
+    /// (`MangroveQueueWaitCpu`: mangrove-gpu's flights behind a landing).
+    CpuFenceWaits,
     /// Kernel runs that worked out geometry pipelines' groups (each ends an
     /// open render pass).
     GeometryGroupRuns,
@@ -3670,6 +3679,16 @@ pub(crate) fn report() {
                 n(S::LaneMarkers),
                 n(S::LaneWaits),
                 crate::queues::lanes_report(per)
+            )
+    } else {
+        buffers
+    };
+    // Queue waits for a fence the CPU signals (`MangroveQueueWaitCpu`).
+    let buffers = if g(S::CpuFenceWaits) > 0 {
+        buffers
+            + &format!(
+                "; queue waits on the GPU for a CPU-signalled fence {:.1}",
+                n(S::CpuFenceWaits)
             )
     } else {
         buffers

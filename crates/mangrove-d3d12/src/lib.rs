@@ -802,6 +802,50 @@ pub unsafe extern "system" fn MangroveRelease(queue: *mut c_void) -> HRESULT {
     }
 }
 
+/// `MangroveQueueWaitCpu`: the queue's work submitted from now on waits on
+/// the GPU until `fence` reaches `value`, where the fence is one only the
+/// CPU signals (`ID3D12Fence::Signal`). D3D12's `Wait` does nothing on the
+/// GPU for such a fence on one lane (the queues' work runs in submission
+/// order); this one holds the queue's later work on the GPU, so it can be
+/// encoded and committed before the CPU signals. `S_OK` where the wait holds
+/// on the GPU (or the fence reached the value already); `S_FALSE` where it
+/// cannot (no shared events, work waited for piece by piece): the caller
+/// waits on the CPU before it submits. mangrove-gpu's flights behind a
+/// landing (`MANGROVE_FLIGHTS_OVERLAP=1`) use it.
+///
+/// # Safety
+/// `queue` is a live `ID3D12CommandQueue` of ours and `fence` a live
+/// `ID3D12Fence` of ours.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn MangroveQueueWaitCpu(
+    queue: *mut c_void,
+    fence: *mut c_void,
+    value: u64,
+) -> HRESULT {
+    let Some(gpu) = gpu() else {
+        return E_FAIL;
+    };
+    if queue.is_null() || fence.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: by the caller.
+    let (Some(q), Some(f)) = (
+        unsafe { ID3D12CommandQueue::from_raw_borrowed(&queue) },
+        unsafe { ID3D12Fence::from_raw_borrowed(&fence) },
+    ) else {
+        return E_POINTER;
+    };
+    let Ok(ours) = q.cast_object_ref::<Queue>() else {
+        return E_INVALIDARG;
+    };
+    let at = std::ptr::from_ref(ours) as usize;
+    match lanes::wait_cpu(gpu, ours.lane, at, f, value) {
+        Ok(true) => S_OK,
+        Ok(false) => S_FALSE,
+        Err(e) => e.code(),
+    }
+}
+
 /// `MangroveHangReport`: prints what our D3D12 holds and waits for now (the
 /// encoder lock, a hold, each lane's work in flight, the stall report):
 /// mangrove-gpu's hang watchdog (`MANGROVE_HANG_DUMP=1`) calls it.
