@@ -1038,6 +1038,21 @@ pub fn test_pass_counts() -> [u64; 6] {
     ]
 }
 
+/// Tests: clears dropped so far because the lists replace what they clear
+/// before anything reads it (`MANGROVE_PASS_ACTIONS=1`).
+#[doc(hidden)]
+pub fn test_clears_dropped() -> u64 {
+    actions::dropped_ever()
+}
+
+/// Tests: the render passes that ended so far, by cause: other, barrier,
+/// compute, copy, next pass, next clear, clear done, our kernel, submit,
+/// external (`MANGROVE_G3_COUNT=1`).
+#[doc(hidden)]
+pub fn test_pass_ends() -> [u64; 10] {
+    actions::ends_ever()
+}
+
 /// Tests: attachments of passes so far that nothing read before a discard
 /// or clear replaced them, and of them those left unstored
 /// (`MANGROVE_D3D12_DISCARD_STORES`; counted where it or

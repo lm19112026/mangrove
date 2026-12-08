@@ -517,6 +517,11 @@ fn open(
     // A draw pass's encoder put off to its end, where its store actions
     // are known (`actions`): only where its draws are kept for it until
     // then.
+    batch.end_why = Some(if clear.is_some() {
+        actions::EndWhy::Clear
+    } else {
+        actions::EndWhy::Target
+    });
     let later = clear.is_none()
         && (actions::on() || actions::memoryless())
         && batch.batching_encoders()
@@ -595,7 +600,10 @@ fn open(
 /// touched tile of it.
 pub(crate) fn discards() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MANGROVE_D3D12_DISCARDS").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        std::env::var("MANGROVE_D3D12_DISCARDS").is_ok_and(|v| v == "1")
+            || actions::pass_actions() == actions::PassActions::On
+    })
 }
 
 /// The pass over `colors` and `depth` of `size` in `info`: its attachments
@@ -771,6 +779,7 @@ pub(crate) fn flush_clears(batch: &mut Batch) {
                 if let Open::Render(p) = &mut batch.open {
                     p.clear_only = true;
                 }
+                batch.end_why = Some(actions::EndWhy::ClearOnly);
                 batch.end();
             }
             // Any it did not take (none: they are its attachments, at its
@@ -848,6 +857,7 @@ fn clear_now(gpu: &Gpu, batch: &mut Batch, t: &views::Target, c: Clear) {
         Clear::Depth(..) => open(gpu, batch, &[], Some(*t), Some(&c), None, false),
     };
     if opened {
+        batch.end_why = Some(actions::EndWhy::ClearOnly);
         batch.end();
     }
 }
@@ -874,6 +884,15 @@ pub(crate) fn clear(
         .map(|t| t.count)
         .max()
         .unwrap_or(1);
+    // `MANGROVE_PASS_ACTIONS=1`: a clear of one target, one slice, that the
+    // lists replace before anything reads it is no pass at all.
+    if let ([t], None) | ([], Some(t)) = (colors, depth.as_ref())
+        && t.count <= 1
+        && actions::clear_is_dead(&batch.cursor, t, &to)
+    {
+        actions::clear_dropped();
+        return;
+    }
     if clears_ahead() {
         // One target, one slice: kept for the next pass, with nothing open
         // that could draw between the clear and that pass.
@@ -905,6 +924,7 @@ pub(crate) fn clear(
             None,
             false,
         ) {
+            batch.end_why = Some(actions::EndWhy::ClearOnly);
             batch.end();
         }
     }

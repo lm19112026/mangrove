@@ -259,6 +259,7 @@ pub(crate) fn encode(
     p.count = n as u32;
     let encoded = call(gpu, &mut p);
     batch.compute_bound = [None; 3];
+    batch.end_why = Some(actions::EndWhy::Ours);
     batch.end();
     if let Err(why) = encoded {
         eprintln!("mangrove-d3d12: the ICB encode kernel did not run: {why}");
