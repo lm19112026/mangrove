@@ -378,7 +378,7 @@ fn halves_exchange_census() {
             continue;
         }
         let bytes = std::fs::read(&path).expect("program");
-        for variant in [0u8, 1, 2, 4, 7, 8, 15] {
+        for variant in [0u8, 1, 2, 4, 7, 8, 15, 16, 20] {
             lower::LAST_LOWERED.with(|c| c.set((0, 0)));
             lower::EXCHANGE_LOG.with(|l| l.borrow_mut().clear());
             let made =
@@ -538,7 +538,7 @@ fn halves_exchange_variants_compute_what_the_established_lowering_computes() {
             let want = run(&base, threads, 1).unwrap_or_else(|e| panic!("{name} {threads}: {e}"));
             assert!(want.races.is_empty(), "{name} {threads} base: {:?}", want.races);
             assert!(!want.out.is_empty(), "{name} {threads}: nothing stored");
-            for variant in [1u8, 2, 3, 4, 5, 7] {
+            for variant in [1u8, 2, 3, 4, 5, 7, 8, 16, 20, 31] {
                 let l = lowered_variant(&n, variant).unwrap_or_else(|e| panic!("{name} v{variant}: {e}"));
                 assert!(l.barriers <= base.barriers, "{name} {threads} v{variant}: more barriers");
                 for seed in 0..6u64 {

@@ -856,8 +856,13 @@ pub mod halves_exchange {
     /// a denormal, whatever the host's denormal mode) instead of a mask and
     /// an integer compare: one operation less for each operand.
     pub const LEGACY_COMPARE: u8 = 8;
+    /// Descriptor handles a program reloads before every use (the console
+    /// compiler does) are made where they are used, once a block, not once in
+    /// the entry block: the entry-made handles (a pointer, a size, a texture
+    /// or sampler handle each) stay live from the entry to their last use.
+    pub const REMAT_HANDLES: u8 = 16;
     /// Every bit.
-    pub const EVERY: u8 = ALL | LEGACY_COMPARE;
+    pub const EVERY: u8 = ALL | LEGACY_COMPARE | REMAT_HANDLES;
 
     /// The bits an allow-list names: `exchange`, `ticket`, `epoch`, `halves2` (all three), `legacy`,
     /// or a number.
@@ -868,6 +873,7 @@ pub mod halves_exchange {
             "epoch" => Some(EPOCH),
             "halves2" => Some(ALL),
             "legacy" => Some(LEGACY_COMPARE),
+            "remat" => Some(REMAT_HANDLES),
             n => n.parse::<u8>().ok().filter(|b| *b != 0 && *b & !EVERY == 0),
         }
     }

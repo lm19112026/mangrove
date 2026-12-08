@@ -453,6 +453,8 @@ struct Lower<'a> {
     /// term), by base value, byte offset, dword, offset register, sampler
     /// heap and properties ([`Lower::entry_address`]).
     entry_handles: Map<(EntryAddress, u8, bool, (u32, u32)), V>,
+    /// `HalvesExchange::REMAT_HANDLES`: the same handles made once a block.
+    remat_handles: Map<(usize, EntryAddress, u8, bool, (u32, u32)), V>,
     /// Handles of descriptors chosen by control flow, made in their join
     /// block, by the choice (its `Debug` text), sampler heap and properties.
     join_handles: Map<(String, bool, (u32, u32)), V>,
@@ -1162,6 +1164,7 @@ impl<'a> Lower<'a> {
             waterfall_loads: x.res.waterfall.loads.iter().copied().collect(),
             handles: Map::default(),
             entry_handles: Map::default(),
+            remat_handles: Map::default(),
             join_handles: Map::default(),
             choosing_fixed: false,
             edges: Map::default(),
@@ -6129,6 +6132,23 @@ impl<'a> Lower<'a> {
                 // (ActivateRays: 2,399 loads of one), and one handle made in
                 // the entry block serves them all.
                 let key = (address, *first, sampler, props);
+                if self.x.halves_exchange & super::halves_exchange::REMAT_HANDLES != 0 {
+                    let key = (self.cur, address, *first, sampler, props);
+                    if let Some(&h) = self.remat_handles.get(&key) {
+                        return Ok(h);
+                    }
+                    let h = match (!sampler).then(|| self.fixed_table(src)).flatten() {
+                        Some(place) => self.user_view_handle(place, props),
+                        None => {
+                            let at = self.cur;
+                            let index = self.entry_heap_index_at(at, address, *first, sampler);
+                            let index = self.buffer_guard(src, index, sampler, props);
+                            self.view_handle(src, index, sampler, false, props)
+                        }
+                    }?;
+                    self.remat_handles.insert(key, h);
+                    return Ok(h);
+                }
                 if let Some(&h) = self.entry_handles.get(&key) {
                     return Ok(h);
                 }
@@ -6381,8 +6401,19 @@ impl<'a> Lower<'a> {
 
     /// [`Lower::heap_index`] of a descriptor at a fixed address
     /// ([`Lower::entry_address`]), in the entry block.
-    fn entry_heap_index(&mut self, (param, offset): EntryAddress, first: u8, sampler: bool) -> V {
+    fn entry_heap_index(&mut self, address: EntryAddress, first: u8, sampler: bool) -> V {
         let entry = self.s.entry;
+        self.entry_heap_index_at(entry, address, first, sampler)
+    }
+
+    /// [`Self::entry_heap_index`] computed in block `entry`.
+    fn entry_heap_index_at(
+        &mut self,
+        entry: usize,
+        (param, offset): EntryAddress,
+        first: u8,
+        sampler: bool,
+    ) -> V {
         let base = match self.x.native.layout[param].root {
             RootType::Table => self.user_dword(param, 0),
             _ => self.s.m.i32(0),
