@@ -479,9 +479,17 @@ pub(crate) struct Part {
     turn: bool,
     /// Its command buffers made before then, in order.
     held: Vec<Done>,
+    /// The Metal 4 runs' event values of the submission's parts
+    /// (`mtl4::PartRuns`), and how many runs this part took.
+    runs: Option<Arc<mtl4::PartRuns>>,
+    taken: u64,
 }
 
 impl Part {
+    pub(crate) fn set_runs(&mut self, runs: Option<Arc<mtl4::PartRuns>>) {
+        self.runs = runs;
+    }
+
     pub(crate) fn new(gate: Arc<parallel::Gate>, index: usize, last: bool) -> Part {
         Part {
             gate,
@@ -489,6 +497,8 @@ impl Part {
             last,
             turn: index == 0,
             held: Vec::new(),
+            runs: None,
+            taken: 0,
         }
     }
 }
@@ -667,8 +677,15 @@ impl Batch {
 
     /// Makes this batch the first part of a submission encoded on several
     /// threads (`parallel`).
-    pub(crate) fn begin_parts(&mut self, gate: Arc<parallel::Gate>, last: bool) {
-        self.part = Some(Part::new(gate, 0, last));
+    pub(crate) fn begin_parts(
+        &mut self,
+        gate: Arc<parallel::Gate>,
+        last: bool,
+        runs: Option<Arc<mtl4::PartRuns>>,
+    ) {
+        let mut part = Part::new(gate, 0, last);
+        part.runs = runs;
+        self.part = Some(part);
     }
 
     /// Waits until the parts before this one are committed, then commits
@@ -698,6 +715,11 @@ impl Batch {
         self.commit_as(true);
         self.take_turn();
         if let Some(part) = self.part.take() {
+            // The Metal 4 queue's signal of the part's end, behind its
+            // commits and before the part after it begins to commit.
+            if let Some(runs) = &part.runs {
+                runs.end_of(self.gpu, part.index);
+            }
             part.gate.done(part.index);
         }
     }
@@ -747,7 +769,12 @@ impl Batch {
                     .unwrap_or_else(|| (wm.MTLCommandQueue_commandBuffer)(queue));
                 (wm.NSObject_retain)(c);
                 self.cmdbuf = c;
-                mtl4::wait_for_runs(self.gpu, queue, c);
+                match self.part.as_ref().and_then(|p| p.runs.as_ref().map(|r| (r, p))) {
+                    // In a part: the runs of its own and the end of the part
+                    // before it (`mtl4::PartRuns`).
+                    Some((runs, p)) => runs.wait(self.gpu, c, p.index, p.taken),
+                    None => mtl4::wait_for_runs(self.gpu, queue, c),
+                }
             }
             phase(Phase::Encoding);
             if let Some(m) = msc {
@@ -833,6 +860,12 @@ impl Batch {
             self.mtl4 = mtl4::Run::begin(gpu, crate::lanes::metal_queue(gpu, self.lane), self.lane);
             if self.mtl4.is_none() {
                 self.mtl4_off = true;
+            } else if let Some(p) = self.part.as_ref()
+                && let (Some(runs), Some(run)) = (p.runs.as_ref(), self.mtl4.as_mut())
+                && p.index > 0
+            {
+                // Behind the end of the part before it.
+                run.start_after(runs.first(p.index));
             }
         }
         let (encoder, fresh) = self.mtl4.as_mut()?.encoder_for(gpu)?;
@@ -1994,10 +2027,17 @@ impl Batch {
         // D6: the batch's Metal 4 run commits with this command buffer
         // (its encoder's fence updates are in its chains already).
         let gpu = self.gpu;
-        let mtl4 = self
-            .mtl4
+        let mut part = self
+            .part
             .as_mut()
-            .and_then(|run| mtl4::Committed::take(run, gpu));
+            .and_then(|p| p.runs.clone().map(|r| (r, p.index, &mut p.taken)));
+        let mtl4 = self.mtl4.as_mut().and_then(|run| {
+            mtl4::Committed::take(
+                run,
+                gpu,
+                part.as_mut().map(|(r, k, t)| (&**r, *k, &mut **t)),
+            )
+        });
         let holds = last && (!self.keep.is_empty() || self.arena.holds());
         if self.cmdbuf == 0 && mtl4.is_none() && !holds {
             return;
