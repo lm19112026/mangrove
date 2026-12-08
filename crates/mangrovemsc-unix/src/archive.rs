@@ -11,7 +11,12 @@
 //! functions' code and the whole descriptor, so a changed shader or state
 //! misses (it compiles, as without the archive). Archives live in a folder
 //! per GPU and OS build (`<dir>/<GPU>-<build>-v<FORMAT>`), as the compiled
-//! code is the GPU's; an OS update starts a new folder.
+//! code is the GPU's; an OS update starts a new folder. The folder's name
+//! also carries the converter target's tag and, when they are on, the
+//! threadgroup-hint (`MANGROVE_TG_HINT`) and shader-optimisation
+//! (`MANGROVE_SHADER_OPT`) tags: pipelines made under those settings are not
+//! the ones made without, as the conversion keys on both (the folder is
+//! made in `open`).
 //!
 //! The folder holds shards, each written once and never changed:
 //! `s<secs>-<pid>-<n>-<digest>.mtlar`. The digest (of the whole file) is
@@ -387,10 +392,14 @@ unsafe fn open(device: u64, dir: &Path, budget: u64) -> Result<Archive, String> 
     // SAFETY: by the caller.
     let name = unsafe { device_name(device as Id) };
     // A converter target (`MANGROVE_MSC_TARGET`) makes other libraries: a folder of its own.
+    // So do the threadgroup hint and the shader optimisation, as they change
+    // what a pipeline is (the conversion keys on both).
     let folder = dir.join(format!(
-        "{name}-{}-v{FORMAT}{}",
+        "{name}-{}-v{FORMAT}{}{}{}",
         os_build(),
-        mangrove_shader::msc::target_tag()
+        mangrove_shader::msc::target_tag(),
+        hint_tag(),
+        opt_tag()
     ));
     std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let mut shards: Vec<(String, u64)> = Vec::new();
@@ -791,6 +800,70 @@ pub(crate) unsafe extern "C" fn call(args: *mut c_void) -> u32 {
     }
 }
 
+/// The folder suffix of the threadgroup-size hint (`MANGROVE_TG_HINT=1`):
+/// pipelines made with it are not the ones made without. Empty when off.
+pub(crate) fn hint_tag() -> &'static str {
+    hint_tag_of(std::env::var("MANGROVE_TG_HINT").ok().as_deref())
+}
+
+fn hint_tag_of(value: Option<&str>) -> &'static str {
+    if value == Some("1") { "-tghint" } else { "" }
+}
+
+/// The folder suffix of the shader optimisation mask
+/// (`MANGROVE_SHADER_OPT`): the mask changes the translation, so pipelines
+/// compiled under one mask are not the ones compiled under another. Empty
+/// with the mask 0, the default. The mask is the one the conversion keys on.
+fn opt_tag() -> String {
+    opt_tag_of(mangrove_shader::emit::shader_opt::shader_opt())
+}
+
+/// One env entry the PE side mirrors into this process's C environ (call
+/// 14): `name` and `value`, NUL-terminated, the caller's and live for the
+/// call.
+#[repr(C)]
+pub(crate) struct SetEnvParams {
+    pub name: *const c_char,
+    pub value: *const c_char,
+}
+
+/// Unix call 14: mirrors one env entry into this process's C environ. Wine
+/// hands a process's env block to its PEB, and an env a parent set
+/// programmatically (a launcher, a test) is in the PEB and not in the C
+/// environ — which [`hint_tag`], [`opt_tag`] and the conversion read (the
+/// C environ is what this library's `std::env` reads). The PE side
+/// (`mangrove-d3d12`'s `mirror_env`) copies its PEB env in before the
+/// archive opens.
+pub(crate) unsafe extern "C" fn set_env(args: *mut c_void) -> u32 {
+    // SAFETY: the DLL passes a `SetEnvParams` it owns for the call.
+    let p = unsafe { &*args.cast::<SetEnvParams>() };
+    // SAFETY: the caller's NUL-terminated strings, live for the call.
+    let name = unsafe { CStr::from_ptr(p.name) };
+    // SAFETY: by the caller.
+    let value = unsafe { CStr::from_ptr(p.value) };
+    if name.to_bytes().is_empty() {
+        return crate::FAILED;
+    }
+    // SAFETY: on this platform a C string's bytes are an OsStr's, and
+    // `setenv` (what `set_var` is) replaces the entry; the strings are the
+    // caller's, live for the call.
+    unsafe {
+        std::env::set_var(
+            std::ffi::OsStr::from_encoded_bytes_unchecked(name.to_bytes()),
+            std::ffi::OsStr::from_encoded_bytes_unchecked(value.to_bytes()),
+        );
+    }
+    crate::OK
+}
+
+fn opt_tag_of(mask: u32) -> String {
+    if mask == 0 {
+        String::new()
+    } else {
+        format!("-opt{mask:x}")
+    }
+}
+
 /// A compute pipeline of `function` on `device`, looked up in the archive
 /// and else compiled (and added); whether it was found.
 ///
@@ -974,5 +1047,23 @@ mod tests {
         );
         assert_eq!(shard_digest("s01764590000-0012345-00001.part"), None);
         assert_eq!(shard_digest("s1-2-3-xyz.mtlar"), None);
+    }
+
+    /// The folder's setting suffixes: the threadgroup hint and the shader
+    /// optimisation mask each name a folder of their own when on, so
+    /// pipelines of different settings never share shards; the default (no
+    /// hint, mask 0) adds nothing, as it did before they keyed.
+    #[test]
+    fn folder_tags_key_the_settings() {
+        assert_eq!(hint_tag_of(Some("1")), "-tghint");
+        assert_eq!(hint_tag_of(Some("check")), "");
+        assert_eq!(hint_tag_of(Some("0")), "");
+        assert_eq!(hint_tag_of(Some("")), "");
+        assert_eq!(hint_tag_of(None), "");
+        assert_eq!(opt_tag_of(0), "");
+        assert_eq!(opt_tag_of(1), "-opt1");
+        assert_eq!(opt_tag_of(3), "-opt3");
+        assert_eq!(opt_tag_of(1 << 16), "-opt10000");
+        assert_eq!(opt_tag_of(u32::MAX), "-optffffffff");
     }
 }

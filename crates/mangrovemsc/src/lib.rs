@@ -230,3 +230,14 @@ pub unsafe extern "system" fn mangrove_msc_mtl4(params: *mut c_void) -> i32 {
 pub unsafe extern "system" fn mangrove_msc_icb(params: *mut c_void) -> i32 {
     call(13, params)
 }
+
+/// Mirrors one env entry into the C environ the unix library reads, unix
+/// call 14: `params` is a `SetEnvParams` (`crates/mangrovemsc-unix`'s
+/// `archive`). 0 on success.
+///
+/// # Safety
+/// `params` points to a `SetEnvParams` whose strings are live for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn mangrove_msc_set_env(params: *mut c_void) -> i32 {
+    call(14, params)
+}

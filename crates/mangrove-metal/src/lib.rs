@@ -1141,6 +1141,9 @@ pub struct Msc {
     /// Indirect command buffers for `ExecuteIndirect`'s dispatches: `None`
     /// from an older mangrovemsc.
     icb: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+    /// The env mirror into the unix library's C environ: `None` from an
+    /// older mangrovemsc.
+    set_env: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
 }
 
 /// A request about the pipeline archive (`crates/mangrovemsc-unix`'s
@@ -1171,6 +1174,18 @@ pub struct ArchiveParams {
 }
 
 const _: () = assert!(size_of::<ArchiveParams>() == 912);
+
+/// One env entry mirrored into the C environ the unix library reads
+/// (`crates/mangrovemsc-unix`'s `archive::SetEnvParams`, field for field):
+/// see [`Msc::set_env`].
+#[repr(C)]
+#[derive(Default)]
+pub struct SetEnvParams {
+    pub name: *const c_char,
+    pub value: *const c_char,
+}
+
+const _: () = assert!(size_of::<SetEnvParams>() == 16);
 
 /// What the pipeline archive says of itself ([`Msc::archive_open`],
 /// [`Msc::archive_write`]).
@@ -1780,6 +1795,7 @@ impl Msc {
                         tiles: optional(c"mangrove_msc_tiles"),
                         mtl4: optional(c"mangrove_msc_mtl4"),
                         icb: optional(c"mangrove_msc_icb"),
+                        set_env: optional(c"mangrove_msc_set_env"),
                     })
                 }
             })
@@ -2085,6 +2101,31 @@ impl Msc {
             ..Default::default()
         };
         self.archive_call(&mut p)
+    }
+
+    /// Mirrors one env entry into the C environ the unix library reads: an
+    /// env a parent set programmatically is in the process's PEB and not in
+    /// its C environ, and the unix library reads the C environ (the
+    /// archive's folder and the conversion key on the env). `Err` when this
+    /// mangrovemsc has no such call: an older one mirrors nothing.
+    pub fn set_env(&self, name: &str, value: &str) -> Result<(), String> {
+        let f = self
+            .set_env
+            .ok_or("this mangrovemsc mirrors no env into the unix library")?;
+        let c_name =
+            std::ffi::CString::new(name).map_err(|_| format!("the env name {name:?} has a NUL"))?;
+        let c_value = std::ffi::CString::new(value)
+            .map_err(|_| format!("the env value of {name:?} has a NUL"))?;
+        let mut p = SetEnvParams {
+            name: c_name.as_ptr(),
+            value: c_value.as_ptr(),
+        };
+        // SAFETY: mangrovemsc's call with a block that outlives it; the
+        // strings are the caller's, live for the call.
+        if unsafe { f((&raw mut p).cast()) } != 0 {
+            return Err(format!("the unix library refused the env entry {name:?}"));
+        }
+        Ok(())
     }
 
     /// A compute pipeline of `function`, looked up in the archive and else
