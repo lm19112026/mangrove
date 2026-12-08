@@ -251,7 +251,9 @@ pub(crate) fn decide(lists: &[Arc<Recorded>], batch: &Batch) -> Plan {
     if counting {
         return Plan::Serial(Why::Counting);
     }
-    if mtl4::enabled() {
+    // Metal 4 runs take their event values in blocks of their own in parts
+    // (`mtl4::PartRuns`); the strict switch keeps them off.
+    if mtl4::enabled() && !cfg.relaxed {
         return Plan::Serial(Why::Metal4);
     }
     if lists.len() < 2 {
@@ -262,7 +264,10 @@ pub(crate) fn decide(lists: &[Arc<Recorded>], batch: &Batch) -> Plan {
     for recorded in lists {
         let mut w = 0u64;
         for c in &recorded.cmds {
-            if matches!(c, Cmd::Translate(_) | Cmd::Metal(_)) {
+            // Heap translations and recorded Metal work: a part that meets
+            // recorded work takes its turn first (`Batch::metal`), so they stay
+            // in order; the strict switch keeps them off.
+            if !cfg.relaxed && matches!(c, Cmd::Translate(_) | Cmd::Metal(_)) {
                 return Plan::Serial(Why::Metal);
             }
             w += u64::from(cost(c));
@@ -561,6 +566,11 @@ pub(crate) fn encode(batch: &mut Batch, lists: Vec<Arc<Recorded>>, cuts: &[usize
     let gate = Arc::new(Gate::new());
     let lists = Arc::new(Lists(lists));
     let priority = priority();
+    let runs = mtl4::PartRuns::begin(
+        batch.gpu,
+        lanes::metal_queue(batch.gpu, batch.lane),
+        parts,
+    );
     submit::add(submit::S::Parallel, 1);
     submit::add(submit::S::Parts, parts as u64);
     add(St::Run, 1);
@@ -570,7 +580,7 @@ pub(crate) fn encode(batch: &mut Batch, lists: Vec<Arc<Recorded>>, cuts: &[usize
         .zip(cuts.iter().copied().chain(std::iter::once(lists.0.len())))
         .collect();
     for (k, &(from, to)) in bounds.iter().enumerate().skip(1) {
-        let (gate, lists) = (gate.clone(), lists.clone());
+        let (gate, lists, runs) = (gate.clone(), lists.clone(), runs.clone());
         let last = k == parts - 1;
         run_on(
             k - 1,
@@ -578,7 +588,9 @@ pub(crate) fn encode(batch: &mut Batch, lists: Vec<Arc<Recorded>>, cuts: &[usize
                 set_priority(priority);
                 let began = Instant::now();
                 let mut finish = Finish(&gate, k, false);
-                let mut b = Batch::part(gpu, of, Part::new(gate.clone(), k, last));
+                let mut part = Part::new(gate.clone(), k, last);
+                part.set_runs(runs);
+                let mut b = Batch::part(gpu, of, part);
                 let mut state = exec::State::default();
                 // Where only the frame statistics count passes' attachments
                 // (`MANGROVE_FRAME_BUDGET=1`), the part looks ahead in all lists.
@@ -595,7 +607,7 @@ pub(crate) fn encode(batch: &mut Batch, lists: Vec<Arc<Recorded>>, cuts: &[usize
             }),
         );
     }
-    batch.begin_parts(gate.clone(), false);
+    batch.begin_parts(gate.clone(), false, runs.clone());
     let (from, to) = bounds[0];
     let mut state = exec::State::default();
     let began = Instant::now();
@@ -608,6 +620,9 @@ pub(crate) fn encode(batch: &mut Batch, lists: Vec<Arc<Recorded>>, cuts: &[usize
     batch.finish_part();
     let committed = Instant::now();
     gate.wait_for(parts);
+    if let Some(runs) = &runs {
+        runs.finish();
+    }
     add(St::CallerRunUs, (ran - began).as_micros() as u64);
     add(St::CallerCommitUs, (committed - ran).as_micros() as u64);
     add(St::GateWaitUs, committed.elapsed().as_micros() as u64);
