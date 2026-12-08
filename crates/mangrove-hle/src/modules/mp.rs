@@ -614,11 +614,19 @@ unsafe extern "system" fn repair_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
         tracing::info!(target: "mm", "repair: no region at {addr:#x}: pass on");
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    // A range still reserved (decommitted) is committed with MEM_COMMIT
+    // alone: MEM_RESERVE over an existing reservation is refused. A free
+    // range (released by the title) needs both.
+    let kind = if query.State == MEM_RESERVE {
+        MEM_COMMIT
+    } else {
+        MEM_COMMIT | MEM_RESERVE
+    };
     let commit = |base: *const std::ffi::c_void, size: usize| {
         // SAFETY: `base`/`size` name a range of the title's address space
         // (the query's region or the faulting page); a commit that cannot
         // be satisfied returns null and the handler passes the fault on.
-        unsafe { !VirtualAlloc(base, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE).is_null() }
+        unsafe { !VirtualAlloc(base, size, kind, PAGE_READWRITE).is_null() }
     };
     let page = (addr & !(PAGE - 1)) as *const std::ffi::c_void;
     if query.State != MEM_COMMIT {
