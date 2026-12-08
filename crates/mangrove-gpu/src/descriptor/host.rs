@@ -21,6 +21,88 @@ mod view_cache;
 pub(crate) fn view_cache_line(frames: f64) -> Option<String> {
     view_cache::frame_line(frames)
 }
+
+/// `MANGROVE_SYNC_LOOP_SPLIT=1` (off by default): times the parts of the
+/// slots' loop of `mirror_synced_batch` (a clock read at each part's end:
+/// the loop is slower while it is on, the shares are what it names).
+mod loop_split {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    pub(super) const NAMES: [&str; 8] = [
+        "reading the slots' live records",
+        "resolving the key (generation, pin)",
+        "null branch",
+        "unchanged check",
+        "preparing the slot (strides, addresses, made)",
+        "making it (template copy / create)",
+        "bookkeeping (marks, viewed, kept, finalize)",
+        "after the loop (copies, keeping, noting, publishing)",
+    ];
+    static NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = crate::switch::on("MANGROVE_SYNC_LOOP_SPLIT");
+            if on {
+                tracing::info!(
+                    "the slots' loop of heap syncs is timed by part (MANGROVE_SYNC_LOOP_SPLIT)"
+                );
+            }
+            on
+        })
+    }
+
+    pub(super) struct Split {
+        on: bool,
+        at: Instant,
+    }
+
+    impl Split {
+        pub(super) fn new() -> Split {
+            Split {
+                on: on(),
+                at: Instant::now(),
+            }
+        }
+
+        /// Adds the time since the last lap to part `i`.
+        #[inline]
+        pub(super) fn lap(&mut self, i: usize) {
+            if self.on {
+                let now = Instant::now();
+                NS[i].fetch_add((now - self.at).as_nanos() as u64, Ordering::Relaxed);
+                self.at = now;
+            }
+        }
+    }
+
+    pub(super) fn line(frames: f64) -> Option<String> {
+        if !on() {
+            return None;
+        }
+        let ms: Vec<f64> = NS
+            .iter()
+            .map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames.max(1.0))
+            .collect();
+        let parts: Vec<String> = NAMES
+            .iter()
+            .zip(&ms)
+            .map(|(name, ms)| format!("{name} {ms:.1}"))
+            .collect();
+        Some(format!(
+            "slots' loop by part (MANGROVE_SYNC_LOOP_SPLIT), ms per frame summed over the sync threads: {}",
+            parts.join(", ")
+        ))
+    }
+}
+
+/// The loop split's line, per frame over `frames`; `None` while off.
+pub(crate) fn loop_split_line(frames: f64) -> Option<String> {
+    loop_split::line(frames)
+}
 use slot_keys::SlotKeys;
 #[cfg(test)]
 mod sync_acceptance;
@@ -3242,17 +3324,21 @@ impl HostHeap {
             let addr_slots = self.address_slots();
             // The live records of every stale slot, read under `self.made`
             // (`live_records`).
+            let mut split = loop_split::Split::new();
             let live = live_records(stale, &at);
+            split.lap(0);
             for (entry_idx, &(index, snapshot)) in stale.iter().enumerate() {
                 // Re-read live title memory under `self.made`: if a title
                 // thread overwrote the slot since the page snapshot (including
                 // during `prepare` or `quick::resolve`), defer to `mirror`
                 // after dropping locks.
                 let Some(live) = live[entry_idx] else {
+                    split.lap(1);
                     continue;
                 };
                 if live != snapshot {
                     again.push(index);
+                    split.lap(1);
                     continue;
                 }
                 let resolved = slot_key_idx[entry_idx].and_then(|kidx| {
@@ -3265,6 +3351,7 @@ impl HostHeap {
                         .filter(|view| is_sampler(view) == self.sampler)
                         .map(|view| (kidx, unique_keys[kidx], view))
                 });
+                split.lap(1);
                 let Some((kidx, key, view)) = resolved else {
                     if self.made.get(index) != Some(0) {
                         nulled += 1;
@@ -3306,10 +3393,12 @@ impl HostHeap {
                         }
                         finalize.push((index, 0, 0));
                     }
+                    split.lap(2);
                     continue;
                 };
                 if self.made.get(index) == Some(key) {
                     unchanged += 1;
+                    split.lap(3);
                     continue;
                 }
                 if probe && crate::descriptor::made_as_before(self.id, index, key) {
@@ -3350,6 +3439,7 @@ impl HostHeap {
                     self.viewed.owed_made(index);
                 }
                 self.made.set(index, key);
+                split.lap(4);
 
                 let (kept, mark) = if later {
                     deferred += 1;
@@ -3520,6 +3610,7 @@ impl HostHeap {
                     }
                     (k, m)
                 };
+                split.lap(5);
 
                 if !keep_old {
                     self.set_mark(index, mark);
@@ -3552,6 +3643,7 @@ impl HostHeap {
                     kept_updates.push((index, kept));
                 }
                 finalize.push((index, key, ready));
+                split.lap(6);
             }
 
             lap(S::LoopUs, &mut clock);
@@ -3662,6 +3754,7 @@ impl HostHeap {
                 self.made_nonzero[clr_word].fetch_and(!clr_mask, Ordering::Release);
             }
             lap(S::FinishUs, &mut clock);
+            split.lap(7);
         }
 
         crate::host::retire_all(retired);
@@ -8349,7 +8442,10 @@ mod tests {
         assert!(view_cache_stat(view_cache::STALE) > stale);
         let now = rig.heap.viewed.range_at(1);
         assert_ne!(now, outer);
-        assert_eq!(now.map(|n| n.0), Some(Arc::as_ptr(&inner) as usize));
+        assert_eq!(
+            now.map(|n| n.0),
+            Some(std::sync::Arc::as_ptr(&inner) as usize)
+        );
         crate::shadow::unregister(address as usize, address);
     }
 
@@ -8377,7 +8473,10 @@ mod tests {
         assert!(view_cache_stat(view_cache::STALE) > stale);
         let now = rig.heap.viewed.range_at(1);
         let found = crate::shadow::find(rig.start + 256, 64).expect("new shadow");
-        assert_eq!(now.map(|n| n.0), Some(Arc::as_ptr(&found) as usize));
+        assert_eq!(
+            now.map(|n| n.0),
+            Some(std::sync::Arc::as_ptr(&found) as usize)
+        );
         assert_ne!(now.map(|n| n.0), old.map(|o| o.0), "another shadow");
         crate::shadow::unregister(again as usize, rig.start);
         crate::object::release_ref(again);
@@ -8414,6 +8513,7 @@ mod tests {
                 None,
                 stride,
                 false,
+                None,
             );
         }
         assert_eq!(cache.len(), 2);
@@ -8430,7 +8530,17 @@ mod tests {
             Some(30)
         );
         // Kept again under a key: the new one counts.
-        cache.keep(3, &view, &samplers, staging.cpu(0), None, None, 31, true);
+        cache.keep(
+            3,
+            &view,
+            &samplers,
+            staging.cpu(0),
+            None,
+            None,
+            31,
+            true,
+            None,
+        );
         let hit = cache.take(3, &view, staging.cpu(1)).expect("kept");
         assert_eq!((hit.stride, hit.is_tex), (31, true));
         assert_eq!(cache.len(), 2);
