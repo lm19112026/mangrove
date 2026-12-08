@@ -21,6 +21,7 @@ pub(crate) fn texture(
     if t == 0 {
         return Err(E_OUTOFMEMORY.into());
     }
+    audit_texture(desc);
     if trace_on() {
         eprintln!(
             "mangrove-d3d12 trace: texture {t:#x} id {:#x} {:?} {}x{}",
@@ -88,7 +89,7 @@ pub(crate) fn describe(
             }
         }
     };
-    let usage = usage(desc, format.metal);
+    let (usage, _) = tight_usage(usage_tight(), desc, format.metal);
     let info = TextureInfo {
         pixel_format: format.metal,
         width: w.max(1),
@@ -121,6 +122,156 @@ pub(crate) fn usage(desc: &D3D12_RESOURCE_DESC, metal: u32) -> u32 {
         usage |= texture_usage::RENDER_TARGET;
     }
     usage
+}
+
+/// What [`MANGROVE_TEXTURE_USAGE_TIGHT`](usage_tight) says (off by default).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tight {
+    Off,
+    /// Count what would change, change nothing.
+    Check,
+    On,
+}
+
+/// `MANGROVE_TEXTURE_USAGE_TIGHT` (off by default; P-C4 of
+/// `plan-30fps-2026-12-07.md`): Metal's lossless compression of a texture
+/// stays off with `MTLTextureUsageShaderWrite`,
+/// `MTLTextureUsagePixelFormatView` and shared storage, and every texture
+/// here was made with `PIXEL_FORMAT_VIEW` whatever its views need. The
+/// switch takes that usage bit off the textures no typed view of another
+/// format comes for (a concrete format: its views are of their own format;
+/// [`typed_views_come`] names the two cases where one comes), so those keep
+/// their compression. `SHADER_WRITE` and `SHADER_ATOMIC` are the UAV
+/// flag's doing and stay with it; `RENDER_TARGET` with the render-target and
+/// depth-stencil flags; `SHADER_READ` always. Shared storage: no title
+/// texture is made shared (they are all `STORAGE_PRIVATE`; a texture-buffer
+/// view is shared by its nature, as it views a buffer). `1` takes the bit
+/// off, `check` logs per texture what it would take off and why and changes
+/// nothing. The audit's word per texture is [`Audit`]; [`texture`] logs it.
+pub(crate) fn usage_tight() -> Tight {
+    static TIGHT: OnceLock<Tight> = OnceLock::new();
+    *TIGHT.get_or_init(|| {
+        match std::env::var("MANGROVE_TEXTURE_USAGE_TIGHT").as_deref() {
+            Ok("1") => {
+                let line = "mangrove-d3d12: textures carry less usage where no view of another \
+                            format needs it (MANGROVE_TEXTURE_USAGE_TIGHT=1)";
+                eprintln!("{line}");
+                tracing::info!("{line}");
+                Tight::On
+            }
+            Ok("check") => {
+                let line = "mangrove-d3d12: textures carry less usage where no view of another \
+                            format needs it (check: MANGROVE_TEXTURE_USAGE_TIGHT=check, nothing \
+                            changes)";
+                eprintln!("{line}");
+                tracing::info!("{line}");
+                Tight::Check
+            }
+            _ => Tight::Off,
+        }
+    })
+}
+
+/// Whether a typed view of another format comes for a texture of `desc` in
+/// Metal format `metal`: a typeless resource's typed views name their own
+/// formats ([`formats::of`]), and a depth-stencil texture's stencil plane is
+/// a view of `X32_Stencil8` ([`plane_texture`]).
+fn typed_views_come(desc: &D3D12_RESOURCE_DESC, metal: u32) -> bool {
+    matches!(
+        desc.Format,
+        DXGI_FORMAT_R32G32B32A32_TYPELESS
+            | DXGI_FORMAT_R16G16B16A16_TYPELESS
+            | DXGI_FORMAT_R32G32_TYPELESS
+            | DXGI_FORMAT_R10G10B10A2_TYPELESS
+            | DXGI_FORMAT_R8G8B8A8_TYPELESS
+            | DXGI_FORMAT_R16G16_TYPELESS
+            | DXGI_FORMAT_R32_TYPELESS
+            | DXGI_FORMAT_R8G8_TYPELESS
+            | DXGI_FORMAT_R16_TYPELESS
+            | DXGI_FORMAT_R8_TYPELESS
+            | DXGI_FORMAT_B8G8R8A8_TYPELESS
+            | DXGI_FORMAT_B8G8R8X8_TYPELESS
+            | DXGI_FORMAT_R24G8_TYPELESS
+            | DXGI_FORMAT_R32G8X24_TYPELESS
+            | DXGI_FORMAT_BC1_TYPELESS
+            | DXGI_FORMAT_BC2_TYPELESS
+            | DXGI_FORMAT_BC3_TYPELESS
+            | DXGI_FORMAT_BC4_TYPELESS
+            | DXGI_FORMAT_BC5_TYPELESS
+            | DXGI_FORMAT_BC6H_TYPELESS
+            | DXGI_FORMAT_BC7_TYPELESS
+    ) || metal == formats::DEPTH32_STENCIL8
+}
+
+/// The audit's word on one texture's `PIXEL_FORMAT_VIEW`: what
+/// [`tight_usage`] would do about it, and why, as [`texture`] logs it.
+#[derive(Clone, Copy)]
+pub(crate) enum Audit {
+    /// TIGHT takes the bit off: no typed view of another format comes.
+    Drop(&'static str),
+    /// TIGHT keeps the bit: a typed view of another format comes.
+    Keep(&'static str),
+}
+
+/// The `WMTTextureUsage` TIGHT gives a texture of `desc` in Metal format
+/// `metal`, and the audit's word on its `PIXEL_FORMAT_VIEW` (`None` where
+/// the switch is off). Pure and per texture: [`describe`] takes the usage
+/// (so [`crate::resource::allocation`]'s size query agrees with the
+/// texture's), [`texture`] logs the word once per texture made.
+pub(crate) fn tight_usage(
+    tight: Tight,
+    desc: &D3D12_RESOURCE_DESC,
+    metal: u32,
+) -> (u32, Option<Audit>) {
+    let usage = usage(desc, metal);
+    if tight == Tight::Off {
+        return (usage, None);
+    }
+    let audit = if typed_views_come(desc, metal) {
+        Audit::Keep(if metal == formats::DEPTH32_STENCIL8 {
+            "its stencil plane is a view of X32_Stencil8"
+        } else {
+            "a typeless resource's typed views name other formats"
+        })
+    } else {
+        Audit::Drop("no typed view of another format: the format is concrete")
+    };
+    let out = match (tight, audit) {
+        (Tight::On, Audit::Drop(_)) => usage & !texture_usage::PIXEL_FORMAT_VIEW,
+        _ => usage,
+    };
+    (out, Some(audit))
+}
+
+/// Logs TIGHT's audit word for the texture [`texture`] made of `desc`
+/// (nothing where the switch is off).
+fn audit_texture(desc: &D3D12_RESOURCE_DESC) {
+    let metal = formats::of_resource(desc).map_or(0, |f| f.metal);
+    let Some(audit) = tight_usage(usage_tight(), desc, metal).1 else {
+        return;
+    };
+    let uav = if desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 {
+        ", ShaderWrite kept (UAV flag)"
+    } else {
+        ""
+    };
+    match audit {
+        Audit::Drop(why) => {
+            let verb = if usage_tight() == Tight::On {
+                "drops"
+            } else {
+                "would drop"
+            };
+            eprintln!(
+                "mangrove-d3d12: texture usage tight: {:?} {}x{}: {verb} PixelFormatView ({why}{uav})",
+                desc.Format, desc.Width, desc.Height
+            );
+        }
+        Audit::Keep(why) => eprintln!(
+            "mangrove-d3d12: texture usage tight: {:?} {}x{}: keeps PixelFormatView ({why}{uav})",
+            desc.Format, desc.Width, desc.Height
+        ),
+    }
 }
 
 /// Texture views made so far, by (texture, format, type, levels, slices,
@@ -1217,5 +1368,91 @@ mod tests {
         };
         assert_eq!(subresource_depth(&array2d, 0), 1);
         assert_eq!(subresource_depth(&array2d, 2), 1);
+    }
+
+    fn tex_desc(format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 8,
+            Height: 8,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: flags,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tight_takes_the_format_view_usage_off_concrete_textures_only() {
+        let none = D3D12_RESOURCE_FLAGS(0);
+        // A concrete format: no typed view of another format comes, so TIGHT
+        // takes the pixel-format view's usage off and the texture keeps its
+        // compression; check counts it and changes nothing.
+        let plain = tex_desc(DXGI_FORMAT_R8G8B8A8_UNORM, none);
+        let plain_usage = usage(&plain, 70);
+        assert_eq!(
+            plain_usage,
+            texture_usage::SHADER_READ | texture_usage::PIXEL_FORMAT_VIEW
+        );
+        let (off, none_audit) = tight_usage(Tight::Off, &plain, 70);
+        assert_eq!(off, plain_usage);
+        assert!(none_audit.is_none());
+        let (check, audit) = tight_usage(Tight::Check, &plain, 70);
+        assert_eq!(check, plain_usage, "check changes nothing");
+        assert!(matches!(audit, Some(Audit::Drop(_))));
+        let (on, _) = tight_usage(Tight::On, &plain, 70);
+        assert_eq!(on, texture_usage::SHADER_READ);
+
+        // A typeless resource: its typed views name other formats, so the
+        // bit stays.
+        let typeless = tex_desc(DXGI_FORMAT_R8G8B8A8_TYPELESS, none);
+        let (on, audit) = tight_usage(Tight::On, &typeless, 70);
+        assert_eq!(on, usage(&typeless, 70));
+        assert!(matches!(audit, Some(Audit::Keep(_))));
+
+        // A depth-stencil texture: its stencil plane is a view of
+        // X32_Stencil8, so the bit stays; the render-target usage stays with
+        // the depth-stencil flag.
+        let ds = tex_desc(
+            DXGI_FORMAT_D24_UNORM_S8_UINT,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        );
+        let (on, audit) = tight_usage(Tight::On, &ds, formats::DEPTH32_STENCIL8);
+        assert_eq!(
+            on,
+            texture_usage::SHADER_READ
+                | texture_usage::PIXEL_FORMAT_VIEW
+                | texture_usage::RENDER_TARGET
+        );
+        assert!(matches!(audit, Some(Audit::Keep(_))));
+
+        // A concrete depth texture without a stencil plane: the bit goes,
+        // the render-target usage stays.
+        let depth = tex_desc(
+            DXGI_FORMAT_D32_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        );
+        let (on, audit) = tight_usage(Tight::On, &depth, 252);
+        assert_eq!(
+            on,
+            texture_usage::SHADER_READ | texture_usage::RENDER_TARGET
+        );
+        assert!(matches!(audit, Some(Audit::Drop(_))));
+
+        // A UAV texture keeps the shader-write usage whatever TIGHT does;
+        // the pixel-format view's usage still goes where the format is
+        // concrete.
+        let uav = tex_desc(
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        );
+        let (on, audit) = tight_usage(Tight::On, &uav, 125);
+        assert_eq!(on, texture_usage::SHADER_READ | texture_usage::SHADER_WRITE);
+        assert!(matches!(audit, Some(Audit::Drop(_))));
     }
 }
