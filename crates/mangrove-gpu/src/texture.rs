@@ -508,7 +508,8 @@ unsafe impl Sync for Staging {}
 /// get its upload.
 pub(crate) fn host_writes(list: &HostList, resource: This) {
     if let Some(copy) = crate::resource::host_copy(resource) {
-        list.defer_host(move || {
+        // Touches the CPU's bookkeeping of the texture's staging only.
+        list.defer_host_touching(crate::host::Touch::Nothing, move || {
             if copy
                 .host_written
                 .swap(true, std::sync::atomic::Ordering::Relaxed)

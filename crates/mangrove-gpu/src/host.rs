@@ -21,6 +21,7 @@ mod pipelines;
 #[cfg(test)]
 mod present_probe;
 pub(crate) mod same_copy;
+pub(crate) use flight::cpu_reads::Touch;
 #[cfg(test)]
 mod title_copy_tests;
 #[cfg(test)]
@@ -2488,8 +2489,9 @@ enum Step {
     /// their views read, which it names through its argument (host copy,
     /// address, bytes), brought up to date.
     Table(Remake),
-    /// Work that writes host memory only.
-    Host(Box<dyn Fn() + Send>),
+    /// Work that writes host memory only, with what it touches
+    /// (`MANGROVE_CPU_READS_BEHIND`).
+    Host(Box<dyn Fn() + Send>, Touch),
     /// Shaders write a range (address, bytes) of a buffer's host copy;
     /// whether they mark the pages they write (no snapshot then), and
     /// whether their program uses title memory (then the range is withheld
@@ -5594,9 +5596,12 @@ impl HostList {
         copy_mapped(to as *mut u8, src as *const u8, len, false);
         crate::gpu_access::note_filled_at_close(len);
         if mode == crate::gpu_access::Fill::Check {
-            self.deferred().copies.push(Step::Host(Box::new(move || {
-                crate::gpu_access::check_filled(to, src, len);
-            })));
+            self.deferred().copies.push(Step::Host(
+                Box::new(move || {
+                    crate::gpu_access::check_filled(to, src, len);
+                }),
+                Touch::Reads(src, len),
+            ));
             return false;
         }
         true
@@ -6192,7 +6197,7 @@ impl HostList {
                 // `Slot` does: neither holds title memory as it was.
                 Step::Refresh(..)
                 | Step::Slot(..)
-                | Step::Host(_)
+                | Step::Host(..)
                 | Step::Heap(_)
                 | Step::Memory(_)
                 | Step::Constant(..)
@@ -6403,11 +6408,19 @@ impl HostList {
             deferred.budget_zeroed = true;
             let at = data;
             // SAFETY: the list's own mapped word, written before it runs.
-            deferred.copies.push(Step::Host(Box::new(move || unsafe {
-                (at as *mut u32).write_volatile(0)
-            })));
+            deferred.copies.push(Step::Host(
+                Box::new(move || unsafe { (at as *mut u32).write_volatile(0) }),
+                Touch::Budget(at),
+            ));
         }
         Some(gpu)
+    }
+
+    /// The address of the list's indirect-work budget word, if it has one
+    /// (`MANGROVE_CPU_READS_BEHIND`: a flight in the air holding the list
+    /// uses it).
+    pub(crate) fn budget_word(&self) -> Option<usize> {
+        self.budget.get()?.as_ref().map(Budget::data)
     }
 
     /// The indirect-work budget word consumed by the list's last execution.
@@ -6593,8 +6606,17 @@ impl HostList {
     }
 
     /// Runs `work` on host memory at submission, in order with the copies.
+    /// It may touch anything: a flight in the air lands before it runs.
     pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Host(Box::new(work)));
+        self.defer_host_touching(Touch::Unknown, work);
+    }
+
+    /// [`Self::defer_host`] for work that touches only what `touch` says
+    /// (`MANGROVE_CPU_READS_BEHIND`).
+    pub(crate) fn defer_host_touching(&self, touch: Touch, work: impl Fn() + Send + 'static) {
+        self.deferred()
+            .copies
+            .push(Step::Host(Box::new(work), touch));
     }
 
     /// Brings a texture's staging buffer and host texture `copy` up to date
@@ -6766,7 +6788,7 @@ impl HostList {
                 Step::Copy(..) | Step::Move(..) | Step::Fill(..) | Step::Snapshot(..) => 0,
                 Step::Refresh(..) | Step::Constant(..) => 1,
                 Step::Slot(..) => 2,
-                Step::Host(_) => 3,
+                Step::Host(..) => 3,
                 Step::GpuWrite(..) => 4,
                 Step::Texture(..) => 5,
                 Step::Heap(_) => 6,
@@ -6786,7 +6808,7 @@ impl HostList {
                         Step::Copy(..) | Step::Move(..) | Step::Fill(..) | Step::Snapshot(..) => {
                             C::StepCopyUs
                         }
-                        Step::Host(_) => C::StepWorkUs,
+                        Step::Host(..) => C::StepWorkUs,
                         Step::GpuWrite(..) => C::StepGpuWriteUs,
                         Step::Texture(..) => C::StepTextureUs,
                         Step::Heap(_) => C::StepHeapUs,
@@ -6842,9 +6864,22 @@ impl HostList {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
                     }
-                    flight::before_cpu_read(Some((src, len)));
+                    let (kind, label) = if matches!(step, Step::Snapshot(..)) {
+                        (flight::cpu_reads::Kind::Snapshot, "snapshot of constants")
+                    } else {
+                        (flight::cpu_reads::Kind::Fill, "fill of upload memory")
+                    };
+                    // `MANGROVE_CPU_READS_BEHIND=1`: behind a flight that
+                    // writes the source, the copy waits for its landing
+                    // (run by it) instead of landing it first.
+                    let queued = flight::defer_cpu_read(kind, dst, src, len, label);
+                    if !queued {
+                        flight::before_cpu_read(kind, Some((src, len)), label);
+                    }
                     has_ahead = !overlap && flight::has_ahead_footprint();
-                    copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    if !queued {
+                        copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    }
                     if matches!(step, Step::Snapshot(..)) {
                         crate::rewritten::read(&mut batch.constants, src, len, true);
                     }
@@ -6910,8 +6945,8 @@ impl HostList {
                     remake(&mut |s, a, l| batch.add(s, a, l));
                     continue;
                 }
-                Step::Host(work) => {
-                    flight::before_cpu_read(None);
+                Step::Host(work, touch) => {
+                    flight::before_host_step(*touch);
                     has_ahead = !overlap && flight::has_ahead_footprint();
                     batch.finish_gpu_writes();
                     work();
@@ -7069,7 +7104,7 @@ fn step_group_kind(step: &Step, overlap: bool) -> crate::slot_group::Kind {
         Step::Refresh(..) => Kind::Refresh,
         Step::Slot(..) => Kind::Slot,
         Step::Table(_) => Kind::Table,
-        Step::Host(_) => Kind::Host,
+        Step::Host(..) => Kind::Host,
         Step::GpuWrite(shadow, _, _, marked, _) => {
             if *marked || (overlap && shadow.is_aliased()) {
                 Kind::GpuWriteMarked
