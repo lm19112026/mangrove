@@ -402,14 +402,22 @@ fn a_flight_indexing_an_owing_heap_flies_behind_only_flights_marking_no_heap_rea
 struct LandWaitMode {
     prev: u8,
     overlap_prev: u8,
+    reads_prev: u8,
 }
 
 impl LandWaitMode {
     fn new(mode: LandWait) -> Self {
         let overlap_prev = overlap::TEST_MODE.swap(1 + overlap::Mode::On as u8, Ordering::AcqRel);
+        // As the game runs: host steps with a declared footprint do not
+        // land the flight in the air.
+        let reads_prev = super::super::cpu_reads::TEST_MODE.swap(
+            1 + super::super::cpu_reads::Mode::On as u8,
+            Ordering::AcqRel,
+        );
         Self {
             prev: TEST_LAND_WAIT.swap(1 + mode as u8, Ordering::AcqRel),
             overlap_prev,
+            reads_prev,
         }
     }
 }
@@ -421,8 +429,45 @@ impl Drop for LandWaitMode {
             h.finish_flight_now();
         }
         TEST_LAND_WAIT.store(self.prev, Ordering::Release);
+        super::super::cpu_reads::TEST_MODE.store(self.reads_prev, Ordering::Release);
         overlap::TEST_MODE.store(self.overlap_prev, Ordering::Release);
     }
+}
+
+/// A list whose shaders write `value` at `at` of host copy `copy`
+/// (`start`: its first address, one page) through a heap's own unordered view
+/// of it, which no list declares: it marks the page, and the copy is what
+/// the heap's views reach.
+fn heap_write(
+    host: &Host,
+    copy: &Arc<crate::shadow::Shadow>,
+    start: usize,
+    at: usize,
+    value: u32,
+    marks_on_gpu: bool,
+) -> Arc<HostList> {
+    let (src, src_ptr) = host.upload_buffer(64).expect("upload buffer");
+    // SAFETY: mapped 64-byte upload buffer.
+    unsafe { src_ptr.cast::<u32>().write_volatile(value) };
+    let viewed = Arc::new(crate::bindless::Viewed::default());
+    viewed.set_buffer_slot(
+        0,
+        Some((copy, start as u64, crate::watch::PAGE as u64, true)),
+    );
+    let seg = Arc::new(host.new_list().expect("host list"));
+    seg.note_marks();
+    seg.note_unknown_gpu_write();
+    seg.defer_heap(&viewed);
+    seg.copy_buffer(&copy.buffer, copy.offset(at as u64), &src, 0, 4);
+    seg.keep(&src);
+    // The shaders' own mark, set when the list runs, as a real one is.
+    if marks_on_gpu {
+        assert!(crate::shadow::mark_written_on_gpu_for_test(
+            host, &seg, copy, at as u64
+        ));
+    }
+    seg.close();
+    seg
 }
 
 fn land_waits() -> Vec<u64> {
@@ -442,12 +487,18 @@ fn two_host_copies_once(host: &Host, same: bool, pause: bool) -> bool {
     let (q, other) = if same { (p, copy.clone()) } else { host_copy() };
     let (a, b) = (p + 0x80, q + if same { 0x4000 } else { 0x80 });
     crate::shadow::copy_back_marks(&[], false);
-    let (counts, waits) = (marks_counts(), land_waits());
+    let (counts, waits, ahead) = (marks_counts(), land_waits(), ahead_counts());
     TEST_PAUSE_LANDING.store(pause, Ordering::Release);
-    host.execute_flight1(vec![marked_write(host, &copy, a, 0x1111_0001)], vec![]);
+    host.execute_flight1(
+        vec![heap_write(host, &copy, p, a, 0x1111_0001, false)],
+        vec![],
+    );
     let first = flights_in_air(host) == 1;
     assert!(crate::shadow::mark_written_for_test(&copy, a as u64));
-    host.execute_flight1(vec![marked_write(host, &other, b, 0x2222_0002)], vec![]);
+    host.execute_flight1(
+        vec![heap_write(host, &other, q, b, 0x2222_0002, !same)],
+        vec![],
+    );
     let in_air = flights_in_air(host);
     let after = land_waits();
     let decided = if same {
@@ -455,7 +506,9 @@ fn two_host_copies_once(host: &Host, same: bool, pause: bool) -> bool {
     } else {
         in_air == 2 && after[0] - waits[0] == 1
     };
-    assert!(crate::shadow::mark_written_for_test(&other, b as u64));
+    if same {
+        assert!(crate::shadow::mark_written_for_test(&other, b as u64));
+    }
     TEST_PAUSE_LANDING.store(false, Ordering::Release);
     host.finish_flight_now();
     // SAFETY: the flights have landed; valid memory.
@@ -534,16 +587,19 @@ fn land_wait_off_and_check_land_the_flight_ahead_for_host_copies() {
                 let (q, other) = host_copy();
                 let counts = marks_counts();
                 TEST_PAUSE_LANDING.store(true, Ordering::Release);
-                host.execute_flight1(vec![marked_write(host, &copy, p + 0x80, 1)], vec![]);
+                host.execute_flight1(vec![heap_write(host, &copy, p, p + 0x80, 1, false)], vec![]);
                 let first = flights_in_air(host) == 1;
                 assert!(crate::shadow::mark_written_for_test(
                     &copy,
                     (p + 0x80) as u64
                 ));
-                host.execute_flight1(vec![marked_write(host, &other, q + 0x80, 2)], vec![]);
+                host.execute_flight1(
+                    vec![heap_write(host, &other, q, q + 0x80, 2, false)],
+                    vec![],
+                );
                 let landed = flights_in_air(host) == 1
-                    && marks_counts()[1 + NotBehind::Ahead as usize]
-                        - counts[1 + NotBehind::Ahead as usize]
+                    && marks_counts()[1 + NotBehind::HostCopy as usize]
+                        - counts[1 + NotBehind::HostCopy as usize]
                         == 1;
                 assert!(crate::shadow::mark_written_for_test(
                     &other,

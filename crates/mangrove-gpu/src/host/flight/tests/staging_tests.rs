@@ -178,6 +178,16 @@ impl Fixture {
         host.execute(&[&list]);
     }
 
+    /// Leaves the host texture in the state shaders read a heap's textures
+    /// in (as the title's own transitions do).
+    fn to_shader_resource(&self, host: &Host) {
+        let list = host.new_list().expect("state list");
+        let _ = list.move_texture(&self.copy, crate::backend::TextureState::SHADER_RESOURCE.0);
+        list.keep(&self.copy.texture);
+        list.close();
+        host.execute(&[&list]);
+    }
+
     /// A closed list that reads the texture on the GPU: its staging is
     /// brought up to date by the submission (`defer_texture`) and every
     /// subresource is copied into `out` at its footprint.
@@ -332,6 +342,9 @@ fn once(host: &Host, mode: Mode, shape: Shape, writes: Writes, pause: bool, via:
             "the texture is empty before the flights ({shape:?}), given up {}",
             fixture.copy.is_given_up()
         );
+    }
+    if via == Via::Heap {
+        fixture.to_shader_resource(host);
     }
     let (out, out_ptr) = host
         .readback_buffer(fixture.staging.size_bytes())
@@ -571,93 +584,98 @@ fn on_a_chain_of_flights_reading_what_the_one_before_writes_lands_none_in_a_prep
     const FLIGHTS: usize = 4;
     let forced = || overlap::counts()[overlap::Count::Forced as usize];
     let forced_before = forced();
-    let ok = (0..20).any(|_| {
-        crate::resource::evict_unused();
-        let pages: Vec<Pages> = (0..FLIGHTS)
-            .map(|_| Pages::new(crate::watch::PAGE))
-            .collect();
-        for p in &pages {
-            // SAFETY: the page is ours, mapped.
-            unsafe {
-                let bytes = std::slice::from_raw_parts_mut(p.0 as *mut u8, crate::watch::PAGE);
-                for (i, b) in bytes.iter_mut().enumerate() {
-                    *b = (i % 247) as u8 ^ 0x33;
+    let ok = with_max_flights(FLIGHTS, || {
+        (0..20).any(|_| {
+            crate::resource::evict_unused();
+            let pages: Vec<Pages> = (0..FLIGHTS)
+                .map(|_| Pages::new(crate::watch::PAGE))
+                .collect();
+            for p in &pages {
+                // SAFETY: the page is ours, mapped.
+                unsafe {
+                    let bytes = std::slice::from_raw_parts_mut(p.0 as *mut u8, crate::watch::PAGE);
+                    for (i, b) in bytes.iter_mut().enumerate() {
+                        *b = (i % 247) as u8 ^ 0x33;
+                    }
                 }
             }
-        }
-        let fixtures: Vec<Fixture> = pages
-            .iter()
-            .map(|p| Fixture::new(host, p.0, TEXTURE_2D).expect("texture"))
-            .collect();
-        let outs: Vec<_> = fixtures
-            .iter()
-            .map(|f| {
-                let (out, ptr) = host.readback_buffer(f.staging.size_bytes()).expect("out");
-                // SAFETY: our mapped buffer.
-                unsafe { ptr.write_bytes(0, f.staging.size_bytes() as usize) };
-                (out, ptr)
-            })
-            .collect();
-        TEST_PAUSE_LANDING.store(true, Ordering::Release);
-        let before = super::super::landed_by_preparing();
-        // Flight 0 writes page 0; flight i reads texture i - 1 (page i - 1,
-        // written by the flight before it) and writes page i.
-        let first = Arc::new(host.new_list().expect("first list"));
-        first.defer_write(pages[0].0 as *mut u8, Written::Value(0x1000_0001), 4);
-        first.close();
-        host.execute_flight1(vec![first.clone()], vec![]);
-        for i in 1..FLIGHTS {
-            let via = if i % 2 == 0 { Via::Heap } else { Via::List };
-            let list = fixtures[i - 1].reader_writing(
-                host,
-                &outs[i].0,
-                via,
-                Some((pages[i].0, 0x1000_0001 + i as u32)),
-            );
-            host.execute_flight1(vec![list], vec![]);
-        }
-        let in_air = flights_in_air(host);
-        let landed = super::super::landed_by_preparing() - before;
-        let queued: usize = host
-            .flight
-            .lock()
-            .unwrap()
-            .flights
-            .iter()
-            .map(|f| f.late_uploads.len())
-            .sum();
-        let taken = in_air == FLIGHTS;
-        if taken {
-            assert_eq!(landed, 0, "a preparation landed a flight in the air");
-            assert_eq!(queued, FLIGHTS - 1, "one staging queued behind each flight");
-        }
-        TEST_PAUSE_LANDING.store(false, Ordering::Release);
-        assert!(
-            until(Duration::from_secs(10), || !host.has_in_flight()),
-            "the finisher landed every flight"
-        );
-        if taken {
-            for i in 1..FLIGHTS {
-                let f = &fixtures[i - 1];
-                let got = f.texels(outs[i].1);
-                f.staging.invalidate();
-                f.upload_now(host);
-                // SAFETY: our mapped buffer.
-                unsafe { outs[i].1.write_bytes(0, f.staging.size_bytes() as usize) };
-                let oracle = f.reader(host, &outs[i].0);
-                host.execute(&[&*oracle]);
-                assert!(
-                    got == f.texels(outs[i].1),
-                    "flight {i} read texels other than a staging after the landing gives"
-                );
+            let fixtures: Vec<Fixture> = pages
+                .iter()
+                .map(|p| Fixture::new(host, p.0, TEXTURE_2D).expect("texture"))
+                .collect();
+            let outs: Vec<_> = fixtures
+                .iter()
+                .map(|f| {
+                    let (out, ptr) = host.readback_buffer(f.staging.size_bytes()).expect("out");
+                    // SAFETY: our mapped buffer.
+                    unsafe { ptr.write_bytes(0, f.staging.size_bytes() as usize) };
+                    (out, ptr)
+                })
+                .collect();
+            for f in &fixtures {
+                f.to_shader_resource(host);
             }
-        }
-        drop(outs);
-        for f in fixtures {
-            f.release();
-        }
-        first.reset();
-        taken
+            TEST_PAUSE_LANDING.store(true, Ordering::Release);
+            let before = super::super::landed_by_preparing();
+            // Flight 0 writes page 0; flight i reads texture i - 1 (page i - 1,
+            // written by the flight before it) and writes page i.
+            let first = Arc::new(host.new_list().expect("first list"));
+            first.defer_write(pages[0].0 as *mut u8, Written::Value(0x1000_0001), 4);
+            first.close();
+            host.execute_flight1(vec![first.clone()], vec![]);
+            for i in 1..FLIGHTS {
+                let via = if i % 2 == 0 { Via::Heap } else { Via::List };
+                let list = fixtures[i - 1].reader_writing(
+                    host,
+                    &outs[i].0,
+                    via,
+                    Some((pages[i].0, 0x1000_0001 + i as u32)),
+                );
+                host.execute_flight1(vec![list], vec![]);
+            }
+            let in_air = flights_in_air(host);
+            let landed = super::super::landed_by_preparing() - before;
+            let queued: usize = host
+                .flight
+                .lock()
+                .unwrap()
+                .flights
+                .iter()
+                .map(|f| f.late_uploads.len())
+                .sum();
+            let taken = in_air == FLIGHTS;
+            if taken {
+                assert_eq!(landed, 0, "a preparation landed a flight in the air");
+                assert_eq!(queued, FLIGHTS - 1, "one staging queued behind each flight");
+            }
+            TEST_PAUSE_LANDING.store(false, Ordering::Release);
+            assert!(
+                until(Duration::from_secs(10), || !host.has_in_flight()),
+                "the finisher landed every flight"
+            );
+            if taken {
+                for i in 1..FLIGHTS {
+                    let f = &fixtures[i - 1];
+                    let got = f.texels(outs[i].1);
+                    f.staging.invalidate();
+                    f.upload_now(host);
+                    // SAFETY: our mapped buffer.
+                    unsafe { outs[i].1.write_bytes(0, f.staging.size_bytes() as usize) };
+                    let oracle = f.reader(host, &outs[i].0);
+                    host.execute(&[&*oracle]);
+                    assert!(
+                        got == f.texels(outs[i].1),
+                        "flight {i} read texels other than a staging after the landing gives"
+                    );
+                }
+            }
+            drop(outs);
+            for f in fixtures {
+                f.release();
+            }
+            first.reset();
+            taken
+        })
     });
     assert!(ok, "the chain was always landed by another thread first");
     assert_eq!(forced(), forced_before, "the watchdog let go of a wait");

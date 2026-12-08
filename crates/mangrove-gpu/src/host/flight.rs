@@ -1679,7 +1679,24 @@ pub(super) fn before_texture_uploads(
             let met: Vec<&crate::bindless::UploadItem> = heap_late.iter().collect();
             let stagings: Vec<&crate::texture::Staging> = met.iter().map(|(s, _)| &**s).collect();
             staging_behind::note_heap_prep(&stagings);
-            if met.is_empty() || defer_staging(&met) {
+            // The normal upload leaves a texture a heap views readable by
+            // shaders (no list's prelude does it for those); the landing's
+            // copies leave it in the state found: queued only where that
+            // already is the readable one.
+            let readable = |(_, copy): &&crate::bindless::UploadItem| {
+                copy.state.load(Ordering::Relaxed)
+                    == copy.legal_state(crate::backend::TextureState::SHADER_RESOURCE.0)
+            };
+            if !met.iter().all(readable) {
+                staging_behind::note_held(Held::Heaps);
+                cpu_reads::note_landed(cpu_reads::Kind::TextureHeaps);
+                land_ahead(Early::CpuRead);
+                TextureUploads {
+                    landed: true,
+                    checked: None,
+                    now,
+                }
+            } else if met.is_empty() || defer_staging(&met) {
                 staging_behind::note_queued(met.len());
                 TextureUploads {
                     landed: false,

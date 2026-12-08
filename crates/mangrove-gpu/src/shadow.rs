@@ -2684,6 +2684,38 @@ pub(crate) fn mark_written_for_test(copy: &Shadow, address: u64) -> bool {
     true
 }
 
+/// Records into `list` the GPU store that marks the page of title address
+/// `address` of `copy` written, as a shader's store through a view of the
+/// copy does (tests: the mark is set when the list runs, not before). The
+/// dword it stores holds this bit only, so no other bit of its word may be
+/// set when it runs. False where writes through the copy are not marked.
+#[cfg(test)]
+pub(crate) fn mark_written_on_gpu_for_test(
+    host: &crate::host::Host,
+    list: &HostList,
+    copy: &Shadow,
+    address: u64,
+) -> bool {
+    let (Some((bit, _)), Some(b)) = (copy.mark_entry(address), bitmap(false)) else {
+        return false;
+    };
+    let Some((src, ptr)) = host.upload_buffer(64) else {
+        return false;
+    };
+    // SAFETY: a mapped 64-byte upload buffer.
+    unsafe { ptr.cast::<u32>().write_volatile(1 << (bit % 32)) };
+    crate::backend::HostCommands::copy_buffer(
+        list,
+        &b._buffer,
+        u64::from(bit / 32) * 4,
+        &src,
+        0,
+        4,
+    );
+    list.keep(&src);
+    true
+}
+
 /// The owners of the mark bits `ns`, each with its first bit and the bits
 /// of `ns` it owns (a run per owner as `ns` comes): weak references taken
 /// under the marks' lock, upgraded after it is let go. Whatever the caller
