@@ -1533,6 +1533,11 @@ fn staging_bytes(request: &Request) -> u64 {
 /// is between priorities, by bytes: kept). On by default with the soft
 /// pages ([`MANGROVE_SOFT_PAGES`]); `MANGROVE_DSTORAGE_ORDER` overrides.
 fn order_oldest() -> bool {
+    // Each test of the scheduler names its order ([`tests::with_order`]).
+    #[cfg(test)]
+    if let Some(oldest) = tests::ORDER.with(std::cell::Cell::get) {
+        return oldest;
+    }
     static OLDEST: OnceLock<bool> = OnceLock::new();
     *OLDEST.get_or_init(|| {
         match std::env::var("MANGROVE_DSTORAGE_ORDER")
@@ -1541,8 +1546,7 @@ fn order_oldest() -> bool {
         {
             Ok("oldest") => true,
             Ok("fair") => false,
-            // (The scheduler's tests count the fair order.)
-            _ => !cfg!(test) && mangrove_gpu::soft_pages_level() > 0,
+            _ => mangrove_gpu::soft_pages_level() > 0,
         }
     })
 }
@@ -3021,8 +3025,29 @@ mod tests {
         lane.unsubmitted.push(Command::Read(r));
     }
 
+    thread_local! {
+        /// The order this test's thread schedules with (`None`: the
+        /// environment's and the soft pages' choice).
+        pub(super) static ORDER: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Runs `f` once with the fair order and once with the oldest-first
+    /// order (`true`).
+    fn with_order(f: impl Fn(bool)) {
+        for oldest in [false, true] {
+            ORDER.with(|o| o.set(Some(oldest)));
+            f(oldest);
+        }
+        ORDER.with(|o| o.set(None));
+    }
+
     #[test]
     fn priorities_share_by_bytes_about_tenfold() {
+        with_order(priorities_share_in);
+    }
+
+    fn priorities_share_in(oldest: bool) {
         let mut l = lanes(STAGING);
         l.lanes.insert(0, Lane::new(0, 4096));
         l.lanes.insert(1, Lane::new(1, 4096));
@@ -3042,11 +3067,19 @@ mod tests {
         // Normal gets about a tenth of what high and real-time get together.
         assert_eq!(started[1] + started[2], 300, "{started:?}");
         assert_eq!(started[0], 30, "{started:?}");
-        assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
+        if !oldest {
+            // Fair: the two lanes of the class take turns. Oldest first
+            // starts the older lane's batch before the other's.
+            assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
+        }
     }
 
     #[test]
     fn staging_bounds_compressed_bytes_in_flight() {
+        with_order(|_| staging_bounds());
+    }
+
+    fn staging_bounds() {
         let mut l = lanes(100);
         l.lanes.insert(0, Lane::new(0, 64));
         read(&mut l, 0, ZLIB, 60);
