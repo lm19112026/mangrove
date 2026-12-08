@@ -3500,13 +3500,17 @@ fn mapping_refusal(action: &Action) -> Option<Refusal> {
     direct_refusal(&batches)
 }
 
-/// Maps `batches` of `pool` (`pool_pages` pages) with `map`.
+/// Maps `batches` of `pool` (`pool_pages` pages) with `map`. One run is one
+/// landing: with `MANGROVE_MAP_POOL` set, its churn per landing is the
+/// deltas of the copies' counters over it ([`crate::churn::note_landing`]).
 fn map_pages(
     map: crate::resource::PageMapper,
     batches: &[(u64, Vec<PageRange>)],
     pool: u64,
     pool_pages: u32,
 ) {
+    let noting = crate::churn::churn_noting();
+    let before = noting.then(crate::churn::churn_counts);
     let mut ok = true;
     for (destination, ranges) in batches {
         let mut at = *destination;
@@ -3529,6 +3533,11 @@ fn map_pages(
         ONCE.call_once(|| {
             tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed")
         });
+    }
+    if let (Some(before), Some(after)) = (before, noting.then(crate::churn::churn_counts)) {
+        let delta: [u64; crate::churn::KINDS] =
+            std::array::from_fn(|i| after[i].saturating_sub(before[i]));
+        crate::churn::note_landing(delta);
     }
 }
 

@@ -641,6 +641,23 @@ mod map_count {
     }
 }
 
+thread_local! {
+    /// This thread is inside [`map_alias`]'s aliasing: the churn counters
+    /// (`mangrove_gpu::churn`) note the copies' view operations only, not
+    /// the title's own `XMemMapPhysicalPages` calls.
+    static ALIAS_CHURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Notes one churn event of the page-mapping copies (the alias path only,
+/// and only with `MANGROVE_MAP_POOL` set): `calls` calls over `pages`
+/// pages, of kind `mangrove_gpu::churn`'s.
+#[inline]
+fn churn(which: usize, calls: usize, pages: usize) {
+    if ALIAS_CHURN.with(|f| f.get()) && mangrove_gpu::churn::churn_noting() {
+        mangrove_gpu::churn::push(which, calls as u64, pages as u64);
+    }
+}
+
 fn map_runs() -> bool {
     #[cfg(test)]
     if let Some(on) = tests::TEST_MAP_RUNS.with(std::cell::Cell::get) {
@@ -1505,11 +1522,18 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         return ok;
     }
     let mut physical = physical();
-    if map_runs() {
-        alias_in_runs(&mut physical, to, from, len)
-    } else {
-        alias_pages(&mut physical, to, from, len)
-    }
+    // The churn counters note the copies' view operations only: the flag
+    // scopes [`map`] and [`unmap`] below to this call's aliasing.
+    ALIAS_CHURN.with(|f| {
+        let was = f.replace(true);
+        let mapped = if map_runs() {
+            alias_in_runs(&mut physical, to, from, len)
+        } else {
+            alias_pages(&mut physical, to, from, len)
+        };
+        f.set(was);
+        mapped
+    })
 }
 
 fn follows(a: &Slice, b: &Slice) -> bool {
@@ -1533,6 +1557,11 @@ fn alias_in_runs(physical: &mut Physical, to: usize, from: usize, len: usize) ->
         .enumerate()
         .map(|(k, w)| shows(physical, to + k * PAGE, w))
         .collect();
+    churn(
+        mangrove_gpu::churn::NOOPS,
+        0,
+        same.iter().filter(|s| **s).count(),
+    );
     let mut k = 0;
     while k < wanted.len() {
         let mut end = k + 1;
@@ -1576,6 +1605,7 @@ fn alias_pages(physical: &mut Physical, to: usize, from: usize, len: usize) -> b
             return false;
         };
         if shows(physical, to + k, &slice) {
+            churn(mangrove_gpu::churn::NOOPS, 0, 1);
             continue;
         }
         unmap(physical, to + k, PAGE);
@@ -1772,6 +1802,7 @@ fn finish_map(
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
+    churn(mangrove_gpu::churn::MAPS, 1, len / PAGE);
     let Some(view) = try_map_placeholder(physical, base, len, &slice) else {
         #[cfg(test)]
         tests::MAPS.with(|m| m.set(m.get() + 1));
@@ -1923,6 +1954,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         };
+        churn(mangrove_gpu::churn::UNMAPS, 1, size / PAGE);
         if gone != 0 && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }
@@ -2523,6 +2555,81 @@ mod tests {
             assert_eq!(XMemMapPhysicalPages(at, 2, std::ptr::null()), at);
         }
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// The churn counters (`MANGROVE_MAP_POOL`) count the copies' view
+    /// operations per landing: the maps, the unmaps and the pages a
+    /// destination already showed. With `check` every view operation runs
+    /// as before; without the switch nothing is counted.
+    #[test]
+    fn the_churn_counters_count_the_copies_view_operations() {
+        use mangrove_gpu::churn::{MAPS, NOOPS, UNMAPS};
+        mangrove_gpu::churn::set_test_mode(Some(mangrove_gpu::churn::Mode::Check));
+        let counts = || mangrove_gpu::churn::churn_counts();
+        let delta = |before: &[u64; mangrove_gpu::churn::KINDS],
+                     after: &[u64; mangrove_gpu::churn::KINDS],
+                     k: usize| { after[k] - before[k] };
+        let pages = allocate(2);
+        let reserve = || {
+            let at = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                2 * PAGE,
+                MEM_RESERVE | PAGES_64K,
+                0,
+                PAGE_READWRITE,
+            );
+            assert!(!at.is_null());
+            at
+        };
+        let (a, b) = (reserve(), reserve());
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
+
+        // A fresh copy: both destination pages map, nothing is unmapped.
+        let before = counts();
+        assert!(map_alias(b as u64, a as u64, 2 * PAGE as u64));
+        let after = counts();
+        assert_eq!(delta(&before, &after, MAPS), 2);
+        assert_eq!(delta(&before, &after, MAPS + 1), 2);
+        assert_eq!(delta(&before, &after, UNMAPS), 0);
+        assert_eq!(delta(&before, &after, NOOPS + 1), 0);
+
+        // The same copy again: both pages already show, nothing maps.
+        let before = counts();
+        assert!(map_alias(b as u64, a as u64, 2 * PAGE as u64));
+        let after = counts();
+        assert_eq!(delta(&before, &after, NOOPS + 1), 2);
+        assert_eq!(delta(&before, &after, MAPS), 0);
+
+        // One page changed: it unmaps and maps again, the other stays.
+        let one_changed = [pages[1], pages[1]];
+        assert_eq!(XMemMapPhysicalPages(a, 2, one_changed.as_ptr()), a);
+        let before = counts();
+        assert!(map_alias(b as u64, a as u64, 2 * PAGE as u64));
+        let after = counts();
+        assert_eq!(delta(&before, &after, MAPS), 1);
+        assert_eq!(delta(&before, &after, UNMAPS), 1);
+        assert_eq!(delta(&before, &after, NOOPS + 1), 1);
+
+        // An unmapped destination page, mapped again from the same source:
+        // one unmap and one map (the pool comes with `1`).
+        let before = counts();
+        assert!(map_alias(b as u64, 0, PAGE as u64));
+        assert!(map_alias(b as u64, a as u64, PAGE as u64));
+        let after = counts();
+        assert_eq!(delta(&before, &after, UNMAPS), 1);
+        assert_eq!(delta(&before, &after, MAPS), 1);
+
+        // Without the switch nothing is counted.
+        mangrove_gpu::churn::set_test_mode(Some(mangrove_gpu::churn::Mode::Off));
+        let before = counts();
+        assert!(map_alias(b as u64, a as u64, 2 * PAGE as u64));
+        assert_eq!(counts(), before);
+
+        for at in [a, b] {
+            assert_eq!(XMemMapPhysicalPages(at, 2, std::ptr::null()), at);
+        }
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        mangrove_gpu::churn::set_test_mode(None);
     }
 
     #[test]

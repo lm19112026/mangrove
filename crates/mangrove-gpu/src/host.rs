@@ -9937,6 +9937,7 @@ impl Meter {
             // submit worker did instead, and how long the host GPU waited.
             flight::log_frame(report_frames);
             crate::queue::log_drains(report_frames);
+            crate::churn::log(report_frames);
             crate::queue::log_title_lock(report_frames);
             if let Some(line) = crate::descriptor::mirror_defer_line(report_frames) {
                 tracing::info!("{line}");
