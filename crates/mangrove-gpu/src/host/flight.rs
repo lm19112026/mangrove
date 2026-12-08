@@ -3837,7 +3837,7 @@ impl Host {
         } else {
             None
         };
-        let async_here = use_async_queue
+        let mut async_here = use_async_queue
             && !splitting
             && crate::host::async_compute_enabled()
             && (!crate::direct::active() || crate::host::async_compute_direct())
@@ -3849,13 +3849,13 @@ impl Host {
             .max(marks_wait);
         // The texture staging copies of a landing run on a compute queue,
         // which is the second Metal lane (`staging_behind`): a wait for that
-        // landing queued on the second lane (a flight flown there, or a cut
-        // one's second queue) would stand ahead of them while the landing
-        // waits for them to finish. Such a flight lands the one it is behind
-        // first.
-        let waits_on_second_lane = async_here || (splitting && super::overlap::split_landed_wait());
+        // landing queued on the second lane would stand ahead of them while
+        // the landing waits for them to finish. A flight that would fly
+        // whole on the second host queue flies on the host queue instead,
+        // where its wait is free of them; a cut one (its second queue waits
+        // on the lane) lands the one it is behind first.
         if let Some(v) = landed_wait
-            && waits_on_second_lane
+            && (async_here || (splitting && super::overlap::split_landed_wait()))
             && !hold
             && self
                 .flight
@@ -3865,9 +3865,14 @@ impl Host {
                 .iter()
                 .any(|f| f.fence_value <= v && f.ledger.has_stages())
         {
-            super::overlap::add(super::overlap::Count::LandedFirst, 1);
-            land_ahead(Early::InPlace);
-            landed_wait = None;
+            if async_here {
+                async_here = false;
+                super::overlap::add(super::overlap::Count::StagingHostQueue, 1);
+            } else {
+                super::overlap::add(super::overlap::Count::LandedFirst, 1);
+                land_ahead(Early::InPlace);
+                landed_wait = None;
+            }
         }
         if landed_wait.is_some() {
             super::overlap::add(super::overlap::Count::Behind, 1);

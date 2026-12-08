@@ -395,18 +395,16 @@ fn once(host: &Host, mode: Mode, shape: Shape, writes: Writes, pause: bool, via:
     // Without the second Metal queue of our D3D12 (`MANGROVE_ASYNC_QUEUE=1`)
     // there is nowhere to run the copies, and the flight lands first.
     let queued_on = mode == Mode::On && staging_behind::available(host);
-    // A flight on the second host queue cannot wait there for a landing
-    // whose staging copies run on that queue: it lands it first.
-    let lands_first = second && queued_on && matches!(writes, Writes::TheTexture);
+    // A flight asked for the second host queue cannot wait there for a
+    // landing whose staging copies run on that queue: it flies on the host
+    // queue, behind the flight in the air all the same.
     let expected_in_air = match (queued_on, writes) {
-        _ if lands_first => 1,
         (true, _) | (_, Writes::Elsewhere) => 2,
         _ => 1,
     };
-    let expected_queued =
-        usize::from(queued_on && !lands_first && matches!(writes, Writes::TheTexture));
+    let expected_queued = usize::from(queued_on && matches!(writes, Writes::TheTexture));
     let taken = first && in_air == expected_in_air;
-    if taken && queued_on && !lands_first && matches!(writes, Writes::TheTexture) {
+    if taken && queued_on && matches!(writes, Writes::TheTexture) {
         assert_eq!(
             by_preparing, 0,
             "the preparation landed the flight in the air ({mode:?}, {writes:?}, {shape:?}, {via:?})"
@@ -724,11 +722,12 @@ fn ledger_on_a_heap_texture_in_another_state_is_moved_and_staged_at_the_landing(
     }
 }
 
-/// A flight flown whole on the second host queue behind a landing with
-/// staging copies: the queue would wait for the landing ahead of the very
-/// copies the landing waits for (both on the second Metal lane), and only
-/// the watchdog's let-go (3 s) ended it. It lands that flight first now:
-/// no wait let go, the texels a landing first gives, and fast.
+/// A flight asked for the second host queue behind a landing with staging
+/// copies: the queue would wait for the landing ahead of the very copies the
+/// landing waits for (both on the second Metal lane), and only the
+/// watchdog's let-go (3 s) ended it. It flies on the host queue now, behind
+/// the flight in the air: no wait let go, the texels a landing first gives,
+/// and fast.
 #[test]
 fn ledger_on_a_flight_on_the_second_queue_never_waits_for_a_landing_that_stages_there() {
     let Some(host) = host() else {

@@ -213,9 +213,13 @@ pub(crate) enum Count {
     SplitWaits,
     SplitLanded,
     NoWaitLanded,
+    /// Flights that would have flown whole on the second host queue, flown
+    /// on the host queue instead because the landing they wait for stages
+    /// textures on the second lane.
+    StagingHostQueue,
 }
 
-const COUNTS: usize = Count::NoWaitLanded as usize + 1;
+const COUNTS: usize = Count::StagingHostQueue as usize + 1;
 
 static COUNTERS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -591,7 +595,7 @@ pub(crate) fn log(frames: f64) {
                  done with a flight to its landing signal {:.2} ms per landing ({} landings); waits let go by the \
                  watchdog {}; of the flights prepared behind them, cut over both host queues: waiting on the GPU \
                  {:.1}, landed first for being cut {:.1} (MANGROVE_SPLIT_LANDED_WAIT {}); landed first for no GPU \
-                 wait here {:.1}",
+                 wait here {:.1}; flown on the host queue instead of the second one for a landing that stages on it {:.1}",
                 per(Count::Behind as usize),
                 per(Count::GpuWaits as usize),
                 per(Count::Landed as usize),
@@ -603,6 +607,7 @@ pub(crate) fn log(frames: f64) {
                 per(Count::SplitLanded as usize),
                 if split_landed_wait() { "on" } else { "off" },
                 per(Count::NoWaitLanded as usize),
+                per(Count::StagingHostQueue as usize),
             )
         }
     };
