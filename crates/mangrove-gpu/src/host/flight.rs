@@ -1104,9 +1104,7 @@ impl Writes {
             return Vec::new();
         }
         let mut spans = self.spans.clone();
-        for &(from, to) in &self.spans {
-            spans.extend(crate::watch::alias_spans(from, to.saturating_sub(from)));
-        }
+        spans.extend(crate::watch::alias_spans_of(&self.spans));
         spans.sort_unstable();
         let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
         for (from, to) in spans {
@@ -1143,19 +1141,17 @@ impl Writes {
         // the same memory at other addresses (`crate::watch::alias_pages`)
         // are written with it, and a preparation behind it keeps off those
         // too.
-        let mut elsewhere: Vec<(usize, usize)> = Vec::new();
-        let mut added = 0u64;
-        for &(from, to) in &w.spans {
-            for (a, b) in crate::watch::alias_spans(from, to - from) {
-                added += ((b - a) / crate::watch::PAGE) as u64;
-                elsewhere.push((a, b));
-            }
-        }
+        let alias_started = std::time::Instant::now();
+        let elsewhere = crate::watch::alias_spans_of(&w.spans);
+        ELSEWHERE[4].fetch_add(alias_started.elapsed().as_micros() as u64, Ordering::Relaxed);
         if !elsewhere.is_empty() {
-            ELSEWHERE[0].fetch_add(added, Ordering::Relaxed);
+            let added: usize = elsewhere.iter().map(|&(a, b)| (b - a) / crate::watch::PAGE).sum();
+            ELSEWHERE[0].fetch_add(added as u64, Ordering::Relaxed);
             w.spans.extend(elsewhere);
             w.seal();
         }
+        ELSEWHERE[5].fetch_add(alias_started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        ELSEWHERE[6].fetch_add(w.spans.len() as u64, Ordering::Relaxed);
         // A host copy lying over a page it writes (in place under the copy,
         // or through another address) is not written by its shaders: its
         // tracker hears of the write at the landing, and until then the copy
@@ -1271,7 +1267,7 @@ impl Drop for CopyShownOff {
 /// showing, at another address, memory the flight writes, and footprints
 /// taken as writing at unknown addresses because a host copy shows pages
 /// they write ([`Writes::behind`]).
-static ELSEWHERE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static ELSEWHERE: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// Whether the current preparation has an in-flight footprint to check.
 pub(crate) fn has_ahead_footprint() -> bool {
@@ -3263,7 +3259,7 @@ pub(crate) fn log_frame(frames: f64) {
              what it writes {:.1}, CPU reads {:.1}, page tables it reads {:.1}, first reads it may make {:.1}, \
              its run done {:.1}, the settle of its writes at unknown addresses {:.1} (MANGROVE_SPEC_PREP); pages \
              at other addresses added to flights' writes {:.0}, preparations behind flights whose written pages a \
-             host copy shows {:.1} (settled with MANGROVE_SPEC_PREP, else landed first); building those footprints took {:.2} ms per frame, of it looking for host copies over them {:.2} ms; the alias run view was remade {:.2}x taking {:.2} ms",
+             host copy shows {:.1} (settled with MANGROVE_SPEC_PREP, else landed first); building those footprints took {:.2} ms per frame, of it looking for host copies over them {:.2} ms; the alias ranges {:.2} ms, with the merge {:.2} ms, {:.0} spans in a footprint; the alias run view refreshed {:.0} pages a frame taking {:.2} ms",
             per(ahead[0]),
             per(ahead[1]),
             per(ahead[2]),
@@ -3285,8 +3281,11 @@ pub(crate) fn log_frame(frames: f64) {
             per(elsewhere[1]),
             per(elsewhere[2]) / 1000.0,
             per(elsewhere[3]) / 1000.0,
+            per(elsewhere[4]) / 1000.0,
+            per(elsewhere[5]) / 1000.0,
+            per(elsewhere[6]),
             per(crate::watch::ALIAS_RUNS_BUILT[0].swap(0, Ordering::Relaxed)),
-            per(crate::watch::ALIAS_RUNS_BUILT[1].swap(0, Ordering::Relaxed)) / 1000.0,
+            per(crate::watch::ALIAS_RUNS_BUILT[1].swap(0, Ordering::Relaxed)) / 1_000_000.0,
         );
         report_land_sites(frames);
         #[cfg(feature = "diagnostics")]
