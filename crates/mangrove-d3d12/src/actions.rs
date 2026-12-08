@@ -68,7 +68,10 @@ pub(crate) fn on() -> bool {
 /// which only adds up what passes there are (no command waits for another
 /// part's, so the lists may be encoded in parts).
 pub(crate) fn counting_in_order() -> bool {
-    on() || memoryless() || g3_count() || pass_actions() != PassActions::Off || pass_merge() != PassActions::Off
+    on() || memoryless()
+        || g3_count()
+        || pass_actions() != PassActions::Off
+        || pass_merge() != PassActions::Off
 }
 
 /// Whether passes' attachments are counted ([`on`] or [`memoryless`] or

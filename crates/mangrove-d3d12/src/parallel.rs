@@ -80,7 +80,11 @@ pub(crate) fn config() -> Config {
             let line = format!(
                 "mangrove-d3d12: a submission's lists {} on up to {} threads \
                  ({}), parts of {} commands or more",
-                if c.check { "planned (not run)" } else { "encoded" },
+                if c.check {
+                    "planned (not run)"
+                } else {
+                    "encoded"
+                },
                 c.threads,
                 if c.relaxed {
                     "MANGROVE_ENCODE_PARALLEL"
@@ -230,11 +234,7 @@ pub(crate) fn decide(lists: &[Arc<Recorded>], batch: &Batch) -> Plan {
     if n < 2 {
         return Plan::Serial(Why::Small);
     }
-    if order::mode() != order::Mode::Chain
-        || submit::sync()
-        || submit::profile()
-        || trace_on()
-    {
+    if order::mode() != order::Mode::Chain || submit::sync() || submit::profile() || trace_on() {
         return Plan::Serial(Why::Order);
     }
     if batch.lane != 0 || (!cfg.relaxed && lanes::active()) {
@@ -352,7 +352,7 @@ pub(crate) fn plan(lists: &[Arc<Recorded>], batch: &Batch) -> Planned {
     add(St::Submissions, 1);
     match d {
         Plan::Serial(why) => {
-                    WHY_COUNT[why as usize].fetch_add(1, Ordering::Relaxed);
+            WHY_COUNT[why as usize].fetch_add(1, Ordering::Relaxed);
             Planned::default()
         }
         Plan::Parts(cuts, costs) => {
@@ -435,7 +435,10 @@ pub(crate) fn report(per: f64, unit: &str) -> Option<String> {
         return None;
     }
     let v: Vec<u64> = STAT.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
-    let why: Vec<u64> = WHY_COUNT.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+    let why: Vec<u64> = WHY_COUNT
+        .iter()
+        .map(|a| a.swap(0, Ordering::Relaxed))
+        .collect();
     let g = |s: St| v[s as usize] as f64;
     let ms = |s: St| g(s) / 1e3 / per;
     let n = |s: St| g(s) / per;

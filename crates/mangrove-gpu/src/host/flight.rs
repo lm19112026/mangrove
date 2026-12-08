@@ -4396,10 +4396,8 @@ impl LandClock {
             LAND_US[who][i].fetch_add(*us, Ordering::Relaxed);
         }
         LAND_US[who][LAND_PHASES].fetch_add(1, Ordering::Relaxed);
-        LAND_US[who][LAND_PHASES + 1].fetch_add(
-            self.started.elapsed().as_micros() as u64,
-            Ordering::Relaxed,
-        );
+        LAND_US[who][LAND_PHASES + 1]
+            .fetch_add(self.started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 }
 
