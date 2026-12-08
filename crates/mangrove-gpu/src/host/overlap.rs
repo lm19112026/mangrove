@@ -249,32 +249,136 @@ unsafe impl Sync for Landed {}
 type WaitCpu =
     unsafe extern "system" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, u64) -> HRESULT;
 
-static LANDED: OnceLock<Option<Landed>> = OnceLock::new();
+/// What the landings have done, and the fence that tells the GPU: the value
+/// is recorded whether or not the fence exists yet, and the fence is brought
+/// up to it when it is made, so a wait for a landing that came before the
+/// first wait was taken is met (a flight waiting for a landing no signal
+/// would ever repeat hung the GPU: n12-all-warm).
+pub(crate) struct Tracker {
+    fence: OnceLock<Option<Landed>>,
+    /// The highest flight value a landing has finished.
+    landed: AtomicU64,
+    /// The highest value the fence was signalled to.
+    signalled: AtomicU64,
+    /// Held while the fence is signalled, which keeps its values rising.
+    signalling: std::sync::Mutex<()>,
+}
 
-/// The highest flight value a landing signalled ([`landed`]).
-static LANDED_VALUE: AtomicU64 = AtomicU64::new(0);
+impl Tracker {
+    pub(crate) const fn new() -> Self {
+        Self {
+            fence: OnceLock::new(),
+            landed: AtomicU64::new(0),
+            signalled: AtomicU64::new(0),
+            signalling: std::sync::Mutex::new(()),
+        }
+    }
+
+    /// The fence, made on first use and brought up to the landings so far.
+    fn fence(&self, host: &Host) -> Option<&Landed> {
+        let l = self
+            .fence
+            .get_or_init(|| {
+                // SAFETY: a plain fence creation on our device.
+                let fence: ID3D12Fence =
+                    match unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) } {
+                        Ok(f) => f,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "MANGROVE_FLIGHTS_OVERLAP: no landing fence, flights land first");
+                            return None;
+                        }
+                    };
+                Some(Landed {
+                    fence,
+                    ours: wait_cpu_call(),
+                })
+            })
+            .as_ref()?;
+        // A landing that finished while the fence was not there yet only
+        // recorded its value: signal it now (and again for one that raced
+        // with the first signal: each landing records, then looks for the
+        // fence, which is set before this runs).
+        self.flush(l);
+        Some(l)
+    }
+
+    /// Signals the fence up to the highest landed value.
+    fn flush(&self, l: &Landed) {
+        if self.landed.load(Ordering::Acquire) <= self.signalled.load(Ordering::Acquire) {
+            return;
+        }
+        let _held = self.signalling.lock().unwrap_or_else(|e| e.into_inner());
+        let v = self.landed.load(Ordering::Acquire);
+        if v > self.signalled.load(Ordering::Acquire) {
+            // SAFETY: a CPU signal of our fence.
+            match unsafe { l.fence.Signal(v) } {
+                Ok(()) => self.signalled.store(v, Ordering::Release),
+                Err(e) => {
+                    tracing::error!(error = %e, value = v, "MANGROVE_FLIGHTS_OVERLAP: the landing fence was not signalled");
+                }
+            }
+        }
+    }
+
+    /// The landing of flight `value` is done: recorded, and signalled if the
+    /// fence exists. False where a later value was recorded already.
+    pub(crate) fn land(&self, value: u64) -> bool {
+        let raised = self.landed.fetch_max(value, Ordering::AcqRel) < value;
+        if let Some(Some(l)) = self.fence.get() {
+            self.flush(l);
+        }
+        raised
+    }
+
+    /// The highest landed value.
+    pub(crate) fn value(&self) -> u64 {
+        self.landed.load(Ordering::Acquire)
+    }
+
+    /// Before a flight's lists are given to `queue`: the queue waits on the
+    /// GPU until the flight of `value` has landed. False where it did not
+    /// (no fence, or the queue refused it).
+    pub(crate) fn wait(&self, host: &Host, queue: &ID3D12CommandQueue, value: u64) -> bool {
+        let Some(l) = self.fence(host) else {
+            return false;
+        };
+        // The fence has every landing so far: one of `value` or later makes
+        // the wait pointless.
+        if self.value() >= value {
+            return true;
+        }
+        match l.ours {
+            // SAFETY: our queue and fence, live.
+            Some(call) => (unsafe { call(queue.as_raw(), l.fence.as_raw(), value) }) == HRESULT(0),
+            // SAFETY: a plain queue wait on our fence.
+            None => unsafe { queue.Wait(&l.fence, value) }.is_ok(),
+        }
+    }
+
+    /// Tests: the fence's completed value (0 without a fence).
+    #[cfg(test)]
+    pub(crate) fn completed(&self) -> u64 {
+        self.fence
+            .get()
+            .and_then(Option::as_ref)
+            // SAFETY: a plain query.
+            .map_or(0, |l| unsafe { l.fence.GetCompletedValue() })
+    }
+
+    /// Tests: makes the fence now.
+    #[cfg(test)]
+    pub(crate) fn make(&self, host: &Host) -> bool {
+        self.fence(host).is_some()
+    }
+}
+
+static GLOBAL: Tracker = Tracker::new();
 
 /// The highest flight value a queue waits for on the GPU ([`gpu_wait`]).
 static WAITED_VALUE: AtomicU64 = AtomicU64::new(0);
 
 fn landed_fence(host: &Host) -> Option<&'static Landed> {
-    LANDED
-        .get_or_init(|| {
-            // SAFETY: a plain fence creation on our device.
-            let fence: ID3D12Fence =
-                match unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) } {
-                    Ok(f) => f,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "MANGROVE_FLIGHTS_OVERLAP: no landing fence, flights land first");
-                        return None;
-                    }
-                };
-            Some(Landed {
-                fence,
-                ours: wait_cpu_call(),
-            })
-        })
-        .as_ref()
+    GLOBAL.fence(host)
 }
 
 /// Our D3D12's `MangroveQueueWaitCpu`, where the host D3D12 is ours.
@@ -324,19 +428,12 @@ pub(crate) fn gpu_wait_available(host: &Host) -> bool {
 /// False where the wait was not taken (the caller has landed it first, as
 /// [`gpu_wait_available`] said); true where it was, or the flight has landed.
 pub(crate) fn gpu_wait(host: &Host, queue: &ID3D12CommandQueue, value: u64) -> bool {
-    if LANDED_VALUE.load(Ordering::Acquire) >= value {
+    let landed_already = GLOBAL.value() >= value;
+    let taken = GLOBAL.wait(host, queue, value);
+    if landed_already && taken {
         add(Count::Landed, 1);
         return true;
     }
-    let Some(l) = landed_fence(host) else {
-        return false;
-    };
-    let taken = match l.ours {
-        // SAFETY: our queue and fence, live.
-        Some(call) => (unsafe { call(queue.as_raw(), l.fence.as_raw(), value) }) == HRESULT(0),
-        // SAFETY: a plain queue wait on our fence.
-        None => unsafe { queue.Wait(&l.fence, value) }.is_ok(),
-    };
     if taken {
         add(Count::GpuWaits, 1);
         WAITED_VALUE.fetch_max(value, Ordering::AcqRel);
@@ -358,19 +455,12 @@ pub(crate) fn gpu_wait(host: &Host, queue: &ID3D12CommandQueue, value: u64) -> b
 /// its value, which lets the flights waiting for it run on the GPU.
 /// `gpu_done`: when the GPU was done with it. Nothing with the switch off.
 pub(crate) fn landed(value: u64, gpu_done: Instant) {
-    if !on() {
+    if !on() && !super::flight::cpu_reads::on() && !super::flight::staging_behind::on() {
         return;
     }
-    let Some(l) = LANDED.get().and_then(Option::as_ref) else {
-        return;
-    };
     // Landings are in order; a value the watchdog signalled ahead stays.
-    if LANDED_VALUE.fetch_max(value, Ordering::AcqRel) >= value {
+    if !GLOBAL.land(value) {
         return;
-    }
-    // SAFETY: a CPU signal of our fence.
-    if let Err(e) = unsafe { l.fence.Signal(value) } {
-        tracing::error!(error = %e, value, "MANGROVE_FLIGHTS_OVERLAP: the landing fence was not signalled");
     }
     add(Count::Landings, 1);
     add(Count::LandingUs, gpu_done.elapsed().as_micros() as u64);
@@ -401,7 +491,7 @@ fn watchdog() {
                     std::thread::sleep(Duration::from_millis(100));
                     let (waited, landed) = (
                         WAITED_VALUE.load(Ordering::Acquire),
-                        LANDED_VALUE.load(Ordering::Acquire),
+                        GLOBAL.value(),
                     );
                     let now = Instant::now();
                     if waited <= landed {
@@ -411,12 +501,7 @@ fn watchdog() {
                     if last.0 != landed || last.1.is_none() {
                         last = (landed, Some(now));
                     }
-                    if stuck(waited, landed, last.1, now)
-                        && let Some(l) = LANDED.get().and_then(Option::as_ref)
-                        && LANDED_VALUE.fetch_max(waited, Ordering::AcqRel) < waited
-                    {
-                        // SAFETY: a CPU signal of our fence.
-                        let _ = unsafe { l.fence.Signal(waited) };
+                    if stuck(waited, landed, last.1, now) && GLOBAL.land(waited) {
                         add(Count::Forced, 1);
                         tracing::error!(
                             waited,
@@ -486,7 +571,7 @@ pub(crate) fn add_wait(waited: Duration) {
 /// Tests: the highest flight value a landing signalled.
 #[cfg(test)]
 pub(crate) fn landed_value() -> u64 {
-    LANDED_VALUE.load(Ordering::Acquire)
+    GLOBAL.value()
 }
 
 #[cfg(test)]

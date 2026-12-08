@@ -34,7 +34,9 @@ use super::calls::{LeftOut, Path};
 use super::{Batch, Holding, Host, HostList, Mark};
 use crate::object::This;
 
+pub(crate) mod cpu_reads;
 pub(crate) mod split;
+pub(crate) mod staging_behind;
 pub(crate) mod sync_lands;
 
 /// Whether asynchronous submission launching (`ExecuteCommandLists` + `Signal`
@@ -969,6 +971,11 @@ pub(crate) struct Writes {
     /// into memory read in place, taken as known: a flight launched behind
     /// it waits for its landing on the GPU (`super::overlap`).
     in_place: bool,
+    /// `MANGROVE_CPU_READS_BEHIND`: the sealed spans of what it writes at
+    /// known addresses (declared ranges, bottom-of-pipe and other landing
+    /// writes), before the copies its shaders may mark are added
+    /// ([`Self::behind`]); empty with the switch off.
+    exact: Vec<(usize, usize)>,
 }
 
 impl Writes {
@@ -1119,6 +1126,11 @@ impl Writes {
     /// flight's shaders could mark).
     fn behind(&self) -> Self {
         let mut w = self.clone();
+        if cpu_reads::active() {
+            let mut known = self.clone();
+            known.seal();
+            w.exact = known.spans;
+        }
         if w.marks {
             for (copy, from, len, aliased_only) in crate::shadow::mark_owner_extents() {
                 if aliased_only {
@@ -1331,13 +1343,24 @@ pub(crate) fn before_gpu_write(copy: usize, address: usize, len: usize) {
 }
 
 /// Before a preparation reads title memory on the CPU: `[address, address
-/// + len)`, or anything (`None`, host work).
-pub(crate) fn before_cpu_read(range: Option<(usize, usize)>) {
+/// + len)`, or anything (`None`, host work). `kind` and `label` name the
+/// read for `MANGROVE_CPU_READS_BEHIND`'s report.
+pub(crate) fn before_cpu_read(
+    kind: cpu_reads::Kind,
+    range: Option<(usize, usize)>,
+    label: &'static str,
+) {
     // `MANGROVE_GPU_ACCESS_PROOF=1`: a read of memory the console's GPU only
     // reads cannot see anything a flight in the air writes.
     if range.is_some_and(|(address, len)| crate::gpu_access::proves_unwritten(address, len)) {
         return;
     }
+    cpu_reads::note(kind, range, label);
+    land_for_read(kind, range);
+}
+
+/// Lands the flights in the air if a read of `range` meets what they write.
+fn land_for_read(kind: cpu_reads::Kind, range: Option<(usize, usize)>) {
     let hit = AHEAD_OF.with(|w| {
         w.borrow().as_ref().is_some_and(|w| {
             w.unknown != 0
@@ -1346,8 +1369,130 @@ pub(crate) fn before_cpu_read(range: Option<(usize, usize)>) {
         })
     });
     if hit {
+        cpu_reads::note_landed(kind);
         land_ahead(Early::CpuRead);
     }
+}
+
+/// Before a host step runs in a preparation (`Step::Host`): what it touches
+/// decides whether a flight in the air lands first. Undeclared work may
+/// touch anything and lands it; with `MANGROVE_CPU_READS_BEHIND=1` work with
+/// a declared footprint lands it only if it meets the flight.
+pub(crate) fn before_host_step(touch: cpu_reads::Touch) {
+    use cpu_reads::{Kind, Touch};
+    let (kind, range) = match touch {
+        Touch::Unknown => (Kind::HostUnknown, None),
+        Touch::Nothing => (Kind::HostNothing, None),
+        Touch::Budget(_) => (Kind::HostBudget, None),
+        Touch::Reads(address, len) => (Kind::HostReads, Some((address, len))),
+    };
+    cpu_reads::note(kind, range, "host step");
+    if !cpu_reads::on() {
+        land_for_read(kind, None);
+        return;
+    }
+    match touch {
+        Touch::Unknown => land_for_read(kind, None),
+        Touch::Nothing => {}
+        Touch::Budget(at) => {
+            if budget_in_air(at) {
+                cpu_reads::note_hold(kind);
+                cpu_reads::note_landed(kind);
+                land_ahead(Early::CpuRead);
+            }
+        }
+        Touch::Reads(address, len) => {
+            if !crate::gpu_access::proves_unwritten(address, len) {
+                land_for_read(kind, range);
+            }
+        }
+    }
+}
+
+/// Whether a flight in the air holds a list that owns the indirect-work
+/// budget word at `at`, which a host step of this preparation would zero.
+fn budget_in_air(at: usize) -> bool {
+    let Some((host, _)) = PREPARING_AHEAD.with(std::cell::Cell::get) else {
+        return false;
+    };
+    // SAFETY: as in `land_ahead`: set by this thread's preparation, under
+    // the lock that keeps the host alive.
+    let host = unsafe { &*host };
+    let state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
+    state
+        .flights
+        .iter()
+        .any(|f| f.segments.iter().any(|s| s.budget_word() == Some(at)))
+}
+
+/// `MANGROVE_CPU_READS_BEHIND=1`: a title-memory read of this preparation
+/// (`Step::Fill`, `Step::Snapshot`: `len` bytes at `src` into the list's
+/// scratch at `dst`) that meets what the flight in the air writes is not
+/// made now: it is queued on the newest flight in the air, whose landing
+/// runs it once its writes are in title memory, and the new flight is
+/// launched with the GPU wait for that landing. True where it was queued
+/// (the caller makes no copy); false where it is to be made as ever (the
+/// switch is off, the read meets nothing, or the flight writes at unknown
+/// addresses).
+pub(crate) fn defer_cpu_read(
+    kind: cpu_reads::Kind,
+    dst: usize,
+    src: usize,
+    len: usize,
+    label: &'static str,
+) -> bool {
+    if !cpu_reads::on() || crate::gpu_access::proves_unwritten(src, len) {
+        return false;
+    }
+    let hit = AHEAD_OF.with(|w| {
+        w.borrow()
+            .as_ref()
+            .is_some_and(|w| w.unknown == 0 && w.overlaps(src, src.saturating_add(len)))
+    });
+    if !hit {
+        return false;
+    }
+    let Some((host, _)) = PREPARING_AHEAD.with(std::cell::Cell::get) else {
+        return false;
+    };
+    // SAFETY: as in `land_ahead`.
+    let host = unsafe { &*host };
+    let queued = {
+        let mut state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
+        match state.flights.back_mut() {
+            Some(newest) => {
+                newest
+                    .deferred_reads
+                    .push(cpu_reads::Queued { dst, src, len });
+                true
+            }
+            None => false,
+        }
+    };
+    if queued {
+        cpu_reads::note(kind, Some((src, len)), label);
+    }
+    queued
+}
+
+/// Whether a read queued for the landing of the newest flight in the air
+/// has a source overlapping `[from, to)`: a write there lands it first.
+fn queued_reads_overlap(from: usize, to: usize) -> bool {
+    let Some((host, _)) = PREPARING_AHEAD.with(std::cell::Cell::get) else {
+        return false;
+    };
+    // SAFETY: as in `land_ahead`.
+    let host = unsafe { &*host };
+    let state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
+    state.flights.back().is_some_and(|f| {
+        f.deferred_reads
+            .iter()
+            .any(|r| r.src < to && from < r.src.saturating_add(r.len))
+            || f.late_uploads.iter().any(|l| {
+                let (at, len) = l.range();
+                at < to && from < at.saturating_add(len)
+            })
+    })
 }
 
 /// Whether `[from, to)` shares a byte with sorted, non-overlapping `spans`.
@@ -1358,11 +1503,46 @@ fn spans_overlap(spans: &[(usize, usize)], from: usize, to: usize) -> bool {
         .is_some_and(|&(start, _)| start < to && from < to)
 }
 
+/// What [`before_texture_uploads`] decided.
+pub(super) struct TextureUploads {
+    /// The flights in the air were landed first.
+    pub(super) landed: bool,
+    /// The pre-verified upload work of a preparation that did not land
+    /// ([`crate::bindless::collect_checked_work`]).
+    pub(super) checked: Option<Vec<crate::bindless::UploadItem>>,
+    /// The textures the submission stages now: those of its lists less the
+    /// ones queued for a landing (`MANGROVE_STAGING_BEHIND=1`); none where
+    /// nothing was queued.
+    pub(super) now: Option<Vec<crate::bindless::UploadItem>>,
+}
+
+impl TextureUploads {
+    fn landed() -> Self {
+        Self {
+            landed: true,
+            checked: None,
+            now: None,
+        }
+    }
+
+    fn unchanged() -> Self {
+        Self {
+            landed: false,
+            checked: None,
+            now: None,
+        }
+    }
+}
+
 /// Lands a flight before texture staging reads bytes that its copy-back can
 /// change, or returns the pre-verified upload work when every direct and
 /// bindless texture source (including currently-clean heap textures whose
 /// title memory or alias pages could be dirtied by copy-back) is disjoint from
 /// the in-flight writes.
+///
+/// With `MANGROVE_STAGING_BEHIND=1` the direct textures whose memory meets the
+/// writes do not land the flight: they are queued on it and staged by its
+/// landing ([`staging_behind`]).
 ///
 /// When `MANGROVE_HEAP_WORKER` is enabled, keeps the conservative landing for
 /// heap uploads because the background worker reads title memory outside this
@@ -1370,13 +1550,29 @@ fn spans_overlap(spans: &[(usize, usize)], from: usize, to: usize) -> bool {
 pub(super) fn before_texture_uploads(
     heaps: &[Arc<crate::bindless::Viewed>],
     textures: &[crate::bindless::UploadItem],
-) -> (bool, Option<Vec<crate::bindless::UploadItem>>) {
+) -> TextureUploads {
+    use staging_behind::Held;
+    if cpu_reads::active() {
+        for (staging, _) in textures {
+            let (address, len) = staging.memory_range();
+            cpu_reads::note(
+                cpu_reads::Kind::TextureStaging,
+                Some((address, len)),
+                "texture staging",
+            );
+        }
+    }
+    let behind = staging_behind::mode();
     // `MANGROVE_SPEC_PREP=1`: what a landing writes at unknown addresses
     // may be a texture's.
     let unknown = AHEAD_OF.with(|w| w.borrow().as_ref().is_some_and(|w| w.unknown != 0));
     if unknown && (!heaps.is_empty() || !textures.is_empty()) {
+        if behind != staging_behind::Mode::Off {
+            staging_behind::note_held(Held::Unknown);
+        }
+        cpu_reads::note_landed(cpu_reads::Kind::TextureStaging);
         land_ahead(Early::CpuRead);
-        return (true, None);
+        return TextureUploads::landed();
     }
     let expanded = AHEAD_OF.with(|w| {
         w.borrow()
@@ -1385,30 +1581,139 @@ pub(super) fn before_texture_uploads(
             .map(Writes::expanded_spans)
     });
     let Some(expanded) = expanded else {
-        return (false, None);
+        return TextureUploads::unchanged();
     };
     if crate::heap_worker::on() && (!heaps.is_empty() || crate::heap_worker::has_ready()) {
+        if behind != staging_behind::Mode::Off {
+            staging_behind::note_held(Held::Worker);
+        }
+        cpu_reads::note_landed(cpu_reads::Kind::TextureHeaps);
         land_ahead(Early::CpuRead);
-        return (true, None);
+        return TextureUploads::landed();
     }
-    if textures.iter().any(|(staging, _)| {
+    let meets = |staging: &crate::texture::Staging| {
         let (address, len) = staging.memory_range();
         spans_overlap(&expanded, address, address.saturating_add(len))
-    }) {
+    };
+    let mut now = None;
+    if behind != staging_behind::Mode::Off {
+        // The textures of this submission that meet what the flights write,
+        // each once; those the title's CPU never uploads (`host_written`)
+        // are not staged by anyone.
+        let mut seen = std::collections::HashSet::new();
+        let mut met: Vec<&crate::bindless::UploadItem> = Vec::new();
+        for item in textures {
+            if !item.1.host_written.load(Ordering::Relaxed)
+                && meets(&item.0)
+                && seen.insert(Arc::as_ptr(&item.0) as usize)
+            {
+                met.push(item);
+            }
+        }
+        if !met.is_empty() {
+            let bound_only = AHEAD_OF.with(|w| {
+                w.borrow().as_ref().map_or(0, |w| {
+                    met.iter()
+                        .filter(|(s, _)| {
+                            let (address, len) = s.memory_range();
+                            !spans_overlap(&w.exact, address, address.saturating_add(len))
+                        })
+                        .count()
+                })
+            });
+            let changed = met.iter().filter(|(s, _)| s.maybe_changed()).count();
+            let stagings: Vec<&crate::texture::Staging> = met.iter().map(|(s, _)| &**s).collect();
+            staging_behind::note_prep(&stagings, bound_only, changed);
+        }
+        if behind == staging_behind::Mode::On && !met.is_empty() {
+            let queued = defer_staging(&met);
+            if queued {
+                staging_behind::note_queued(met.len());
+                let late: std::collections::HashSet<usize> =
+                    met.iter().map(|(s, _)| Arc::as_ptr(s) as usize).collect();
+                now = Some(
+                    textures
+                        .iter()
+                        .filter(|(s, _)| !late.contains(&(Arc::as_ptr(s) as usize)))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
+            } else {
+                staging_behind::note_held(Held::NoQueue);
+            }
+        }
+    }
+    let rest: &[crate::bindless::UploadItem] = now.as_deref().unwrap_or(textures);
+    // With the switch on a texture the title's CPU never uploads
+    // (`host_written`) is staged by no one: it holds nothing.
+    let holds = |(staging, copy): &crate::bindless::UploadItem| {
+        meets(staging)
+            && !(behind == staging_behind::Mode::On && copy.host_written.load(Ordering::Relaxed))
+    };
+    if now.is_none() && textures.iter().any(holds) {
+        cpu_reads::note_landed(cpu_reads::Kind::TextureStaging);
         land_ahead(Early::CpuRead);
-        return (true, None);
+        return TextureUploads::landed();
     }
     if heaps.is_empty() {
-        return (false, None);
+        return TextureUploads {
+            landed: false,
+            checked: None,
+            now,
+        };
     }
-    match crate::bindless::collect_checked_work(heaps, textures, |address, len| {
+    match crate::bindless::collect_checked_work(heaps, rest, |address, len| {
         spans_overlap(&expanded, address, address.saturating_add(len))
     }) {
-        Ok(work) => (false, Some(work)),
+        Ok(work) => TextureUploads {
+            landed: false,
+            checked: Some(work),
+            now,
+        },
         Err(()) => {
+            cpu_reads::note(cpu_reads::Kind::TextureHeaps, None, "texture heap scan");
+            cpu_reads::note_landed(cpu_reads::Kind::TextureHeaps);
+            if behind != staging_behind::Mode::Off {
+                staging_behind::note_held(Held::Heaps);
+            }
             land_ahead(Early::CpuRead);
-            (true, None)
+            TextureUploads {
+                landed: true,
+                checked: None,
+                now,
+            }
         }
+    }
+}
+
+/// `MANGROVE_STAGING_BEHIND=1`: queues the staging of `met` (textures whose
+/// memory meets what the flights in the air write) on the newest flight in
+/// the air, whose landing stages them. True where it was queued; false where
+/// the flight is to be landed as ever (no flight to queue on, or no queue for
+/// the copies).
+fn defer_staging(met: &[&crate::bindless::UploadItem]) -> bool {
+    let Some((host, _)) = PREPARING_AHEAD.with(std::cell::Cell::get) else {
+        return false;
+    };
+    // SAFETY: as in `land_ahead`.
+    let host = unsafe { &*host };
+    if !staging_behind::available(host) {
+        return false;
+    }
+    let late = met.iter().map(|(staging, copy)| staging_behind::Late {
+        staging: staging.clone(),
+        copy: copy.clone(),
+        // Where the preparation found the texture: the state the new
+        // flight's prelude moves it from.
+        rest: copy.state.load(Ordering::Relaxed),
+    });
+    let mut state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
+    match state.flights.back_mut() {
+        Some(newest) => {
+            newest.late_uploads.extend(late);
+            true
+        }
+        None => false,
     }
 }
 
@@ -1459,6 +1764,9 @@ pub(crate) fn before_title_copy(dst: usize, src: usize, len: usize) -> bool {
             if w.unknown != 0 {
                 Some(Count::CopiesLandedUnknown)
             } else if w.overlaps(dst, dst_end) || w.overlaps(src, src_end) {
+                Some(Count::CopiesLandedWrites)
+            } else if queued_reads_overlap(dst, dst_end) {
+                cpu_reads::note_source_written();
                 Some(Count::CopiesLandedWrites)
             } else if crate::shadow::has_aliased_overlap(dst as u64, dst_end as u64) {
                 Some(Count::CopiesLandedInPlace)
@@ -2333,6 +2641,9 @@ pub(crate) fn log_frame(frames: f64) {
     crate::slot_group::log(frames);
     super::held::log(frames);
     super::overlap::log(frames);
+    cpu_reads::log(frames);
+    staging_behind::log(frames);
+    log_landings(frames);
     split::log_frame(frames);
     let (flights, us) = take_flight_times();
     let worker = crate::queue::take_worker_us();
@@ -2787,6 +3098,14 @@ struct InFlight {
     /// only for bottom-of-pipe writes into memory read in place; with the
     /// switch on they would be.
     would_overlap: bool,
+    /// `MANGROVE_CPU_READS_BEHIND=1`: reads of title memory the preparation
+    /// of the flight behind it queued, which its landing runs after its own
+    /// writes ([`cpu_reads::run`]).
+    deferred_reads: Vec<cpu_reads::Queued>,
+    /// `MANGROVE_STAGING_BEHIND=1`: textures whose staging the preparation
+    /// of the flight behind it queued, which its landing runs after its own
+    /// writes ([`staging_behind::run`]).
+    late_uploads: Vec<staging_behind::Late>,
 }
 
 impl HostList {
@@ -3006,6 +3325,7 @@ impl Host {
             if ahead_of.is_some() {
                 BEHIND_BY_RANGES.fetch_add(1, Ordering::Relaxed);
             }
+            cpu_reads::begin(ahead_of.as_ref());
             AHEAD_OF.with(|w| *w.borrow_mut() = ahead_of);
         }
         let probing = ahead && !behind;
@@ -3016,6 +3336,7 @@ impl Host {
             let run_refs: Vec<&HostList> = segments.iter().map(|s| &**s).collect();
             self.prepare_submission(next, slot, &run_refs, &barrier_before, false)
         };
+        cpu_reads::end();
         // `MANGROVE_SPEC_PREP=1`: a flight whose landing writes title memory
         // at unknown addresses lands before the next is launched (its
         // settle, in `prepare_submission`, did that already).
@@ -3078,7 +3399,20 @@ impl Host {
         // into memory read in place, the queue waits for that landing on the
         // GPU before this one's lists; held, the release comes after it; a
         // launch split over two queues, or no such wait here, lands it first.
-        let mut landed_wait = landed_wait.filter(|_| behind);
+        // `MANGROVE_CPU_READS_BEHIND=1`: the newest flight in the air runs
+        // reads this preparation queued at its landing: this one waits for
+        // that landing too (as it lands first if it cannot).
+        let queued_wait = if behind {
+            let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .flights
+                .back()
+                .filter(|f| !f.deferred_reads.is_empty() || !f.late_uploads.is_empty())
+                .map(|f| f.fence_value)
+        } else {
+            None
+        };
+        let mut landed_wait = landed_wait.filter(|_| behind).max(queued_wait);
         if landed_wait.is_some() {
             super::overlap::add(super::overlap::Count::Behind, 1);
             if hold {
@@ -3407,6 +3741,8 @@ impl Host {
             in_place_marks: !marks || matches!(in_place_marks, Some(Ok(()))),
             reads_heaps,
             would_overlap,
+            deferred_reads: Vec::new(),
+            late_uploads: Vec::new(),
         };
         if holding {
             HELD_IN_AIR.fetch_add(1, Ordering::AcqRel);
@@ -3789,7 +4125,7 @@ impl Host {
     fn land(
         &self,
         submitted: &mut u64,
-        flight: InFlight,
+        mut flight: InFlight,
         waited_at: Option<std::time::Instant>,
         _reason: Option<Early>,
     ) -> std::time::Instant {
@@ -3798,6 +4134,7 @@ impl Host {
             "a held flight lands before its release"
         );
         let _landing = crate::hang::within(&HANG_LAND);
+        let mut clock = LandClock::start();
         wait_until_launched(flight.fence_value);
         let gpu_done = if flight.waited {
             let fence = if flight.is_async {
@@ -3825,6 +4162,7 @@ impl Host {
         } else {
             std::time::Instant::now()
         };
+        clock.lap(LandPhase::WaitGpu);
         let gpu_duration = gpu_done.saturating_duration_since(flight.launched);
         #[cfg(test)]
         super::tests::native_call_group(flight.waited);
@@ -3869,6 +4207,11 @@ impl Host {
                 wait_all_launched();
                 // A newer flight may wait on the GPU for this landing
                 // (`MANGROVE_FLIGHTS_OVERLAP=1`): let it run first.
+                // Its queued reads are made first: its writes are not in
+                // title memory yet (a mark lost: the GPU never ran the
+                // marks), which the reads cannot wait for here.
+                cpu_reads::run(&flight.deferred_reads);
+                staging_behind::run(self, &std::mem::take(&mut flight.late_uploads));
                 super::overlap::landed(flight.fence_value, gpu_done);
                 self.wait_for_queue(is_async, v);
             }
@@ -3887,6 +4230,7 @@ impl Host {
             u.release_worker();
         }
 
+        clock.lap(LandPhase::Setup);
         {
             let run_refs: Vec<&HostList> = flight
                 .uploads
@@ -3912,13 +4256,24 @@ impl Host {
             }
         }
 
+        clock.lap(LandPhase::PostGpu);
         // Its copy-back is done: what it armed is as anything else again.
         for copy in &flight.armed {
             copy.disarm_undeclared();
         }
+        // Reads the preparation of a flight behind it queued: its writes are
+        // in title memory now, and the GPU of that flight starts after this
+        // landing is signalled.
+        cpu_reads::run(&flight.deferred_reads);
+        clock.lap(LandPhase::Reads);
+        // Textures the preparation of a flight behind it left for its landing
+        // are staged now, and their copies done, before the landing is signalled.
+        staging_behind::run(self, &flight.late_uploads);
+        clock.lap(LandPhase::Staging);
         // Its writes are in title memory: flights waiting on the GPU for
         // this landing run (`MANGROVE_FLIGHTS_OVERLAP=1`).
         super::overlap::landed(done, gpu_done);
+        clock.lap(LandPhase::Signal);
 
         let (probe, land_why) = (prep_ahead_enabled(), crate::land_why::on());
         if probe || land_why {
@@ -3971,8 +4326,108 @@ impl Host {
         state.landing = false;
         drop(state);
         crate::back_split::landing_done(gpu_done);
+        clock.lap(LandPhase::Tail);
+        clock.done();
         gpu_done
     }
+}
+
+/// The parts of a landing, for the frame report's timing line.
+#[derive(Clone, Copy)]
+enum LandPhase {
+    /// Until the GPU was seen done (waiting for it, then the fence query).
+    WaitGpu,
+    /// From there to the start of the post-GPU work (the mark probe).
+    Setup,
+    /// `finish_post_gpu`: timing checks, copy-back of ranges and marks,
+    /// bottom-of-pipe writes, after callbacks, texture read-backs.
+    PostGpu,
+    /// Disarming and the reads queued for this landing.
+    Reads,
+    /// The staging queued for this landing (`MANGROVE_STAGING_BEHIND=1`).
+    Staging,
+    /// The landing fence signal.
+    Signal,
+    /// The probe, recycling lists, title fence signals.
+    Tail,
+}
+const LAND_PHASES: usize = LandPhase::Tail as usize + 1;
+const LAND_NAMES: [&str; LAND_PHASES] = [
+    "GPU done",
+    "setup",
+    "post-GPU work (copy-back, marks, writes)",
+    "queued reads",
+    "queued staging",
+    "landing signal",
+    "tail (lists, signals)",
+];
+/// Microseconds per phase, landings and total microseconds, by who landed:
+/// `mangrove-flight` (0) or a preparing thread (1).
+static LAND_US: [[AtomicU64; LAND_PHASES + 2]; 2] =
+    [const { [const { AtomicU64::new(0) }; LAND_PHASES + 2] }; 2];
+
+struct LandClock {
+    last: std::time::Instant,
+    started: std::time::Instant,
+    us: [u64; LAND_PHASES],
+}
+
+impl LandClock {
+    fn start() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            last: now,
+            started: now,
+            us: [0; LAND_PHASES],
+        }
+    }
+
+    fn lap(&mut self, phase: LandPhase) {
+        let now = std::time::Instant::now();
+        self.us[phase as usize] += now.duration_since(self.last).as_micros() as u64;
+        self.last = now;
+    }
+
+    fn done(self) {
+        let who = usize::from(!FINISHER.with(std::cell::Cell::get));
+        for (i, us) in self.us.iter().enumerate() {
+            LAND_US[who][i].fetch_add(*us, Ordering::Relaxed);
+        }
+        LAND_US[who][LAND_PHASES].fetch_add(1, Ordering::Relaxed);
+        LAND_US[who][LAND_PHASES + 1].fetch_add(
+            self.started.elapsed().as_micros() as u64,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// The frame report's landing breakdown, per frame over `frames`.
+fn log_landings(frames: f64) {
+    let taken = LAND_US
+        .each_ref()
+        .map(|w| w.each_ref().map(|c| c.swap(0, Ordering::Relaxed)));
+    if taken.iter().all(|w| w[LAND_PHASES] == 0) {
+        return;
+    }
+    let frames = frames.max(f64::MIN_POSITIVE);
+    let part = |who: usize| {
+        let w = &taken[who];
+        let phases: Vec<String> = (0..LAND_PHASES)
+            .map(|i| format!("{} {:.2}", LAND_NAMES[i], w[i] as f64 / 1e3 / frames))
+            .collect();
+        format!(
+            "{:.1} landings, {:.2} ms in all: {}",
+            w[LAND_PHASES] as f64 / frames,
+            w[LAND_PHASES + 1] as f64 / 1e3 / frames,
+            phases.join(", ")
+        )
+    };
+    tracing::info!(
+        "landings per frame, ms (CPU work of the landing; \"GPU done\" includes waiting for the GPU): by mangrove-flight: {}; \
+         by a preparing thread (landed first inside a preparation): {}",
+        part(0),
+        part(1)
+    );
 }
 
 /// Tests: the release of a held flight waits this long first (nothing of
@@ -4081,9 +4536,11 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
+    mod cpu_reads_tests;
     mod known_tests;
     mod marks_behind_tests;
     mod overlap_tests;
+    mod staging_tests;
 
     use super::*;
     use crate::backend::{

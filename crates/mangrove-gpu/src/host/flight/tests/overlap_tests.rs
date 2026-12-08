@@ -200,3 +200,85 @@ fn on_the_flight_behind_waits_for_the_landing_on_the_gpu() {
     }
     until_taken(|| overlap_once(host, Mode::On));
 }
+
+/// A fence of the host's device and the wait for it on the CPU, for the
+/// tests of the landing fence below.
+fn test_fence(host: &Host) -> windows::Win32::Graphics::Direct3D12::ID3D12Fence {
+    use windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE;
+    // SAFETY: a plain fence on the host's device.
+    unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("fence")
+}
+
+fn completed(fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence) -> u64 {
+    // SAFETY: a plain query.
+    unsafe { fence.GetCompletedValue() }
+}
+
+/// The hang of n12-all-warm: the landing of the flight a new flight waits
+/// for came before the landing fence existed (the first wait of the run),
+/// so no value was kept and no later signal repeated it: the GPU waited for
+/// ever (3 s watchdog, then a host GPU timeout). The fence is made up to the
+/// landings so far, and the queue's work behind the wait runs.
+#[test]
+fn a_landing_before_the_fence_existed_does_not_hold_the_queue_for_ever() {
+    let Some(host) = host() else {
+        return;
+    };
+    if !overlap::gpu_wait_available(host) {
+        assert!(
+            std::env::var_os("MANGROVE_TEST_NO_SKIP").is_none_or(|v| v == "0"),
+            "SKIPPED GPU TEST: no queue wait for a landing on the GPU"
+        );
+        return;
+    }
+    let tracker = overlap::Tracker::new();
+    // The landing, with no fence yet.
+    assert!(tracker.land(9));
+    assert!(tracker.make(host));
+    assert_eq!(
+        tracker.completed(),
+        9,
+        "the fence took the landing that came first"
+    );
+    // A wait for it, then work behind the wait.
+    let queue = host.queue();
+    assert!(tracker.wait(host, &queue, 9));
+    let probe = test_fence(host);
+    // SAFETY: our queue and fence.
+    unsafe { queue.Signal(&probe, 1) }.expect("signal");
+    assert!(
+        until(Duration::from_secs(5), || completed(&probe) >= 1),
+        "the work behind the wait ran"
+    );
+}
+
+/// A wait for a landing still to come holds the queue's work until the
+/// landing is signalled, then lets it run: the landing behind a wait does
+/// not need that queue's later work.
+#[test]
+fn a_wait_for_a_landing_holds_the_queue_until_it_is_signalled() {
+    let Some(host) = host() else {
+        return;
+    };
+    if !overlap::gpu_wait_available(host) {
+        assert!(
+            std::env::var_os("MANGROVE_TEST_NO_SKIP").is_none_or(|v| v == "0"),
+            "SKIPPED GPU TEST: no queue wait for a landing on the GPU"
+        );
+        return;
+    }
+    let tracker = overlap::Tracker::new();
+    assert!(tracker.make(host));
+    let queue = host.queue();
+    assert!(tracker.wait(host, &queue, 4));
+    let probe = test_fence(host);
+    // SAFETY: our queue and fence.
+    unsafe { queue.Signal(&probe, 1) }.expect("signal");
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(completed(&probe), 0, "the queue waits for the landing");
+    assert!(tracker.land(4));
+    assert!(
+        until(Duration::from_secs(5), || completed(&probe) >= 1),
+        "the landing's signal released the queue"
+    );
+}
