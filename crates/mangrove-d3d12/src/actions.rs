@@ -51,7 +51,8 @@ use submit::{Batch, Open};
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("MANGROVE_D3D12_DISCARD_STORES").is_some_and(|v| v == "1");
+        let on = std::env::var_os("MANGROVE_D3D12_DISCARD_STORES").is_some_and(|v| v == "1")
+            || pass_actions() == PassActions::On;
         if on {
             eprintln!(
                 "mangrove-d3d12: an attachment nothing reads before its texture is discarded or cleared \
@@ -63,12 +64,217 @@ pub(crate) fn on() -> bool {
 }
 
 /// Whether passes' attachments are counted ([`on`] or [`memoryless`] or
-/// `MANGROVE_FRAME_BUDGET=1`).
+/// [`g3_count`] or `MANGROVE_FRAME_BUDGET=1`).
 pub(crate) fn counting() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        on() || memoryless() || std::env::var_os("MANGROVE_FRAME_BUDGET").is_some_and(|v| v != "0")
+        on() || memoryless()
+            || g3_count()
+            || pass_actions() != PassActions::Off
+            || pass_merge() != PassActions::Off
+            || std::env::var_os("MANGROVE_FRAME_BUDGET").is_some_and(|v| v != "0")
     })
+}
+
+/// `MANGROVE_G3_COUNT=1` (off by default): the frame line also says why the
+/// frame's render passes ended, why passes were opened again, why kept clears
+/// became passes, and per pass what it loaded and stored. It changes no
+/// pass.
+pub(crate) fn g3_count() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MANGROVE_G3_COUNT").is_some_and(|v| v == "1"))
+}
+
+/// `MANGROVE_PASS_ACTIONS` (G3, off by default).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PassActions {
+    Off,
+    /// Count what `1` would do (kept clears nothing reads before they are
+    /// replaced), and the frame line shows the passes' load and store
+    /// counts; nothing changes.
+    Check,
+    On,
+}
+
+/// `MANGROVE_PASS_MERGE=check|1` (G3, off by default): render passes kept
+/// whole across what the title interleaves. Barriers do not end a pass (an
+/// open render pass takes them as memory barriers inside it; `submit::
+/// Batch::order_barrier`); what ends it is another encoder kind, other
+/// targets, a clear and our kernels, and a pass opened again behind a
+/// compute encoder is what costs a store and a load of every attachment.
+/// `1` is the two switches that move that compute out of the pass:
+/// `MANGROVE_D3D12_GROUPS_AHEAD=1` and `MANGROVE_D3D12_DISPATCHES_AHEAD=3`
+/// (each also by its own variable, which wins for the dispatches' level);
+/// the frame line (with `MANGROVE_G3_COUNT=1`) says what still ends passes
+/// and how many next passes are on a subset of the targets of the one before
+/// (the candidates for one pass over both). `check` counts only.
+pub(crate) fn pass_merge() -> PassActions {
+    static ON: OnceLock<PassActions> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("MANGROVE_PASS_MERGE").as_deref() {
+        Ok("1") => {
+            eprintln!("mangrove-d3d12: render passes kept whole (MANGROVE_PASS_MERGE=1)");
+            PassActions::On
+        }
+        Ok("check") => {
+            eprintln!("mangrove-d3d12: render pass merging counted (MANGROVE_PASS_MERGE=check)");
+            PassActions::Check
+        }
+        _ => PassActions::Off,
+    })
+}
+
+/// A pass on a subset of the targets of the pass before it opened
+/// (`MANGROVE_PASS_MERGE`): `n` of them, in the frame line.
+pub(crate) fn subset_next() {
+    if g3_count() || pass_merge() != PassActions::Off {
+        add(C::SUBSET_NEXT, 1);
+    }
+}
+
+/// `MANGROVE_PASS_ACTIONS=check|1` (off by default): every load and store
+/// action a proof of ours justifies, as one switch. `1` is
+/// `MANGROVE_D3D12_DISCARD_STORES=1`, `MANGROVE_D3D12_DISCARDS=1`,
+/// `MANGROVE_D3D12_MEMORYLESS=1` and `MANGROVE_D3D12_MEMPROOF=1` (each also
+/// set by its own variable; the stores need `MANGROVE_D3D12_LEAN=2` and
+/// unlabelled work, as before), and a clear kept for the next pass
+/// (`MANGROVE_D3D12_CLEARS_AHEAD`) is dropped where the submission's lists
+/// replace what it clears (a clear of all of it, a discard of its texture)
+/// before anything could read it ([`clear_is_dead`]): a dead clear is no pass
+/// and no load action. `check` only counts the drops.
+pub(crate) fn pass_actions() -> PassActions {
+    static ON: OnceLock<PassActions> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("MANGROVE_PASS_ACTIONS").as_deref() {
+        Ok("1") => {
+            eprintln!("mangrove-d3d12: load and store actions by proof (MANGROVE_PASS_ACTIONS=1)");
+            PassActions::On
+        }
+        Ok("check") => {
+            eprintln!(
+                "mangrove-d3d12: load and store actions counted (MANGROVE_PASS_ACTIONS=check)"
+            );
+            PassActions::Check
+        }
+        _ => PassActions::Off,
+    })
+}
+
+/// Whether the kept clear `to` of `t`, at the command being run, is dead:
+/// each plane it clears is replaced before anything could read it, in the
+/// submission's lists ([`next_overwrite`]). Counted, and where
+/// [`pass_actions`] is `check` not acted on.
+pub(crate) fn clear_is_dead(c: &Cursor, t: &views::Target, to: &draw::Clear) -> bool {
+    if pass_actions() == PassActions::Off || c.lists.is_empty() {
+        return false;
+    }
+    let dead = match to {
+        draw::Clear::Color(_) => next_overwrite(c, c.here(), &Att::of(t, Plane::Color)).is_some(),
+        draw::Clear::Depth(d, s) => {
+            let stencil = u32::from(t.format) == formats::DEPTH32_STENCIL8;
+            (d.is_some() || s.is_some())
+                && (d.is_none() || next_overwrite(c, c.here(), &Att::of(t, Plane::Depth)).is_some())
+                && (s.is_none()
+                    || !stencil
+                    || next_overwrite(c, c.here(), &Att::of(t, Plane::Stencil)).is_some())
+        }
+    };
+    if dead {
+        add(C::CLEARS_DEAD, 1);
+    }
+    dead && pass_actions() == PassActions::On
+}
+
+static DROPPED_EVER: AtomicU64 = AtomicU64::new(0);
+
+/// A dead clear was dropped ([`clear_is_dead`]).
+pub(crate) fn clear_dropped() {
+    DROPPED_EVER.fetch_add(1, Relaxed);
+}
+
+/// Tests: kept clears dropped so far.
+pub(crate) fn dropped_ever() -> u64 {
+    DROPPED_EVER.load(Relaxed)
+}
+
+/// Why an encoder ended (set by what ends it, `submit::Batch::end_why`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EndWhy {
+    /// Not named.
+    Other,
+    /// A resource barrier, or the order of encoders (a join of what ran
+    /// beside it).
+    Barrier,
+    /// A compute encoder opened.
+    Compute,
+    /// A copy opened a blit encoder (a readback, an upload, a texture
+    /// copy).
+    Copy,
+    /// Another pass opened, on other targets or after this one's.
+    Target,
+    /// A clear-only pass opened.
+    Clear,
+    /// The pass was a clear-only one and is done.
+    ClearOnly,
+    /// A kernel or record of ours was encoded.
+    Ours,
+    /// The command buffer or the batch ended.
+    Submit,
+    /// Recorded Metal work, a present, a join.
+    External,
+}
+
+impl EndWhy {
+    const ALL: [(EndWhy, &'static str); 10] = [
+        (EndWhy::Other, "other"),
+        (EndWhy::Barrier, "barrier"),
+        (EndWhy::Compute, "compute"),
+        (EndWhy::Copy, "copy"),
+        (EndWhy::Target, "next pass"),
+        (EndWhy::Clear, "next clear"),
+        (EndWhy::ClearOnly, "clear done"),
+        (EndWhy::Ours, "our kernel"),
+        (EndWhy::Submit, "submit"),
+        (EndWhy::External, "external"),
+    ];
+}
+
+/// Render passes that ended, by [`EndWhy`], never zeroed (tests).
+static ENDS_EVER: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// Tests: the render passes that ended so far by [`EndWhy`] in the order of
+/// [`EndWhy::ALL`] (counted where `MANGROVE_G3_COUNT=1`).
+pub(crate) fn ends_ever() -> [u64; 10] {
+    std::array::from_fn(|i| ENDS_EVER[i].load(Relaxed))
+}
+
+/// A render pass ended for `why` (`MANGROVE_G3_COUNT`).
+pub(crate) fn pass_ended(why: EndWhy) {
+    if g3_count() {
+        ENDS_EVER[why as usize].fetch_add(1, Relaxed);
+        add(C::END_WHY + why as usize, 1);
+    }
+}
+
+/// A pass opened again on the targets of the one before it, which ended for
+/// `prev`.
+pub(crate) fn reopened(prev: EndWhy) {
+    if g3_count() {
+        add(C::REOPEN_WHY + prev as usize, 1);
+    }
+}
+
+/// `n` kept clears became passes of their own, for `why`.
+pub(crate) fn clears_settled(why: EndWhy, n: usize) {
+    if g3_count() {
+        add(C::SETTLE_WHY + why as usize, n as u64);
+    }
+}
+
+fn by_why(v: &[u64], base: usize, per: f64) -> String {
+    EndWhy::ALL
+        .iter()
+        .map(|(w, name)| format!("{name} {:.1}", v[base + *w as usize] as f64 / per))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Whether a render target nothing reads after the pass that writes it is
@@ -84,7 +290,8 @@ pub(crate) fn counting() -> bool {
 pub(crate) fn memoryless() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("MANGROVE_D3D12_MEMORYLESS").is_some_and(|v| v == "1");
+        let on = std::env::var_os("MANGROVE_D3D12_MEMORYLESS").is_some_and(|v| v == "1")
+            || pass_actions() == PassActions::On;
         if on {
             eprintln!(
                 "mangrove-d3d12: a render target nothing reads after its pass is decided memoryless \
@@ -140,6 +347,7 @@ pub(crate) fn memproof() -> Memproof {
                 tracing::info!("{line}");
                 Memproof::Check
             }
+            _ if pass_actions() == PassActions::On => Memproof::On,
             _ => Memproof::Off,
         },
     )
@@ -893,6 +1101,23 @@ pub(crate) fn ended(c: &Cursor, pass: &draw::Pass, info: &mut RenderPassInfo, en
         add(C::STORES[k], 1);
         add(C::STORE_BYTES, size);
     }
+    if g3_count() {
+        // The pass's tile traffic, after every decision.
+        let (mut load, mut store) = (0u64, 0u64);
+        for (slot, _, _, size) in attachments(&pass.colors, pass.depth.as_ref(), info) {
+            if load_of(info, slot) == rm::LOAD {
+                load += size;
+            }
+            if *store_of(info, slot) != STORE_DONT_CARE {
+                store += size;
+            }
+        }
+        if load.max(store) >= 8 << 20 {
+            add(C::BIG_PASSES, 1);
+            add(C::BIG_LOAD_BYTES, load);
+            add(C::BIG_STORE_BYTES, store);
+        }
+    }
 }
 
 /// Attachments so far whose stores nothing needed, and of them those left
@@ -948,7 +1173,15 @@ mod c {
     pub const MEMPROOF_INDEXED: usize = 37;
     pub const MEMPROOF_QUERIES: usize = 38;
     pub const MEMPROOF_STEPS: usize = 39;
-    pub const N: usize = 40;
+    pub const END_WHY: usize = 40;
+    pub const REOPEN_WHY: usize = 50;
+    pub const SETTLE_WHY: usize = 60;
+    pub const BIG_PASSES: usize = 70;
+    pub const BIG_LOAD_BYTES: usize = 71;
+    pub const BIG_STORE_BYTES: usize = 72;
+    pub const CLEARS_DEAD: usize = 74;
+    pub const SUBSET_NEXT: usize = 75;
+    pub const N: usize = 80;
 }
 use c as C;
 
@@ -972,6 +1205,24 @@ fn line(per: f64, unit: &str) -> String {
         )
     };
     let mb = |c: usize| v[c] as f64 / per / 1e6;
+    let g3 = if g3_count() || pass_merge() != PassActions::Off || pass_actions() != PassActions::Off
+    {
+        format!(
+            "; G3 (MANGROVE_G3_COUNT): passes ended by {}; passes opened again after a pass that ended by {}; \
+             kept clears made passes at {}; kept clears dead before anything read them {:.1} (MANGROVE_PASS_ACTIONS), next passes on a subset of the targets of the pass before {:.1} (MANGROVE_PASS_MERGE); passes loading or storing 8 MB or more {:.1} (load {:.1} MB, store \
+             {:.1} MB of them)",
+            by_why(&v, C::END_WHY, per),
+            by_why(&v, C::REOPEN_WHY, per),
+            by_why(&v, C::SETTLE_WHY, per),
+            n(C::CLEARS_DEAD),
+            n(C::SUBSET_NEXT),
+            n(C::BIG_PASSES),
+            mb(C::BIG_LOAD_BYTES),
+            mb(C::BIG_STORE_BYTES),
+        )
+    } else {
+        String::new()
+    };
     format!(
         "mangrove-d3d12 attachments per {unit} (MANGROVE_D3D12_DISCARD_STORES {}, \
          MANGROVE_D3D12_MEMORYLESS {}): {:.1} render passes \
@@ -983,7 +1234,7 @@ fn line(per: f64, unit: &str) -> String {
          indexed {:.1} commands, asked {:.1} times, looked at {:.1} commands; stencil planes in \
          passes that \
          neither test nor write nor clear stencil {:.1}; passes whose encoder a draw needed before their \
-         end {:.1}; resolves {:.1} (not implemented)",
+         end {:.1}; resolves {:.1} (not implemented){}",
         if on() { "on" } else { "off" },
         if memoryless() { "on" } else { "off" },
         n(C::PASSES),
@@ -1012,6 +1263,7 @@ fn line(per: f64, unit: &str) -> String {
         n(C::STENCIL_IDLE),
         n(C::EARLY),
         n(C::RESOLVES),
+        g3,
     )
 }
 

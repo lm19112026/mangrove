@@ -356,6 +356,10 @@ pub(crate) struct Batch {
     /// only transitions of textures that pass has not attached between
     /// (`=2`).
     pass_clean: bool,
+    /// Why the next encoder end is (`MANGROVE_G3_COUNT`, `actions::EndWhy`).
+    pub(crate) end_why: Option<actions::EndWhy>,
+    /// Why the last render pass ended, until the next pass opens.
+    last_end_why: actions::EndWhy,
     run_ok: u8,
     pass_beside: bool,
     run_beside: u8,
@@ -525,6 +529,8 @@ impl Batch {
             last_pass: None,
             since_pass: 0,
             pass_clean: false,
+            end_why: None,
+            last_end_why: actions::EndWhy::Other,
             run_ok: 0,
             pass_beside: false,
             run_beside: 0,
@@ -600,6 +606,8 @@ impl Batch {
             last_pass: None,
             since_pass: 0,
             pass_clean: false,
+            end_why: None,
+            last_end_why: actions::EndWhy::Other,
             run_ok: 0,
             pass_beside: false,
             run_beside: 0,
@@ -901,7 +909,7 @@ impl Batch {
             }
         }
         if !kept_ok {
-            self.settle_clears();
+            self.settle_clears(actions::EndWhy::Compute);
         }
         add(
             match self.open {
@@ -911,6 +919,7 @@ impl Batch {
             },
             1,
         );
+        self.end_why = Some(actions::EndWhy::Compute);
         self.end();
         let _t = prof::time(prof::P::OpenCompute);
         let cmdbuf = self.cmdbuf();
@@ -954,6 +963,7 @@ impl Batch {
     /// A render encoder for `info`, after what is open is ended; the caller
     /// keeps its pass in `open`.
     pub(crate) fn render(&mut self, info: &mut RenderPassInfo) -> Option<Handle> {
+        self.end_why.get_or_insert(actions::EndWhy::Target);
         self.end();
         // D6: from here on the batch's compute and copy work stays on
         // Metal 3 (`mtl4`, D6's rest).
@@ -980,6 +990,7 @@ impl Batch {
     /// only where an encoder's commands are kept for it
     /// ([`Batch::batching_encoders`]), its fence waits first among them.
     pub(crate) fn render_later(&mut self, info: &RenderPassInfo) -> bool {
+        self.end_why.get_or_insert(actions::EndWhy::Target);
         self.end();
         // D6: as [`Batch::render`], the batch stays on Metal 3.
         self.saw_render = true;
@@ -1082,8 +1093,9 @@ impl Batch {
     /// render pass (compute, copies, recorded Metal work, the batch's end),
     /// which may read what they clear. A kernel of ours that reads and
     /// writes buffers only ([`Batch::kernel_of_ours`]) leaves them kept.
-    pub(crate) fn settle_clears(&mut self) {
+    pub(crate) fn settle_clears(&mut self, why: actions::EndWhy) {
         if !self.pending_clears.is_empty() && !self.kernel_of_ours {
+            actions::clears_settled(why, self.pending_clears.len());
             draw::flush_clears(self);
         }
     }
@@ -1138,6 +1150,14 @@ impl Batch {
             .as_ref()
             .is_some_and(|(c, d, _)| c.as_slice() == colors && *d == depth);
         let was_clear = self.last_pass.as_ref().is_some_and(|p| p.2);
+        // Another pass whose targets are all among the last pass's.
+        let subset = !same
+            && !clear
+            && !was_clear
+            && !colors.is_empty()
+            && self.last_pass.as_ref().is_some_and(|(c, d, _)| {
+                colors.iter().all(|t| c.contains(t)) && (depth.is_none() || *d == depth)
+            });
         match &mut self.last_pass {
             Some((c, d, cl)) => {
                 c.clear();
@@ -1145,6 +1165,9 @@ impl Batch {
                 (*d, *cl) = (depth, clear);
             }
             None => self.last_pass = Some((colors.to_vec(), depth, clear)),
+        }
+        if subset {
+            actions::subset_next();
         }
         if !same || clear {
             return;
@@ -1156,6 +1179,7 @@ impl Batch {
             return;
         }
         add_kept(S::PassesReopened, 1);
+        actions::reopened(self.last_end_why);
         if between & 1 != 0 {
             add_kept(S::ReopenedAfterCompute, 1);
             if between == 1 && std::mem::take(&mut self.run_ok) == 1 {
@@ -1213,7 +1237,7 @@ impl Batch {
     ) {
         let kept_beside = self.clears_beside_copy(&reads, &writes);
         if !kept_beside {
-            self.settle_clears();
+            self.settle_clears(actions::EndWhy::Copy);
         }
         let wm = self.gpu.wm;
         let each = copy_encoder_each() || sync() || profile();
@@ -1245,6 +1269,7 @@ impl Batch {
                 },
                 1,
             );
+            self.end_why = Some(actions::EndWhy::Copy);
             if conflicts {
                 self.full_barrier();
             } else {
@@ -1324,6 +1349,7 @@ impl Batch {
         add(S::Copies, 1);
         self.work += 1;
         if each {
+            self.end_why = Some(actions::EndWhy::Copy);
             self.end();
         }
     }
@@ -1336,7 +1362,7 @@ impl Batch {
     /// too. The command buffer's GPU time is kept under `label`
     /// ([`metal_timed`]).
     pub(crate) fn metal(&mut self, label: Option<&Arc<str>>, run: impl FnOnce(Handle, Handle)) {
-        self.settle_clears();
+        self.settle_clears(actions::EndWhy::External);
         // Behind everything before it (where encoders overlap, a join puts
         // it all behind the one fence).
         self.join();
@@ -1470,6 +1496,7 @@ impl Batch {
         self.pass_beside &= self.beside_last_pass(transitions);
         if self.order().transitions(transitions) {
             add(S::ExactEnded, 1);
+            self.end_why = Some(actions::EndWhy::Barrier);
             self.end();
         }
     }
@@ -1493,6 +1520,7 @@ impl Batch {
             self.blit_kept_run = 0;
         }
         if self.order().barrier_if_kept(can_keep) {
+            self.end_why = Some(actions::EndWhy::Barrier);
             self.end();
             self.order().barrier();
         } else if blit {
@@ -1519,6 +1547,7 @@ impl Batch {
     /// encoded before (as across a resource barrier). For GPU work of ours
     /// that later work reads, or that must run behind all earlier work.
     pub(crate) fn full_barrier(&mut self) {
+        self.end_why.get_or_insert(actions::EndWhy::Barrier);
         self.end();
         self.order().barrier();
     }
@@ -1550,7 +1579,8 @@ impl Batch {
         if order::mode() != order::Mode::D3d12 {
             return;
         }
-        self.settle_clears();
+        self.settle_clears(actions::EndWhy::External);
+        self.end_why.get_or_insert(actions::EndWhy::External);
         self.end_encoder();
         let chain = self.chain();
         // Without the scratch buffer, everything stays as it is: encoders
@@ -1775,9 +1805,14 @@ impl Batch {
 
     /// Ends the open encoder; whether one was open.
     fn end_encoder(&mut self) -> bool {
+        let why = self.end_why.take().unwrap_or(actions::EndWhy::Other);
         if matches!(self.open, Open::None) {
             self.helper_wrote = false;
             return false;
+        }
+        if matches!(self.open, Open::Render(_)) {
+            actions::pass_ended(why);
+            self.last_end_why = why;
         }
         let _t = prof::time(prof::P::EndEncoder);
         let wm = self.gpu.wm;
@@ -1898,6 +1933,7 @@ impl Batch {
     /// instead of reporting it.
     pub(crate) fn end_reporting(&mut self) -> Option<(CommandBufferStatus, String)> {
         self.detail = true;
+        self.end_why = Some(actions::EndWhy::Submit);
         self.end();
         self.detail = false;
         self.failure.take()
@@ -1917,8 +1953,9 @@ impl Batch {
         // Kept clears stay kept across a command buffer's end (whatever
         // reads their targets settles them first), not past the batch's.
         if last {
-            self.settle_clears();
+            self.settle_clears(actions::EndWhy::Submit);
         }
+        self.end_why.get_or_insert(actions::EndWhy::Submit);
         self.end_encoder();
         // D6: the batch's Metal 4 run commits with this command buffer
         // (its encoder's fence updates are in its chains already).

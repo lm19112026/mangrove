@@ -376,7 +376,7 @@ fn run_blit(gpu: &Gpu, c: &CmdBase) {
 /// holds and waits until the GPU did everything committed.
 fn trace_finish(batch: &mut Batch) {
     // Clears kept for the next pass first (`MANGROVE_D3D12_CLEARS_AHEAD`).
-    batch.settle_clears();
+    batch.settle_clears(actions::EndWhy::Submit);
     batch.commit();
     submit::wait_idle();
 }
@@ -788,10 +788,12 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                 // work before and after it, barrier or not.
                 let apart = order::mode() == order::Mode::D3d12;
                 if apart {
+                    batch.end_why = Some(actions::EndWhy::Ours);
                     batch.full_barrier();
                 }
                 clear_uav(batch, resource, *va, *len, *words, *float);
                 if apart {
+                    batch.end_why = Some(actions::EndWhy::Ours);
                     batch.full_barrier();
                     s.barrier = true;
                     s.barrier_why |= why::CLEAR;
@@ -1068,6 +1070,7 @@ fn indirect_on_gpu(
         // or not: where encoders overlap, the dispatches go behind all of
         // it (in the open compute encoder behind a memory barrier, where
         // nothing runs beside it; else in an encoder of their own).
+        batch.end_why = Some(actions::EndWhy::Ours);
         batch.behind_all(submit::indirect_own_encoder());
         s.barrier = true;
         s.barrier_why |= why::INDIRECT;
@@ -1075,6 +1078,7 @@ fn indirect_on_gpu(
         // The records were likely written by the dispatch before: an
         // encoder of their own puts the fence between.
         if matches!(batch.open, Open::Compute { dispatches, .. } if dispatches > 0) {
+            batch.end_why = Some(actions::EndWhy::Ours);
             batch.full_barrier();
         }
     } else if sig.op == indirect::Op::Dispatch {
@@ -1289,6 +1293,7 @@ pub(crate) fn dispatches_ahead_level() -> u8 {
             Ok("1") => 1,
             Ok("2") => 2,
             Ok("3") => 3,
+            _ if actions::pass_merge() == actions::PassActions::On => 3,
             _ => 0,
         },
     )
@@ -1532,7 +1537,10 @@ fn hoist_dispatches(
 /// a load of every attachment.
 pub(crate) fn groups_ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MANGROVE_D3D12_GROUPS_AHEAD").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        std::env::var("MANGROVE_D3D12_GROUPS_AHEAD").is_ok_and(|v| v == "1")
+            || actions::pass_merge() == actions::PassActions::On
+    })
 }
 
 /// Whether the look ahead goes on past a barrier of `buffers` (`aliasing`,
@@ -1734,6 +1742,7 @@ fn geometry_groups(
     };
     // Where encoders overlap, behind what wrote the records.
     if order::mode() == order::Mode::D3d12 {
+        batch.end_why = Some(actions::EndWhy::Ours);
         batch.full_barrier();
     }
     submit::add_kept(submit::S::GeometryGroupRuns, 1);
@@ -1809,6 +1818,7 @@ fn geometry_groups(
     }
     batch.kernel_of_ours = false;
     // The draws read the groups behind the fence.
+    batch.end_why = Some(actions::EndWhy::Ours);
     batch.full_barrier();
     end
 }
@@ -1832,6 +1842,7 @@ fn count_records(
     // Where encoders overlap, behind what wrote the records and the count
     // (D3D12 has a barrier there; the title may not).
     if order::mode() == order::Mode::D3d12 {
+        batch.end_why = Some(actions::EndWhy::Ours);
         batch.full_barrier();
     }
     let (out, out_at, _) = batch.arena.take(gpu, n * words * 4)?;
@@ -1883,6 +1894,7 @@ fn count_records(
     // A dispatch after it in the encoder reads the records it wrote.
     batch.helper_wrote = true;
     if end {
+        batch.end_why = Some(actions::EndWhy::Ours);
         batch.full_barrier();
     } else if submit::profile() {
         batch.end();
