@@ -207,6 +207,9 @@ mod title_split;
 // `#![allow(dead_code)]` covers the Mac too (a second one here repeated
 // it, and a repeated attribute is an error).
 mod title_priority;
+// The title's threads' classes by role (MANGROVE_THREAD_QOS, D5 / P-A3);
+// applied where title_priority looks at a thread.
+mod thread_qos;
 // Per-thread CPU a frame and names for the title's threads
 // (MANGROVE_THREAD_CENSUS=1, MANGROVE_THREAD_NAMES=1; D5 step 1).
 #[cfg_attr(not(windows), allow(dead_code))]

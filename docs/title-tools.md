@@ -81,4 +81,19 @@ site's function start); read the bytes from your own copy of the title.
 
 ## Placement of the title's threads: `MANGROVE_THREAD_QOS`
 
-See `crates/mangrove-gpu/src/thread_qos.rs`.
+`MANGROVE_THREAD_QOS=<role=class,...>` (off by default) sets the class of the
+title's render and submit threads by role, the first time a thread enters our
+code. Wine owns each thread's Mach policies, so the class names stand for the
+Windows priority Wine maps (`user-interactive` = TIME_CRITICAL, `user-initiated`
+= HIGHEST, `default` = NORMAL, `utility` = BELOW_NORMAL, `background` =
+LOWEST). Roles are those of `MANGROVE_TITLE_PRIORITY_ROLES`: `main`, `present`,
+`other`; a single thread is `@<start>` or `title-<start>` as the thread census
+(`MANGROVE_THREAD_CENSUS=1`, `MANGROVE_THREAD_NAMES=1`) shows it, and beats its
+role; `keep` leaves it alone. Not limited by the budget of raised threads and
+wins over `MANGROVE_TITLE_PRIORITY` for a thread it names, so change one role at
+a time and measure. Each thread set is logged once
+(`MANGROVE_THREAD_QOS: title thread ... set to ...`).
+
+```
+MANGROVE_THREAD_QOS=present=user-interactive,other=user-initiated,@7ff61234=keep
+```
