@@ -2643,6 +2643,7 @@ pub(crate) fn log_frame(frames: f64) {
     super::overlap::log(frames);
     cpu_reads::log(frames);
     staging_behind::log(frames);
+    log_landings(frames);
     split::log_frame(frames);
     let (flights, us) = take_flight_times();
     let worker = crate::queue::take_worker_us();
@@ -4133,6 +4134,7 @@ impl Host {
             "a held flight lands before its release"
         );
         let _landing = crate::hang::within(&HANG_LAND);
+        let mut clock = LandClock::start();
         wait_until_launched(flight.fence_value);
         let gpu_done = if flight.waited {
             let fence = if flight.is_async {
@@ -4160,6 +4162,7 @@ impl Host {
         } else {
             std::time::Instant::now()
         };
+        clock.lap(LandPhase::WaitGpu);
         let gpu_duration = gpu_done.saturating_duration_since(flight.launched);
         #[cfg(test)]
         super::tests::native_call_group(flight.waited);
@@ -4227,6 +4230,7 @@ impl Host {
             u.release_worker();
         }
 
+        clock.lap(LandPhase::Setup);
         {
             let run_refs: Vec<&HostList> = flight
                 .uploads
@@ -4252,6 +4256,7 @@ impl Host {
             }
         }
 
+        clock.lap(LandPhase::PostGpu);
         // Its copy-back is done: what it armed is as anything else again.
         for copy in &flight.armed {
             copy.disarm_undeclared();
@@ -4260,12 +4265,15 @@ impl Host {
         // in title memory now, and the GPU of that flight starts after this
         // landing is signalled.
         cpu_reads::run(&flight.deferred_reads);
+        clock.lap(LandPhase::Reads);
         // Textures the preparation of a flight behind it left for its landing
         // are staged now, and their copies done, before the landing is signalled.
         staging_behind::run(self, &flight.late_uploads);
+        clock.lap(LandPhase::Staging);
         // Its writes are in title memory: flights waiting on the GPU for
         // this landing run (`MANGROVE_FLIGHTS_OVERLAP=1`).
         super::overlap::landed(done, gpu_done);
+        clock.lap(LandPhase::Signal);
 
         let (probe, land_why) = (prep_ahead_enabled(), crate::land_why::on());
         if probe || land_why {
@@ -4318,8 +4326,108 @@ impl Host {
         state.landing = false;
         drop(state);
         crate::back_split::landing_done(gpu_done);
+        clock.lap(LandPhase::Tail);
+        clock.done();
         gpu_done
     }
+}
+
+/// The parts of a landing, for the frame report's timing line.
+#[derive(Clone, Copy)]
+enum LandPhase {
+    /// Until the GPU was seen done (waiting for it, then the fence query).
+    WaitGpu,
+    /// From there to the start of the post-GPU work (the mark probe).
+    Setup,
+    /// `finish_post_gpu`: timing checks, copy-back of ranges and marks,
+    /// bottom-of-pipe writes, after callbacks, texture read-backs.
+    PostGpu,
+    /// Disarming and the reads queued for this landing.
+    Reads,
+    /// The staging queued for this landing (`MANGROVE_STAGING_BEHIND=1`).
+    Staging,
+    /// The landing fence signal.
+    Signal,
+    /// The probe, recycling lists, title fence signals.
+    Tail,
+}
+const LAND_PHASES: usize = LandPhase::Tail as usize + 1;
+const LAND_NAMES: [&str; LAND_PHASES] = [
+    "GPU done",
+    "setup",
+    "post-GPU work (copy-back, marks, writes)",
+    "queued reads",
+    "queued staging",
+    "landing signal",
+    "tail (lists, signals)",
+];
+/// Microseconds per phase, landings and total microseconds, by who landed:
+/// `mangrove-flight` (0) or a preparing thread (1).
+static LAND_US: [[AtomicU64; LAND_PHASES + 2]; 2] =
+    [const { [const { AtomicU64::new(0) }; LAND_PHASES + 2] }; 2];
+
+struct LandClock {
+    last: std::time::Instant,
+    started: std::time::Instant,
+    us: [u64; LAND_PHASES],
+}
+
+impl LandClock {
+    fn start() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            last: now,
+            started: now,
+            us: [0; LAND_PHASES],
+        }
+    }
+
+    fn lap(&mut self, phase: LandPhase) {
+        let now = std::time::Instant::now();
+        self.us[phase as usize] += now.duration_since(self.last).as_micros() as u64;
+        self.last = now;
+    }
+
+    fn done(self) {
+        let who = usize::from(!FINISHER.with(std::cell::Cell::get));
+        for (i, us) in self.us.iter().enumerate() {
+            LAND_US[who][i].fetch_add(*us, Ordering::Relaxed);
+        }
+        LAND_US[who][LAND_PHASES].fetch_add(1, Ordering::Relaxed);
+        LAND_US[who][LAND_PHASES + 1].fetch_add(
+            self.started.elapsed().as_micros() as u64,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// The frame report's landing breakdown, per frame over `frames`.
+fn log_landings(frames: f64) {
+    let taken = LAND_US
+        .each_ref()
+        .map(|w| w.each_ref().map(|c| c.swap(0, Ordering::Relaxed)));
+    if taken.iter().all(|w| w[LAND_PHASES] == 0) {
+        return;
+    }
+    let frames = frames.max(f64::MIN_POSITIVE);
+    let part = |who: usize| {
+        let w = &taken[who];
+        let phases: Vec<String> = (0..LAND_PHASES)
+            .map(|i| format!("{} {:.2}", LAND_NAMES[i], w[i] as f64 / 1e3 / frames))
+            .collect();
+        format!(
+            "{:.1} landings, {:.2} ms in all: {}",
+            w[LAND_PHASES] as f64 / frames,
+            w[LAND_PHASES + 1] as f64 / 1e3 / frames,
+            phases.join(", ")
+        )
+    };
+    tracing::info!(
+        "landings per frame, ms (CPU work of the landing; \"GPU done\" includes waiting for the GPU): by mangrove-flight: {}; \
+         by a preparing thread (landed first inside a preparation): {}",
+        part(0),
+        part(1)
+    );
 }
 
 /// Tests: the release of a held flight waits this long first (nothing of
