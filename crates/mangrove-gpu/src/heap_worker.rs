@@ -92,6 +92,15 @@ pub(crate) struct ReadyUpload {
     pub(crate) copy: Arc<HostTexture>,
     pub(crate) upload: Option<Upload>,
     pub(crate) publish: Option<Publish>,
+    /// A COM reference to `resource`, so the title cannot free it between
+    /// the worker's pass and the submission that records and publishes this
+    /// upload (which look it up by address: `made_copy`, `staging`). Without
+    /// it a texture the title released meanwhile was read and locked through
+    /// a dangling pointer, and the lock word it flipped lay in whatever the
+    /// allocator had put there since (a crash in a later `Release` through a
+    /// table that was no longer there, run n51-hw).
+    #[allow(dead_code)]
+    pub(crate) held: Option<crate::resource::Held>,
 }
 
 // SAFETY: `ID3D12Resource`, `Staging`, and `HostTexture` are free-threaded;
@@ -106,10 +115,10 @@ struct HeldHeap(This);
 unsafe impl Send for HeldHeap {}
 
 impl HeldHeap {
-    fn new(heap: &Heap) -> Self {
-        let this = std::ptr::from_ref(heap).cast();
-        crate::object::add_ref(this);
-        HeldHeap(this)
+    /// `None` if the heap is being destroyed (or is not a registered
+    /// shader-visible heap): nothing may be staged for it then.
+    fn new(heap: &Heap) -> Option<Self> {
+        crate::descriptor::try_hold(heap).map(HeldHeap)
     }
 
     fn ptr(&self) -> This {
@@ -388,7 +397,12 @@ impl Batch {
         // full capacity until the submitting thread drains this batch.
         let bytes = chunks.len() as u64 * WORKER_CHUNK
             + oversize.iter().map(|&(capacity, ..)| capacity).sum::<u64>();
-        let heap = HeldHeap::new(crate::descriptor::heap(self.heap));
+        let Some(heap) = HeldHeap::new(crate::descriptor::heap(self.heap)) else {
+            // The heap is going away: its uploads have no consumer.
+            drop(uploads);
+            return_staging(chunks, oversize);
+            return;
+        };
         let mut ready = lock(&READY);
         ready.push(ReadyBatch {
             uploads,
@@ -457,7 +471,10 @@ pub(crate) fn kick(heap: &Heap) -> bool {
     let this: This = std::ptr::from_ref(heap).cast();
     let mut heaps = lock(&job.heaps);
     if !heaps.iter().any(|h| h.ptr() == this) {
-        heaps.push(HeldHeap::new(heap));
+        let Some(held) = HeldHeap::new(heap) else {
+            return false;
+        };
+        heaps.push(held);
     }
     job.wake.notify_one();
     true
@@ -565,7 +582,7 @@ fn process_heap(heap: &Heap) {
             host.texture_slot_done(index, write);
             continue;
         };
-        let (resource, _held) = match &*view {
+        let (resource, held) = match &*view {
             View::Placed(false, ..) => {
                 let Some(View::Shader(r, _)) = crate::descriptor::host::placed_texture(&view)
                 else {
@@ -614,6 +631,7 @@ fn process_heap(heap: &Heap) {
                             handle,
                             key,
                         }),
+                        held,
                     },
                     0,
                 );
@@ -644,6 +662,7 @@ fn process_heap(heap: &Heap) {
                             handle,
                             key,
                         }),
+                        held,
                     },
                     sz,
                 );
@@ -664,6 +683,7 @@ fn process_heap(heap: &Heap) {
                                 handle,
                                 key,
                             }),
+                            held,
                         },
                         0,
                     );
@@ -685,7 +705,7 @@ fn process_heap(heap: &Heap) {
         if !handled_resources.insert(r) {
             continue;
         }
-        let Some(_held) = crate::resource::hold(r as This) else {
+        let Some(held) = crate::resource::hold(r as This) else {
             continue;
         };
         let Some(copy) = crate::resource::made_copy(r as This) else {
@@ -716,6 +736,7 @@ fn process_heap(heap: &Heap) {
                     copy,
                     upload: Some(upload),
                     publish: None,
+                    held: Some(held),
                 },
                 sz,
             );
@@ -780,6 +801,77 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
     use std::time::Duration;
+
+    /// An upload the worker staged holds a reference to its texture until the
+    /// submission that publishes it is done with it (n51-hw: the upload named
+    /// the texture by address only, and a later `Release` went through freed
+    /// memory).
+    #[test]
+    fn a_staged_upload_holds_its_texture() {
+        let Some(_host) = crate::host::host() else {
+            return;
+        };
+        let worker = EnableForTest::new();
+        let null = std::ptr::null();
+        let heap_iid = crate::object::guid(
+            0x8efb471d,
+            0x616c,
+            0x4f49,
+            [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
+        );
+        let pool = crate::watch::tests::pool(1);
+        // SAFETY: a dedicated pool page.
+        unsafe { std::ptr::write_bytes(pool as *mut u8, 0x44, 64 * 1024) };
+        let placed_res = [3u32, 0, 0, 0, 4, 0, 1, 1 | (1 << 16), 28, 1, 0, 0x100, 0, 0];
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[2], desc[5]) = (28, 4, 0x1688, 1);
+        (desc[10], desc[11]) = (pool as u32, (pool as u64 >> 32) as u32);
+        let heap_desc: [u32; 8] = [0, 16, 1, 0, 0, 0, 0, 0];
+        let mut heap_object = null;
+        assert_eq!(
+            crate::descriptor::create_heap(
+                null,
+                heap_desc.as_ptr().cast(),
+                &heap_iid,
+                &mut heap_object
+            ),
+            0
+        );
+        let heap = crate::descriptor::heap(heap_object);
+        // The worker only stages heaps whose host view already exists.
+        heap.host().expect("host view heap");
+        crate::descriptor::create_placed_srv(null, &placed_res, &desc, heap.start);
+        worker.step_heap(heap);
+        assert!(has_ready(), "the worker staged the texture");
+        let texture = crate::resource::texture_at(pool as u64, &placed_res).expect("texture");
+        let with_upload = crate::object::refs(texture);
+        drop(take_ready());
+        assert_eq!(
+            crate::object::refs(texture),
+            with_upload - 1,
+            "the staged upload held a reference to the texture, given back with it"
+        );
+        // A registered heap can be held; one that is not registered (a heap
+        // being destroyed unregisters before its memory goes) cannot.
+        let before = crate::object::refs(heap_object);
+        let held = HeldHeap::new(heap).expect("a live shader-visible heap");
+        assert_eq!(crate::object::refs(heap_object), before + 1);
+        drop(held);
+        assert_eq!(crate::object::refs(heap_object), before);
+        let hidden_desc: [u32; 8] = [0, 16, 0, 0, 0, 0, 0, 0];
+        let mut hidden = null;
+        assert_eq!(
+            crate::descriptor::create_heap(null, hidden_desc.as_ptr().cast(), &heap_iid, &mut hidden),
+            0
+        );
+        assert!(
+            HeldHeap::new(crate::descriptor::heap(hidden)).is_none(),
+            "an unregistered heap is skipped"
+        );
+        crate::object::release_ref(hidden);
+        crate::object::release_ref(heap_object);
+        crate::watch::tests::free(pool);
+    }
 
     /// Urgent preemption hands `PASS` from a busy worker loop to the urgent
     /// caller promptly without deadlock.

@@ -1483,6 +1483,18 @@ pub(crate) fn with_host<R>(heap: usize, f: impl FnOnce(&host::HostHeap) -> R) ->
     Some(f(host))
 }
 
+/// Takes a COM reference to a registered shader-visible heap, or `None` if it
+/// is not registered (or is being destroyed: `Heap::drop` unregisters it under
+/// the write lock this holds for reading, and a count that reached zero is
+/// never revived).
+#[cfg(windows)]
+pub(crate) fn try_hold(heap: &Heap) -> Option<This> {
+    let at = std::ptr::from_ref::<Heap>(heap) as usize;
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let this: This = at as This;
+    (heaps.iter().any(|&(_, _, h)| h == at) && crate::object::try_add_ref(this)).then_some(this)
+}
+
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {
