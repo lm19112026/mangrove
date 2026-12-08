@@ -290,8 +290,12 @@ fn by_why(v: &[u64], base: usize, per: f64) -> String {
 pub(crate) fn memoryless() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
+        // Not with kept clears (`MANGROVE_D3D12_CLEARS_AHEAD`) through
+        // `MANGROVE_PASS_ACTIONS`: that pair leaves wrong pixels in
+        // `tests/rects.rs` (records copied between draws), with the
+        // memoryless switch itself too; see `docs/g3-render-passes.md`.
         let on = std::env::var_os("MANGROVE_D3D12_MEMORYLESS").is_some_and(|v| v == "1")
-            || pass_actions() == PassActions::On;
+            || (pass_actions() == PassActions::On && !draw::clears_ahead());
         if on {
             eprintln!(
                 "mangrove-d3d12: a render target nothing reads after its pass is decided memoryless \

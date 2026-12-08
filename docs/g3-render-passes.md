@@ -24,3 +24,13 @@ proof that the vertex shader's triangle covers the viewport and scissor, and ble
 write mask, no discard/alpha test, no depth/stencil test: either a small DXBC evaluator for
 SV_VertexID-only vertex shaders or a one-time coverage render. Read the load MB of
 passes that load 8 MB or more in the game run first.
+
+## Known fault found while testing (not from G3)
+
+`MANGROVE_D3D12_MEMORYLESS=1` together with `MANGROVE_D3D12_CLEARS_AHEAD=1` and
+`MANGROVE_D3D12_LEAN=2` leaves wrong pixels in `tests/rects.rs`
+`rectangles_of_indirect_draws_read_records_copied_in_between_them` (first pixels (0,0), (16,0)
+... read 0 for 1 or 2). `DISCARD_STORES`, `DISCARDS`, `CLEARS_AHEAD` each pass with it; `MEMORYLESS`
+(with or without `MEMPROOF=1`) fails; `MEMORYLESS` without `CLEARS_AHEAD` passes.
+Logs: `mangrove-notes/scratch/g3/iso-ml*.log`. `PASS_ACTIONS=1` therefore leaves memoryless
+off while `CLEARS_AHEAD` is on.
