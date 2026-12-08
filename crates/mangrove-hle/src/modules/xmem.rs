@@ -52,7 +52,7 @@ pub(crate) fn on_wine() -> bool {
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
-/// The software page table of streamed memory (`MANGROVE_SOFT_PAGES`, off
+/// The software page table of streamed memory (`MANGROVE_SOFT_PAGES`, on
 /// by default): the queue's page-mapping copies go into a table of ours,
 /// pages mapped when touched (ReVIctory, `victory-hle` xmem soft).
 pub(crate) mod soft;
