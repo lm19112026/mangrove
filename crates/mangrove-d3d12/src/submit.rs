@@ -1823,7 +1823,10 @@ impl Batch {
         self.helper_wrote = false;
         match std::mem::replace(&mut self.open, Open::None) {
             Open::None => return false,
-            Open::Compute { encoder, dispatches } => {
+            Open::Compute {
+                encoder,
+                dispatches,
+            } => {
                 crate::g2::ended(0, dispatches);
                 if f != 0 {
                     self.compute_pending.push(CmdFence {
