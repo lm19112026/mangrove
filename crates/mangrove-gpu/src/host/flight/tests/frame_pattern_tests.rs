@@ -100,6 +100,7 @@ fn host_copy_then_in_place_once(host: &Host, span: &Arc<crate::shadow::Shadow>, 
     host.execute_flight1(vec![marked_write(host, span, b, 0x2222_0002)], vec![]);
     let in_air = flights_in_air(host);
     let after = (marks_counts(), land_waits());
+    let landed_here = landed_by_preparing();
     let decided = in_air == 2
         && after.1[0] - waits[0] == 1
         && after.0[1 + NotBehind::Ahead as usize] - counts[1 + NotBehind::Ahead as usize] == 1;
@@ -115,7 +116,7 @@ fn host_copy_then_in_place_once(host: &Host, span: &Arc<crate::shadow::Shadow>, 
         crate::shadow::peek_marks().is_empty(),
         "the bitmap is empty after the takes"
     );
-    assert_eq!(landed_by_preparing(), preparing, "no landing by a preparing thread");
+    assert_eq!(landed_here, preparing, "no landing by a preparing thread");
     drop(copy);
     first && decided
 }
@@ -177,6 +178,7 @@ fn owing_behind_once(
     let behind = flights_in_air(host) == 2;
     let owed = ahead_counts()[2 + Early::Owing as usize] - ahead[2 + Early::Owing as usize];
     let waited = land_waits()[8] - waits[8];
+    let landed_here = landed_by_preparing();
     assert!(crate::shadow::mark_written_for_test(span, a as u64));
     assert!(crate::shadow::mark_written_for_test(span, b as u64));
     TEST_PAUSE_LANDING.store(false, Ordering::Release);
@@ -186,7 +188,7 @@ fn owing_behind_once(
         assert_eq!((a as *const u32).read_volatile(), 0x3333_0003);
         assert_eq!((b as *const u32).read_volatile(), 0x4444_0004);
     }
-    assert_eq!(landed_by_preparing(), preparing, "no landing by a preparing thread");
+    assert_eq!(landed_here, preparing, "no landing by a preparing thread");
     first && behind && owed == 0 && waited == 1
 }
 
@@ -236,6 +238,7 @@ fn texture_back_once(host: &Host, known: bool) -> bool {
     let kept_off = BLOCKED[Blocked::Unknown as usize + Unknown::TextureBacks as usize]
         .load(Ordering::Relaxed)
         - unknown;
+    let landed_here = landed_by_preparing();
     TEST_PAUSE_LANDING.store(false, Ordering::Release);
     host.finish_flight_now();
     // SAFETY: the flights have landed; mapped memory.
@@ -251,7 +254,7 @@ fn texture_back_once(host: &Host, known: bool) -> bool {
         "the read-back landed in title memory"
     );
     if known {
-        assert_eq!(landed_by_preparing(), preparing, "no landing by a preparing thread");
+        assert_eq!(landed_here, preparing, "no landing by a preparing thread");
         first && in_air == 2 && kept_off == 0
     } else {
         first && in_air == 1 && kept_off == 1
@@ -296,6 +299,7 @@ fn cut_behind_once(host: &Host, wait: bool) -> bool {
     super::super::split::note_queue(&cut, false);
     let in_air = flights_in_air(host);
     let after = overlap::counts();
+    let landed_here = landed_by_preparing();
     let split = |c: overlap::Count| after[c as usize] - waits[c as usize];
     let decided = if wait {
         in_air == 2 && split(overlap::Count::SplitWaits) == 1
@@ -314,7 +318,7 @@ fn cut_behind_once(host: &Host, wait: bool) -> bool {
         "the bitmap is empty after the takes"
     );
     if wait {
-        assert_eq!(landed_by_preparing(), preparing, "no landing by a preparing thread");
+        assert_eq!(landed_here, preparing, "no landing by a preparing thread");
     }
     drop((copy, other));
     first && decided
@@ -429,11 +433,12 @@ fn the_frames_six_flights_fly_behind_and_never_hang() {
             host.execute_flight1(vec![indexing(&owing, c, v + 2)], vec![]);
             host.execute_flight1(vec![ocean.list.clone()], vec![]);
             let in_air = flights_in_air(host);
+            let landed_here = landed_by_preparing();
             // What the chain left in the air before the pause lifts.
             if one == 1 && in_air >= 2 {
                 flew += 1;
                 assert_eq!(
-                    landed_by_preparing(),
+                    landed_here,
                     preparing,
                     "frame {frame}: a preparing thread landed a flight"
                 );
