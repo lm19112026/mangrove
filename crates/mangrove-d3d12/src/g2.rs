@@ -327,6 +327,21 @@ pub(crate) fn note_backing(view: Handle, buffer: Handle) {
         .insert(view, buffer);
 }
 
+/// The views `gone` and every view of `buffer` are let go: a new object at
+/// a released one's address must not read as a view of the buffer before it
+/// (it would join unrelated buffers in the tracker, or hide a conflict).
+pub(crate) fn forget_backing(gone: &[Handle], buffer: Handle) {
+    let mut map = BACKING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = map.as_mut() {
+        for v in gone {
+            m.remove(v);
+        }
+        if buffer != 0 {
+            m.retain(|_, b| *b != buffer);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- accesses
 
 /// What one dispatch reaches.
@@ -536,6 +551,41 @@ mod tests {
         reads.iter().for_each(|&h| a.read(h));
         writes.iter().for_each(|&h| a.write(h));
         a
+    }
+
+    #[test]
+    fn a_released_view_is_not_taken_for_a_view_of_its_buffer_again() {
+        let (view, buffer) = (0x7f00_1000u64, 0x7f00_2000u64);
+        BACKING
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(view, buffer);
+        forget_backing(&[view], 0);
+        assert!(
+            BACKING
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .get(&view)
+                .is_none()
+        );
+        BACKING
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(view, buffer);
+        forget_backing(&[], buffer);
+        assert!(
+            BACKING
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .get(&view)
+                .is_none()
+        );
     }
 
     #[test]

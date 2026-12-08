@@ -290,12 +290,8 @@ fn by_why(v: &[u64], base: usize, per: f64) -> String {
 pub(crate) fn memoryless() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        // Not with kept clears (`MANGROVE_D3D12_CLEARS_AHEAD`) through
-        // `MANGROVE_PASS_ACTIONS`: that pair leaves wrong pixels in
-        // `tests/rects.rs` (records copied between draws), with the
-        // memoryless switch itself too; see `docs/g3-render-passes.md`.
         let on = std::env::var_os("MANGROVE_D3D12_MEMORYLESS").is_some_and(|v| v == "1")
-            || (pass_actions() == PassActions::On && !draw::clears_ahead());
+            || pass_actions() == PassActions::On;
         if on {
             eprintln!(
                 "mangrove-d3d12: a render target nothing reads after its pass is decided memoryless \
@@ -418,23 +414,42 @@ fn note_copies(lists: &[Arc<Recorded>]) {
 }
 
 /// Whether a later command of the lists, after `from`, sets `base` as a
-/// target (a pass that may load what the pass at `from` wrote); also where
-/// the look gives up ([`SCAN_MAX`]), since it is then not known.
+/// target, or a draw follows in the pass's list before any rebinding (the
+/// next draw opens a pass again on the same targets); a pass that may load
+/// what the pass at `from` wrote. Also where the look gives up
+/// ([`SCAN_MAX`]), since it is then not known.
 fn targeted_later(c: &Cursor, from: (usize, usize), base: Handle) -> bool {
     let named = |t: &views::Target| textures::base_of(t.texture) == base;
     let mut left = SCAN_MAX;
     let (list, at) = from;
     for (k, recorded) in c.lists.iter().enumerate().skip(list) {
         let start = if k == list { at + 1 } else { 0 };
+        // Until the first rebinding of the pass's own list, a draw opens
+        // the pass again on the targets still bound (it loads what the
+        // pass wrote).
+        let mut bound = k == list;
         for cmd in recorded.cmds.iter().skip(start) {
             left -= 1;
             if left == 0 {
                 return true;
             }
-            if let Cmd::Targets { colors, depth } = cmd
-                && (colors.iter().any(named) || depth.as_ref().is_some_and(named))
-            {
-                return true;
+            match cmd {
+                Cmd::Targets { colors, depth } => {
+                    bound = false;
+                    if colors.iter().any(named) || depth.as_ref().is_some_and(named) {
+                        return true;
+                    }
+                }
+                Cmd::Draw { .. }
+                | Cmd::DrawIndexed { .. }
+                | Cmd::DispatchMesh(_)
+                | Cmd::Indirect { .. }
+                | Cmd::Metal(_)
+                    if bound =>
+                {
+                    return true;
+                }
+                _ => {}
             }
         }
     }
@@ -644,7 +659,8 @@ struct Next {
     /// ([`next_overwrite`]).
     overwrite: Option<Why>,
     /// A later pass of the lists targets it again (that pass could load what
-    /// this one wrote), or the look gives up ([`SCAN_MAX`]), as
+    /// this one wrote: one set by a `Targets` command, or the next draw that
+    /// opens the pass again before the next rebinding), or the look gives up ([`SCAN_MAX`]), as
     /// [`targeted_later`] takes the unknown for a target. A clear or a draw
     /// after the later pass does not hide it.
     retarget: bool,
@@ -670,6 +686,13 @@ pub(crate) struct Index {
     total: usize,
     /// Ordinals of the draws, dispatches and recorded Metal work.
     draws: Vec<usize>,
+    /// Ordinals of what can draw into the bound targets: the draws, mesh
+    /// dispatches, indirect commands and recorded Metal work (not the
+    /// compute dispatches).
+    drawing: Vec<usize>,
+    /// Ordinals of every `Targets` command (a rebinding), and each list's
+    /// end is one as well: a list starts with nothing bound.
+    rebinds: Vec<usize>,
     /// Textures a copy of the submission names.
     copied: std::collections::HashSet<Handle>,
     /// (ordinal, list, command) of each command naming the texture.
@@ -710,6 +733,7 @@ impl Index {
                     }
                     Cmd::Discard { texture } => put(*texture),
                     Cmd::Targets { colors, depth } => {
+                        ix.rebinds.push(at.0);
                         let mut seen: Vec<Handle> = Vec::new();
                         for t in colors.iter().chain(depth.as_ref()) {
                             let h = textures::base_of(t.texture);
@@ -723,8 +747,11 @@ impl Index {
                     | Cmd::DrawIndexed { .. }
                     | Cmd::DispatchMesh(_)
                     | Cmd::Indirect { .. }
-                    | Cmd::Dispatch(_)
-                    | Cmd::Metal(_) => ix.draws.push(at.0),
+                    | Cmd::Metal(_) => {
+                        ix.draws.push(at.0);
+                        ix.drawing.push(at.0);
+                    }
+                    Cmd::Dispatch(_) => ix.draws.push(at.0),
                     _ => {}
                 }
             }
@@ -757,6 +784,21 @@ fn next_event(c: &Cursor, from: (usize, usize), a: &Att) -> Next {
         .copied()
         .unwrap_or(usize::MAX);
     let overwrite_end = first_draw.min(end);
+    // A pass that ended for another reason than a rebinding (a copy, a
+    // dispatch, a barrier between draws) is opened again by the next draw
+    // while the same targets stay bound, loading what this one stored.
+    let list_end = ix.starts.get(from.0 + 1).copied().unwrap_or(ix.total);
+    let rebound = ix
+        .rebinds
+        .get(ix.rebinds.partition_point(|&r| r <= from_ord));
+    let bound_until = rebound.copied().unwrap_or(list_end).min(list_end);
+    if ix
+        .drawing
+        .get(ix.drawing.partition_point(|&d| d <= from_ord))
+        .is_some_and(|&d| d < bound_until)
+    {
+        next.retarget = true;
+    }
     let mut deciding = true;
     if let Some(events) = ix.named.get(&a.texture) {
         for &(ord, l, i) in &events[events.partition_point(|e| e.0 <= from_ord)..] {
@@ -1486,9 +1528,21 @@ mod tests {
             next_event(&after(Cmd::Discard { texture: t }), (0, 0), &a).overwrite,
             Some(Why::Discarded)
         );
-        // A draw, the end of the lists: nothing binds the contents.
-        assert_eq!(ask(vec![draw(), draw()]), open);
+        // A draw while the same targets stay bound opens the pass again on
+        // them, loading what it stored; after a rebinding or at the end of
+        // the lists nothing does.
+        let reopened = Next {
+            retarget: true,
+            ..open
+        };
+        assert_eq!(ask(vec![draw(), draw()]), reopened);
+        assert_eq!(ask(vec![draw(), btt(other), draw()]), reopened);
         assert_eq!(ask(vec![draw()]), open);
+        assert_eq!(
+            ask(vec![draw(), Cmd::Dispatch([1, 1, 1]), btt(other)]),
+            open
+        );
+        assert_eq!(ask(vec![draw(), targets(other), draw(), draw()]), open);
         assert_eq!(ask(vec![]), open);
         // A copy before the pass's last draw is the submission's too: the
         // replay may not have met it where a pass's `last` is ahead of it.
@@ -1580,6 +1634,10 @@ mod tests {
                     5 => Cmd::Discard { texture: h },
                     6 | 7 => clear(h),
                     8 => Cmd::Dispatch([1, 1, 1]),
+                    9 => Cmd::Targets {
+                        colors: Vec::new(),
+                        depth: None,
+                    },
                     _ => Cmd::BlendFactor([0.0; 4]),
                 };
                 if rnd(40) == 0 {

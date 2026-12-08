@@ -708,7 +708,8 @@ fn env_is(name: &str, value: &str) -> bool {
 }
 
 /// Runs `lists` and checks the stores nothing needed in them: some where
-/// `some`, else none (counted with `MANGROVE_D3D12_DISCARD_STORES=1` or
+/// `some`, else none (counted with `MANGROVE_D3D12_DISCARD_STORES=1`,
+/// `MANGROVE_PASS_ACTIONS=1` or
 /// `MANGROVE_FRAME_BUDGET=1`), left out where the switch is on and a pass's
 /// draws are kept for its end (`MANGROVE_D3D12_LEAN=2`, unlabelled work:
 /// `MANGROVE_D3D12_GPU_DEBUG=0`, as the measuring set has it), else none.
@@ -717,7 +718,7 @@ fn run_checked(k: &Kit, lists: &[ID3D12CommandList], some: bool) {
     k.run(lists);
     let after = mangrove_d3d12::test_stores_unneeded();
     let (unneeded, left) = (after.0 - before.0, after.1 - before.1);
-    let on = env_is("MANGROVE_D3D12_DISCARD_STORES", "1");
+    let on = env_is("MANGROVE_D3D12_DISCARD_STORES", "1") || env_is("MANGROVE_PASS_ACTIONS", "1");
     if on || std::env::var_os("MANGROVE_FRAME_BUDGET").is_some_and(|v| v != "0") {
         assert_eq!(unneeded > 0, some, "stores nothing needed: {unneeded}");
     }

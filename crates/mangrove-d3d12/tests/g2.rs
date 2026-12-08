@@ -488,9 +488,7 @@ void main(uint3 id : SV_DispatchThreadID) { x.Store(id.x * 4, mark + id.x); }
     }
     if counting() {
         assert_eq!(d[2], K as u64 - 1, "dispatches after the first: {d:?}");
-        // A kernel of ours (a zeroing or heap pass) may stand between two of
-        // them once in a while; the rest of the barriers are not called for.
-        assert!(d[3] <= 1, "at most one barrier is called for: {d:?}");
+        assert_eq!(d[3], 0, "no barrier is called for: {d:?}");
         assert_eq!(d[3] + d[4], K as u64 - 1, "the default's barriers: {d:?}");
         let overlapped = if mode() == "1" {
             K as u64 - 1 - d[3]

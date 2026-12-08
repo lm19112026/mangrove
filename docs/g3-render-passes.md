@@ -25,12 +25,17 @@ write mask, no discard/alpha test, no depth/stencil test: either a small DXBC ev
 SV_VertexID-only vertex shaders or a one-time coverage render. Read the load MB of
 passes that load 8 MB or more in the game run first.
 
-## Known fault found while testing (not from G3)
+## Fault found while testing G3, fixed
 
-`MANGROVE_D3D12_MEMORYLESS=1` together with `MANGROVE_D3D12_CLEARS_AHEAD=1` and
-`MANGROVE_D3D12_LEAN=2` leaves wrong pixels in `tests/rects.rs`
-`rectangles_of_indirect_draws_read_records_copied_in_between_them` (first pixels (0,0), (16,0)
-... read 0 for 1 or 2). `DISCARD_STORES`, `DISCARDS`, `CLEARS_AHEAD` each pass with it; `MEMORYLESS`
-(with or without `MEMPROOF=1`) fails; `MEMORYLESS` without `CLEARS_AHEAD` passes.
-Logs: `mangrove-notes/scratch/g3/iso-ml*.log`. `PASS_ACTIONS=1` therefore leaves memoryless
-off while `CLEARS_AHEAD` is on.
+`MANGROVE_D3D12_MEMORYLESS=1` with `MANGROVE_D3D12_CLEARS_AHEAD=1` and `MANGROVE_D3D12_LEAN=2`
+left wrong pixels in `tests/rects.rs`
+`rectangles_of_indirect_draws_read_records_copied_in_between_them` (with or without
+`MEMPROOF=1`). Cause (in the memoryless proof, not in CLEARS_AHEAD): the proof asked only whether a
+later `Targets` command names the texture. Here a record copy ends the pass between two draws
+and the next draw opens a pass again on the same, still bound targets (no new `Targets`
+command), loading what the first pass stored; the first pass had left its depth and stencil
+unstored (nothing copies them), so the second loaded garbage and its stencil test failed. The
+proof (`actions::targeted_later` and `Index::drawing`/`rebinds` for the cheap one) now also
+counts a draw (not a compute dispatch) after the pass's last draw, in its list and before the
+next rebinding, as a later pass. Unit tests in `actions.rs`; `PASS_ACTIONS=1` no longer leaves
+memoryless off with `CLEARS_AHEAD`.

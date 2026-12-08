@@ -1321,6 +1321,7 @@ pub(crate) fn forget_views(texture: Handle, buffer: Handle) {
             base.remove(v);
         }
     }
+    crate::g2::forget_backing(&gone, buffer);
     for v in gone {
         if v != 0 && v != texture {
             residency::release(gpu, v);
