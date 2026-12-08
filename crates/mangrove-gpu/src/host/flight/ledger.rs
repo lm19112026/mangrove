@@ -155,6 +155,10 @@ pub(crate) struct Entry {
 #[derive(Default)]
 pub(crate) struct Ledger {
     entries: Vec<Entry>,
+    /// The (staging, host texture) pairs queued: a texture viewed by many
+    /// heap slots is staged once (a second staging of the same pair finds
+    /// every page unchanged and does nothing).
+    staged: std::collections::HashSet<(usize, usize)>,
 }
 
 impl Ledger {
@@ -166,8 +170,19 @@ impl Ledger {
         self.entries.len()
     }
 
-    pub(crate) fn push(&mut self, effect: Effect, epoch: u64) {
+    /// Queues `effect`; false (nothing queued) for a staging of a pair
+    /// already queued on this ledger.
+    pub(crate) fn push(&mut self, effect: Effect, epoch: u64) -> bool {
+        if let Effect::Stage(l) = &effect
+            && !self.staged.insert((
+                std::sync::Arc::as_ptr(&l.staging) as usize,
+                std::sync::Arc::as_ptr(&l.copy) as usize,
+            ))
+        {
+            return false;
+        }
         self.entries.push(Entry { effect, epoch });
+        true
     }
 
     /// Whether an effect reads title memory `[from, to)`.
@@ -241,10 +256,16 @@ fn add(c: C, n: u64) {
     COUNTERS[c as usize].fetch_add(n, Ordering::Relaxed);
 }
 
-/// An effect was queued.
-pub(super) fn note_queued(effect: &Effect) {
+/// The kind of an effect about to be queued (counted by
+/// [`note_queued_kind`] once the ledger took it).
+pub(super) fn note_probe(effect: &Effect) -> Kind {
+    effect.kind()
+}
+
+/// An effect of `kind` was queued.
+pub(super) fn note_queued_kind(kind: Kind) {
     if active() {
-        QUEUED_KIND[effect.kind() as usize].fetch_add(1, Ordering::Relaxed);
+        QUEUED_KIND[kind as usize].fetch_add(1, Ordering::Relaxed);
         add(C::Queued, 1);
     }
 }
@@ -408,9 +429,6 @@ pub(super) fn activate(host: &super::Host, ledger: &Ledger) {
         time(Kind::TextureStage, &mut || {
             staging_behind::run(host, &owned)
         });
-        for l in &owned {
-            bytes += l.range().1 as u64;
-        }
         if on {
             BY_KIND[Kind::TextureStage as usize][0]
                 .fetch_add(owned.len() as u64, Ordering::Relaxed);
@@ -464,7 +482,7 @@ pub(super) fn log(frames: f64, landed_by_preparing: f64) {
         .collect();
     tracing::info!(
         "MANGROVE_FLIGHT_LEDGER={}: effects queued per frame {:.1} ({}); landings that ran a ledger {:.1}, effects \
-         run {:.1}, {:.2} MB of title memory read, {:.2} ms per frame at landing; stale reads {} (must be 0); \
+         run {:.1}, {:.2} MB of title memory read by fills and snapshots (staging uploads: see the staging line), {:.2} ms per frame at landing; stale reads {} (must be 0); \
          repeated reads compared {:.1}, with a difference {:.1}; landings by a preparing thread {:.1} (must be 0), \
          of them for: {}; texture read-backs kept a flight from launching behind: {}",
         if mode == Mode::On { "1" } else { "check" },

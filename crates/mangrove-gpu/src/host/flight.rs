@@ -1464,9 +1464,11 @@ pub(crate) fn defer_cpu_read(
             Some(_) => {
                 let epoch = ledger::epoch_for(state.flights.len() - 1, state.landing);
                 let effect = ledger::Effect::Read(kind, cpu_reads::Queued { dst, src, len });
-                ledger::note_queued(&effect);
-                if let Some(newest) = state.flights.back_mut() {
-                    newest.ledger.push(effect, epoch);
+                let probe = ledger::note_probe(&effect);
+                if let Some(newest) = state.flights.back_mut()
+                    && newest.ledger.push(effect, epoch)
+                {
+                    ledger::note_queued_kind(probe);
                 }
                 true
             }
@@ -1761,8 +1763,10 @@ fn defer_staging(met: &[&crate::bindless::UploadItem]) -> bool {
             if let Some(newest) = state.flights.back_mut() {
                 for l in late {
                     let effect = ledger::Effect::Stage(l);
-                    ledger::note_queued(&effect);
-                    newest.ledger.push(effect, epoch);
+                    let kind_probe = ledger::note_probe(&effect);
+                    if newest.ledger.push(effect, epoch) {
+                        ledger::note_queued_kind(kind_probe);
+                    }
                 }
             }
             true
