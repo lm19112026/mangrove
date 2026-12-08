@@ -682,6 +682,7 @@ mod features;
 pub mod fencetime;
 mod fencewake;
 mod formats;
+mod frametimes;
 pub mod gpu_views;
 mod graphics;
 pub mod hand;

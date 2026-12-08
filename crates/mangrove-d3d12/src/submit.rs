@@ -3461,6 +3461,22 @@ pub(crate) enum S {
     /// (`MANGROVE_PACING_HOLD=1`), or they are counted without holding
     /// (`=check`).
     PacingHeld,
+    /// Pacer bookkeeping (`swapchain::pacing`): periods dropped (a run
+    /// broken), modelled ready frames held by the pacer and for how long,
+    /// the title's drawable wait right after a paced present, and the CPU
+    /// nanoseconds all of it took.
+    PacerRebuilds,
+    PacerHeldFrames,
+    PacerHeldUs,
+    PacerModelled,
+    DrawableAfterPacedUs,
+    PacerCpuNs,
+    /// Waits other components note (`MangroveFrameNote`): streaming,
+    /// flight landings, other; and the CPU the frame statistics took.
+    NoteStreamUs,
+    NoteLandingUs,
+    NoteOtherUs,
+    FrameStatsCpuNs,
     Barriers,
     BlitsKept,
     /// Copies that joined an open blit encoder instead of one of their own.
@@ -3684,6 +3700,11 @@ pub(crate) fn dispatch_barriers_ever() -> [u64; CAUSES] {
     std::array::from_fn(|i| DISPATCH_BARRIERS_EVER[i].load(Ordering::Relaxed))
 }
 
+/// What `s` has counted since the line last took it.
+pub(crate) fn peek(s: S) -> u64 {
+    STATS[s as usize].load(Ordering::Relaxed)
+}
+
 pub(crate) fn add(s: S, n: u64) {
     STATS[s as usize].fetch_add(n, Ordering::Relaxed);
 }
@@ -3740,6 +3761,7 @@ pub(crate) fn report() {
         *last = Some(now);
         secs
     };
+    crate::frametimes::counters_reset();
     let v: Vec<u64> = STATS.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
     let g = |s: S| v[s as usize];
     let presents = g(S::Presents);
@@ -3806,8 +3828,37 @@ pub(crate) fn report() {
         } else {
             String::new()
         };
+        let free = if crate::swapchain::pacing::free_mode() != 0 {
+            use std::sync::atomic::Ordering::Relaxed;
+            format!(
+                "; MANGROVE_PACING_FREE {}: the title's frame time {:.1} ms, share asked {:.0}%",
+                if crate::swapchain::pacing::free_mode() == 1 {
+                    "1"
+                } else {
+                    "check"
+                },
+                crate::swapchain::FREE_STATE.0.load(Relaxed) as f64 / 1e3,
+                crate::swapchain::FREE_STATE.1.load(Relaxed) as f64 / 10.0,
+            )
+        } else {
+            String::new()
+        };
+        // The pacer's own cost, modelled from the GPU's ends and the asks
+        // (display sync is not in it): ready frames it held and for how long
+        // per present, the drawable wait right after a paced present (what
+        // the title lost to it, at most), periods dropped, and its CPU.
+        let cost = format!(
+            "; pacer cost (modelled): held {:.2} ms/frame over {:.0}% of {:.1} modelled presents, drawable wait after a paced present {:.2} ms/frame, \
+             periods dropped {:.1}/s, pacer bookkeeping {:.2} us/frame{free}",
+            g(S::PacerHeldUs) as f64 / 1e3 / per,
+            100.0 * g(S::PacerHeldFrames) as f64 / (g(S::PacerModelled) as f64).max(1.0),
+            n(S::PacerModelled),
+            g(S::DrawableAfterPacedUs) as f64 / 1e3 / per,
+            g(S::PacerRebuilds) as f64 / secs,
+            g(S::PacerCpuNs) as f64 / 1e3 / per,
+        );
         format!(
-            "; presents paced from GPU completion {:.1}, at least {:.1} ms apart{held}",
+            "; presents paced from GPU completion {:.1}, at least {:.1} ms apart{held}{cost}",
             n(S::PacedPresents),
             g(S::PacedUs) as f64 / 1e3 / g(S::PacedPresents) as f64
         )
@@ -3885,6 +3936,14 @@ pub(crate) fn report() {
     } else {
         String::new()
     };
+    // Frame times of the second and why the long ones were long
+    // (`MANGROVE_FRAME_STATS`), with the CPU that took per frame.
+    let stats = crate::frametimes::take_line().map_or_else(String::new, |l| {
+        format!(
+            "{l}; frame statistics {:.2} us/{unit}",
+            g(S::FrameStatsCpuNs) as f64 / 1e3 / per
+        )
+    });
     let line = format!(
         "mangrove-d3d12: per {unit} ({presents} presents in {secs:.1} s): {:.1} submissions of {:.1} lists, \
          {:.1} command buffers (at most {} in flight), encoders {:.1} render {:.1} compute {:.1} blit; \
@@ -3892,7 +3951,7 @@ pub(crate) fn report() {
          ms: in ExecuteCommandLists {:.1}, GPU busy {:.1} (command buffers end to end {:.1}); CPU waits \
          for the GPU: {}; pipelines made at a draw {:.1} ({:.1} ms), made {:.1} ({:.1} ms: conversions {:.1}, \
          Metal functions {:.1}, Metal pipeline states {:.1}), shaders converted \
-         {:.1} and read from the cache {:.1}; {} failed{parted}{paced}{held}{patched}{buffers}{mtl4}{icb}",
+         {:.1} and read from the cache {:.1}; {} failed{parted}{paced}{held}{patched}{buffers}{mtl4}{icb}{stats}",
         n(S::Submissions),
         n(S::Lists),
         n(S::CommandBuffers),

@@ -164,3 +164,38 @@ A/B on the n7 base env with `MANGROVE_PACING_HOLD=check` (count) and `=1`
 light-scene ms within ~3 ms of base, the drawable and encoder-lock waits down,
 the slow-frame count down; the heavy scene unchanged; the fast switches
 unchanged.
+## 6. Pacing: why `MANGROVE_PACING_HOLD` latches, and `MANGROVE_PACING_FREE`
+
+`MANGROVE_PRESENT_PACING=gpu` asks Metal to show each drawable no sooner than
+the period after the one before, the period being the spacing of the GPU ends
+of consecutive presents. Under that pacer the GPU ends are no sample of the
+title's frame time: a frame's present blit starts after its drawable, and the
+drawable comes when the display released an older one, `period` apart. A
+period above the real frame time therefore feeds on itself (frames take the
+period, the samples say so), and with frame times that vary the EMA of
+`max(frame, period)` also drifts up. The plain pacer escapes because a
+present whose drawable came late drops the period (no pacing, the queue
+drains, the next samples are natural again). `MANGROVE_PACING_HOLD=1` removes
+that escape: in the 8 Dec run (`n14-c-pacing`) 87% of the gameplay presents
+were late, the period sat at 147..179 ms (mean 151) against 103..112 ms
+without it, the title thread waited 59 ms/frame for drawables and the GPU
+idled: 134 ms/frame against 101..107. `pacing.rs`'s
+`the_hold_latches_and_the_free_period_does_not` simulates it (a period seeded
+by a loading hitch, frames of 70..150 ms: hold settles at 151 ms mean frame
+time, plain and free at the title's own 112 ms).
+
+`MANGROVE_PACING_FREE=1` (off by default; `check` keeps and counts it) takes
+the period from the title thread's own presents (entry to entry less the time
+it sat asking for a drawable), asks for at most 90% of it, halves that share
+at every late drawable and lets it creep back 0.02 a clean present; below 20%
+it asks for nothing. The per-frame line counts the pacer's cost either way:
+"pacer cost (modelled)": ready frames held and for how long (from the GPU ends
+and the asks; display sync is not modelled), the drawable wait right after a
+paced present, periods dropped, and the pacer's own CPU.
+
+`MANGROVE_FRAME_STATS` (on; `0` turns it off): the per-frame line ends with the
+second's least, median, 95th percentile and longest frame, the frames over 2x
+the median and a cause for each (shader translation and pipelines, synchronous
+work, drawable and encoder-lock waits of the present, CPU drains, DirectStorage
+waits and flight landings noted through `MangroveFrameNote`, the present's wait
+for the frame's GPU work, pacer rebuilds, else "other").

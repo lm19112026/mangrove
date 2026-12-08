@@ -26,9 +26,23 @@
 //! without sampling it, so the period holds across it and the next
 //! consecutive present still gives a sample. Without it, runs whose drawables
 //! come late often (kept clears, merged blits) drop the period again and
-//! again and never settle (`docs/slow-switches.md`).
+//! again and never settle (`docs/slow-switches.md`). Measured on 8 Dec: the
+//! hold latches a period above the frame time for good (+60 ms/frame); do not
+//! use it, `MANGROVE_PACING_FREE` replaces it.
 
-use std::time::Duration;
+//! `MANGROVE_PACING_FREE` (`=1`, `=check`; off by default) is the fix for the
+//! latch that hold turned out to be (`docs/slow-switches.md`, section 6): with the pacer on, the
+//! GPU's ends are no sample of the title's frame time any more (a frame's
+//! present blit starts after its drawable, which comes `period` after the one
+//! before), so a period above the real frame time `T` feeds on itself and no
+//! sample can lower it. Free mode takes `T` from the title thread's own
+//! presents (entry to entry, less the time it sat asking for a drawable), asks
+//! for only `factor * T` (`factor <= 0.9`, so the display outruns the title
+//! and the drawables never queue up behind the pacer), halves `factor` at
+//! every late drawable and lets it creep back by 0.02 a clean present. Below
+//! 0.2 the pacer is off until clean presents bring it back.
+
+use std::time::{Duration, Instant};
 
 /// The switch.
 pub(crate) const SWITCH: &str = "MANGROVE_PRESENT_PACING";
@@ -51,6 +65,36 @@ fn mode_of(value: &str) -> u8 {
     }
 }
 
+/// The free period's switch (`MANGROVE_PACING_FREE`).
+pub(crate) const FREE: &str = "MANGROVE_PACING_FREE";
+
+/// The highest share of the frame time a free-mode present asks to wait.
+const FREE_MAX: f64 = 0.9;
+/// Below this share free mode asks for no wait at all.
+const FREE_MIN: f64 = 0.2;
+/// What a clean present adds to the share.
+const FREE_STEP: f64 = 0.02;
+
+/// What `MANGROVE_PACING_FREE` says, read once: 0 off, 1 on, 2 check (the
+/// period and share are kept and counted, the old period is still used).
+pub(crate) fn free_mode() -> u8 {
+    static ONCE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| {
+        let mode = mode_of(&std::env::var(FREE).unwrap_or_default());
+        if mode != 0 {
+            let line = format!(
+                "mangrove-d3d12: {FREE}={}: the pacer's period is the title's own frame time (present to                  present less the wait for drawables) and it asks for at most {:.0}% of it{}",
+                mode_name(mode),
+                FREE_MAX * 100.0,
+                if mode == 1 { "" } else { " (check: kept and counted, the GPU-end period is used)" }
+            );
+            tracing::info!("{line}");
+            eprintln!("{line}");
+        }
+        mode
+    })
+}
+
 /// What `MANGROVE_PACING_HOLD` says, read once.
 pub(crate) fn hold_mode() -> u8 {
     static ONCE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -59,7 +103,8 @@ pub(crate) fn hold_mode() -> u8 {
         if mode != 0 {
             let line = format!(
                 "mangrove-d3d12: {HOLD}={}: a present whose drawable came late keeps its GPU end in \
-                 the cadence's run and the period holds across it{}",
+                 the cadence's run and the period holds across it (it can latch the period above the frame time: \
+                 use MANGROVE_PACING_FREE){}",
                 mode_name(mode),
                 if mode == 1 {
                     ""
@@ -120,7 +165,21 @@ impl Pacing {
     pub(crate) fn period(&self) -> Option<f64> {
         match self {
             Self::Off => None,
-            Self::Gpu(cadence) => cadence.period,
+            Self::Gpu(cadence) => {
+                if free_mode() == 1 {
+                    cadence.free_ask()
+                } else {
+                    cadence.period
+                }
+            }
+        }
+    }
+
+    /// The cadence, when pacing from the GPU.
+    pub(crate) fn cadence(&mut self) -> Option<&mut GpuCadence> {
+        match self {
+            Self::Off => None,
+            Self::Gpu(cadence) => Some(cadence),
         }
     }
 }
@@ -132,6 +191,19 @@ pub(crate) struct GpuCadence {
     last: Option<(u64, f64)>,
     /// The smoothed time between consecutive presents' ends, in seconds.
     period: Option<f64>,
+    /// Free mode: when the last present began and how long it sat asking for
+    /// a drawable, and the title's frame time they give (smoothed, seconds).
+    free_last: Option<(Instant, f64)>,
+    free_period: Option<f64>,
+    /// Free mode: the share of the frame time asked for (0 is read as
+    /// [`FREE_MAX`] before the first late drawable).
+    free_share: f64,
+    /// Whether the present before asked for a wait.
+    pub(crate) asked_before: bool,
+    /// Modelled display time of the last present with a known end, seconds.
+    model_shown: f64,
+    /// Seconds the last present was modelled held, for the caller to count.
+    pub(crate) last_held: f64,
 }
 
 impl GpuCadence {
@@ -152,6 +224,7 @@ impl GpuCadence {
             // work between presents, rather than timing only the copy into
             // the drawable.
             let elapsed = end - previous_end;
+            let had = self.period.is_some();
             self.period = if frame == previous_frame + 1 && elapsed < 1.0 {
                 let sample = elapsed.clamp(1.0 / 240.0, 0.250);
                 Some(
@@ -162,8 +235,91 @@ impl GpuCadence {
                 // Skip a hidden, failed or paused frame as a cadence sample.
                 None
             };
+            if had && self.period.is_none() {
+                crate::submit::add(crate::submit::S::PacerRebuilds, 1);
+            }
         }
         self.last = Some((frame, end));
+    }
+
+    /// Free mode: present `n` begins at `now`. Its frame time is the time
+    /// since the present before began, less what that one spent asking for
+    /// a drawable; a pause (a second or more) is no sample.
+    pub(crate) fn free_enter(&mut self, now: Instant) {
+        if let Some((before, blocked)) = self.free_last {
+            let t = now.duration_since(before).as_secs_f64() - blocked;
+            if t > 0.0 && t < 1.0 {
+                let t = t.clamp(1.0 / 240.0, 0.250);
+                self.free_period = Some(
+                    self.free_period
+                        .map_or(t, |period| period * 0.75 + t * 0.25),
+                );
+            }
+        }
+    }
+
+    /// Free mode: the present that began at `now` sat `blocked` seconds
+    /// asking for a drawable (`late`: it took at least [`DRAWABLE_WAIT`]).
+    pub(crate) fn free_leave(&mut self, now: Instant, blocked: f64, late: bool) {
+        self.free_last = Some((now, blocked));
+        if self.free_share == 0.0 {
+            self.free_share = FREE_MAX;
+        }
+        self.free_share = if late {
+            self.free_share * 0.5
+        } else {
+            (self.free_share + FREE_STEP).min(FREE_MAX)
+        };
+    }
+
+    /// Free mode: the wait to ask for, seconds, if any.
+    pub(crate) fn free_ask(&self) -> Option<f64> {
+        let share = if self.free_share == 0.0 {
+            FREE_MAX
+        } else {
+            self.free_share
+        };
+        self.free_period
+            .filter(|_| share >= FREE_MIN)
+            .map(|t| t * share)
+    }
+
+    /// The free period and share, for the line (seconds, share).
+    pub(crate) fn free_state(&self) -> (f64, f64) {
+        (
+            self.free_period.unwrap_or(0.0),
+            if self.free_share == 0.0 {
+                FREE_MAX
+            } else {
+                self.free_share
+            },
+        )
+    }
+
+    /// The pacer's cost, modelled: the present ended on the GPU at `end`
+    /// seconds and asked to be shown `asked` seconds after the one before
+    /// (0: at once). Metal shows it at the later of its end and that, so it
+    /// was held for the difference. Display sync is not modelled: this is the
+    /// pacer's own share, and a lower bound where the display also waits.
+    /// Returns the seconds held.
+    pub(crate) fn model_held(&mut self, end: f64, asked: f64) -> f64 {
+        if !end.is_finite() || end <= 0.0 {
+            return 0.0;
+        }
+        let shown = if asked > 0.0 {
+            end.max(self.model_shown + asked)
+        } else {
+            end
+        };
+        // A shown time far past the end is a modelling gap (a pause).
+        let held = if shown - end < 1.0 { shown - end } else { 0.0 };
+        self.model_shown = if held > 0.0 || asked > 0.0 {
+            shown.min(end + 1.0)
+        } else {
+            end
+        };
+        self.last_held = held;
+        held
     }
 
     /// Notes that present `frame` ended on the GPU at `end` seconds while
@@ -277,6 +433,133 @@ mod tests {
         // A non-finite or empty end is no note at all.
         cadence.note_missed(9, f64::NAN);
         assert_eq!(cadence.last, Some((8, 10.9)));
+    }
+
+    /// How the three ways to derive the period behave in a title whose
+    /// frames take 70 to 150 ms of its own time (110 on average, a fixed
+    /// pseudo-random run), three drawables, a present that waits for its
+    /// frame, and a period seeded by a loading hitch of 177 ms (what
+    /// `n14-c-pacing` started with). Returns the mean frame time of the last
+    /// 200 frames and the asked wait at the end.
+    fn simulate(kind: u8) -> (f64, f64) {
+        let mut seed = 12345u64;
+        let mut own = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            0.070 + 0.080 * ((seed >> 33) as f64 / (1u64 << 31) as f64)
+        };
+        let mut cadence = GpuCadence::default();
+        let t0 = Instant::now();
+        let at = |s: f64| t0 + Duration::from_secs_f64(s);
+        // The seed: consecutive ends 177 ms apart.
+        cadence.record(1, 100.0);
+        cadence.record(2, 100.177);
+        cadence.record(3, 100.354);
+        let mut shown = [100.354f64; 3];
+        let mut entry = 100.4;
+        let mut frames = Vec::new();
+        let mut last_end = 100.354;
+        for n in 4u64..1000 {
+            if kind == 2 {
+                cadence.free_enter(at(entry - 100.0));
+            }
+            let ask = match kind {
+                2 => cadence.free_ask().unwrap_or(0.0),
+                _ => cadence.period.unwrap_or(0.0),
+            };
+            // Drawable n comes when the display moved on from n - 3.
+            let acquired = entry.max(shown[(n % 3) as usize]);
+            let blocked = acquired - entry;
+            let end = acquired + 0.002;
+            let display = end.max(shown[((n + 2) % 3) as usize] + ask);
+            shown[(n % 3) as usize] = display;
+            let late = blocked >= DRAWABLE_WAIT.as_secs_f64();
+            match kind {
+                0 => {
+                    if late {
+                        cadence.note_missed(n, end);
+                    } else {
+                        cadence.record(n, end);
+                    }
+                }
+                1 => {
+                    if !late {
+                        cadence.record(n, end);
+                    }
+                }
+                _ => {
+                    cadence.free_leave(at(entry - 100.0), blocked, late);
+                }
+            }
+            frames.push(end - last_end);
+            last_end = end;
+            entry = end + own();
+        }
+        let tail = &frames[frames.len() - 200..];
+        (
+            tail.iter().sum::<f64>() / 200.0,
+            match kind {
+                2 => cadence.free_ask().unwrap_or(0.0),
+                _ => cadence.period.unwrap_or(0.0),
+            },
+        )
+    }
+
+    /// The hold keeps a period above the frame time for good (the frame
+    /// time follows it); the plain run's drop of the period lets frames go
+    /// back to their own time; the free period never delays the title.
+    #[test]
+    fn the_hold_latches_and_the_free_period_does_not() {
+        let (held, held_period) = simulate(0);
+        let (plain, _) = simulate(1);
+        let (free, free_ask) = simulate(2);
+        // The title's own frames average 112 ms (110 and the blit).
+        assert!(
+            held > 0.140 && held_period > 0.140,
+            "hold: {held} {held_period}"
+        );
+        assert!(plain < 0.120, "plain: {plain}");
+        assert!((free - plain).abs() < 0.001, "free {free} plain {plain}");
+        assert!(free_ask <= 0.152 * FREE_MAX, "free ask {free_ask}");
+    }
+
+    /// The modelled hold: a ready frame is shown at the later of its end and
+    /// the last shown time plus the ask.
+    #[test]
+    fn the_pacer_holds_a_ready_frame_up_to_its_ask() {
+        let mut c = GpuCadence::default();
+        assert_eq!(c.model_held(10.0, 0.0), 0.0);
+        // Ends 50 ms later, asked 100 ms after the last shown: held 50 ms.
+        let held = c.model_held(10.05, 0.1);
+        assert!((held - 0.1 + 0.05).abs() < 1e-9, "{held}");
+        // Ends after the ask: not held.
+        assert_eq!(c.model_held(10.5, 0.1), 0.0);
+    }
+
+    /// Free mode: a late drawable halves the share, below the cut-off the
+    /// pacer asks for nothing, clean presents bring it back.
+    #[test]
+    fn the_free_share_backs_off_at_once_and_creeps_back() {
+        let t0 = Instant::now();
+        let mut c = GpuCadence::default();
+        for i in 0..4 {
+            let now = t0 + Duration::from_millis(100 * i);
+            c.free_enter(now);
+            c.free_leave(now, 0.0, false);
+        }
+        let ask = c.free_ask().unwrap();
+        assert!((ask - 0.1 * FREE_MAX).abs() < 1e-3, "{ask}");
+        let now = t0 + Duration::from_millis(400);
+        c.free_enter(now);
+        c.free_leave(now, 0.05, true);
+        c.free_leave(now, 0.05, true);
+        c.free_leave(now, 0.05, true);
+        assert!(c.free_ask().is_none(), "cut off");
+        for _ in 0..40 {
+            c.free_leave(now, 0.0, false);
+        }
+        assert!(c.free_ask().is_some(), "back");
     }
 
     /// The hold's switch values.

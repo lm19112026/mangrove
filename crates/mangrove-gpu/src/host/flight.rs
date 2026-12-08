@@ -1427,7 +1427,9 @@ pub(crate) fn land_ahead(why: Early) {
         LANDED_FOR.with(|c| c.set(Some(why)));
         PREPARING_AHEAD.with(|c| c.set(None));
         AHEAD_OF.with(|w| w.borrow_mut().take());
+        let landing = std::time::Instant::now();
         host.finish_flight_locked_for(submitted, None, None, Some(why));
+        crate::frame_note::note(crate::frame_note::Kind::Landing, landing.elapsed());
     }
 }
 
