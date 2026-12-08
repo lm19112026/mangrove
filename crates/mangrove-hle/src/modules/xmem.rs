@@ -614,10 +614,25 @@ mod map_count {
     pub(super) const T_NOTIFY: usize = 6;
     pub(super) const T_RETILE: usize = 7;
 
-    /// Runs `f`, adding its time to `NS[which]` with the counts on.
+    /// `MANGROVE_XMEM_MAP_TIMING=1` (with the counts on): the per-call clock
+    /// reads of the mapping calls ([`timed`]); they cost about 6 ms a frame
+    /// in the open world, so the counts alone leave them out.
+    pub(super) static TIMING: LazyLock<bool> = LazyLock::new(|| {
+        let on = *ON
+            && matches!(
+                std::env::var("MANGROVE_XMEM_MAP_TIMING").as_deref(),
+                Ok("1" | "true" | "on")
+            );
+        if on {
+            tracing::info!("the mapping calls are timed (MANGROVE_XMEM_MAP_TIMING=1)");
+        }
+        on
+    });
+
+    /// Runs `f`, adding its time to `NS[which]` with the timing on.
     #[inline]
     pub(super) fn timed<R>(which: usize, f: impl FnOnce() -> R) -> R {
-        if !*ON {
+        if !*TIMING {
             return f();
         }
         let started = Instant::now();
@@ -652,24 +667,26 @@ mod map_count {
             .iter()
             .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames)
             .collect();
-        let ms: Vec<f64> = NS
-            .iter()
-            .map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames)
-            .collect();
-        tracing::info!(
-            "page-mapping copies, ms per frame: in all {:.2}, MapViewOfFile3 {:.2}, UnmapViewOfFile2 {:.2}, view bookkeeping (commit, sharing, notifications to the GPU side) {:.2}",
-            ms[0],
-            ms[1],
-            ms[2],
-            ms[3]
-        );
-        tracing::info!(
-            "view bookkeeping by part, ms per frame: commit {:.2}, sharing with the host heap {:.2}, notes and notifications to the GPU side {:.2}, retiling tiles and the arena {:.2}",
-            ms[4],
-            ms[5],
-            ms[6],
-            ms[7]
-        );
+        if *TIMING {
+            let ms: Vec<f64> = NS
+                .iter()
+                .map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames)
+                .collect();
+            tracing::info!(
+                "page-mapping copies, ms per frame: in all {:.2}, MapViewOfFile3 {:.2}, UnmapViewOfFile2 {:.2}, view bookkeeping (commit, sharing, notifications to the GPU side) {:.2}",
+                ms[0],
+                ms[1],
+                ms[2],
+                ms[3]
+            );
+            tracing::info!(
+                "view bookkeeping by part, ms per frame: commit {:.2}, sharing with the host heap {:.2}, notes and notifications to the GPU side {:.2}, retiling tiles and the arena {:.2}",
+                ms[4],
+                ms[5],
+                ms[6],
+                ms[7]
+            );
+        }
         tracing::info!(
             "physical mappings per frame ({frames} frames): XMemMapPhysicalPages {:.1} calls {:.1} pages, Scatter {:.1} calls {:.1} pages, GPU page-mapping copies {:.1} calls {:.1} pages; views mapped {:.1} ({:.1} pages), views unmapped {:.1} ({:.1} pages)",
             n[0],
