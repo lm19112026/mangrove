@@ -105,7 +105,7 @@ pub struct HudParams {
     pub corner: u32,
     /// [`ATTACH`]: the swap chain's Metal view (or its layer).
     pub view: u64,
-    /// [`ATTACH`]: 1 for the full view.
+    /// [`ATTACH`]: bit 0 the full view, bit 1 no backdrop blur.
     pub detail: u32,
     /// [`ATTACH`]: the scale times 1000, 0 for automatic.
     pub scale_milli: u32,
@@ -248,7 +248,8 @@ pub unsafe fn run(p: &mut HudParams) -> Result<(), String> {
         ATTACH => {
             let opts = ui::Options {
                 corner: p.corner & 3,
-                full: p.detail != 0,
+                full: p.detail & 1 != 0,
+                solid: p.detail & 2 != 0,
                 scale: f64::from(p.scale_milli) / 1000.0,
             };
             let mut pend = PENDING.lock().unwrap_or_else(|e| e.into_inner());

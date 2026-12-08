@@ -429,7 +429,9 @@ fn the_native_hud_panel_comes_up_over_the_window_and_goes_when_turned_off() {
             }
         }
     };
-    // The host has not spoken: no panel.
+    // The host has not spoken (or has just said no): no panel.
+    // SAFETY: relaxed stores.
+    unsafe { facts(0, 0, 0, 0) };
     present_for(600);
     // SAFETY: a relaxed load.
     assert_eq!(unsafe { status() }, 0, "no panel before the host speaks");
@@ -442,6 +444,105 @@ fn the_native_hud_panel_comes_up_over_the_window_and_goes_when_turned_off() {
     // SAFETY: relaxed stores.
     unsafe { facts(1, 0, 0, 0) };
     assert_eq!(wait_for(1), 1, "and comes again");
+    drop(chain);
+}
+
+/// The native HUD is no work in the game's frame: the same presents make the
+/// same encoders and command buffers whether the panel is up or not, and take
+/// no more CPU on the presenting thread than a few tens of microseconds.
+#[test]
+fn the_native_hud_adds_no_encoders_or_command_buffers_to_the_present_path() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(gpu) = gpu() else { return };
+    type Facts = unsafe extern "system" fn(u32, u64, u32, u32);
+    type Status = unsafe extern "system" fn() -> u32;
+    type Totals = unsafe extern "system" fn(*mut u64);
+    // SAFETY: plain module queries; the exports have these signatures.
+    let (facts, status, totals) = unsafe {
+        let module = GetModuleHandleA(s!("d3d12.dll")).expect("our d3d12.dll");
+        let raw = |name| GetProcAddress(module, name).expect("an export");
+        (
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, Facts>(raw(s!(
+                "MangroveHudFacts"
+            ))),
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, Status>(raw(s!(
+                "MangroveHudStatus"
+            ))),
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, Totals>(raw(s!(
+                "MangroveEncoderTotals"
+            ))),
+        )
+    };
+    let chain = swap_chain(&gpu, 64, 48, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+    let read = || {
+        let mut t = [0u64; 6];
+        // SAFETY: room for six.
+        unsafe { totals(t.as_mut_ptr()) };
+        t
+    };
+    const N: u32 = 150;
+    // Frames on this thread: encoders and command buffers per present, and
+    // the time `Present` takes on it.
+    let run = || {
+        let before = read();
+        let mut present = std::time::Duration::ZERO;
+        for _ in 0..N {
+            gpu.clear_and_present(&chain, [0.3, 0.2, 0.5, 1.0]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let t = std::time::Instant::now();
+            // SAFETY: our swap chain.
+            unsafe { chain.Present(0, DXGI_PRESENT(0)).ok().expect("presented") };
+            present += t.elapsed();
+        }
+        let after = read();
+        let presents = (after[5] - before[5]) as f64;
+        let per = std::array::from_fn::<f64, 4, _>(|i| (after[i] - before[i]) as f64 / presents);
+        let hud_us = (after[4] - before[4]) as f64 / 1e3 / presents;
+        (per, present.as_secs_f64() * 1e3 / f64::from(N), hud_us)
+    };
+    let panel = |on: bool| {
+        // SAFETY: relaxed stores.
+        unsafe { facts(u32::from(on), 0, 1, 1) };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        // SAFETY: a relaxed load.
+        while (unsafe { status() } == 1) != on && std::time::Instant::now() < until {
+            gpu.clear_and_present(&chain, [0.3, 0.2, 0.5, 1.0]);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // SAFETY: a relaxed load.
+        let up = unsafe { status() } == 1;
+        assert_eq!(up, on, "the panel is {}", if on { "up" } else { "down" });
+    };
+    panel(false);
+    run(); // warm up
+    // Off, on, off, on: the display's cadence moves the present times about.
+    let mut rounds = Vec::new();
+    for on in [false, true, false, true] {
+        panel(on);
+        rounds.push((on, run()));
+    }
+    for (on, (per, ms, hud_us)) in &rounds {
+        eprintln!(
+            "panel {}: per present render/compute/blit encoders, command buffers {per:.3?}; \
+             Present() {ms:.3} ms; the HUD's own CPU {hud_us:.2} us a present",
+            if *on { "up" } else { "down" }
+        );
+    }
+    let (_, (base, ..)) = rounds[0];
+    for (_, (per, _, hud_us)) in &rounds {
+        for i in 0..4 {
+            assert!(
+                (per[i] - base[i]).abs() < 0.01,
+                "counter {i}: {} against {}",
+                per[i],
+                base[i]
+            );
+        }
+        assert!(
+            *hud_us < 100.0,
+            "the HUD takes {hud_us} us a present on the frame's thread"
+        );
+    }
     drop(chain);
 }
 

@@ -77,6 +77,29 @@ pub extern "system" fn MangroveHudStatus() -> u32 {
     STATUS.load(Ordering::Relaxed)
 }
 
+/// Test hook: the encoders and command buffers made since the start, into
+/// `out[0..6]`: render, compute and blit encoders, command buffers, and the
+/// native HUD's CPU time in nanoseconds on the frame's thread and the
+/// presents seen. Shows that the native HUD adds no encoders to the game's
+/// frames and what it costs per present.
+///
+/// # Safety
+/// `out` points at room for six `u64`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn MangroveEncoderTotals(out: *mut u64) {
+    let e = submit::ever;
+    let t = [
+        e(S::RenderEncoders),
+        e(S::ComputeEncoders),
+        e(S::BlitEncoders),
+        e(S::CommandBuffers),
+        e(S::HudCpuNs),
+        PRESENTS.load(Ordering::Relaxed),
+    ];
+    // SAFETY: by the caller.
+    unsafe { out.cast::<[u64; 6]>().write_unaligned(t) };
+}
+
 #[derive(Clone, Copy)]
 struct Snap {
     at: Instant,
@@ -118,6 +141,13 @@ fn start_options() -> (u32, u32, u32) {
         _ => 0,
     };
     let detail = u32::from(std::env::var("MANGROVE_HUD_DETAIL").map_or(true, |v| v != "min"));
+    // `MANGROVE_HUD_BLUR=0`: a translucent fill instead of the backdrop blur.
+    let detail = detail
+        | if std::env::var("MANGROVE_HUD_BLUR").is_ok_and(|v| v == "0") {
+            2
+        } else {
+            0
+        };
     let scale = std::env::var("MANGROVE_HUD_SCALE")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())

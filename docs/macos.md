@@ -170,8 +170,15 @@ Mangrove can draw a HUD with frame statistics, and a settings menu, over the pic
 
 | Switch | What it does |
 | --- | --- |
-| `MANGROVE_HUD=<off\|compact\|full\|1>` | `compact` by default (`off` hides it, e.g. for measurement runs). Sets the HUD at the start: `compact` is one line (rendered and shown fps, ms per rendered frame, frame generation, 1 % low), `full` (and `1`) adds the figures below and a graph. Changeable in the menu, and with F9 (off, compact, full). |
+| `MANGROVE_HUD=<native\|full\|compact\|off>` | `native` by default: a macOS panel (HUD material, rounded, soft shadow) that macOS adds over the game window, so nothing is drawn into the game's frame and the GPU does no work for it (see "The native HUD" below). `full` and `compact` are the old in-frame HUD (compact: one line; full: the figures below and a graph); `off` hides it (measurement runs). Where the native panel cannot be put up (no Mac side call, no window) `native` shows the full in-frame HUD. Changeable in the menu, and with F9 (off, compact, full, native). |
 | `MANGROVE_HUD_SCALE=<auto\|1\|2\|3\|4>` | The whole factor the overlay is drawn at; `auto` (the default) follows the output height as above and shrinks to fit a narrow window. |
+| `MANGROVE_HUD_CORNER=<tl\|tr\|bl\|br>` | The native panel's starting corner (top left by default); its corner button moves it. |
+| `MANGROVE_HUD_DETAIL=min` | Start the native panel in the minimal view (its `-`/`+` button toggles). |
+| `MANGROVE_HUD_BLUR=0` | The native panel with a translucent fill instead of the backdrop blur (the blur is compositor work that made `Present` about 1 ms slower in a small test). For the native panel `MANGROVE_HUD_SCALE` is a factor of 340 points width (`auto` follows the window height over 1080). |
+
+### The native HUD
+
+`MANGROVE_HUD=native` (the default) puts an `NSVisualEffectView` panel over the game window's content view, from the Mac side of `mangrovemsc` (unix call 16, `crates/mangrovemsc-unix/src/hud`). `mangrove-d3d12`'s `hud.rs` hands it one fixed struct four times a second (frame times of the last 5 s with min, median, p95, max and the 1 % low, rendered and shown fps with frame generation, GPU busy share, ms busy and ms waiting for the next submission per frame, shader translations a second, the pacer, the slowest frame's cause); the Mac side adds the game's CPU share and memory and the machine line. Colours: fps 30 and over green, 20 and over yellow, else red; CPU, RAM and GPU load from 75 % yellow, from 90 % red. The panel never takes game input: its host view answers every hit test with nothing, and a local event monitor swallows only a left click on its two small buttons (corner, full or minimal). It is never drawn into the frame: no encoder, no command buffer, no sync (tested), about 5 us a present on the frame's thread (the per-second line says `native HUD ... us/frame`).
 
 The full HUD shows, each with its label:
 

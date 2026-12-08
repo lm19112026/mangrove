@@ -743,7 +743,7 @@ impl Batch {
             if labels::on() {
                 self.names.begin_buffer(debug::next());
             }
-            add(S::CommandBuffers, 1);
+            add_kept(S::CommandBuffers, 1);
         }
         self.cmdbuf
     }
@@ -928,7 +928,7 @@ impl Batch {
         if labels::on() {
             self.names.begin_encoder("compute", debug::next());
         }
-        add(S::ComputeEncoders, 1);
+        add_kept(S::ComputeEncoders, 1);
         self.compute_bound = [None; 3];
         self.open = Open::Compute {
             encoder,
@@ -971,7 +971,7 @@ impl Batch {
         // textures it touches in a known state.
         let touches = touches(info);
         self.begin(encoder, Kind::Render, true, &touches);
-        add(S::RenderEncoders, 1);
+        add_kept(S::RenderEncoders, 1);
         Some(encoder)
     }
 
@@ -989,7 +989,7 @@ impl Batch {
         }
         let touches = touches(info);
         self.begin(0, Kind::Render, true, &touches);
-        add(S::RenderEncoders, 1);
+        add_kept(S::RenderEncoders, 1);
         true
     }
 
@@ -1280,7 +1280,7 @@ impl Batch {
                 if labels::on() {
                     self.names.begin_encoder("copies", debug::next());
                 }
-                add(S::BlitEncoders, 1);
+                add_kept(S::BlitEncoders, 1);
             }
             self.open = Open::Blit {
                 encoder,
@@ -2195,7 +2195,7 @@ pub(crate) fn side_buffer(gpu: &'static Gpu, lane: usize, run: impl FnOnce(Handl
         return;
     }
     run(cmdbuf, crate::lanes::chain(gpu, lane));
-    add(S::CommandBuffers, 1);
+    add_kept(S::CommandBuffers, 1);
     let mut done = Done {
         cmdbuf,
         mtl4: None,

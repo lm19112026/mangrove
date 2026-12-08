@@ -286,6 +286,9 @@ pub struct Options {
     /// 0 top left, 1 top right, 2 bottom left, 3 bottom right.
     pub corner: u32,
     pub full: bool,
+    /// No backdrop blur: a translucent dark fill instead (the blur is
+    /// compositor work in the window server).
+    pub solid: bool,
     /// 0 for automatic (follows the window's height).
     pub scale: f64,
 }
@@ -413,13 +416,22 @@ impl Ui {
             if !dark.is_null() {
                 send!(root, c"setAppearance:", dark => Id; -> ());
             }
-            let effect =
-                send!(send!(class(c"NSVisualEffectView"), c"alloc"; -> Id), c"init"; -> Id);
-            send!(effect, c"setMaterial:", 13isize => isize; -> ()); // HUD window
-            send!(effect, c"setBlendingMode:", 1isize => isize; -> ()); // within window
-            send!(effect, c"setState:", 1isize => isize; -> ()); // always active
+            let kind = if opts.solid {
+                c"NSView"
+            } else {
+                c"NSVisualEffectView"
+            };
+            let effect = send!(send!(class(kind), c"alloc"; -> Id), c"init"; -> Id);
+            if !opts.solid {
+                send!(effect, c"setMaterial:", 13isize => isize; -> ()); // HUD window
+                send!(effect, c"setBlendingMode:", 1isize => isize; -> ()); // within window
+                send!(effect, c"setState:", 1isize => isize; -> ()); // always active
+            }
             send!(effect, c"setWantsLayer:", true => bool; -> ());
             let effect_layer = send!(effect, c"layer"; -> Id);
+            if opts.solid {
+                send!(effect_layer, c"setBackgroundColor:", cg_color(rgba(0.07, 0.08, 0.10, 0.84)) => *mut c_void; -> ());
+            }
             send!(effect_layer, c"setCornerRadius:", RADIUS * scale => f64; -> ());
             send!(effect_layer, c"setMasksToBounds:", true => bool; -> ());
             send!(effect_layer, c"setBorderWidth:", 0.5 => f64; -> ());

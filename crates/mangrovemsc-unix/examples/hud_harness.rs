@@ -9,7 +9,11 @@
 
 #![cfg(target_os = "macos")]
 // A throwaway test window: every call is an Objective-C message on live objects.
-#![allow(clippy::undocumented_unsafe_blocks, clippy::deref_addrof, static_mut_refs)]
+#![allow(
+    clippy::undocumented_unsafe_blocks,
+    clippy::deref_addrof,
+    static_mut_refs
+)]
 
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -315,7 +319,12 @@ fn main() {
         let mut p = params(hud::ATTACH);
         p.view = view as u64;
         p.corner = corner;
-        p.detail = u32::from(full);
+        p.detail = u32::from(full)
+            | if std::env::var("HUD_SOLID").is_ok() {
+                2
+            } else {
+                0
+            };
         let r = hud::run(&mut p);
         eprintln!("attach: {r:?}");
         dispatch_after_f(
