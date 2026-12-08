@@ -2730,6 +2730,9 @@ impl Fence {
         });
         self.completed.fetch_max(now, SeqCst);
         self.reaching.store(false, SeqCst);
+        if raised {
+            crate::fencewake::moved();
+        }
     }
 }
 

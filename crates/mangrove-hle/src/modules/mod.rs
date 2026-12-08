@@ -37,6 +37,8 @@ pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
 #[cfg(windows)]
+pub mod title_poll;
+#[cfg(windows)]
 pub mod wait_hooks;
 pub mod xasync;
 pub mod xg;
@@ -110,7 +112,7 @@ pub(crate) fn all() -> Vec<HleModule> {
     // `MANGROVE_MWAITX_WAKE=1` (with `MANGROVE_PATCH_AMD`): the patched fence
     // waits sleep until a fence value is written.
     #[cfg(windows)]
-    if mangrove_loader::amd::wake_mode() {
+    if mangrove_loader::amd::wake_mode() || title_poll::wanted() {
         mangrove_gpu::fence::on_moved(mangrove_loader::amd::fence_moved);
     }
     all

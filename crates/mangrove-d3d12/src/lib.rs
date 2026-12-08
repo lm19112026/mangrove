@@ -680,6 +680,7 @@ mod exec;
 mod external;
 mod features;
 pub mod fencetime;
+mod fencewake;
 mod formats;
 pub mod gpu_views;
 mod graphics;

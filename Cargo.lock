@@ -475,8 +475,10 @@ dependencies = [
  "blake3",
  "mangrove-core",
  "mangrove-pe",
+ "serde",
  "tempfile",
  "thiserror",
+ "toml",
  "tracing",
  "windows-sys",
 ]
