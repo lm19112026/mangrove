@@ -253,7 +253,7 @@ unsafe impl Sync for Cache {}
 /// Counters for the frame line, since the last one: unique record keys
 /// copied from the cache, kept, missed (absent, stale stamp), dropped as
 /// released, and slots the hits served.
-pub(super) static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+pub(super) static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 pub(super) const HITS: usize = 0;
 pub(super) const KEPT: usize = 1;
 pub(super) const ABSENT: usize = 2;
@@ -262,6 +262,35 @@ pub(super) const RELEASED: usize = 4;
 pub(super) const SERVED: usize = 5;
 /// Kept buffer views whose epoch moved and that resolved the same again.
 pub(super) const REVALIDATED: usize = 6;
+/// Absent keys that were kept before and evicted since (the rest of the
+/// absent ones were never kept: a record seen the first time).
+pub(super) const EVICTED: usize = 7;
+
+/// Record keys ever kept, as a Bloom filter (two hashes over 4 Mibit; stats
+/// only: it says whether an absent key is new or was evicted).
+static SEEN: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+
+fn seen_bits(key: u64) -> [(usize, u64); 2] {
+    let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let a = (h >> 40) as usize & ((1 << 22) - 1);
+    let b = (h.rotate_left(21) >> 40) as usize & ((1 << 22) - 1);
+    [(a / 64, 1 << (a % 64)), (b / 64, 1 << (b % 64))]
+}
+
+fn seen_set(key: u64) {
+    let words = SEEN.get_or_init(|| (0..1 << 16).map(|_| AtomicU64::new(0)).collect());
+    for (w, m) in seen_bits(key) {
+        words[w].fetch_or(m, Ordering::Relaxed);
+    }
+}
+
+fn seen_before(key: u64) -> bool {
+    SEEN.get().is_some_and(|words| {
+        seen_bits(key)
+            .iter()
+            .all(|&(w, m)| words[w].load(Ordering::Relaxed) & m != 0)
+    })
+}
 
 pub(super) fn stat(i: usize, n: u64) {
     STATS[i].fetch_add(n, Ordering::Relaxed);
@@ -355,6 +384,9 @@ impl Cache {
         self.sweep(&mut t);
         let Some(entry) = t.entries.get(&key) else {
             stat(ABSENT, 1);
+            if seen_before(key) {
+                stat(EVICTED, 1);
+            }
             return None;
         };
         if !now.as_ref().is_some_and(|now| entry.stamp.holds(now)) {
@@ -461,6 +493,7 @@ impl Cache {
             },
         );
         t.order.push_back(key);
+        seen_set(key);
         stat(KEPT, 1);
     }
 
@@ -492,13 +525,14 @@ pub(crate) fn frame_line(frames: f64) -> Option<String> {
         .sum::<usize>();
     Some(format!(
         "view cache (MANGROVE_VIEW_CACHE) per frame: {:.0} records copied from it ({:.0} slots), {:.0} kept, \
-         {:.0} missed ({:.0} absent, {:.0} stale: buffer memory moved or texture made again), {:.0} dropped as \
+         {:.0} missed ({:.0} absent of which {:.0} kept before and evicted, {:.0} stale: buffer memory moved or texture made again), {:.0} dropped as \
          released; {:.0} buffer views found the same after their epoch moved (MANGROVE_VIEW_CACHE_REVALIDATE); {held} descriptors kept",
         per(s[HITS]),
         per(s[SERVED]),
         per(s[KEPT]),
         per(s[ABSENT] + s[STALE]),
         per(s[ABSENT]),
+        per(s[EVICTED]),
         per(s[STALE]),
         per(s[RELEASED]),
         per(s[REVALIDATED]),
