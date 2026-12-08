@@ -329,6 +329,9 @@ fn relevant_build(options: &mangrove_shader::emit::Options, features: Features) 
         options.halves_wide_meet,
         b"halves wide meets",
     );
+    if options.halves_exchange != 0 {
+        option(Features::WAVE64, true, &[b'x', options.halves_exchange]);
+    }
     option(
         Features::TICKET,
         mangrove_shader::emit::thread_ticket(),
@@ -663,6 +666,29 @@ pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'st
             *h.finalize().as_bytes()
         });
     }
+    // A halves-exchange variant (`MANGROVE_SHADER2`) keys on its bits over
+    // the key of the same options without it.
+    if options.halves_exchange != 0 {
+        static VARIANTS: OnceLock<Mutex<std::collections::HashMap<(u8, [u8; 32]), &'static [u8; 32]>>> =
+            OnceLock::new();
+        let plain = translation_build(mangrove_shader::emit::Options {
+            halves_exchange: 0,
+            ..options
+        });
+        let mut keyed = VARIANTS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        return keyed
+            .entry((options.halves_exchange, *plain))
+            .or_insert_with(|| {
+                let mut h = blake3::Hasher::new();
+                h.update(plain);
+                h.update(b"halves exchange");
+                h.update(&[options.halves_exchange]);
+                Box::leak(Box::new(*h.finalize().as_bytes()))
+            });
+    }
     let locks = options.atomic_locks;
     let bias = options.bias_as_gradients;
     let narrow = options.narrow_waves;
@@ -792,6 +818,7 @@ pub(crate) fn runtime_options() -> mangrove_shader::emit::Options {
         halves_first_meet: halves_first_meet(),
         halves_reduce_meet: halves_reduce_meet(),
         halves_wide_meet: halves_wide_meet(),
+        halves_exchange: 0,
         // Only for the pipelines a dispatch counted in threads needs it
         // for (`crate::pipeline::thread_limited`).
         thread_limits: false,
@@ -982,8 +1009,50 @@ fn say_meeting(container: &[u8], options: mangrove_shader::emit::Options) {
     }
 }
 
-/// [`host_shader`] made as `options` say (cached under their own key).
+/// [`host_shader`] made as `options` say (cached under their own key); with
+/// `MANGROVE_SHADER2` on, a program of the allow-list is made as its variant
+/// says instead ([`crate::shader2`]), and any failure of the variant leaves
+/// the translation the options give.
 pub(crate) fn host_shader_with(
+    container: &[u8],
+    options: mangrove_shader::emit::Options,
+) -> (Result<HostShader, String>, bool) {
+    let base = host_shader_plain(container, options);
+    if !crate::shader2::enabled() || options.halves_exchange != 0 {
+        return base;
+    }
+    let Ok(host) = &base.0 else { return base };
+    let Some(variant) = crate::shader2::variant_of(host) else {
+        return base;
+    };
+    match host_shader_plain(
+        container,
+        mangrove_shader::emit::Options {
+            halves_exchange: variant.bits,
+            ..options
+        },
+    ) {
+        (Ok(made), cached) if crate::shader2::same_interface(host, &made) => {
+            crate::shader2::chosen(&variant, host, &made);
+            if crate::shader2::checking() {
+                base
+            } else {
+                (Ok(made), cached)
+            }
+        }
+        (Ok(_), _) => {
+            crate::shader2::refused(&variant, "the variant's interface differs from the base's");
+            base
+        }
+        (Err(why), _) => {
+            crate::shader2::refused(&variant, &why);
+            base
+        }
+    }
+}
+
+/// [`host_shader_with`] without the `MANGROVE_SHADER2` selection.
+fn host_shader_plain(
     container: &[u8],
     options: mangrove_shader::emit::Options,
 ) -> (Result<HostShader, String>, bool) {
@@ -1763,6 +1832,7 @@ mod tests {
             halves_first_meet: true,
             halves_reduce_meet: true,
             halves_wide_meet: true,
+            halves_exchange: 0,
             ..in_halves()
         }
     }
@@ -1946,6 +2016,7 @@ mod tests {
         };
         let wide = mangrove_shader::emit::Options {
             halves_wide_meet: true,
+            halves_exchange: 0,
             ..plain
         };
         let both = mangrove_shader::emit::Options {

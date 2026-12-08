@@ -16,6 +16,9 @@ pub(crate) fn compute(
     if let Some(hand) = hand::pipeline(gpu, dxil, root, device.clone()) {
         return Ok(hand);
     }
+    // A variant translation (`MANGROVE_SHADER2`, chosen at translation by
+    // `mangrove-gpu`'s `shader2`) is logged here; the pipeline is made as any.
+    shader2::note(dxil);
     let msc = gpu.msc.ok_or_else(|| {
         stub("CreateComputePipelineState (no mangrovemsc)");
         windows_core::Error::from(E_FAIL)

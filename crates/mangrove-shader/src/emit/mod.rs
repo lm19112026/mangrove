@@ -316,6 +316,8 @@ mod records_tests;
 mod sampler;
 #[cfg(all(test, windows))]
 mod semantics_tests;
+#[cfg(test)]
+mod shc_tests;
 mod shader;
 #[cfg(target_os = "macos")]
 pub(crate) use shader::BOUNDS_PROVEN;
@@ -825,6 +827,41 @@ pub enum BoundsProof {
     Checked,
 }
 
+/// The bits of [`Options::halves_exchange`]: variants of how the two 32-lane
+/// halves of a console wave64 pass values (`lower::halves`), for programs a
+/// `MANGROVE_SHADER2` allow-list names. 0 is the established protocol.
+pub mod halves_exchange {
+    /// An exchange every lane runs once (no cycle passes through its block)
+    /// has group-shared words of its own and needs one group barrier, not
+    /// two: nothing of an earlier exchange can be overwritten. Exchanges in
+    /// loops, and the ones that borrow the program's LDS, keep the two.
+    pub const SITE_SLOTS: u8 = 1;
+    /// No wave ticket (a group barrier and a shared atomic at the entry)
+    /// where every host wave provably holds consecutive flat ids: the group
+    /// is one row, or its rows are whole waves.
+    pub const NO_TICKET: u8 = 2;
+    /// The exchanges alternate between two copies of their group-shared
+    /// words, by a per-wave count of exchanges, and so need one group
+    /// barrier, not two (in loops too): the barrier before the store, which
+    /// kept it from overwriting what the other half had not read of the
+    /// exchange before, is what two copies make unnecessary.
+    pub const EPOCH: u8 = 4;
+    /// Every bit.
+    pub const ALL: u8 = SITE_SLOTS | NO_TICKET | EPOCH;
+
+    /// The bits an allow-list names: `exchange`, `ticket`, `epoch`, `halves2` (all),
+    /// or a number.
+    pub fn parse(name: &str) -> Option<u8> {
+        match name {
+            "exchange" => Some(SITE_SLOTS),
+            "ticket" => Some(NO_TICKET),
+            "epoch" => Some(EPOCH),
+            "halves2" => Some(ALL),
+            n => n.parse::<u8>().ok().filter(|b| *b != 0 && *b & !ALL == 0),
+        }
+    }
+}
+
 /// How a translation is made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
@@ -919,6 +956,11 @@ pub struct Options {
     /// or not at all. The translation differs, so the shader cache keys on
     /// it.
     pub halves_wide_meet: bool,
+    /// Variant of the halves exchange (`halves_exchange` bits, 0: the
+    /// established protocol). Chosen per program by `MANGROVE_SHADER2`'s
+    /// allow-list (`mangrove-gpu`'s `shader2`); the translation differs, so
+    /// the shader cache keys on it.
+    pub halves_exchange: u8,
     /// A compute program of one dimension reads
     /// [`USER_DISPATCH_THREADS_X`]: the console never starts the lanes past
     /// a dispatch's count of threads. They leave at once where no lane
@@ -1461,6 +1503,7 @@ fn emit_pruned(
         halves_reduce_meet: options.halves_reduce_meet,
         halves_wide_meet: options.halves_wide_meet,
         bounds_proof: options.bounds_proof,
+        halves_exchange: options.halves_exchange,
     };
     let (literal, limits) = (!options.disable_literal_halves, options.thread_limits);
     let (l, heap_index_sources) = match lower::lower_limited(

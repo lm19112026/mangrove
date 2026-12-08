@@ -587,6 +587,7 @@ fn build(wide: bool, memory: bool) -> HostShader {
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_exchange: 0,
         native: &native,
         p: &p,
         st: &st,

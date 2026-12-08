@@ -285,6 +285,7 @@ mod tests {
                 halves_first_meet: false,
                 halves_reduce_meet: false,
                 halves_wide_meet: false,
+                halves_exchange: 0,
                 host_wave32: false,
                 view_marks: false,
                 write_marks: Default::default(),

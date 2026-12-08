@@ -237,6 +237,7 @@ pub(super) fn lower_halves_limited(
         halves_first_meet: FIRST_MEET.with(std::cell::Cell::get),
         halves_reduce_meet: REDUCE_MEET.with(std::cell::Cell::get),
         halves_wide_meet: WIDE_MEET.with(std::cell::Cell::get),
+        halves_exchange: 0,
         host_wave32,
     };
     let threads = match &native.io {
@@ -3788,6 +3789,7 @@ fn thread_ticket_relabels_2d_and_partial_tail_groups_bijectively() {
                 halves_first_meet: false,
                 halves_reduce_meet: false,
                 halves_wide_meet: false,
+                halves_exchange: 0,
                 native: prog,
                 p: &p,
                 st: &st,
@@ -4172,6 +4174,7 @@ fn lane_masks_in_divergent_code_meet_between_halves() {
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_exchange: 0,
         host_wave32: true,
     });
     let why = off

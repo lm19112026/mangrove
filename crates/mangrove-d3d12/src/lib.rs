@@ -704,6 +704,7 @@ mod g2;
 pub mod gpu_views;
 mod graphics;
 pub mod hand;
+mod shader2;
 pub mod heaps;
 pub mod hud;
 mod icb;

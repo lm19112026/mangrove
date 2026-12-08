@@ -116,6 +116,7 @@ fn lowered(words: &[u32], heap_store: bool, mode: BoundsProof) -> Result<lower::
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_exchange: 0,
         native: &native,
         p: &p,
         st: &st,

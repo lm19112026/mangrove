@@ -39,6 +39,7 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
+#[cfg_attr(test, derive(Clone))]
 struct Global {
     name: String,
     ty: Ty,
@@ -199,6 +200,7 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct Func {
     name: String,
     ty: Ty,
@@ -210,6 +212,7 @@ struct Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
 
+#[cfg_attr(test, derive(Clone))]
 enum MdDef {
     Str(String),
     Value(Ty, V),
@@ -217,6 +220,7 @@ enum MdDef {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
     type_ids: Map<TypeDef, u32>,
@@ -407,6 +411,11 @@ impl Module {
             self.globals[n as usize].init = Some(i);
         }
         g
+    }
+
+    /// How many blocks the function has so far.
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
     }
 
     pub fn new_block(&mut self) -> usize {
@@ -968,6 +977,22 @@ impl Module {
             }
         }
         blocks
+    }
+
+    /// The names of the functions [`Module::write`]'s calls call, counted.
+    #[cfg(test)]
+    pub fn written_op_names(&self) -> std::collections::BTreeMap<String, usize> {
+        let plan = self.plan();
+        let mut names = std::collections::BTreeMap::new();
+        for &b in &plan.layout {
+            for &i in &self.blocks[b].body {
+                if let (true, Op::Call(f, _)) = (plan.live[i as usize], &self.insts[i as usize].op)
+                {
+                    *names.entry(self.funcs[*f as usize].name.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        names
     }
 
     /// Calls of functions named `name` that [`Module::write`] writes.

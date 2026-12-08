@@ -131,6 +131,16 @@ pub(crate) struct Shape {
     pub barriers: usize,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// A mutation for the exchange tests: every epoch exchange uses the
+    /// first copy of the words.
+    pub(crate) static BREAK_EPOCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the program last lowered on this thread holds: barriers written
+    /// and exchange sites with words of their own, for the offline census.
+    pub(crate) static LAST_LOWERED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
     /// Bit n: immediate sampler n is a comparison sampler.
@@ -187,6 +197,13 @@ pub(crate) struct Lowered {
     /// the exchanges between 32-lane halves.
     #[cfg(test)]
     pub barriers: usize,
+    /// The module as lowered, for the reference interpreter.
+    #[cfg(test)]
+    pub module: Module,
+    /// The function names of the calls written, with their counts.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub module_ops: std::collections::BTreeMap<String, usize>,
     /// `dx.op.waveReadLaneAt.i32` calls written.
     #[cfg(all(test, windows))]
     pub wave_read_lanes: usize,
@@ -282,6 +299,8 @@ pub(crate) struct Parts<'a> {
     /// With [`Lower::halves_rendezvous`]: sites downstream of a region's
     /// cycles meet too ([`Options::halves_wide_meet`](super::Options)).
     pub halves_wide_meet: bool,
+    /// [`Options::halves_exchange`](super::Options).
+    pub halves_exchange: u8,
     /// See [`Options::narrow_waves`](super::Options).
     pub narrow_waves: bool,
     /// A size query on a writable image asks for level 0, not an undefined
@@ -516,6 +535,23 @@ struct Lower<'a> {
     half_ballots: Option<V>,
     /// The convergent f16 reduction exchange's third dword per half.
     half_lanes: Option<V>,
+    /// `HalvesExchange::SITE_SLOTS`: per IR block, whether each lane runs it
+    /// exactly once ([`barriers::once_per_lane`]), so an exchange in it can
+    /// use group-shared words of its own and need one barrier, not two.
+    /// Empty where the variant is off.
+    once_block: Vec<bool>,
+    /// The IR block each lowering block was made for, by lowering block
+    /// number ([`Lower::ir_of`]); empty where the variant is off.
+    block_ir: Vec<usize>,
+    /// `HalvesExchange::EPOCH`: whether the exchanges alternate between two
+    /// copies of their words (decided with the first, [`Lower::epoch_on`]),
+    /// and the per-host-wave count of exchanges that picks the copy.
+    epoch_mode: Option<bool>,
+    half_epoch: Option<V>,
+    /// Group-shared dwords the exchange sites of their own hold so far, and
+    /// how many there are ([`Lower::site_words`]).
+    site_dwords: u32,
+    sites: u32,
     /// In halves, a group of more than one host wave: the divergent
     /// regions where the halves can meet (`lower::meet`).
     meet: Option<meet::Meet>,
@@ -1164,6 +1200,16 @@ impl<'a> Lower<'a> {
             half_words: None,
             half_ballots: None,
             half_lanes: None,
+            once_block: if halves && x.halves_exchange & super::halves_exchange::SITE_SLOTS != 0 {
+                barriers::once_per_lane(p)
+            } else {
+                Vec::new()
+            },
+            block_ir: Vec::new(),
+            epoch_mode: None,
+            half_epoch: None,
+            site_dwords: 0,
+            sites: 0,
             meet,
             meet_plan,
             meet_found,
@@ -1760,8 +1806,19 @@ impl<'a> Lower<'a> {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
         }
+        if !self.once_block.is_empty() {
+            for (b, blk) in self.block.iter().enumerate() {
+                if let Some(blk) = *blk {
+                    if self.block_ir.len() <= blk {
+                        self.block_ir.resize(blk + 1, usize::MAX);
+                    }
+                    self.block_ir[blk] = b;
+                }
+            }
+        }
         for &b in &order {
             let Some(blk) = self.block[b] else { continue };
+            self.sync_block_ir();
             self.cur = blk;
             self.cur_ir = b;
             let preds: Vec<usize> = p.blocks[b]
@@ -1955,6 +2012,11 @@ impl<'a> Lower<'a> {
             split_barriers: self.split_barriers.len(),
             #[cfg(test)]
             barriers: self.s.m.written_calls("dx.op.barrier"),
+            #[cfg(test)]
+            module_ops: {
+                LAST_LOWERED.with(|c| c.set((self.s.m.written_calls("dx.op.barrier"), self.sites as usize)));
+                self.s.m.written_op_names()
+            },
             #[cfg(all(test, windows))]
             wave_read_lanes: self.s.m.written_calls("dx.op.waveReadLaneAt.i32"),
             #[cfg(test)]
@@ -2009,6 +2071,8 @@ impl<'a> Lower<'a> {
             cbuffer_rows: self.s.m.written_calls("dx.op.cbufferLoadLegacy.i32"),
             #[cfg(test)]
             unary_f32: self.s.m.written_unary_f32_flushes(),
+            #[cfg(test)]
+            module: self.s.m.clone(),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,

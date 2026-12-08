@@ -71,6 +71,7 @@ fn build_with(words: &[u32], buffers: bool, nonuniform: u32) -> HostShader {
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_exchange: 0,
         native: &native,
         p: &p,
         st: &st,
