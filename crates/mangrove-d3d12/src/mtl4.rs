@@ -257,6 +257,18 @@ fn failed(why: &str) {
     }
 }
 
+/// What the run's command buffer reaches is in its lane's residency set
+/// before it is taken or committed: the allocations made since the last
+/// flush join the one set, and a run of the second lane (`lanes`) takes that
+/// lane's own set, which gets what it lacks only here (the submission's
+/// `flush_lane` came before the chains made these allocations).
+fn flush_residency(gpu: &Gpu, lane: usize) {
+    if residency::pending_len() != 0 {
+        residency::flush(gpu);
+    }
+    residency::flush_lane(gpu, lane);
+}
+
 /// One run: a title queue's Metal 4 objects and the batch's open command
 /// buffer and encoder over them ([`super::submit::Batch::mtl4`]). The
 /// queue's `MTL4CommandQueue` and event are made on first use and kept per
@@ -318,9 +330,7 @@ impl Run {
         if std::env::var_os("MANGROVE_MTL4_TRACE").is_some() {
             eprintln!("mtl4: run begin, {} pending", residency::pending_len());
         }
-        if residency::pending_len() != 0 {
-            residency::flush(gpu);
-        }
+        flush_residency(gpu, lane);
         let mut p = Mtl4Params::new(mtl4_op::BEGIN);
         p.device = gpu.device;
         p.mtl4 = mtl4;
@@ -390,9 +400,7 @@ impl Run {
         }
         // As in [`Run::begin`]: what the chains made since the last flush
         // is in the sets before the command buffer takes them.
-        if residency::pending_len() != 0 {
-            residency::flush(gpu);
-        }
+        flush_residency(gpu, self.lane);
         let mut p = Mtl4Params::new(mtl4_op::BEGIN);
         p.device = self.device;
         p.mtl4 = self.mtl4;
@@ -440,9 +448,7 @@ impl Run {
         // the run began waits in the pending set. Flush it now — the command
         // buffer takes this same set and commits only later, so the chunk is
         // resident for these commands.
-        if residency::pending_len() != 0 {
-            residency::flush(gpu);
-        }
+        flush_residency(gpu, self.lane);
         let mut p = Mtl4Params::new(mtl4_op::ENCODE);
         p.encoder = self.encoder;
         p.space = space;
