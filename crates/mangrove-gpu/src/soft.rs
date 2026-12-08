@@ -192,6 +192,12 @@ pub fn any(at: usize, end: usize) -> bool {
     ANY.load(Ordering::Acquire) && SOFT.any_in(at / PAGE, end.div_ceil(PAGE))
 }
 
+/// Whether the table ever showed a page (the guards' way out of asking
+/// page by page).
+pub(crate) fn soft_any() -> bool {
+    ANY.load(Ordering::Acquire)
+}
+
 /// Copies between title memory `[at, at + len)` and host memory at `host`
 /// (`write`: into title memory): the pages the table shows through it, the
 /// others with `plain(at, host, len)` (false: the caller's copy failed
