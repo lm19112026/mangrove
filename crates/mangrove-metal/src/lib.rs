@@ -1141,6 +1141,9 @@ pub struct Msc {
     /// Indirect command buffers for `ExecuteIndirect`'s dispatches: `None`
     /// from an older mangrovemsc.
     icb: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+    /// Per-thread CPU times for the census: `None` from an older
+    /// mangrovemsc.
+    thread_cpu: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
 }
 
 /// A request about the pipeline archive (`crates/mangrovemsc-unix`'s
@@ -1593,6 +1596,44 @@ pub mod icb_op {
     pub const EXECUTE: u32 = 4;
 }
 
+/// The bytes of a pthread name ([`ThreadCpu::name`]).
+pub const THREAD_CPU_NAME_LEN: usize = 64;
+
+/// One thread's CPU for the census ([`Msc::thread_cpu`]): its pthread name
+/// (a Win32 description; empty and NUL-padded where none) and the user plus
+/// system CPU time it has used, in nanoseconds.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ThreadCpu {
+    pub name: [u8; THREAD_CPU_NAME_LEN],
+    pub cpu_ns: u64,
+}
+
+impl Default for ThreadCpu {
+    fn default() -> ThreadCpu {
+        ThreadCpu {
+            name: [0u8; THREAD_CPU_NAME_LEN],
+            cpu_ns: 0,
+        }
+    }
+}
+
+/// A request to mangrovemsc's thread CPU call
+/// (`crates/mangrovemsc-unix`'s `thread_cpu::ThreadCpuParams`, field for
+/// field): fill `threads` (room for `count` entries) with the task's
+/// threads' names and CPU times; see [`Msc::thread_cpu`].
+#[repr(C)]
+pub struct ThreadCpuParams {
+    pub op: u32,
+    pub reserved: u32,
+    /// In: the array's capacity. Out: the threads filled.
+    pub count: u64,
+    pub threads: *mut ThreadCpu,
+    pub error: [u8; 256],
+}
+
+const _: () = assert!(size_of::<ThreadCpuParams>() == 8 + 16 + 256);
+
 /// The bytes of the encode kernel's parameters
 /// (`crates/mangrovemsc-unix`'s `icb::EncodeParams`).
 pub const ICB_PARAMS_SIZE: usize = 32;
@@ -1780,6 +1821,7 @@ impl Msc {
                         tiles: optional(c"mangrove_msc_tiles"),
                         mtl4: optional(c"mangrove_msc_mtl4"),
                         icb: optional(c"mangrove_msc_icb"),
+                        thread_cpu: optional(c"mangrove_msc_thread_cpu"),
                     })
                 }
             })
@@ -2224,6 +2266,35 @@ impl Msc {
     /// ([`Msc::icb`], D8).
     pub fn has_icb(&self) -> bool {
         self.icb.is_some()
+    }
+
+    /// Whether this mangrovemsc has the per-thread CPU call
+    /// ([`Msc::thread_cpu`]).
+    pub fn has_thread_cpu(&self) -> bool {
+        self.thread_cpu.is_some()
+    }
+
+    /// Runs the thread CPU request `p`: fills `p`'s thread array with the
+    /// task's threads' names and CPU times. This Wine's `GetThreadTimes`
+    /// gives zeroes for every real thread handle, and this is where the
+    /// census's CPU times come from.
+    ///
+    /// # Safety
+    /// `p.threads` points at room for `p.count` entries, live for the call.
+    pub unsafe fn thread_cpu(&self, p: &mut ThreadCpuParams) -> Result<(), String> {
+        let Some(f) = self.thread_cpu else {
+            return Err("this mangrovemsc has no thread CPU call".into());
+        };
+        // SAFETY: by the caller; the block outlives the call.
+        if unsafe { f((&raw mut *p).cast()) } != 0 {
+            let end = p
+                .error
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(p.error.len());
+            return Err(String::from_utf8_lossy(&p.error[..end]).into_owned());
+        }
+        Ok(())
     }
 
     /// Runs the indirect command buffer request `p`.
