@@ -68,6 +68,10 @@ mod census_fast;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod census_maps;
+// The page-mapping copies' churn counters (MANGROVE_MAP_POOL); plain std,
+// and the queues' non-Windows path maps pages too. The xmem side
+// (mangrove-hle) pushes through it.
+pub mod churn;
 #[cfg(windows)]
 mod composite;
 #[cfg(windows)]

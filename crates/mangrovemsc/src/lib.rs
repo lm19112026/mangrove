@@ -241,3 +241,14 @@ pub unsafe extern "system" fn mangrove_msc_icb(params: *mut c_void) -> i32 {
 pub unsafe extern "system" fn mangrove_msc_set_env(params: *mut c_void) -> i32 {
     call(14, params)
 }
+
+/// Per-thread CPU times for the thread census, unix call 15: `params` is a
+/// `ThreadCpuParams` (`crates/mangrovemsc-unix`'s `thread_cpu`). 0 on
+/// success.
+///
+/// # Safety
+/// `params` points to a `ThreadCpuParams` whose thread array is live.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn mangrove_msc_thread_cpu(params: *mut c_void) -> i32 {
+    call(15, params)
+}
