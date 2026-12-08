@@ -426,6 +426,27 @@ pub enum CommandBufferStatus {
     Error = 5,
 }
 
+/// `WMTCaptureDestination` values (Xcode's Metal frame capture).
+pub mod capture {
+    /// The capture goes to the developer tools (Xcode's window).
+    pub const DEVELOPER_TOOLS: u8 = 1;
+    /// The capture is a GPU trace document written to the output URL.
+    pub const GPU_TRACE_DOCUMENT: u8 = 2;
+}
+
+/// `WMTCaptureInfo`: what a capture records and where its document goes.
+/// `output_url` is wine's unix path of the document as a C string (the unix
+/// side turns it into a file URL; a Windows path's backslashes are
+/// file-name characters there, not separators); [`capture::DEVELOPER_TOOLS`]
+/// ignores it, so it is the path even there.
+#[repr(C)]
+#[derive(Debug)]
+pub struct CaptureInfo {
+    pub capture_object: Handle,
+    pub output_url: ConstMemoryPointer,
+    pub destination: u8,
+}
+
 /// The `winemetal` exports used so far, loaded once.
 #[allow(non_snake_case)]
 pub struct Winemetal {
@@ -466,6 +487,13 @@ pub struct Winemetal {
     pub MTLDevice_newFence: unsafe extern "C" fn(Handle) -> Handle,
     /// `property::*` of a command buffer.
     pub MTLCommandBuffer_property: unsafe extern "C" fn(Handle, u32) -> u64,
+    /// The process's shared capture manager (Xcode's Metal frame capture).
+    pub MTLCaptureManager_sharedCaptureManager: unsafe extern "C" fn() -> Handle,
+    /// Starts a capture of `info`'s object. The boolean is not winemetal's
+    /// to give: the unix side leaves the call's result out of the return, so
+    /// the document after the stop is the proof of a start.
+    pub MTLCaptureManager_startCapture: unsafe extern "C" fn(Handle, *mut CaptureInfo) -> bool,
+    pub MTLCaptureManager_stopCapture: unsafe extern "C" fn(Handle),
     /// Shared events, where this winemetal exports them ([`Events`]).
     pub events: Option<Events>,
 }
@@ -566,6 +594,9 @@ impl Winemetal {
             NSString_getCString: export!(NSString_getCString),
             MTLDevice_newFence: export!(MTLDevice_newFence),
             MTLCommandBuffer_property: export!(MTLCommandBuffer_property),
+            MTLCaptureManager_sharedCaptureManager: export!(MTLCaptureManager_sharedCaptureManager),
+            MTLCaptureManager_startCapture: export!(MTLCaptureManager_startCapture),
+            MTLCaptureManager_stopCapture: export!(MTLCaptureManager_stopCapture),
         })
     }
 
