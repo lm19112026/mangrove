@@ -182,7 +182,8 @@ fn add(c: C, n: u64) {
 }
 
 /// Per kind (dimension, DXGI format): textures met and bytes covered.
-static KINDS: Mutex<Option<HashMap<(u8, u32), (u64, u64)>>> = Mutex::new(None);
+type KindCounts = HashMap<(u8, u32), (u64, u64)>;
+static KINDS: Mutex<Option<KindCounts>> = Mutex::new(None);
 
 /// A preparation behind a flight in the air met textures (`met`: those of
 /// its lists overlapping the writes) whose staging it would hold.

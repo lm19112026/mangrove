@@ -226,9 +226,9 @@ pub(super) fn end() {
         return;
     };
     PREPS[PREP_ALL].fetch_add(1, Ordering::Relaxed);
-    for kind in 0..KINDS {
+    for (kind, count) in PREPS.iter().enumerate().take(KINDS) {
         if p.met & (1 << kind) != 0 {
-            PREPS[kind].fetch_add(1, Ordering::Relaxed);
+            count.fetch_add(1, Ordering::Relaxed);
         }
     }
     if p.held != 0 {
