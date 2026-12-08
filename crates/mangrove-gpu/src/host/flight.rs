@@ -2338,6 +2338,68 @@ pub(crate) fn marks_behind_enabled() -> bool {
     )
 }
 
+/// `MANGROVE_MARKS_LAND_WAIT=check|1` (off by default; with
+/// `MANGROVE_MARKS_BEHIND`, `MANGROVE_FLIGHTS_OVERLAP=1` and our D3D12's GPU
+/// wait for a CPU signal): a marking flight that [`NotBehind`] keeps behind no
+/// flight in the air is launched behind them all the same, with the GPU wait
+/// for the landing of the newest of them, when
+/// - the reason is a host copy its marked writes reach, a flight ahead not in
+///   place, or a slot left null since the read marks were taken (not title
+///   memory programs, not a heap owing first reads);
+/// - every flight in the air, and it, have known reaches
+///   ([`InFlight::host_reach`]: the host copies their marked writes can
+///   reach, the lists' declared ones and every unordered view of their
+///   heaps), and the reaches are disjoint.
+///
+/// Exact because every reason is about the new flight's shaders running while
+/// a landing ahead of it takes the view-write marks, tells trackers, makes
+/// views and ends what a copy keeps for a marked copy-back: with the wait
+/// none of its shaders runs before the newest landing, and the landings are
+/// in launch order, so each lands as without the new flight (no peek); what
+/// its preparation does to a host copy meanwhile (arming pages, bytes kept)
+/// touches no copy a flight ahead reaches, and the declared writes that
+/// meet a flight in the air are deferred past its landing as before
+/// (`MANGROVE_FLIGHTS_OVERLAP`). `check` counts what `1` would do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LandWait {
+    Off,
+    Check,
+    On,
+}
+
+/// Tests: 0 as the environment says, else `1 + LandWait as u8`.
+#[cfg(test)]
+pub(crate) static TEST_LAND_WAIT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(crate) fn land_wait() -> LandWait {
+    #[cfg(test)]
+    match TEST_LAND_WAIT.load(Ordering::Acquire) {
+        1 => return LandWait::Off,
+        2 => return LandWait::Check,
+        3 => return LandWait::On,
+        _ => {}
+    }
+    static MODE: OnceLock<LandWait> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("MANGROVE_MARKS_LAND_WAIT").ok().as_deref().map(str::trim) {
+        Some("check") => {
+            tracing::info!("MANGROVE_MARKS_LAND_WAIT=check: counts the marking flights it would launch behind flights whose marks reach host copies");
+            LandWait::Check
+        }
+        Some("0") | Some("") | None => LandWait::Off,
+        Some(_) => {
+            tracing::info!(
+                "MANGROVE_MARKS_LAND_WAIT=1: a marking flight whose marks reach host copies no flight in the air                  reaches is launched behind them with the GPU wait for the newest landing"
+            );
+            LandWait::On
+        }
+    })
+}
+
+/// Since the last frame report: flights launched behind for it, those it
+/// would have (`check`), and those it kept from it by why: a reason it does
+/// not cover, a reach not known, reaches that meet, no GPU wait here.
+static LAND_WAITS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
 /// `MANGROVE_OWING_EXACT=1` (with `MANGROVE_MARKS_BEHIND`; on with
 /// `MANGROVE_FLY_BEHIND=1` unless `0`): which flights a heap owing first
 /// reads keeps from flying behind ([`owing_blocks`]). A program takes a view
@@ -2435,6 +2497,68 @@ pub(super) fn marks_in_place(
     Ok(())
 }
 
+/// `MANGROVE_MARKS_BEHIND`'s report: the copies the marked writes of a flight
+/// reach that are not memory read in place with no widened views (what it
+/// takes a flight behind others to land them first for), by how they are
+/// reached. A flight's reach is the lists' declared marked writes and, where
+/// a program writes through a heap's own views, every unordered view its heaps
+/// hold ([`marks_in_place`]).
+pub(super) fn host_reach(
+    segments: &[Arc<HostList>],
+    heaps: &[Arc<crate::bindless::Viewed>],
+) -> Vec<(Arc<crate::shadow::Shadow>, &'static str)> {
+    let mut reach = Vec::new();
+    let mut through_heap = false;
+    for list in segments.iter().filter(|s| s.marks_writes()) {
+        list.host_copy_reach(&mut reach);
+        through_heap |= list.writes_through_heap();
+    }
+    if through_heap {
+        for heap in heaps {
+            crate::bindless::written_ranges(heap, |copy, _, _| {
+                if !(copy.is_aliased() && !copy.has_widened()) {
+                    reach.push((copy.clone(), "an unordered view of a heap"));
+                }
+            });
+        }
+    }
+    reach
+}
+
+/// What kept marking flights from flying behind others, by copy: (start,
+/// length, aliased, widened, how reached) -> (flights, flights whose reach
+/// no flight in the air shared).
+type ReachKey = (u64, u64, bool, bool, &'static str);
+static REACH: Mutex<Option<std::collections::HashMap<ReachKey, (u64, u64)>>> = Mutex::new(None);
+
+/// Marking flights a per-copy rule would have let fly behind (their host
+/// copies and those of the flights in the air disjoint) and those it would
+/// not.
+static REACH_DISJOINT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Notes a marking flight that lands the flights in the air for host copies:
+/// `reach` its copies, `air` those of the flights in the air.
+fn note_reach(reach: &[(Arc<crate::shadow::Shadow>, &'static str)], air: &[usize]) {
+    let disjoint = reach
+        .iter()
+        .all(|(c, _)| !air.contains(&(Arc::as_ptr(c) as usize)));
+    REACH_DISJOINT[usize::from(!disjoint)].fetch_add(1, Ordering::Relaxed);
+    let mut map = REACH.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(Default::default);
+    let mut seen = Vec::new();
+    for (copy, how) in reach {
+        let (start, len) = copy.range();
+        let key = (start, len, copy.is_aliased(), copy.has_widened(), *how);
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        let e = map.entry(key).or_default();
+        e.0 += 1;
+        e.1 += u64::from(disjoint);
+    }
+}
+
 /// A landing peeked at the view-write marks (`peeked`) or took them;
 /// `reads`: its flight marks reads of a heap's slots.
 fn note_marks_landing(peeked: bool, reads: bool) {
@@ -2453,24 +2577,83 @@ fn marks_behind_line(frames: f64) -> Option<String> {
     if !marks_behind_enabled() {
         return None;
     }
-    Some(format!(
-        "marking flights behind flights in the air per frame (MANGROVE_MARKS_BEHIND, MANGROVE_OWING_EXACT {}): launched \
+    Some(
+        format!(
+            "marking flights behind flights in the air per frame (MANGROVE_MARKS_BEHIND, MANGROVE_OWING_EXACT {}): launched \
          behind for their marks being in place {:.1}; landed the flights ahead first for: a host copy its marked \
          writes reach {:.1}, title-memory programs {:.1}, a flight ahead not in place {:.1}, a slot left null since \
          the read marks were taken {:.1}, a heap owing first reads {:.1}; landings that peeked {:.1} (in-place pages \
          told {:.0}), that took the marks {:.1}; heap slots owing first reads now {}",
-        if owing_exact() { "on" } else { "off" },
-        m[0],
-        m[1],
-        m[2],
-        m[3],
-        m[4],
-        m[5],
-        m[6],
-        m[8],
-        m[7],
-        crate::bindless::owed_total(),
-    ))
+            if owing_exact() { "on" } else { "off" },
+            m[0],
+            m[1],
+            m[2],
+            m[3],
+            m[4],
+            m[5],
+            m[6],
+            m[8],
+            m[7],
+            crate::bindless::owed_total(),
+        ) + &reach_report(frames),
+    )
+}
+
+/// The host copies marking flights reached, most often first (the first 6),
+/// and what a per-copy rule would have let fly.
+fn reach_report(frames: f64) -> String {
+    let disjoint = REACH_DISJOINT
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed));
+    let map = REACH.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let mut copies: Vec<_> = map.unwrap_or_default().into_iter().collect();
+    copies.sort_by_key(|&(k, (n, _))| (std::cmp::Reverse(n), k));
+    let names: Vec<String> = copies
+        .iter()
+        .take(6)
+        .map(|&((start, len, aliased, widened, how), (n, free))| {
+            format!(
+                "{start:#x}+{len:#x} {}{} {how} {:.1} ({:.1} with no flight in the air reaching it)",
+                if aliased { "aliased" } else { "host copy" },
+                if widened { " widened" } else { "" },
+                n as f64 / frames.max(f64::MIN_POSITIVE),
+                free as f64 / frames.max(f64::MIN_POSITIVE),
+            )
+        })
+        .collect();
+    let waits = LAND_WAITS
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(f64::MIN_POSITIVE));
+    let waits = if land_wait() == LandWait::Off {
+        String::new()
+    } else {
+        format!(
+            "; MANGROVE_MARKS_LAND_WAIT={}: launched behind with the wait for the newest landing {:.1}, would have {:.1}; \
+             kept off by: a reason it does not cover {:.1}, a reach not known {:.1}, reaches that meet {:.1}, no GPU wait {:.1}",
+            if land_wait() == LandWait::On {
+                "1"
+            } else {
+                "check"
+            },
+            waits[0],
+            waits[1],
+            waits[2],
+            waits[3],
+            waits[4],
+            waits[5],
+        )
+    };
+    format!(
+        "{waits}; marking flights that landed the flights ahead for host copies: whose copies none of those flights \
+         reached {:.1}, others {:.1}; most reached: {}",
+        disjoint[0] as f64 / frames.max(f64::MIN_POSITIVE),
+        disjoint[1] as f64 / frames.max(f64::MIN_POSITIVE),
+        if names.is_empty() {
+            "none".to_string()
+        } else {
+            names.join(", ")
+        },
+    )
 }
 
 thread_local! {
@@ -3125,6 +3308,12 @@ struct InFlight {
     /// `MANGROVE_MARKS_BEHIND`: its marked writes, if any, reach memory read
     /// in place only ([`marks_in_place`]): a marking flight may fly behind it.
     in_place_marks: bool,
+    /// The host copies its marked writes reach (`MANGROVE_MARKS_BEHIND`'s
+    /// report), as pointers.
+    ///
+    /// None where not known (programs using title memory, or other
+    /// reasons [`marks_in_place`] gives).
+    host_reach: Option<Vec<usize>>,
     /// Its programs mark reads of slots of heaps they index
     /// ([`owing_exact`]).
     reads_heaps: bool,
@@ -3412,9 +3601,39 @@ impl Host {
             && !(use_async_queue && crate::host::async_compute_direct());
         let in_place_marks = marks_behind_enabled().then(|| marks_in_place(&segments, &prep.heaps));
         let mut hold = false;
+        // The host copies its marked writes reach where they are not memory
+        // read in place: reported by `MANGROVE_MARKS_BEHIND`, and what
+        // `MANGROVE_MARKS_LAND_WAIT` keeps apart from the flights ahead.
+        let reach = if marks && matches!(in_place_marks, Some(Err(NotBehind::HostCopy))) {
+            host_reach(&segments, &prep.heaps)
+        } else {
+            Vec::new()
+        };
+        // None: not known.
+        let new_reach: Option<Vec<usize>> = match in_place_marks {
+            _ if !marks => Some(Vec::new()),
+            Some(Ok(())) => Some(Vec::new()),
+            Some(Err(NotBehind::HostCopy)) => {
+                Some(reach.iter().map(|(c, _)| Arc::as_ptr(c) as usize).collect())
+            }
+            _ => None,
+        };
+        // `MANGROVE_MARKS_LAND_WAIT=1`: the newest landing it waits for.
+        let mut marks_wait: Option<u64> = None;
         if let Some(in_place) = in_place_marks.filter(|_| behind && self.has_in_flight()) {
-            if let Err(why) = self.stays_behind(marks, in_place, &prep.heaps) {
-                land_ahead(why);
+            if let Err((why, cause)) = self.stays_behind(marks, in_place, &prep.heaps) {
+                let air: Vec<Option<Vec<usize>>> = {
+                    let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+                    state.flights.iter().map(|f| f.host_reach.clone()).collect()
+                };
+                if marks && (!reach.is_empty() || matches!(why, Early::Marks)) {
+                    let air_all: Vec<usize> = air.iter().flatten().flatten().copied().collect();
+                    note_reach(&reach, &air_all);
+                }
+                match self.land_wait_for(cause, why, new_reach.as_deref(), &air) {
+                    Some(fence) => marks_wait = Some(fence),
+                    None => land_ahead(why),
+                }
             }
         } else if behind && marks {
             // `MANGROVE_LAUNCH_HELD=1`: marking, it is launched held behind
@@ -3446,7 +3665,10 @@ impl Host {
         } else {
             None
         };
-        let mut landed_wait = landed_wait.filter(|_| behind).max(queued_wait);
+        let mut landed_wait = landed_wait
+            .filter(|_| behind)
+            .max(queued_wait)
+            .max(marks_wait);
         if landed_wait.is_some() {
             super::overlap::add(super::overlap::Count::Behind, 1);
             if hold {
@@ -3773,6 +3995,7 @@ impl Host {
             held,
             peeks_marks: false,
             in_place_marks: !marks || matches!(in_place_marks, Some(Ok(()))),
+            host_reach: new_reach,
             reads_heaps,
             would_overlap,
             deferred_reads: Vec::new(),
@@ -3801,6 +4024,59 @@ impl Host {
         self.flight_wake.notify_one();
     }
 
+    /// `MANGROVE_MARKS_LAND_WAIT`: the landing the new flight waits for on
+    /// the GPU instead of landing the flights ahead, where [`land_wait`]
+    /// allows it: `cause`/`why` the reason it was kept behind none,
+    /// `new_reach` its reach, `air` theirs. Counts what it did.
+    fn land_wait_for(
+        &self,
+        cause: NotBehind,
+        why: Early,
+        new_reach: Option<&[usize]>,
+        air: &[Option<Vec<usize>>],
+    ) -> Option<u64> {
+        let mode = land_wait();
+        if mode == LandWait::Off {
+            return None;
+        }
+        let count = |i: usize| LAND_WAITS[i].fetch_add(1, Ordering::Relaxed);
+        if !matches!(why, Early::Marks)
+            || !matches!(
+                cause,
+                NotBehind::HostCopy | NotBehind::Ahead | NotBehind::Forgets
+            )
+        {
+            count(2);
+            return None;
+        }
+        let Some(new_reach) = new_reach else {
+            count(3);
+            return None;
+        };
+        if air.iter().any(Option::is_none) {
+            count(3);
+            return None;
+        }
+        if air
+            .iter()
+            .flatten()
+            .any(|theirs| theirs.iter().any(|c| new_reach.contains(c)))
+        {
+            count(4);
+            return None;
+        }
+        if !super::overlap::gpu_wait_available(self) {
+            count(5);
+            return None;
+        }
+        let newest = {
+            let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+            state.flights.back().map(|f| f.fence_value)
+        };
+        count(if mode == LandWait::On { 0 } else { 1 });
+        if mode == LandWait::On { newest } else { None }
+    }
+
     /// `MANGROVE_MARKS_BEHIND`: whether a flight launched now (`marks`: its
     /// shaders mark their writes; `in_place`: [`marks_in_place`] of it; its
     /// heaps `heaps`) stays behind the flights in the air; why it lands them
@@ -3811,7 +4087,7 @@ impl Host {
         marks: bool,
         in_place: Result<(), NotBehind>,
         heaps: &[Arc<crate::bindless::Viewed>],
-    ) -> Result<(), Early> {
+    ) -> Result<(), (Early, NotBehind)> {
         let indexes_owing = heaps.iter().any(|v| v.owes_any());
         let mut state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
         let ahead_reads =
@@ -3843,11 +4119,14 @@ impl Host {
                 if marks {
                     MARKS_BEHIND[1 + why as usize].fetch_add(1, Ordering::Relaxed);
                 }
-                Err(if why == NotBehind::Owing {
-                    Early::Owing
-                } else {
-                    Early::Marks
-                })
+                Err((
+                    if why == NotBehind::Owing {
+                        Early::Owing
+                    } else {
+                        Early::Marks
+                    },
+                    why,
+                ))
             }
         }
     }

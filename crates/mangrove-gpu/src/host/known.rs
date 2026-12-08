@@ -420,6 +420,29 @@ impl HostList {
             })
     }
 
+    /// The copies a marked shader write this list declares reaches that are
+    /// not memory read in place with no widened views, with how each is
+    /// reached (for `MANGROVE_MARKS_BEHIND`'s report of what keeps flights
+    /// from flying behind each other).
+    pub(crate) fn host_copy_reach(
+        &self,
+        out: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, &'static str)>,
+    ) {
+        let d = self.deferred();
+        for &i in &d.gpu_write_steps {
+            if let Some(Step::GpuWrite(copy, _, _, true, _)) = d.copies.get(i as usize)
+                && !(copy.is_aliased() && !copy.has_widened())
+            {
+                out.push((copy.clone(), "declared by a list"));
+            }
+        }
+    }
+
+    /// Whether a program of the list writes through a heap's own views.
+    pub(crate) fn writes_through_heap(&self) -> bool {
+        self.deferred().unknown_other
+    }
+
     /// `MANGROVE_MARKS_BEHIND`: whether the copies the list's marked writes
     /// can reach, as far as the list itself tells, are memory read in place
     /// with no widened views: every copy it declared a marked shader write

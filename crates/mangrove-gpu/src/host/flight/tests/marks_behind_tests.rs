@@ -5,6 +5,7 @@
 //! GPU (Wine), as the other flight tests.
 
 use super::*;
+use crate::host::overlap;
 
 /// Eight pages of memory read in place through a host buffer of ours (the
 /// title address is the buffer's own mapping), and the address of each
@@ -393,4 +394,195 @@ fn a_flight_indexing_an_owing_heap_flies_behind_only_flights_marking_no_heap_rea
     }
     owing.owed_made(7);
     assert!(!owing.owes_any());
+}
+
+/// `MANGROVE_MARKS_LAND_WAIT`: the switch's modes for a test, with
+/// `MANGROVE_FLIGHTS_OVERLAP=1` (the GPU wait for a landing), put back when
+/// dropped.
+struct LandWaitMode {
+    prev: u8,
+    overlap_prev: u8,
+}
+
+impl LandWaitMode {
+    fn new(mode: LandWait) -> Self {
+        let overlap_prev = overlap::TEST_MODE.swap(1 + overlap::Mode::On as u8, Ordering::AcqRel);
+        Self {
+            prev: TEST_LAND_WAIT.swap(1 + mode as u8, Ordering::AcqRel),
+            overlap_prev,
+        }
+    }
+}
+
+impl Drop for LandWaitMode {
+    fn drop(&mut self) {
+        TEST_PAUSE_LANDING.store(false, Ordering::Release);
+        if let Some(h) = host() {
+            h.finish_flight_now();
+        }
+        TEST_LAND_WAIT.store(self.prev, Ordering::Release);
+        overlap::TEST_MODE.store(self.overlap_prev, Ordering::Release);
+    }
+}
+
+fn land_waits() -> Vec<u64> {
+    LAND_WAITS
+        .iter()
+        .map(|a| a.load(Ordering::Relaxed))
+        .collect()
+}
+
+/// Two flights, each marking a host copy of its own (`same`: the same one):
+/// the second is launched behind the first with the wait for its landing
+/// when the copies differ (two in the air), lands the first where they are
+/// the same. Both ways every marked page goes back once, with its value.
+fn two_host_copies_once(host: &Host, same: bool, pause: bool) -> bool {
+    crate::resource::evict_unused();
+    let (p, copy) = host_copy();
+    let (q, other) = if same { (p, copy.clone()) } else { host_copy() };
+    let (a, b) = (p + 0x80, q + if same { 0x4000 } else { 0x80 });
+    crate::shadow::copy_back_marks(&[], false);
+    let (counts, waits) = (marks_counts(), land_waits());
+    TEST_PAUSE_LANDING.store(pause, Ordering::Release);
+    host.execute_flight1(vec![marked_write(host, &copy, a, 0x1111_0001)], vec![]);
+    let first = flights_in_air(host) == 1;
+    assert!(crate::shadow::mark_written_for_test(&copy, a as u64));
+    host.execute_flight1(vec![marked_write(host, &other, b, 0x2222_0002)], vec![]);
+    let in_air = flights_in_air(host);
+    let after = land_waits();
+    let decided = if same {
+        in_air == 1 && after[4] - waits[4] == 1
+    } else {
+        in_air == 2 && after[0] - waits[0] == 1
+    };
+    assert!(crate::shadow::mark_written_for_test(&other, b as u64));
+    TEST_PAUSE_LANDING.store(false, Ordering::Release);
+    host.finish_flight_now();
+    // SAFETY: the flights have landed; valid memory.
+    unsafe {
+        assert_eq!(
+            (a as *const u32).read_volatile(),
+            0x1111_0001,
+            "first went back"
+        );
+        assert_eq!(
+            (b as *const u32).read_volatile(),
+            0x2222_0002,
+            "second went back"
+        );
+    }
+    assert!(
+        crate::shadow::peek_marks().is_empty(),
+        "the bitmap is empty after the takes"
+    );
+    // Nothing peeked: the second flight cannot run before the landing.
+    assert_eq!(marks_counts()[6], counts[6], "no landing peeked");
+    drop((copy, other));
+    first && decided
+}
+
+#[test]
+fn land_wait_launches_a_flight_marking_other_host_copies_behind_with_the_landing_wait() {
+    let Some(host) = host() else {
+        return;
+    };
+    let _mode = ModeGuard::with_prep_ranges();
+    let _rules = KnownGuard::with_marks(&[], true, true);
+    let _shown = CopyShownOff::new();
+    let _wait = LandWaitMode::new(LandWait::On);
+    if !overlap::gpu_wait_available(host) {
+        assert!(
+            std::env::var_os("MANGROVE_TEST_NO_SKIP").is_none_or(|v| v == "0"),
+            "SKIPPED GPU TEST: no queue wait for a landing on the GPU"
+        );
+        return;
+    }
+    with_max_flights(4, || {
+        until_taken(|| two_host_copies_once(host, false, true))
+    });
+}
+
+#[test]
+fn land_wait_lands_the_flight_ahead_where_the_host_copies_are_the_same() {
+    let Some(host) = host() else {
+        return;
+    };
+    let _mode = ModeGuard::with_prep_ranges();
+    let _rules = KnownGuard::with_marks(&[], true, true);
+    let _shown = CopyShownOff::new();
+    let _wait = LandWaitMode::new(LandWait::On);
+    if !overlap::gpu_wait_available(host) {
+        return;
+    }
+    with_max_flights(4, || until_taken(|| two_host_copies_once(host, true, true)));
+}
+
+#[test]
+fn land_wait_off_and_check_land_the_flight_ahead_for_host_copies() {
+    let Some(host) = host() else {
+        return;
+    };
+    for mode in [LandWait::Off, LandWait::Check] {
+        let _mode = ModeGuard::with_prep_ranges();
+        let _rules = KnownGuard::with_marks(&[], true, true);
+        let _shown = CopyShownOff::new();
+        let _wait = LandWaitMode::new(mode);
+        with_max_flights(4, || {
+            until_taken(|| {
+                crate::resource::evict_unused();
+                let (p, copy) = host_copy();
+                let (q, other) = host_copy();
+                let counts = marks_counts();
+                TEST_PAUSE_LANDING.store(true, Ordering::Release);
+                host.execute_flight1(vec![marked_write(host, &copy, p + 0x80, 1)], vec![]);
+                let first = flights_in_air(host) == 1;
+                assert!(crate::shadow::mark_written_for_test(
+                    &copy,
+                    (p + 0x80) as u64
+                ));
+                host.execute_flight1(vec![marked_write(host, &other, q + 0x80, 2)], vec![]);
+                let landed = flights_in_air(host) == 1
+                    && marks_counts()[1 + NotBehind::Ahead as usize]
+                        - counts[1 + NotBehind::Ahead as usize]
+                        == 1;
+                assert!(crate::shadow::mark_written_for_test(
+                    &other,
+                    (q + 0x80) as u64
+                ));
+                TEST_PAUSE_LANDING.store(false, Ordering::Release);
+                host.finish_flight_now();
+                drop((copy, other));
+                first && landed
+            })
+        });
+    }
+}
+
+/// Many pairs of flights over host copies of their own, the landings not
+/// paused: no hang, the watchdog stays at zero, every value goes back.
+#[test]
+fn land_wait_pairs_never_hang_and_every_marked_page_goes_back() {
+    let Some(host) = host() else {
+        return;
+    };
+    let _mode = ModeGuard::with_prep_ranges();
+    let _rules = KnownGuard::with_marks(&[], true, true);
+    let _shown = CopyShownOff::new();
+    let _wait = LandWaitMode::new(LandWait::On);
+    if !overlap::gpu_wait_available(host) {
+        return;
+    }
+    let forced = || overlap::counts()[overlap::Count::Forced as usize];
+    let before = (forced(), land_waits()[0]);
+    with_max_flights(4, || {
+        let mut taken = 0;
+        for _ in 0..60 {
+            if two_host_copies_once(host, false, false) {
+                taken += 1;
+            }
+        }
+        assert!(taken > 0, "some pairs flew behind");
+    });
+    assert_eq!(forced(), before.0, "the watchdog let go of a wait");
+    assert!(land_waits()[0] > before.1);
 }

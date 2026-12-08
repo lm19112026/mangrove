@@ -573,7 +573,9 @@ fn on_a_chain_of_flights_reading_what_the_one_before_writes_lands_none_in_a_prep
     let forced_before = forced();
     let ok = (0..20).any(|_| {
         crate::resource::evict_unused();
-        let pages: Vec<Pages> = (0..FLIGHTS).map(|_| Pages::new(crate::watch::PAGE)).collect();
+        let pages: Vec<Pages> = (0..FLIGHTS)
+            .map(|_| Pages::new(crate::watch::PAGE))
+            .collect();
         for p in &pages {
             // SAFETY: the page is ours, mapped.
             unsafe {
