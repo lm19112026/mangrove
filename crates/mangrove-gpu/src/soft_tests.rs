@@ -31,17 +31,25 @@ fn fake_fault(_: usize, _: bool, _: usize) -> bool {
     false
 }
 
-fn hooks() {
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+/// Sets the hooks, and returns the guard that makes the caller the only one
+/// of these tests running: the table's counts ([`soft_counts`]) are
+/// global, so a test that counts must not see another's copies (a guard
+/// dropped inside this function let `soft_counts_count_what_the_table_did`
+/// read 3 where it had made 1 read, the 2 others from
+/// `a_copy_around_a_hole_reads_the_table_pages_beside_it`).
+#[must_use]
+fn hooks() -> std::sync::MutexGuard<'static, ()> {
+    let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let _ = HOOKS.set(SoftHooks {
         read_write: fake_read_write,
         fault: fake_fault,
     });
+    one
 }
 
 #[test]
 fn the_bits_follow_the_table() {
-    hooks();
+    let _one = hooks();
     // Far from the other tests' addresses.
     let base = 0x7c00_0000_0000usize;
     assert!(!any(base, base + 4 * PAGE));
@@ -55,7 +63,7 @@ fn the_bits_follow_the_table() {
 
 #[test]
 fn through_copies_the_tables_pages_and_the_others_plain() {
-    hooks();
+    let _one = hooks();
     let base = 0x7c10_0000_0000usize;
     for (k, byte) in [(1, 3u8), (2, 4u8)] {
         FAKE.lock()
@@ -102,7 +110,7 @@ fn through_copies_the_tables_pages_and_the_others_plain() {
 
 #[test]
 fn through_is_none_where_no_page_is_the_tables() {
-    hooks();
+    let _one = hooks();
     let base = 0x7c20_0000_0000usize;
     let mut out = vec![0u8; PAGE];
     let ok = through(base, out.as_mut_ptr(), PAGE, false, |_, _, _| true);
@@ -111,7 +119,7 @@ fn through_is_none_where_no_page_is_the_tables() {
 
 #[test]
 fn a_copy_around_a_hole_reads_the_table_pages_beside_it() {
-    hooks();
+    let _one = hooks();
     use windows_sys::Win32::System::Memory::{
         MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
@@ -150,7 +158,7 @@ fn a_copy_around_a_hole_reads_the_table_pages_beside_it() {
 
 #[test]
 fn soft_counts_count_what_the_table_did() {
-    hooks();
+    let _one = hooks();
     let base = 0x7c30_0000_0000usize;
     FAKE.lock()
         .unwrap()
@@ -167,7 +175,7 @@ fn soft_counts_count_what_the_table_did() {
 
 #[test]
 fn coming_marks_the_pages_bytes_come_into() {
-    hooks();
+    let _one = hooks();
     // Far from the other tests' addresses.
     let base = 0x7c40_0000_0000usize;
     assert!(!coming(base, base + 2 * PAGE));
