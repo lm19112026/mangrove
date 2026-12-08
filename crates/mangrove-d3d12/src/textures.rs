@@ -150,8 +150,8 @@ pub(crate) enum Tight {
 /// nothing. The audit's word per texture is [`Audit`]; [`texture`] logs it.
 pub(crate) fn usage_tight() -> Tight {
     static TIGHT: OnceLock<Tight> = OnceLock::new();
-    *TIGHT.get_or_init(|| {
-        match std::env::var("MANGROVE_TEXTURE_USAGE_TIGHT").as_deref() {
+    *TIGHT.get_or_init(
+        || match std::env::var("MANGROVE_TEXTURE_USAGE_TIGHT").as_deref() {
             Ok("1") => {
                 let line = "mangrove-d3d12: textures carry less usage where no view of another \
                             format needs it (MANGROVE_TEXTURE_USAGE_TIGHT=1)";
@@ -168,8 +168,8 @@ pub(crate) fn usage_tight() -> Tight {
                 Tight::Check
             }
             _ => Tight::Off,
-        }
-    })
+        },
+    )
 }
 
 /// Whether a typed view of another format comes for a texture of `desc` in

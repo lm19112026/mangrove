@@ -21,10 +21,10 @@
 use std::collections::HashMap;
 #[cfg(windows)]
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(windows)]
 use std::sync::{Arc, Mutex};
-use std::sync::OnceLock;
 
 #[cfg(windows)]
 use super::host::HostHeap;

@@ -55,8 +55,7 @@ fn views_of_a_texture_without_the_format_view_usage() {
         )
     };
     assert_ne!(
-        other,
-        0,
+        other, 0,
         "a view of another format on a texture without PixelFormatView"
     );
     // A view of part of itself: one slice of the array.
@@ -76,8 +75,7 @@ fn views_of_a_texture_without_the_format_view_usage() {
         )
     };
     assert_ne!(
-        part,
-        0,
+        part, 0,
         "a view of one slice on a texture without PixelFormatView"
     );
     // SAFETY: three winemetal releases.
