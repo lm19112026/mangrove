@@ -325,6 +325,10 @@ impl Thread<'_> {
                     int32(0),
                 ])
             }
+            "unary" => match args[0].int()? {
+                6 => Val::F(args[1].f()?.abs()),
+                op => return Err(format!("dx.op.unary opcode {op}")),
+            },
             "binary" => {
                 let op = args[0].int()?;
                 match op {

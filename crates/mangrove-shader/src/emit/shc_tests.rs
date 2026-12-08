@@ -378,7 +378,7 @@ fn halves_exchange_census() {
             continue;
         }
         let bytes = std::fs::read(&path).expect("program");
-        for variant in [0u8, 1, 2, 4, 7] {
+        for variant in [0u8, 1, 2, 4, 7, 8, 15] {
             lower::LAST_LOWERED.with(|c| c.set((0, 0)));
             lower::EXCHANGE_LOG.with(|l| l.borrow_mut().clear());
             let made =
@@ -681,6 +681,60 @@ fn exchanges_in_a_loop_alternate_between_two_copies() {
                 run(&broken, threads, seed).is_ok_and(|r| !r.races.is_empty())
             });
             assert!(found, "{threads}: the broken alternation raced nowhere");
+        }
+    }
+}
+
+/// The zero-factor test of `v_mul_legacy_f32` as the `legacy` variant makes
+/// it (`|x| < 2^-126`) is the established one (exponent bits 0) on every one
+/// of the 2^32 patterns, with and without the host flushing denormals (a
+/// flushed denormal reads as 0, which is below the smallest normal too).
+#[test]
+fn the_legacy_compare_is_the_exponent_test() {
+    for bits in 0..=u32::MAX {
+        let x = f32::from_bits(bits);
+        let exponent_zero = bits & 0x7F80_0000 == 0;
+        assert_eq!(x.abs() < f32::MIN_POSITIVE, exponent_zero, "{bits:#x}");
+        let flushed = if exponent_zero { 0.0f32 } else { x };
+        assert_eq!(flushed.abs() < f32::MIN_POSITIVE, exponent_zero, "flushed {bits:#x}");
+    }
+}
+
+/// `v_mul_legacy_f32` of two values made from the thread id (denormals,
+/// zeros, signs, ordinary numbers): the `legacy` variant gives what the
+/// established lowering gives, and what the legacy rule says.
+fn legacy_products() -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        0x3420_0085, // v_lshlrev_b32 v16, 5, v0
+        0x3402_0094, // v_lshlrev_b32 v1, 20, v0
+        0x3404_0098, // v_lshlrev_b32 v2, 24, v0
+        0x0E06_0501, // v_mul_legacy_f32 v3, v1, v2
+        0x0E0A_0301, // v_mul_legacy_f32 v5, v1, v1
+    ]);
+    w.extend(store(3, 0));
+    w.extend(store(5, 4));
+    w.push(S_ENDPGM);
+    w
+}
+
+#[test]
+fn the_legacy_variant_multiplies_as_the_established_lowering_does() {
+    let rule = |a: u32, b: u32| {
+        let zero = |x: u32| x & 0x7F80_0000 == 0;
+        if zero(a) || zero(b) { 0.0f32 } else { f32::from_bits(a) * f32::from_bits(b) }
+    };
+    let words = legacy_products();
+    for threads in [64u32, 128, 192] {
+        let n = native(&words, true, threads, 0);
+        let base = lowered_variant(&n, 0).expect("base");
+        let alt = lowered_variant(&n, 8).expect("legacy");
+        let (want, got) = (run(&base, threads, 1).expect("base run"), run(&alt, threads, 1).expect("alt run"));
+        assert_eq!(want.out, got.out, "{threads}");
+        for l in 0..threads {
+            let (a, b) = (l << 20, l << 24);
+            assert_eq!(dword(&got, l, 0), Some(rule(a, b).to_bits()), "{threads} l{l}");
+            assert_eq!(dword(&got, l, 1), Some(rule(a, a).to_bits()), "{threads} l{l} square");
         }
     }
 }

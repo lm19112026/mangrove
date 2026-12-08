@@ -3331,6 +3331,17 @@ impl<'a> Lower<'a> {
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let exp = self.s.m.i32(0x7F80_0000);
         let izero = self.s.m.i32(0);
+        if self.x.halves_exchange & super::halves_exchange::LEGACY_COMPARE != 0 {
+            let smallest = self.s.m.f32(f32::MIN_POSITIVE.to_bits());
+            let tiny = |l: &mut Self, v: V| {
+                let magnitude = l.unary(6, v);
+                l.s.m.cmp(c, pred::OLT, magnitude, smallest)
+            };
+            let (az, bz) = (tiny(self, a), tiny(self, b));
+            let z = self.s.m.bin(c, Bin::Or, az, bz);
+            let zero = self.s.m.f32(0);
+            return self.s.m.select(c, z, zero, m);
+        }
         let is_zero = |l: &mut Self, v: V| {
             let bits = l.as_int(v);
             let e = l.s.m.bin(c, Bin::And, bits, exp);

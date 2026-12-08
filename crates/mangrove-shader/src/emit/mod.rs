@@ -848,10 +848,18 @@ pub mod halves_exchange {
     /// kept it from overwriting what the other half had not read of the
     /// exchange before, is what two copies make unnecessary.
     pub const EPOCH: u8 = 4;
-    /// Every bit.
+    /// Every bit of the halves protocol.
     pub const ALL: u8 = SITE_SLOTS | NO_TICKET | EPOCH;
+    /// Not about halves: the zero-factor test of `v_mul_legacy_f32` is a
+    /// float compare of the operand's magnitude with the smallest normal
+    /// (`|x| < 2^-126`, true exactly where the exponent bits are 0, a zero or
+    /// a denormal, whatever the host's denormal mode) instead of a mask and
+    /// an integer compare: one operation less for each operand.
+    pub const LEGACY_COMPARE: u8 = 8;
+    /// Every bit.
+    pub const EVERY: u8 = ALL | LEGACY_COMPARE;
 
-    /// The bits an allow-list names: `exchange`, `ticket`, `epoch`, `halves2` (all),
+    /// The bits an allow-list names: `exchange`, `ticket`, `epoch`, `halves2` (all three), `legacy`,
     /// or a number.
     pub fn parse(name: &str) -> Option<u8> {
         match name {
@@ -859,7 +867,8 @@ pub mod halves_exchange {
             "ticket" => Some(NO_TICKET),
             "epoch" => Some(EPOCH),
             "halves2" => Some(ALL),
-            n => n.parse::<u8>().ok().filter(|b| *b != 0 && *b & !ALL == 0),
+            "legacy" => Some(LEGACY_COMPARE),
+            n => n.parse::<u8>().ok().filter(|b| *b != 0 && *b & !EVERY == 0),
         }
     }
 }
