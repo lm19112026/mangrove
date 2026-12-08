@@ -487,7 +487,7 @@ fn two_host_copies_once(host: &Host, same: bool, pause: bool) -> bool {
     let (q, other) = if same { (p, copy.clone()) } else { host_copy() };
     let (a, b) = (p + 0x80, q + if same { 0x4000 } else { 0x80 });
     crate::shadow::copy_back_marks(&[], false);
-    let (counts, waits, ahead) = (marks_counts(), land_waits(), ahead_counts());
+    let (counts, waits) = (marks_counts(), land_waits());
     TEST_PAUSE_LANDING.store(pause, Ordering::Release);
     host.execute_flight1(
         vec![heap_write(host, &copy, p, a, 0x1111_0001, false)],
