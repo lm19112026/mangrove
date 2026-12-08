@@ -8498,6 +8498,62 @@ mod tests {
         crate::shadow::register(rig.resource as usize, rig.start, 4096);
     }
 
+    /// With the second chance (`MANGROVE_VIEW_CACHE_EVICT=clock`) a key that
+    /// was copied since it was kept outlives an older one never copied.
+    #[test]
+    fn the_view_cache_gives_a_copied_key_a_second_chance() {
+        let _turn = VIEW_CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(host) = host() else {
+            return;
+        };
+        let Some(cache) = view_cache::Cache::new(false, 2) else {
+            return;
+        };
+        let Some(staging) = StagingHeap::new(
+            false,
+            host.descriptor_increment(DescriptorHeapKind::Resource),
+        ) else {
+            return;
+        };
+        let view = View::Sampler([0; 13]);
+        let samplers = view_cache::Stamp::None;
+        let keep = |key: u64| {
+            cache.keep(
+                key,
+                &view,
+                &samplers,
+                staging.cpu(0),
+                None,
+                None,
+                key as u32 * 10,
+                false,
+                None,
+            );
+        };
+        for clock in [false, true] {
+            view_cache::set_test_clock(Some(clock));
+            keep(1);
+            keep(2);
+            // Key 1 is copied; key 3 needs a slot.
+            assert!(cache.take(1, &view, staging.cpu(1)).is_some());
+            keep(3);
+            let survives = cache.take(1, &view, staging.cpu(1)).is_some();
+            let second = cache.take(2, &view, staging.cpu(1)).is_some();
+            if clock {
+                assert!(survives, "copied since kept: a second chance");
+                assert!(!second, "never copied: gone");
+            } else {
+                assert!(!survives, "oldest first, copied or not");
+                assert!(second);
+            }
+            // Empty for the other order.
+            for key in [1, 2, 3] {
+                cache.drop_key(key);
+            }
+        }
+        view_cache::set_test_clock(None);
+    }
+
     /// A full cache lets its oldest go: each key copies back what was kept
     /// for it, an evicted one is absent.
     #[test]

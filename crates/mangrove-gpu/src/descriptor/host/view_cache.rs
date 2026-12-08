@@ -209,6 +209,42 @@ pub(super) fn set_test_revalidate(on: Option<bool>) {
     TEST_REVALIDATE.with(|c| c.set(on));
 }
 
+/// `MANGROVE_VIEW_CACHE_EVICT=clock` (off by default: oldest kept first): a
+/// full cache gives a key that was copied since it was kept a second chance
+/// (its mark is cleared and it goes to the back) before it lets it go, so
+/// the keys the title writes again from one sync to the next stay and the
+/// ones written once go. (A 1 << 20 slot cache holds 32 MiB of CPU
+/// descriptors beside about 100 bytes of table a key.)
+pub(super) fn evict_clock() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CLOCK.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = on()
+            && matches!(
+                std::env::var("MANGROVE_VIEW_CACHE_EVICT").as_deref(),
+                Ok("clock")
+            );
+        if on {
+            tracing::info!("the view cache gives kept keys that were copied a second chance (MANGROVE_VIEW_CACHE_EVICT=clock)");
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CLOCK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets this thread's eviction for a test (`None`: the switch).
+#[cfg(test)]
+pub(super) fn set_test_clock(on: Option<bool>) {
+    TEST_CLOCK.with(|c| c.set(on));
+}
+
 /// What a hit gives the batch.
 pub(super) struct Hit {
     pub(super) kept: Option<Kept>,
@@ -225,6 +261,8 @@ struct Entry {
     is_tex: bool,
     stamp: Stamp,
     proof: Option<Proof>,
+    /// Copied since it was kept or last given its second chance.
+    touched: bool,
 }
 
 struct Table {
@@ -426,6 +464,9 @@ impl Cache {
                 }
             }
         }
+        if let Some(e) = t.entries.get_mut(&key) {
+            e.touched = true;
+        }
         let entry = t.entries.get(&key)?;
         let host = crate::host::host()?;
         host.copy_descriptors_simple(self.kind, 1, to, self.cpu(entry.slot));
@@ -469,7 +510,16 @@ impl Cache {
             None => {
                 // Full: the oldest kept goes.
                 let mut slot = None;
+                let clock = evict_clock();
                 while let Some(old) = t.order.pop_front() {
+                    if clock
+                        && let Some(e) = t.entries.get_mut(&old)
+                        && e.touched
+                    {
+                        e.touched = false;
+                        t.order.push_back(old);
+                        continue;
+                    }
                     if let Some(e) = t.entries.remove(&old) {
                         slot = Some(e.slot);
                         break;
@@ -490,11 +540,22 @@ impl Cache {
                 is_tex,
                 stamp: stamp.clone(),
                 proof,
+                touched: false,
             },
         );
         t.order.push_back(key);
         seen_set(key);
         stat(KEPT, 1);
+    }
+
+    /// Drops key `key`'s entry (for tests).
+    #[cfg(test)]
+    pub(super) fn drop_key(&self, key: u64) {
+        let mut t = self.table();
+        if let Some(e) = t.entries.remove(&key) {
+            t.free.push(e.slot);
+        }
+        t.order.retain(|k| *k != key);
     }
 
     /// Kept descriptors now.
