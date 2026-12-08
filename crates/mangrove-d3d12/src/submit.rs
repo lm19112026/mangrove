@@ -226,11 +226,13 @@ pub(crate) enum ClearsRuns {
 
 pub(crate) fn clears_runs() -> ClearsRuns {
     static MODE: OnceLock<ClearsRuns> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("MANGROVE_D3D12_CLEARS_RUNS").as_deref() {
-        Ok("check") => ClearsRuns::Check,
-        Ok("0") | Ok("") | Err(_) => ClearsRuns::Off,
-        Ok(_) => ClearsRuns::On,
-    })
+    *MODE.get_or_init(
+        || match std::env::var("MANGROVE_D3D12_CLEARS_RUNS").as_deref() {
+            Ok("check") => ClearsRuns::Check,
+            Ok("0") | Ok("") | Err(_) => ClearsRuns::Off,
+            Ok(_) => ClearsRuns::On,
+        },
+    )
 }
 
 /// `MANGROVE_D3D12_BLIT_CLOSE` (off by default; `check` counts only): a
@@ -332,6 +334,9 @@ pub(crate) struct Batch {
     pub pending_clears: Vec<(views::Target, draw::Clear)>,
     /// Barriers the open blit encoder has been kept across ([`blit_close`]).
     blit_kept_run: u32,
+    /// Set by the dispatch about to take its encoder: the clears kept stay
+    /// kept ([`clears_runs`]).
+    pub(crate) clears_kept_ok: bool,
     /// A kernel of ours that reads and writes buffers only is being
     /// encoded (a geometry pipeline's groups): the compute encoder it opens
     /// leaves the kept clears kept, and is ended before anything else is
@@ -515,6 +520,7 @@ impl Batch {
             open: Open::None,
             pending_clears: Vec::new(),
             blit_kept_run: 0,
+            clears_kept_ok: false,
             kernel_of_ours: false,
             last_pass: None,
             since_pass: 0,
@@ -589,6 +595,7 @@ impl Batch {
             open: Open::None,
             pending_clears: Vec::new(),
             blit_kept_run: 0,
+            clears_kept_ok: false,
             kernel_of_ours: false,
             last_pass: None,
             since_pass: 0,
@@ -867,13 +874,14 @@ impl Batch {
     /// [`Batch::compute_bound`] and may keep its commands for it
     /// ([`batched`]).
     pub(crate) fn compute_for_dispatch(&mut self) -> Handle {
+        let kept_ok = std::mem::take(&mut self.clears_kept_ok);
         if let Open::Compute { encoder, .. } = self.open {
             return encoder;
         }
         // D6 (`MANGROVE_METAL4`): while no render pass has been seen and no
         // clear is kept, the dispatches fly on the batch's Metal 4 run
         // instead of a Metal 3 compute encoder of their own.
-        if self.mtl4_ok() && self.pending_clears.is_empty() {
+        if self.mtl4_ok() && (kept_ok || self.pending_clears.is_empty()) {
             match self.mtl4_encoder() {
                 Some((encoder, fresh)) => {
                     self.begin(encoder, Kind::Compute, false, &[]);
@@ -892,7 +900,9 @@ impl Batch {
                 None => self.mtl4_off = true,
             }
         }
-        self.settle_clears();
+        if !kept_ok {
+            self.settle_clears();
+        }
         add(
             match self.open {
                 Open::Blit { .. } => S::ComputeAfterBlit,
@@ -1487,6 +1497,21 @@ impl Batch {
             self.order().barrier();
         } else if blit {
             add(S::BlitsKept, 1);
+        }
+    }
+
+    /// A command list ends (`MANGROVE_D3D12_BLIT_CLOSE`): a merged blit
+    /// encoder kept open to here does not go on into the next list, so the
+    /// frame's last lists (the present's fence behind them) do not wait on
+    /// an encoder that spans the frame. `check` counts only.
+    pub(crate) fn list_end(&mut self) {
+        let (mode, _) = blit_close();
+        if mode == ClearsRuns::Off || !matches!(self.open, Open::Blit { .. }) {
+            return;
+        }
+        add_kept(S::BlitsClosedAtList, 1);
+        if mode == ClearsRuns::On {
+            self.end();
         }
     }
 
@@ -3500,10 +3525,14 @@ pub(crate) enum S {
     /// cleared textures (`MANGROVE_D3D12_CLEARS_RUNS`; `check` counts them
     /// and settles as before).
     ClearsKeptByCopy,
+    /// The same for dispatches (`MANGROVE_D3D12_CLEARS_RUNS`).
+    ClearsKeptByDispatch,
     /// Kept blit encoders ended at a barrier because they had been kept
     /// across `MANGROVE_D3D12_BLIT_KEEP_MAX` barriers (`MANGROVE_D3D12_BLIT_CLOSE`;
     /// `check` counts them and keeps).
     BlitsClosed,
+    /// The same at the end of a command list (`MANGROVE_D3D12_BLIT_CLOSE`).
+    BlitsClosedAtList,
     /// Barriers of named buffers taken per buffer
     /// (`MANGROVE_D3D12_NAMED_BARRIERS`), those of them whose buffers no
     /// dispatch since the last memory barrier had bound, and dispatches put
@@ -3984,7 +4013,7 @@ pub(crate) fn report() {
          aheads for them ended at a barrier of named resources {:.1}, at an aliasing barrier or one of every unordered \
          access {:.1}; clears taken by the next pass as its load action {:.1}, made passes that share them {:.1} \
          (MANGROVE_D3D12_CLEARS_AHEAD {}); copies that shared an open blit encoder {:.1} \
-         (MANGROVE_D3D12_COPY_ENCODERS {}); copies that left kept clears kept {:.1} (MANGROVE_D3D12_CLEARS_RUNS), \
+         (MANGROVE_D3D12_COPY_ENCODERS {}); copies and dispatches that left kept clears kept {:.1} and {:.1} (MANGROVE_D3D12_CLEARS_RUNS), \
          kept blit encoders ended at a barrier {:.1} (MANGROVE_D3D12_BLIT_CLOSE)",
         n(S::ClearPasses),
         n(S::PassesAfterClear),
@@ -4019,7 +4048,8 @@ pub(crate) fn report() {
             .filter(|_| order::copy_regions())
             .unwrap_or_else(|| "off".into()),
         n(S::ClearsKeptByCopy),
-        n(S::BlitsClosed),
+        n(S::ClearsKeptByDispatch),
+        n(S::BlitsClosed) + n(S::BlitsClosedAtList),
     );
     tracing::info!("{line}");
     eprintln!("{line}");

@@ -968,6 +968,7 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
     if counting {
         batch.cursor.at = cmds.len();
     }
+    batch.list_end();
     // The next list's queue is its own.
     if timed {
         batch.title_queue(0);
@@ -1882,6 +1883,47 @@ fn count_records(
     Some((out, out_at))
 }
 
+/// Whether a dispatch with the roots and heaps of `s` reaches none of the
+/// textures with a clear kept for the next render pass
+/// (`MANGROVE_D3D12_CLEARS_RUNS=1`; `check` counts and says no). Every
+/// slot of every bound heap counts as reached, whether a table names it or
+/// not, and a root view that is no buffer of ours may reach anything.
+fn dispatch_beside_clears(batch: &Batch, s: &State) -> bool {
+    use submit::ClearsRuns;
+    let mode = submit::clears_runs();
+    if mode == ClearsRuns::Off || batch.pending_clears.is_empty() || batch.kernel_of_ours {
+        return false;
+    }
+    let mut cleared: Vec<Handle> = Vec::new();
+    for (t, _) in &batch.pending_clears {
+        cleared.push(t.texture);
+        cleared.push(textures::base_of(t.texture));
+    }
+    let mut beside = true;
+    s.roots.for_each(|_, r| {
+        if let RootRef::Va(va) = r {
+            match buffer_span(va) {
+                Some((handle, _)) => beside &= !cleared.contains(&handle),
+                None => beside = false,
+            }
+        }
+    });
+    if beside {
+        for &(_, _, slots) in &s.heaps {
+            for r in slots.resources.all() {
+                if r != 0 && (cleared.contains(&r) || cleared.contains(&textures::base_of(r))) {
+                    beside = false;
+                    break;
+                }
+            }
+        }
+    }
+    if beside {
+        submit::add_kept(submit::S::ClearsKeptByDispatch, 1);
+    }
+    beside && mode == ClearsRuns::On
+}
+
 /// Encodes a dispatch of the list's compute pipeline into the batch's
 /// compute encoder, behind a memory barrier where another came before it.
 /// With `indirect`, its groups are the record at that buffer and offset.
@@ -1915,6 +1957,9 @@ fn dispatch_with(
         stub("Dispatch without a compute pipeline");
         return;
     };
+    // `MANGROVE_D3D12_CLEARS_RUNS`: with clears kept for the next render pass
+    // the dispatch cannot reach, they stay kept.
+    batch.clears_kept_ok = dispatch_beside_clears(batch, s);
     let encoder = batch.compute_for_dispatch();
     let before = batch.dispatch_in_encoder();
     // `MANGROVE_D3D12_NAMED_BARRIERS=1`: behind a memory barrier where it

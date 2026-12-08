@@ -139,14 +139,23 @@ Timeline and shape:
 - `MANGROVE_D3D12_CLEARS_RUNS=check|1` (F2, copies): a copy whose read and write
   spans name Metal objects and none of the textures with a kept clear leaves the
   clears kept and may fly on a Metal 4 run (`MANGROVE_METAL4=1`). `check` counts
-  (`ClearsKeptByCopy`) and settles as before. Dispatches are not covered: their
-  read set is unknown at this site, so they still settle the clears.
+  (`ClearsKeptByCopy`) and settles as before. Dispatches (`ClearsKeptByDispatch`)
+  keep the clears when no root view names a texture we hold and no bound heap
+  slot is a cleared texture (every slot of every bound heap counts as reached,
+  whether a table names it or not; a root view that is no buffer of ours may
+  reach anything, so it settles). Only clears kept by `CLEARS_AHEAD` exist to
+  be kept: with it off the switch has nothing to act on.
 - `MANGROVE_D3D12_BLIT_CLOSE=check|1` with `MANGROVE_D3D12_BLIT_KEEP_MAX=N`
   (F3, default 32): a merged blit encoder kept across more than N barriers ends
-  at the next one. `check` counts (`BlitsClosed`) and keeps.
+  at the next one, and a merged blit encoder still open at the end of a
+  command list ends there (`Batch::list_end`, `BlitsClosedAtList`), so the
+  frame's last lists do not wait on an encoder spanning the frame. `check`
+  counts and keeps.
 - Tests: `exact.rs` `a_buffer_copy_between_a_clear_and_its_readback_leaves_both_exact`
-  plus the existing clear tests in `exact.rs` and `rects.rs`, run with the
-  switches on.
+  and the two dispatch tests (`a_dispatch_beside_a_kept_clear_leaves_both_exact`,
+  `a_dispatch_that_reads_a_kept_clear_sees_it`), plus the existing clear tests in
+  `exact.rs`, `rects.rs`, `copies.rs` and `order.rs`, run with the switches on
+  (with `CLEARS_AHEAD=1|2`, `METAL4=1`, `COPY_ENCODERS=merge`).
 
 ## 5. Acceptance for the next measurement
 
