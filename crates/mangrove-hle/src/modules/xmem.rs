@@ -658,6 +658,13 @@ fn churn(which: usize, calls: usize, pages: usize) {
     }
 }
 
+/// Counts one Wine view operation of this thread (the tests): which of
+/// `tests`'s `VM_MAPS` and `VM_UNMAPS`.
+#[cfg(test)]
+fn vm_op(which: usize) {
+    tests::VM_OPS.with(|v| v[which].set(v[which].get() + 1));
+}
+
 fn map_runs() -> bool {
     #[cfg(test)]
     if let Some(on) = tests::TEST_MAP_RUNS.with(std::cell::Cell::get) {
@@ -771,6 +778,95 @@ struct Physical {
     /// ([`lean`]). If the title coalesces one with neighbours, the direct
     /// replace fails harmlessly and splits as before.
     holes: HashMap<usize, usize>,
+    /// Views kept mapped past their unmap (`MANGROVE_MAP_POOL`).
+    pool: Pool,
+}
+
+/// A view the pool kept mapped past its unmap: what it showed, its length,
+/// and the order it was pooled in.
+struct Pooled {
+    size: usize,
+    slice: Slice,
+    seq: u64,
+}
+
+/// The mapping pool (`MANGROVE_MAP_POOL`): the views the page-mapping
+/// copies unmapped, kept mapped for a re-map of the same physical pages at
+/// the same address (the title's streaming heap re-maps what it just
+/// evicted) instead of `UnmapViewOfFile2` + `MapViewOfFile3` per landing.
+/// Bounded: past [`POOL_LIMIT`] entries the oldest goes back to a
+/// placeholder. Coalesced multi-page views (`MANGROVE_MAP_RUNS`) bypass
+/// [`map`]'s take (their maps run through [`map_run`]); their unmaps pool
+/// and the eviction gives them back.
+#[derive(Default)]
+struct Pool {
+    /// The pooled views by address, for the consume query over an unmap's
+    /// whole range.
+    entries: BTreeMap<usize, Pooled>,
+    /// The pool order by sequence number, for the oldest's eviction.
+    order: BTreeMap<u64, usize>,
+    seq: u64,
+}
+
+/// [`Pool`]'s entry cap: past it the oldest pooled view goes back to a
+/// placeholder on the next [`Pool::put`].
+const POOL_LIMIT: usize = 4096;
+
+/// [`POOL_LIMIT`]; the tests lower it.
+fn pool_limit() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = tests::TEST_POOL_LIMIT.with(std::cell::Cell::get) {
+        return limit;
+    }
+    POOL_LIMIT
+}
+
+impl Pool {
+    /// Pools the view at `at` (the caller keeps it mapped): entries past
+    /// [`pool_limit`] come back, oldest first, as `(address, size)`.
+    fn put(&mut self, at: usize, size: usize, slice: Slice) -> Vec<(usize, usize)> {
+        self.seq += 1;
+        self.entries.insert(
+            at,
+            Pooled {
+                size,
+                slice,
+                seq: self.seq,
+            },
+        );
+        self.order.insert(self.seq, at);
+        let mut evicted = Vec::new();
+        while self.entries.len() > pool_limit() {
+            let Some((&seq, &eat)) = self.order.iter().next() else {
+                break;
+            };
+            self.order.remove(&seq);
+            let Some(pooled) = self.entries.remove(&eat) else {
+                break;
+            };
+            evicted.push((eat, pooled.size));
+        }
+        evicted
+    }
+
+    /// The entry at `at`, taken out: `(size, hit)`, `hit` when it shows the
+    /// same pages as the map asked for (`len`, `slice`) — that re-map needs
+    /// no view operation; otherwise the caller returns the view to a
+    /// placeholder first.
+    fn take(&mut self, at: usize, len: usize, slice: &Slice) -> Option<(usize, bool)> {
+        let pooled = self.entries.remove(&at)?;
+        self.order.remove(&pooled.seq);
+        let hit = pooled.size == len && pooled.slice.key(0) == slice.key(0);
+        Some((pooled.size, hit))
+    }
+
+    /// The entry at `at`, taken out whole: an unmap over a pooled address
+    /// consumes it, and the caller returns the view to a placeholder.
+    fn consume(&mut self, at: usize) -> Option<Pooled> {
+        let pooled = self.entries.remove(&at)?;
+        self.order.remove(&pooled.seq);
+        Some(pooled)
+    }
 }
 
 /// The title's allocated physical pages by page number.
@@ -1696,6 +1792,8 @@ fn try_map_placeholder(
     slice: &Slice,
 ) -> Option<MEMORY_MAPPED_VIEW_ADDRESS> {
     let map_view = || {
+        #[cfg(test)]
+        vm_op(tests::VM_MAPS);
         // SAFETY: maps the section over a placeholder of `len` bytes, or
         // fails harmlessly if `[base, base + len)` is not one placeholder.
         unsafe {
@@ -1760,6 +1858,8 @@ fn finish_map(
             aliased
         });
     if !mapped {
+        #[cfg(test)]
+        vm_op(tests::VM_UNMAPS);
         // SAFETY: the view just mapped, back to a placeholder.
         let gone = unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         if gone != 0 {
@@ -1802,6 +1902,35 @@ fn finish_map(
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
+    let mode = mangrove_gpu::churn::mode();
+    if mode != mangrove_gpu::churn::Mode::Off {
+        match physical.pool.take(base, len, &slice) {
+            // `MANGROVE_MAP_POOL`: a pooled view of the same pages at the
+            // same address: with the pool on, the re-map needs no view
+            // operation at all; `check` counts the would-be hit and maps
+            // over as before.
+            Some((_, true)) => {
+                churn(mangrove_gpu::churn::HITS, 1, len / PAGE);
+                if mode == mangrove_gpu::churn::Mode::On {
+                    let view = MEMORY_MAPPED_VIEW_ADDRESS {
+                        Value: base as *mut c_void,
+                    };
+                    return finish_map(physical, base, len, slice, view);
+                }
+            }
+            // A different view sits at the address: with the pool on, its
+            // view goes back to a placeholder first (with `check` the
+            // unmap already ran), and the map runs over it as before.
+            Some((size, false)) => {
+                churn(mangrove_gpu::churn::MISSES, 1, len / PAGE);
+                if mode == mangrove_gpu::churn::Mode::On {
+                    unmap_view(physical, base, size);
+                    churn(mangrove_gpu::churn::UNMAPS, 1, size / PAGE);
+                }
+            }
+            None => {}
+        }
+    }
     churn(mangrove_gpu::churn::MAPS, 1, len / PAGE);
     let Some(view) = try_map_placeholder(physical, base, len, &slice) else {
         #[cfg(test)]
@@ -1919,6 +2048,29 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         return;
     }
     let end = base + len;
+    // An unmap over a pooled address consumes the pooled view: the title
+    // is done with the range, and with the pool on the view goes back to
+    // a placeholder for good (`MANGROVE_MAP_POOL`). The copies' own
+    // unmaps leave the entry for their re-map's take: an eviction and a
+    // re-map of the same address are one landing's churn.
+    let mode = mangrove_gpu::churn::mode();
+    if mode != mangrove_gpu::churn::Mode::Off && !ALIAS_CHURN.with(|f| f.get()) {
+        let eaten: Vec<usize> = physical
+            .pool
+            .entries
+            .range(base..end)
+            .filter(|(eat, pooled)| **eat + pooled.size <= end)
+            .map(|(eat, _)| *eat)
+            .collect();
+        for eat in eaten {
+            if let Some(pooled) = physical.pool.consume(eat) {
+                churn(mangrove_gpu::churn::EVICTS, 1, pooled.size / PAGE);
+                if mode == mangrove_gpu::churn::Mode::On {
+                    unmap_view(physical, eat, pooled.size);
+                }
+            }
+        }
+    }
     // Views do not overlap: the one holding `base`, then those starting
     // inside (the GPU's page mappings make one view per page).
     let first = physical
@@ -1944,6 +2096,21 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             mangrove_gpu::direct_foreign(at, size, false);
         }
         let going = mangrove_gpu::title_memory_unmapping(at, size);
+        let covered = at >= base && at + size <= end;
+        if covered && mode == mangrove_gpu::churn::Mode::On {
+            // `MANGROVE_MAP_POOL`: the view stays mapped for a re-map of
+            // the same pages at the same address; no view operation runs,
+            // and the guard is dropped at once.
+            drop(going);
+            let evicted = physical.pool.put(at, size, slice);
+            for (eat, esize) in evicted {
+                churn(mangrove_gpu::churn::EVICTS, 1, esize / PAGE);
+                unmap_view(physical, eat, esize);
+            }
+            continue;
+        }
+        #[cfg(test)]
+        vm_op(tests::VM_UNMAPS);
         // SAFETY: a view we mapped; it becomes a placeholder again.
         let gone = unsafe {
             UnmapViewOfFile2(
@@ -1955,8 +2122,16 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             )
         };
         churn(mangrove_gpu::churn::UNMAPS, 1, size / PAGE);
-        if gone != 0 && at >= base && at + size <= end {
+        if gone != 0 && covered {
             physical.holes.insert(at, size);
+        }
+        if covered && mode == mangrove_gpu::churn::Mode::Check {
+            // `check`: the pool records what it would keep; the view
+            // operations above ran as without it.
+            let evicted = physical.pool.put(at, size, slice.clone());
+            for (_eat, esize) in evicted {
+                churn(mangrove_gpu::churn::EVICTS, 1, esize / PAGE);
+            }
         }
         drop(going);
         if at < base {
@@ -1966,6 +2141,27 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             let index = slice.index + (end - at) / PAGE;
             map(physical, end, at + size - end, Slice { index, ..slice });
         }
+    }
+}
+
+/// Returns the pooled view at `at` to a placeholder for good: the pool's
+/// consume, evict and miss paths. The view was pooled whole, so its range
+/// lies entirely inside its unmap, as [`unmap`]'s hole does.
+fn unmap_view(physical: &mut Physical, at: usize, size: usize) {
+    #[cfg(test)]
+    vm_op(tests::VM_UNMAPS);
+    // SAFETY: a view we mapped; it becomes a placeholder again.
+    let gone = unsafe {
+        UnmapViewOfFile2(
+            GetCurrentProcess(),
+            MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: at as *mut c_void,
+            },
+            MEM_PRESERVE_PLACEHOLDER,
+        )
+    };
+    if gone != 0 {
+        physical.holes.insert(at, size);
     }
 }
 
@@ -2332,11 +2528,28 @@ mod tests {
     thread_local! {
         /// Views this thread mapped for the title (`map`).
         pub(super) static MAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Wine view operations this thread ran, `[VM_MAPS, VM_UNMAPS]`:
+        /// the pool tests assert what a pool hit spares.
+        pub(super) static VM_OPS: [std::cell::Cell<u64>; 2] =
+            const { [const { std::cell::Cell::new(0) }; 2] };
+        /// Per-thread test override for [`pool_limit`].
+        pub(super) static TEST_POOL_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
         /// Per-thread test override for [`lean`].
         pub(super) static TEST_LEAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
         /// Per-thread test override for [`map_runs`].
         pub(super) static TEST_MAP_RUNS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     }
+
+    /// `VM_OPS`'s map side.
+    pub(super) const VM_MAPS: usize = 0;
+    /// `VM_OPS`'s unmap side.
+    pub(super) const VM_UNMAPS: usize = 1;
+
+    /// Serialises the tests that touch the pool: the pool is shared by
+    /// every test of the process, and the cap test's puts evict the
+    /// oldest entries of all of them, which would otherwise evict another
+    /// pool test's view between two of its assertions.
+    static POOL_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct ModeGuard {
         prev_lean: Option<bool>,
@@ -2564,6 +2777,7 @@ mod tests {
     #[test]
     fn the_churn_counters_count_the_copies_view_operations() {
         use mangrove_gpu::churn::{MAPS, NOOPS, UNMAPS};
+        let _serial = POOL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         mangrove_gpu::churn::set_test_mode(Some(mangrove_gpu::churn::Mode::Check));
         let counts = || mangrove_gpu::churn::churn_counts();
         let delta = |before: &[u64; mangrove_gpu::churn::KINDS],
@@ -2629,6 +2843,284 @@ mod tests {
             assert_eq!(XMemMapPhysicalPages(at, 2, std::ptr::null()), at);
         }
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        mangrove_gpu::churn::set_test_mode(None);
+    }
+
+    /// `MANGROVE_MAP_POOL=1`: a re-map of the same pages at the same
+    /// address re-uses the pooled view and runs no Wine view operation; a
+    /// different page consumes the pooled view (one unmap, one map); an
+    /// unmap over a pooled address consumes it for good.
+    #[test]
+    fn the_mapping_pool_remaps_the_same_pages_without_view_operations() {
+        use mangrove_gpu::churn::{HITS, MISSES};
+        let _serial = POOL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        mangrove_gpu::churn::set_test_mode(Some(mangrove_gpu::churn::Mode::On));
+        let vm = || tests::VM_OPS.with(|v| [v[VM_MAPS].get(), v[VM_UNMAPS].get()]);
+        let counts = || mangrove_gpu::churn::churn_counts();
+        let delta = |before: &[u64; mangrove_gpu::churn::KINDS],
+                     after: &[u64; mangrove_gpu::churn::KINDS],
+                     k: usize| { after[k] - before[k] };
+        let pages = allocate(2);
+        let reserve = || {
+            let at = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                PAGE,
+                MEM_RESERVE | PAGES_64K,
+                0,
+                PAGE_READWRITE,
+            );
+            assert!(!at.is_null());
+            at as usize
+        };
+        let (a, b) = (reserve(), reserve());
+        let one = |page: usize| {
+            assert_eq!(
+                XMemMapPhysicalPages(a as *mut c_void, 1, [page].as_ptr()),
+                a as *mut c_void
+            );
+        };
+        one(pages[0]);
+
+        // A copy maps `b` from `a`: one view map.
+        let before = vm();
+        assert!(map_alias(b as u64, a as u64, PAGE as u64));
+        let after = vm();
+        assert_eq!(after[VM_MAPS] - before[VM_MAPS], 1);
+
+        // The copy unmaps `b`: the pool keeps the view, no Wine call.
+        let before = vm();
+        assert!(map_alias(b as u64, 0, PAGE as u64));
+        let after = vm();
+        assert_eq!(
+            after[VM_UNMAPS] - before[VM_UNMAPS],
+            0,
+            "the pooled view stays mapped"
+        );
+
+        // The same page comes back: a pool hit, no view operation.
+        let (before_vm, before_counts) = (vm(), counts());
+        assert!(map_alias(b as u64, a as u64, PAGE as u64));
+        let (after_vm, after_counts) = (vm(), counts());
+        assert_eq!(
+            after_vm[VM_MAPS] + after_vm[VM_UNMAPS] - before_vm[VM_MAPS] - before_vm[VM_UNMAPS],
+            0,
+            "the pooled view re-maps"
+        );
+        assert_eq!(delta(&before_counts, &after_counts, HITS), 1);
+        assert_eq!(delta(&before_counts, &after_counts, HITS + 1), 1);
+
+        // A different page at `b`: the pooled view goes back to a
+        // placeholder, then the new one maps (one unmap, one map).
+        one(pages[1]);
+        let (before_vm, before_counts) = (vm(), counts());
+        assert!(map_alias(b as u64, a as u64, PAGE as u64));
+        let (after_vm, after_counts) = (vm(), counts());
+        assert_eq!(after_vm[VM_UNMAPS] - before_vm[VM_UNMAPS], 1);
+        assert_eq!(after_vm[VM_MAPS] - before_vm[VM_MAPS], 1);
+        assert_eq!(delta(&before_counts, &after_counts, MISSES), 1);
+
+        // The title's own unmap over a pooled address consumes it for
+        // good: the view goes back to a placeholder, and a re-map of the
+        // address maps over it (the copies' evictions leave their entry
+        // for the re-map's take, as above).
+        assert!(map_alias(b as u64, 0, PAGE as u64));
+        let before_vm = vm();
+        assert_eq!(
+            XMemMapPhysicalPages(b as *mut c_void, 1, std::ptr::null()),
+            b as *mut c_void
+        );
+        let after_vm = vm();
+        assert_eq!(
+            after_vm[VM_UNMAPS] - before_vm[VM_UNMAPS],
+            1,
+            "the pooled view went back"
+        );
+        let (before_vm, before_counts) = (vm(), counts());
+        assert!(map_alias(b as u64, a as u64, PAGE as u64));
+        let (after_vm, after_counts) = (vm(), counts());
+        assert_eq!(
+            after_vm[VM_MAPS] - before_vm[VM_MAPS],
+            1,
+            "maps over the placeholder"
+        );
+        assert_eq!(
+            delta(&before_counts, &after_counts, HITS),
+            0,
+            "the entry is gone"
+        );
+
+        for at in [a, b] {
+            assert_eq!(
+                XMemMapPhysicalPages(at as *mut c_void, 1, std::ptr::null()),
+                at as *mut c_void
+            );
+        }
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        mangrove_gpu::churn::set_test_mode(None);
+    }
+
+    /// Past the cap the oldest pooled view goes back to a placeholder
+    /// (`MANGROVE_MAP_POOL`): the newest still re-maps without a view
+    /// operation, the evicted oldest maps over as before.
+    #[test]
+    fn the_mapping_pool_evicts_the_oldest_view_past_its_cap() {
+        use mangrove_gpu::churn::{EVICTS, HITS};
+        let _serial = POOL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        tests::TEST_POOL_LIMIT.with(|c| c.set(Some(2)));
+        mangrove_gpu::churn::set_test_mode(Some(mangrove_gpu::churn::Mode::On));
+        let vm = || tests::VM_OPS.with(|v| [v[VM_MAPS].get(), v[VM_UNMAPS].get()]);
+        let counts = || mangrove_gpu::churn::churn_counts();
+        let delta = |before: &[u64; mangrove_gpu::churn::KINDS],
+                     after: &[u64; mangrove_gpu::churn::KINDS],
+                     k: usize| { after[k] - before[k] };
+        let pages = allocate(2);
+        let reserve = || {
+            let at = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                PAGE,
+                MEM_RESERVE | PAGES_64K,
+                0,
+                PAGE_READWRITE,
+            );
+            assert!(!at.is_null());
+            at as usize
+        };
+        let (a, b, c, d, e0, e1) = (
+            reserve(),
+            reserve(),
+            reserve(),
+            reserve(),
+            reserve(),
+            reserve(),
+        );
+        for at in [a, b, c, d, e0] {
+            assert_eq!(
+                XMemMapPhysicalPages(at as *mut c_void, 1, pages.as_ptr()),
+                at as *mut c_void
+            );
+        }
+        assert_eq!(
+            XMemMapPhysicalPages(e1 as *mut c_void, 1, [pages[1]].as_ptr()),
+            e1 as *mut c_void
+        );
+
+        // The copies unmap `a`, `b`, `c` and `d`: each view is pooled;
+        // past the cap of 2 the oldest goes back to a placeholder, so at
+        // least the two oldest of the four do (parallel tests may have
+        // left entries pooled, which go back first).
+        let (before_vm, before_counts) = (vm(), counts());
+        for at in [a, b, c, d] {
+            assert!(map_alias(at as u64, 0, PAGE as u64));
+        }
+        let (after_vm, after_counts) = (vm(), counts());
+        let evicted = delta(&before_counts, &after_counts, EVICTS);
+        assert!(evicted >= 2, "the two oldest went back at least");
+        assert_eq!(
+            after_vm[VM_UNMAPS] - before_vm[VM_UNMAPS],
+            evicted,
+            "each as a placeholder"
+        );
+
+        // The newest pooled view re-maps without a view operation.
+        let (before_vm, before_counts) = (vm(), counts());
+        assert!(map_alias(d as u64, e0 as u64, PAGE as u64));
+        let (after_vm, after_counts) = (vm(), counts());
+        assert_eq!(
+            after_vm[VM_MAPS] + after_vm[VM_UNMAPS] - before_vm[VM_MAPS] - before_vm[VM_UNMAPS],
+            0
+        );
+        assert_eq!(delta(&before_counts, &after_counts, HITS), 1);
+
+        // The evicted oldest maps over as before.
+        let (before_vm, before_counts) = (vm(), counts());
+        assert!(map_alias(a as u64, e0 as u64, PAGE as u64));
+        let (after_vm, after_counts) = (vm(), counts());
+        assert_eq!(after_vm[VM_MAPS] - before_vm[VM_MAPS], 1);
+        assert_eq!(delta(&before_counts, &after_counts, HITS), 0);
+
+        for at in [a, b, c, d, e0, e1] {
+            assert_eq!(
+                XMemMapPhysicalPages(at as *mut c_void, 1, std::ptr::null()),
+                at as *mut c_void
+            );
+        }
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        tests::TEST_POOL_LIMIT.with(|c| c.set(None));
+        mangrove_gpu::churn::set_test_mode(None);
+    }
+
+    /// `MANGROVE_MAP_POOL=check`: every view operation runs as without the
+    /// pool, and the counters say what the pool would save: a re-map of the
+    /// same pages counts a hit while it maps over as before.
+    #[test]
+    fn the_pool_check_mode_runs_every_view_operation() {
+        use mangrove_gpu::churn::{HITS, UNMAPS};
+        let _serial = POOL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let vm = || tests::VM_OPS.with(|v| [v[VM_MAPS].get(), v[VM_UNMAPS].get()]);
+        let counts = || mangrove_gpu::churn::churn_counts();
+        let delta = |before: &[u64; mangrove_gpu::churn::KINDS],
+                     after: &[u64; mangrove_gpu::churn::KINDS],
+                     k: usize| { after[k] - before[k] };
+        let pages = allocate(1);
+        let reserve = || {
+            let at = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                PAGE,
+                MEM_RESERVE | PAGES_64K,
+                0,
+                PAGE_READWRITE,
+            );
+            assert!(!at.is_null());
+            at as usize
+        };
+        let (a, b) = (reserve(), reserve());
+        assert_eq!(
+            XMemMapPhysicalPages(a as *mut c_void, 1, pages.as_ptr()),
+            a as *mut c_void
+        );
+
+        // With `check`: the same view operations as without the pool, and
+        // the would-be hit of the re-map is counted.
+        mangrove_gpu::churn::set_test_mode(Some(mangrove_gpu::churn::Mode::Check));
+        let (before_vm, before_counts) = (vm(), counts());
+        assert!(map_alias(b as u64, a as u64, PAGE as u64));
+        assert!(map_alias(b as u64, 0, PAGE as u64));
+        assert!(map_alias(b as u64, a as u64, PAGE as u64));
+        let (after_vm, after_counts) = (vm(), counts());
+        assert_eq!(after_vm[VM_MAPS] - before_vm[VM_MAPS], 2, "maps as before");
+        assert_eq!(
+            after_vm[VM_UNMAPS] - before_vm[VM_UNMAPS],
+            1,
+            "unmaps as before"
+        );
+        assert_eq!(
+            delta(&before_counts, &after_counts, HITS),
+            1,
+            "the would-be hit"
+        );
+        assert_eq!(delta(&before_counts, &after_counts, UNMAPS), 1);
+
+        // Without the switch the same copies run the same view operations
+        // and nothing is counted.
+        assert_eq!(
+            XMemMapPhysicalPages(b as *mut c_void, 1, std::ptr::null()),
+            b as *mut c_void
+        );
+        mangrove_gpu::churn::set_test_mode(Some(mangrove_gpu::churn::Mode::Off));
+        let (before_vm, before_counts) = (vm(), counts());
+        assert!(map_alias(b as u64, a as u64, PAGE as u64));
+        assert!(map_alias(b as u64, 0, PAGE as u64));
+        assert!(map_alias(b as u64, a as u64, PAGE as u64));
+        let (after_vm, after_counts) = (vm(), counts());
+        assert_eq!(after_vm[VM_MAPS] - before_vm[VM_MAPS], 2);
+        assert_eq!(after_vm[VM_UNMAPS] - before_vm[VM_UNMAPS], 1);
+        assert_eq!(after_counts, before_counts, "nothing is counted");
+
+        assert_eq!(
+            XMemMapPhysicalPages(a as *mut c_void, 1, std::ptr::null()),
+            a as *mut c_void
+        );
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
         mangrove_gpu::churn::set_test_mode(None);
     }
 
