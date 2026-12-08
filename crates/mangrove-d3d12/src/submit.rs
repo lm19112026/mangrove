@@ -3072,6 +3072,10 @@ pub(crate) enum S {
     /// and the least times their drawables were asked to wait.
     PacedPresents,
     PacedUs,
+    /// Presents whose drawable came late: the period holds across them
+    /// (`MANGROVE_PACING_HOLD=1`), or they are counted without holding
+    /// (`=check`).
+    PacingHeld,
     Barriers,
     BlitsKept,
     FenceWaits,
@@ -3385,8 +3389,22 @@ pub(crate) fn report() {
     // Committed buffers made and taken again (`recycle`).
     let buffers = crate::recycle::report(per) + &crate::queues::report(per);
     let paced = if g(S::PacedPresents) > 0 {
+        let held = if g(S::PacingHeld) > 0 {
+            format!(
+                "; {:.1} presents whose drawable came late {} the period across them (MANGROVE_PACING_HOLD {})",
+                n(S::PacingHeld),
+                if crate::swapchain::pacing::hold_mode() == 1 {
+                    "held"
+                } else {
+                    "would have held"
+                },
+                std::env::var("MANGROVE_PACING_HOLD").unwrap_or_default(),
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "; presents paced from GPU completion {:.1}, at least {:.1} ms apart",
+            "; presents paced from GPU completion {:.1}, at least {:.1} ms apart{held}",
             n(S::PacedPresents),
             g(S::PacedUs) as f64 / 1e3 / g(S::PacedPresents) as f64
         )
