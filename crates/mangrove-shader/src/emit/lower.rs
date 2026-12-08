@@ -138,6 +138,8 @@ std::thread_local! {
     pub(crate) static BREAK_EPOCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What the program last lowered on this thread holds: barriers written
     /// and exchange sites with words of their own, for the offline census.
+    /// Test-only: the IR block of every exchange the last lowering made.
+    pub(crate) static EXCHANGE_LOG: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static LAST_LOWERED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 

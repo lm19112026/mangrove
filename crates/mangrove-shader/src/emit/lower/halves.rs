@@ -369,6 +369,8 @@ impl Lower<'_> {
         borrowed: bool,
         at: usize,
     ) -> [[V; N]; 2] {
+        #[cfg(test)]
+        super::EXCHANGE_LOG.with(|l| l.borrow_mut().push(self.cur_ir));
         let group: u32 = self.s.threads.map_or(0, |t| t.iter().product());
         // `HalvesExchange::SITE_SLOTS`: an exchange every lane runs once has
         // words of its own, so nothing of an earlier exchange can be

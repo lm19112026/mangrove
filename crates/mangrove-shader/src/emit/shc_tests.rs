@@ -380,9 +380,22 @@ fn halves_exchange_census() {
         let bytes = std::fs::read(&path).expect("program");
         for variant in [0u8, 1, 2, 4, 7] {
             lower::LAST_LOWERED.with(|c| c.set((0, 0)));
+            lower::EXCHANGE_LOG.with(|l| l.borrow_mut().clear());
             let made =
                 std::panic::catch_unwind(|| super::translate_with(&bytes, host_options(variant)));
             let (barriers, sites) = lower::LAST_LOWERED.with(std::cell::Cell::get);
+            if variant == 4 {
+                let log = lower::EXCHANGE_LOG.with(|l| l.borrow().clone());
+                let mut per: std::collections::BTreeMap<usize, usize> = Default::default();
+                for b in &log {
+                    *per.entry(*b).or_default() += 1;
+                }
+                let mut hist: std::collections::BTreeMap<usize, usize> = Default::default();
+                for n in per.values() {
+                    *hist.entry(*n).or_default() += 1;
+                }
+                eprintln!("EXCHANGES {name} total {} ir_blocks {} per-block histogram {hist:?}", log.len(), per.len());
+            }
             match made {
                 Ok(Ok(h)) => {
                     let digest: String = h.dxil[4..12].iter().map(|b| format!("{b:02x}")).collect();
