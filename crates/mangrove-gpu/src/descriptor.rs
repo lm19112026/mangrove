@@ -17,7 +17,9 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 pub(crate) mod gpu;
 #[cfg(windows)]
 pub(crate) mod gpu_views;
-#[cfg(windows)]
+// The check's pure parts (the switch, the sample, the field compare) run
+// everywhere; the heap-reading parts are Windows-only (gated inside).
+#[cfg(any(windows, test))]
 pub(crate) mod head_check;
 #[cfg(windows)]
 pub(crate) mod host;
@@ -537,7 +539,7 @@ pub(crate) fn log_sync(frames: f64) {
     gpu_views::log_stats(frames);
     #[cfg(windows)]
     gpu_views::log_head_stats(frames);
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     if let Some(line) = head_check::line(frames) {
         tracing::info!("{line}");
     }
