@@ -296,6 +296,7 @@ pub(crate) fn bases_kept() -> bool {
         || draw::discards()
         || actions::counting()
         || crate::exec::dispatches_ahead_level() >= 2
+        || crate::submit::clears_runs() != crate::submit::ClearsRuns::Off
 }
 
 /// The texture `h` views where it is a view of ours, else `h` (where

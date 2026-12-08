@@ -1063,6 +1063,59 @@ fn clears_of_several_textures_made_one_pass_keep_their_colours() {
     }
 }
 
+/// A buffer copy between a texture's clear and the copy of the texture out
+/// (`MANGROVE_D3D12_CLEARS_RUNS=1` leaves the clear kept across the buffer
+/// copy, which touches neither): the texture holds its colour and the
+/// buffers their words, with the switch off, on and in `check`.
+#[test]
+fn a_buffer_copy_between_a_clear_and_its_readback_leaves_both_exact() {
+    let Some(k) = kit() else { return };
+    let want = 0xff00_00ffu32;
+    for round in 0..3 {
+        let t = k.texture(D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let from = k.buffer(
+            64,
+            0x1234_5678,
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        let to = k.buffer(64, 0, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        let back = k.buffer(
+            64 * SIZE,
+            0,
+            D3D12_HEAP_TYPE_READBACK,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let list = k.list(|l| {
+            // SAFETY: an open list; resources that outlive its run.
+            unsafe {
+                l.ClearRenderTargetView(t.rtv, &[1.0, 0.0, 0.0, 1.0], None);
+                l.CopyBufferRegion(&to, 0, &from, 0, 256);
+            }
+            barrier(
+                l,
+                &[transition(
+                    &t.texture,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )],
+            );
+            k.copy_out(l, &t, &back);
+        });
+        k.run(&[list]);
+        assert!(
+            k.words(&to, 64).iter().all(|&w| w == 0x1234_5678),
+            "round {round}: the buffer copy"
+        );
+        let px = texels(&k, &back);
+        assert!(
+            px.iter().all(|&p| p == want),
+            "round {round}: the texture holds {:#x}, not {want:#x}",
+            px[0]
+        );
+    }
+}
+
 /// An unordered-access barrier of `r`.
 fn uav_barrier(r: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {

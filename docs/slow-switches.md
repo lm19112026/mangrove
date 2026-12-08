@@ -134,6 +134,20 @@ Timeline and shape:
   (copies that joined an open blit encoder) with the `COPY_ENCODERS` value, so a
   run shows how many passes and encoders each switch removed.
 
+### Switches shipped for F2 and F3 (off by default)
+
+- `MANGROVE_D3D12_CLEARS_RUNS=check|1` (F2, copies): a copy whose read and write
+  spans name Metal objects and none of the textures with a kept clear leaves the
+  clears kept and may fly on a Metal 4 run (`MANGROVE_METAL4=1`). `check` counts
+  (`ClearsKeptByCopy`) and settles as before. Dispatches are not covered: their
+  read set is unknown at this site, so they still settle the clears.
+- `MANGROVE_D3D12_BLIT_CLOSE=check|1` with `MANGROVE_D3D12_BLIT_KEEP_MAX=N`
+  (F3, default 32): a merged blit encoder kept across more than N barriers ends
+  at the next one. `check` counts (`BlitsClosed`) and keeps.
+- Tests: `exact.rs` `a_buffer_copy_between_a_clear_and_its_readback_leaves_both_exact`
+  plus the existing clear tests in `exact.rs` and `rects.rs`, run with the
+  switches on.
+
 ## 5. Acceptance for the next measurement
 
 A/B on the n7 base env with `MANGROVE_PACING_HOLD=check` (count) and `=1`
