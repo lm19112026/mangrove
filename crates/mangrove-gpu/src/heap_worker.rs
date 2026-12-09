@@ -580,6 +580,7 @@ fn worker() {
     let Some(job) = JOB.get() else {
         return;
     };
+    let mut sweep = Sweep::new(false);
     let mut last_log = Instant::now();
     let mut last_frames = crate::queue::presented();
     loop {
@@ -604,7 +605,7 @@ fn worker() {
         let started = Instant::now();
         {
             let _pass = lock(&PASS);
-            process_heap(heap.heap());
+            process_heap(heap.heap(), &mut sweep);
         }
         STATS[0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         CONT[PASSES].fetch_add(1, Relaxed);
@@ -617,7 +618,50 @@ fn worker() {
 /// Sweeps due slots from `heap`'s `UploadQueue` and dirty `Viewed::textures`,
 /// staging uploads into `Batch` without touching `Host::submitted`,
 /// `SHADER_HEAPS`, or `crate::texture::workers`.
-fn process_heap(heap: &Heap) {
+/// How the worker revisits already published views (loop 2). Walking every
+/// view each pass cost 60 to 95 ms of CPU a frame with ~85k views (n73-hw-stats),
+/// nearly all of it `hold()` on textures the title is not using. Now the full
+/// walk runs every [`FULL_SWEEP`], and keeps the views a list used by then;
+/// the passes between visit only those, once per presented frame. A texture
+/// that starts being used between two full walks is refreshed by the
+/// submitting thread meanwhile (the synchronous path), as without the worker.
+struct Sweep {
+    /// Every pass walks every view (tests).
+    always: bool,
+    frame: u64,
+    full_at: Option<Instant>,
+    active: Vec<usize>,
+}
+
+const FULL_SWEEP: std::time::Duration = std::time::Duration::from_millis(400);
+
+impl Sweep {
+    fn new(always: bool) -> Self {
+        Sweep {
+            always,
+            frame: u64::MAX,
+            full_at: None,
+            active: Vec::new(),
+        }
+    }
+
+    /// The views to visit this pass and whether it is a full walk, or `None`
+    /// to skip loop 2 (already visited this frame).
+    fn plan(&mut self, frame: u64) -> Option<bool> {
+        let full = self.always || self.full_at.is_none_or(|t| t.elapsed() >= FULL_SWEEP);
+        if !full && self.frame == frame {
+            return None;
+        }
+        self.frame = frame;
+        if full {
+            self.full_at = Some(Instant::now());
+            self.active.clear();
+        }
+        Some(full)
+    }
+}
+
+fn process_heap(heap: &Heap, sweep: &mut Sweep) {
     let Some(host) = heap.made_host() else {
         return;
     };
@@ -768,7 +812,14 @@ fn process_heap(heap: &Heap) {
         CONT[LOOP1].fetch_add(loop1.elapsed().as_nanos() as u64, Relaxed);
     }
     let loop2 = Instant::now();
-    let views = timed(SNAPSHOT, || host.viewed.texture_resources());
+    let Some(full) = sweep.plan(frame) else {
+        return;
+    };
+    let views = if full {
+        timed(SNAPSHOT, || host.viewed.texture_resources())
+    } else {
+        sweep.active.clone()
+    };
     CONT[SWEPT].fetch_add(views.len() as u64, Relaxed);
     let _loop2 = Loop2(loop2);
     for r in views {
@@ -785,6 +836,9 @@ fn process_heap(heap: &Heap) {
             continue;
         };
         CONT[CONSIDERED].fetch_add(1, Relaxed);
+        if full && copy.used_recently() {
+            sweep.active.push(r);
+        }
         if !copy.used_recently()
             || !copy.title_written()
             || copy.host_written.load(Relaxed)
@@ -869,7 +923,7 @@ impl EnableForTest {
     /// without racing wall-clock sleeps.
     pub(crate) fn step_heap(&self, heap: &Heap) {
         let _pass = lock(&PASS);
-        process_heap(heap);
+        process_heap(heap, &mut Sweep::new(true));
     }
 }
 
@@ -886,6 +940,32 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
     use std::time::Duration;
+
+    /// Loop 2 walks every view only every `FULL_SWEEP`, otherwise the views
+    /// used at the last full walk and once per frame: with 100k views the
+    /// passes between full walks cost nothing that grows with them.
+    #[test]
+    fn sweep_walks_all_views_rarely_and_the_active_ones_once_a_frame() {
+        let mut sweep = Sweep::new(false);
+        assert_eq!(sweep.plan(10), Some(true), "the first pass walks all");
+        sweep.active.extend(0..100);
+        assert_eq!(sweep.plan(10), None, "same frame: nothing to do");
+        assert_eq!(sweep.plan(11), Some(false), "next frame: the active only");
+        let started = Instant::now();
+        for frame in 12..100_012 {
+            assert_ne!(sweep.plan(frame), None);
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "planning is independent of the view count"
+        );
+        sweep.full_at = Some(Instant::now() - FULL_SWEEP);
+        assert_eq!(sweep.plan(100_012), Some(true), "a full walk is due");
+        assert!(sweep.active.is_empty(), "and rebuilds the active set");
+        let mut always = Sweep::new(true);
+        assert_eq!(always.plan(1), Some(true));
+        assert_eq!(always.plan(1), Some(true), "tests walk all every time");
+    }
 
     /// An upload the worker staged holds a reference to its texture until the
     /// submission that publishes it is done with it (n51-hw: the upload named
