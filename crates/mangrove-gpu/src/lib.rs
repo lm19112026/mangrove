@@ -181,7 +181,7 @@ pub mod shader_cache;
 mod shadow;
 #[cfg(any(windows, test))]
 mod slow_frames;
-// The software page table of streamed memory (`MANGROVE_SOFT_PAGES`, off by
+// The software page table of streamed memory (`MANGROVE_SOFT_PAGES`, on by
 // default): the queue's page-mapping copies go into a table of ours, pages
 // mapped when touched (ReVIctory, victory-hle xmem soft).
 #[cfg(windows)]

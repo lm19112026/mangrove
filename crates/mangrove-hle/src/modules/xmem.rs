@@ -52,7 +52,7 @@ pub(crate) fn on_wine() -> bool {
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
-/// The software page table of streamed memory (`MANGROVE_SOFT_PAGES`, off
+/// The software page table of streamed memory (`MANGROVE_SOFT_PAGES`, on
 /// by default): the queue's page-mapping copies go into a table of ours,
 /// pages mapped when touched (ReVIctory, `victory-hle` xmem soft).
 pub(crate) mod soft;
@@ -601,11 +601,18 @@ mod map_count {
     /// Nanoseconds in: the page-mapping copies (`map_alias`) in all, the
     /// `MapViewOfFile3` calls, the `UnmapViewOfFile2` calls, and the rest
     /// of a mapped view's bookkeeping (commit, sharing, notifications).
-    pub(super) static NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    pub(super) static NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
     pub(super) const T_ALIAS: usize = 0;
     pub(super) const T_MAP_VIEW: usize = 1;
     pub(super) const T_UNMAP_VIEW: usize = 2;
     pub(super) const T_BOOKKEEPING: usize = 3;
+    /// Parts of the bookkeeping: the commit, the sharing with the host
+    /// heap, the note of what the address shows and the GPU side's
+    /// notifications, the retiling of tiles and the direct arena.
+    pub(super) const T_COMMIT: usize = 4;
+    pub(super) const T_SHARE: usize = 5;
+    pub(super) const T_NOTIFY: usize = 6;
+    pub(super) const T_RETILE: usize = 7;
 
     /// `MANGROVE_XMEM_MAP_TIMING=1` (with the counts on): the per-call clock
     /// reads of the mapping calls ([`timed`]); they cost about 6 ms a frame
@@ -671,6 +678,13 @@ mod map_count {
                 ms[1],
                 ms[2],
                 ms[3]
+            );
+            tracing::info!(
+                "view bookkeeping by part, ms per frame: commit {:.2}, sharing with the host heap {:.2}, notes and notifications to the GPU side {:.2}, retiling tiles and the arena {:.2}",
+                ms[4],
+                ms[5],
+                ms[6],
+                ms[7]
             );
         }
         tracing::info!(
@@ -1537,6 +1551,16 @@ pub extern "system" fn XMemMapPhysicalPages(
             .collect()
     });
     let mut physical = physical();
+    // `MANGROVE_SOFT_PAGES=2`: the title's own maps are noted in the table
+    // too (every page known, the range in one reservation of ours); else
+    // the old path below.
+    if let Some(slices) = slices
+        .as_ref()
+        .and_then(|s| s.iter().cloned().collect::<Option<Vec<Slice>>>())
+        && soft::maps(&mut physical, base, &slices)
+    {
+        return address;
+    }
     // Pages shown by the table of streamed pages (`soft`) are shown by it
     // no longer: the old path maps or unmaps them as before.
     soft::take(&mut physical, base, n * PAGE);
@@ -1905,20 +1929,24 @@ fn finish_map_now(
     #[cfg(test)]
     tests::MAPS.with(|m| m.set(m.get() + 1));
     map_count::add(map_count::MAPPED, len / PAGE);
-    let mapped = slice.section.commit_shown(slice.index, base, len);
+    let mapped = map_count::timed(map_count::T_COMMIT, || {
+        slice.section.commit_shown(slice.index, base, len)
+    });
     let mapped = mapped
-        && slice.section.shared.as_ref().is_none_or(|shared| {
-            // SAFETY: this live view is ours. The slice will hold the
-            // backing heap until the view is unmapped.
-            let aliased = unsafe { shared.alias_view(base, slice.index * PAGE, len) };
-            if !aliased {
-                tracing::warn!(
-                    address = format_args!("{base:#x}"),
-                    len,
-                    "sharing the mapped XMem view with the host heap failed"
-                );
-            }
-            aliased
+        && map_count::timed(map_count::T_SHARE, || {
+            slice.section.shared.as_ref().is_none_or(|shared| {
+                // SAFETY: this live view is ours. The slice will hold the
+                // backing heap until the view is unmapped.
+                let aliased = unsafe { shared.alias_view(base, slice.index * PAGE, len) };
+                if !aliased {
+                    tracing::warn!(
+                        address = format_args!("{base:#x}"),
+                        len,
+                        "sharing the mapped XMem view with the host heap failed"
+                    );
+                }
+                aliased
+            })
         });
     if !mapped {
         #[cfg(test)]
@@ -1933,31 +1961,35 @@ fn finish_map_now(
     // Record in `SHOWN` before notifying `mangrove_gpu` (and drop `SHOWN`
     // before acquiring `GUARDS`) so concurrent DirectStorage completions never
     // miss a newly mapped view.
-    let aliased = shown_mut().note(base, len, &slice);
-    // New contents, read-write: the GPU side's copies no longer guard it.
-    mangrove_gpu::title_memory_remapped(base, len);
-    for (at, others) in aliased {
-        // Pages shown elsewhere already: guarded here too if they are there.
-        mangrove_gpu::title_memory_aliased(at, &others);
-    }
+    map_count::timed(map_count::T_NOTIFY, || {
+        let aliased = shown_mut().note(base, len, &slice);
+        // New contents, read-write: the GPU side's copies no longer guard it.
+        mangrove_gpu::title_memory_remapped(base, len);
+        for (at, others) in aliased {
+            // Pages shown elsewhere already: guarded here too if they are there.
+            mangrove_gpu::title_memory_aliased(at, &others);
+        }
+    });
     // Copies of title buffers reading these pages in place map them now,
     // as does the arena of direct title memory. Pages of a section with no
     // GPU heap cannot be mirrored: their lookups keep their copies.
-    if mangrove_gpu::direct_memory() {
-        mangrove_gpu::direct_foreign(base, len, slice.section.shared.is_none());
-    }
-    if mangrove_gpu::physical_tiles() || mangrove_gpu::direct_memory() {
-        let tiles: Vec<Option<mangrove_gpu::Tile>> = (0..len / PAGE)
-            .map(|k| {
-                slice
-                    .section
-                    .shared
-                    .as_ref()?
-                    .tile((slice.index + k) * PAGE)
-            })
-            .collect();
-        mangrove_gpu::physical_retiled(base, len, &tiles);
-    }
+    map_count::timed(map_count::T_RETILE, || {
+        if mangrove_gpu::direct_memory() {
+            mangrove_gpu::direct_foreign(base, len, slice.section.shared.is_none());
+        }
+        if mangrove_gpu::physical_tiles() || mangrove_gpu::direct_memory() {
+            let tiles: Vec<Option<mangrove_gpu::Tile>> = (0..len / PAGE)
+                .map(|k| {
+                    slice
+                        .section
+                        .shared
+                        .as_ref()?
+                        .tile((slice.index + k) * PAGE)
+                })
+                .collect();
+            mangrove_gpu::physical_retiled(base, len, &tiles);
+        }
+    });
     physical.views.insert(base, (len, slice));
     true
 }

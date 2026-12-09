@@ -45,16 +45,16 @@ pub struct SoftHooks {
     pub fault: fn(usize, bool, usize) -> bool,
 }
 
-/// `MANGROVE_SOFT_PAGES`: 0 off (the default), 1 the page-mapping copies go
-/// into the table, 2 also the title's own maps into its page pool (level 2
-/// is not ported yet: it reads as 1).
+/// `MANGROVE_SOFT_PAGES`: 0 off, 1 (the default) the page-mapping copies go
+/// into the table, 2 also the title's own maps into its page pool
+/// (`XMemMapPhysicalPages`, `…Scatter`).
 pub fn soft_pages_level() -> u8 {
     static LEVEL: OnceLock<u8> = OnceLock::new();
     *LEVEL.get_or_init(|| {
         let level = match std::env::var("MANGROVE_SOFT_PAGES").as_deref() {
-            Ok("1") => 1,
-            Ok("2") => 1,
-            _ => 0,
+            Ok("0") => 0,
+            Ok("2") => 2,
+            _ => 1,
         };
         if level > 0 {
             tracing::info!(
