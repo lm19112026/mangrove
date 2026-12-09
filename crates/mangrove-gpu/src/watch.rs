@@ -3060,6 +3060,49 @@ fn alias_spans_in(mirror: &AliasMirror, spans: &[(usize, usize)]) -> (Vec<(usize
     (out, met)
 }
 
+/// The index of the first of `queries` (byte ranges `[from, to)`) whose alias
+/// ranges (what [`alias_spans_of`] would give for it) share a byte with
+/// `target`, sorted, merged, page-aligned byte ranges. Exact as expanding
+/// and testing, but nothing is built: a footprint with ~100k alias runs is
+/// asked "does this range alias a write" per query, with one lock for all.
+pub(crate) fn alias_first_meeting(queries: &[(usize, usize)], target: &[(usize, usize)]) -> Option<usize> {
+    if queries.is_empty() || target.is_empty() || ALIAS_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let mirror = ALIAS_MIRROR.read().unwrap_or_else(|e| e.into_inner());
+    alias_first_meeting_in(&mirror, queries, target)
+}
+
+/// [`alias_first_meeting`] on `mirror`; no allocation.
+fn alias_first_meeting_in(mirror: &AliasMirror, queries: &[(usize, usize)], target: &[(usize, usize)]) -> Option<usize> {
+    let (low, high) = (target.first()?.0, target.last()?.1);
+    queries.iter().position(|&(at, to)| {
+        if to <= at {
+            return false;
+        }
+        let (first, last) = (at / PAGE, to.div_ceil(PAGE));
+        if !mirror.overlaps_chunks(first, last) {
+            return false;
+        }
+        let before = mirror.runs.range(..first).next_back().filter(|(_, r)| r.0 > first);
+        before
+            .into_iter()
+            .chain(mirror.runs.range(first..last))
+            .any(|(&from, (to, deltas))| {
+                let (from, to) = (from.max(first), (*to).min(last));
+                deltas.iter().any(|&delta| {
+                    let x = ((from as isize + delta).max(0) as usize).saturating_mul(PAGE);
+                    let y = ((to as isize + delta).max(0) as usize).saturating_mul(PAGE);
+                    // Cheap bounds before the search.
+                    x < high && y > low && {
+                        let i = target.partition_point(|&(_, end)| end <= x);
+                        target.get(i).is_some_and(|&(start, _)| start < y && x < y)
+                    }
+                })
+            })
+    })
+}
+
 /// Alias links `(page, linked_pages)` for pages in `[at, at + len)` under
 /// one read lock on [`ALIAS_MIRROR`], without taking [`GUARDS`].
 pub(crate) fn alias_links(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
@@ -5197,6 +5240,101 @@ pub(crate) mod tests {
             }
             assert_eq!(alias_spans_in(&m, &spans).0, reference(&spans), "{spans:?}");
         }
+    }
+
+    /// `alias_first_meeting_in` answers as expanding the aliases and testing
+    /// the ranges does, on random maps (symmetric links) and queries.
+    #[test]
+    fn alias_first_meeting_matches_the_expanded_aliases() {
+        let mut m = AliasMirror {
+            map: BTreeMap::new(),
+            chunks: BTreeMap::new(),
+            runs: BTreeMap::new(),
+        };
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..250 {
+            let x = 100 + next(400);
+            let shift = [7000usize, 9000, 13000][next(3)];
+            let len = 1 + next(6);
+            for i in 0..len {
+                for z in [x + i + shift, x + i + shift * 2].into_iter().take(1 + next(2)) {
+                    m.insert_link(x + i, z);
+                    m.insert_link(z, x + i);
+                }
+            }
+        }
+        let mut hits = 0;
+        for _ in 0..3000 {
+            let query = |next: &mut dyn FnMut(usize) -> usize| {
+                let pool = if next(2) == 0 { 50 + next(550) } else { 6900 + next(14000) };
+                let at = pool * PAGE + next(PAGE);
+                (at, at + 1 + next(8 * PAGE))
+            };
+            let queries: Vec<(usize, usize)> = (0..1 + next(4)).map(|_| query(&mut next)).collect();
+            let mut target: Vec<(usize, usize)> = (0..1 + next(5))
+                .map(|_| {
+                    let shift = [0usize, 7000, 9000, 13000, 14000, 18000, 26000][next(7)];
+                    let at = (50 + next(550) + shift) * PAGE;
+                    (at, at + (1 + next(60)) * PAGE)
+                })
+                .collect();
+            target.sort_unstable();
+            let mut joined: Vec<(usize, usize)> = Vec::new();
+            for t in target {
+                match joined.last_mut() {
+                    Some(l) if t.0 <= l.1 => l.1 = l.1.max(t.1),
+                    _ => joined.push(t),
+                }
+            }
+            let expected = queries.iter().position(|q| {
+                let a = alias_spans_in(&m, &[*q]).0;
+                a.iter().any(|&(f, t)| {
+                    let i = joined.partition_point(|&(_, e)| e <= f);
+                    joined.get(i).is_some_and(|&(s, _)| s < t)
+                })
+            });
+            hits += expected.is_some() as usize;
+            assert_eq!(alias_first_meeting_in(&m, &queries, &joined), expected, "{queries:?} {joined:?}");
+        }
+        assert!(hits > 100 && hits < 2900, "the test must see both answers: {hits}");
+    }
+
+    /// Questions to a game-sized mirror (100k runs) cost far less than the
+    /// expansion: a batch of small queries and one over every run.
+    #[test]
+    fn alias_first_meeting_is_fast_with_100k_runs() {
+        let mut m = AliasMirror {
+            map: BTreeMap::new(),
+            chunks: BTreeMap::new(),
+            runs: BTreeMap::new(),
+        };
+        let runs = 100_000usize;
+        for i in 0..runs {
+            let first = 1000 + i * 4;
+            let delta = 10_000_000 + (i * 7919) as isize;
+            m.runs.insert(first, (first + 2, Arc::from(vec![delta])));
+            *m.chunks.entry(first >> ALIAS_CHUNK_SHIFT).or_insert(0) += 1;
+        }
+        // 100k target ranges that none of the shifted runs meet.
+        let target: Vec<(usize, usize)> = (0..runs).map(|i| ((i * 2 + 1) * PAGE, (i * 2 + 2) * PAGE)).collect();
+        let small: Vec<(usize, usize)> = (0..1000).map(|i| ((1000 + i * 400) * PAGE, (1002 + i * 400) * PAGE)).collect();
+        let started = std::time::Instant::now();
+        for q in &small {
+            assert!(alias_first_meeting_in(&m, std::slice::from_ref(q), &target).is_none());
+        }
+        let small_took = started.elapsed();
+        let started = std::time::Instant::now();
+        let all = [(1000 * PAGE, (1000 + runs * 4) * PAGE)];
+        assert!(alias_first_meeting_in(&m, &all, &target).is_none());
+        let all_took = started.elapsed();
+        assert!(small_took < std::time::Duration::from_millis(20), "1000 small queries: {small_took:?}");
+        assert!(all_took < std::time::Duration::from_millis(100), "one query over 100k runs: {all_took:?}");
     }
 
     /// A footprint meeting 100k runs, each with a shift of its own, is made

@@ -977,6 +977,67 @@ pub(crate) struct Writes {
     /// writes), before the copies its shaders may mark are added
     /// ([`Self::behind`]); empty with the switch off.
     exact: Vec<(usize, usize)>,
+    /// `MANGROVE_LAZY_ALIAS=1`: the sealed source spans (page-aligned, merged)
+    /// whose alias pages are NOT in `spans`; a query asks the alias runs
+    /// instead of reading ~100k expanded ranges ([`Self::overlaps`]). Empty
+    /// when `spans` already holds the aliases (switch off) or there are none.
+    lazy: Vec<(usize, usize)>,
+    /// `lazy` is in use ([`Self::behind_with`]), even where it is empty.
+    lazy_mode: bool,
+}
+
+/// [`Writes::texture_spans`].
+enum TextureSpans {
+    /// The expanded, merged ranges ([`Writes::expanded_spans`]).
+    Expanded(Vec<(usize, usize)>),
+    /// Lazy: `R` meets `spans`, or `A(R)` meets `lazy` or `pages` (the spans
+    /// by whole pages), or `A(A(R))` meets `lazy` (`A`: the pages showing the
+    /// same memory, links being symmetric).
+    Lazy { writes: Writes, pages: Vec<(usize, usize)> },
+}
+
+impl TextureSpans {
+    fn meets(&self, from: usize, to: usize) -> bool {
+        match self {
+            Self::Expanded(spans) => spans_overlap(spans, from, to),
+            Self::Lazy { writes, pages } => {
+                if from >= to {
+                    return false;
+                }
+                if writes.overlaps(from, to) {
+                    return true;
+                }
+                let q = [(from, to)];
+                if crate::watch::alias_first_meeting(&q, pages).is_some() {
+                    return true;
+                }
+                let first = crate::watch::alias_spans_of(&q);
+                crate::watch::alias_first_meeting(&first, &writes.lazy).is_some()
+            }
+        }
+    }
+}
+
+/// `MANGROVE_LAZY_ALIAS=1`: footprints keep the alias pages of what a flight
+/// writes as a question to the alias runs, not as expanded ranges
+/// ([`Writes::behind`]); the answers are the same.
+pub(crate) fn lazy_alias_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MANGROVE_LAZY_ALIAS"))
+}
+
+/// `spans` (sorted, merged) widened to whole pages, merged again.
+fn page_aligned(spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let page = crate::watch::PAGE;
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for &(from, to) in spans {
+        let (from, to) = (from / page * page, to.div_ceil(page).saturating_mul(page));
+        match out.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    out
 }
 
 impl Writes {
@@ -1060,6 +1121,7 @@ impl Writes {
         self.tables |= other.tables;
         self.unknown |= other.unknown;
         self.in_place |= other.in_place;
+        self.lazy.extend_from_slice(&other.lazy);
     }
 
     /// Sorts and merges the spans.
@@ -1078,6 +1140,9 @@ impl Writes {
     /// Whether `[from, to)` shares a byte with the spans (sealed).
     fn overlaps(&self, from: usize, to: usize) -> bool {
         spans_overlap(&self.spans, from, to)
+            || (!self.lazy.is_empty()
+                && from < to
+                && crate::watch::alias_first_meeting(&[(from, to)], &self.lazy).is_some())
     }
 
     /// Adds `[from, to)` to the sealed spans, kept sorted and merged.
@@ -1116,10 +1181,32 @@ impl Writes {
         merged
     }
 
+    /// What a texture's memory is asked against (`before_texture_uploads`):
+    /// the spans, the pages showing the same memory as them, and those
+    /// pages' own aliases.
+    fn texture_spans(&self) -> TextureSpans {
+        if !self.lazy_mode {
+            return TextureSpans::Expanded(self.expanded_spans());
+        }
+        TextureSpans::Lazy {
+            writes: Writes {
+                spans: self.spans.clone(),
+                lazy: self.lazy.clone(),
+                ..Writes::default()
+            },
+            pages: page_aligned(&self.spans),
+        }
+    }
+
     /// For the preparation behind the flight: sealed, with every copy its
     /// shaders may mark (as of now: a copy made later has no bits the
     /// flight's shaders could mark).
     fn behind(&self) -> Self {
+        self.behind_with(lazy_alias_enabled())
+    }
+
+    /// [`Self::behind`], with the alias pages kept lazily or expanded.
+    fn behind_with(&self, lazy: bool) -> Self {
         let started = std::time::Instant::now();
         let mut w = self.clone();
         if cpu_reads::active() {
@@ -1142,7 +1229,13 @@ impl Writes {
         // are written with it, and a preparation behind it keeps off those
         // too.
         let alias_started = std::time::Instant::now();
-        let elsewhere = crate::watch::alias_spans_of(&w.spans);
+        let elsewhere = if lazy {
+            w.lazy_mode = true;
+            w.lazy = page_aligned(&w.spans);
+            Vec::new()
+        } else {
+            crate::watch::alias_spans_of(&w.spans)
+        };
         ELSEWHERE[4].fetch_add(alias_started.elapsed().as_micros() as u64, Ordering::Relaxed);
         if !elsewhere.is_empty() {
             let added: usize = elsewhere.iter().map(|&(a, b)| (b - a) / crate::watch::PAGE).sum();
@@ -1195,6 +1288,29 @@ impl Writes {
             let key = Arc::as_ptr(copy) as usize;
             !copy.is_aliased() && !self.whole.contains(&key) && !self.written.contains(&key)
         };
+        if self.lazy_mode {
+            // The aliases are not spans: ask each copy that could be shown
+            // (one pass over the copies, one lock for the alias runs).
+            let mut copies: Vec<(Arc<crate::shadow::Shadow>, (usize, usize))> =
+                crate::shadow::over_spans(&[(0, usize::MAX)])
+                    .into_iter()
+                    .filter(|(copy, _, _)| fits(copy))
+                    .map(|(copy, _, _)| {
+                        let (start, size) = copy.range();
+                        (copy, (start as usize, (start as usize).saturating_add(size as usize)))
+                    })
+                    .collect();
+            copies.sort_by_key(|c| c.1.0);
+            let ranges: Vec<(usize, usize)> = copies.iter().map(|c| c.1).collect();
+            let direct = ranges.iter().position(|&(a, b)| spans_overlap(&self.spans, a, b));
+            let aliased = crate::watch::alias_first_meeting(&ranges, &self.lazy);
+            let i = match (direct, aliased) {
+                (Some(d), Some(a)) => d.min(a),
+                (d, a) => d.or(a)?,
+            };
+            let (copy, (from, to)) = copies.swap_remove(i);
+            return Some((copy, from, to));
+        }
         // Many spans (the pages at other addresses of a big write): one pass
         // over the copies instead of a lookup per span.
         if self.spans.len() > 32 {
@@ -1680,7 +1796,7 @@ pub(super) fn before_texture_uploads(
         w.borrow()
             .as_ref()
             .filter(|writes| !writes.spans.is_empty())
-            .map(Writes::expanded_spans)
+            .map(Writes::texture_spans)
     });
     let Some(expanded) = expanded else {
         return TextureUploads::unchanged();
@@ -1695,7 +1811,7 @@ pub(super) fn before_texture_uploads(
     }
     let meets = |staging: &crate::texture::Staging| {
         let (address, len) = staging.memory_range();
-        spans_overlap(&expanded, address, address.saturating_add(len))
+        expanded.meets(address, address.saturating_add(len))
     };
     let mut now = None;
     let mut list_late: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -1772,7 +1888,7 @@ pub(super) fn before_texture_uploads(
     match crate::bindless::collect_checked_work(
         heaps,
         rest,
-        |address, len| spans_overlap(&expanded, address, address.saturating_add(len)),
+        |address, len| expanded.meets(address, address.saturating_add(len)),
         queue_heaps.then_some(&mut heap_late),
     ) {
         Ok(work) if !heap_late.is_empty() => {
@@ -6386,6 +6502,59 @@ void main(uint3 id : SV_DispatchThreadID) {
             in_air && synced
         });
         TEST_SYNC_EARLY.with(|c| c.set(None));
+    }
+
+    /// `MANGROVE_LAZY_ALIAS`: the lazy footprint answers every query as the
+    /// expanded one does, for the writes themselves, held ranges, and the
+    /// textures' two hops (`TextureSpans`).
+    #[test]
+    fn lazy_footprint_answers_as_the_expanded_one() {
+        let page = crate::watch::PAGE;
+        let (a, b, c) = (
+            crate::watch::tests::pool(24),
+            crate::watch::tests::pool(24),
+            crate::watch::tests::pool(24),
+        );
+        // a[i] shows b[i] for i < 12, b[i] shows c[i] for 6 <= i < 18.
+        for i in 0..12 {
+            crate::watch::title_memory_aliased(a + i * page, &[b + i * page]);
+        }
+        for i in 6..18 {
+            crate::watch::title_memory_aliased(b + i * page, &[c + i * page]);
+        }
+        let mut seed = 0x51ed_270b_a5f1_9d33u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let bases = [a, b, c];
+        let (mut met, mut missed) = (0, 0);
+        for _ in 0..300 {
+            let mut w = Writes::default();
+            for _ in 0..1 + next(3) {
+                let at = bases[next(3)] + next(24) * page + next(page);
+                w.span(at, at + 1 + next(3 * page));
+            }
+            let (mut expanded, mut lazy) = (w.behind_with(false), w.behind_with(true));
+            if next(3) == 0 {
+                let at = bases[next(3)] + next(24) * page + next(page);
+                let held = (at, at + 1 + next(2 * page));
+                expanded.hold(held.0, held.1);
+                lazy.hold(held.0, held.1);
+            }
+            let (tex_expanded, tex_lazy) = (expanded.texture_spans(), lazy.texture_spans());
+            for _ in 0..40 {
+                let at = bases[next(3)] + next(24) * page + next(page);
+                let to = at + 1 + next(2 * page);
+                assert_eq!(lazy.overlaps(at, to), expanded.overlaps(at, to), "overlaps {at:#x}..{to:#x}");
+                let want = tex_expanded.meets(at, to);
+                assert_eq!(tex_lazy.meets(at, to), want, "texture {at:#x}..{to:#x}");
+                if want { met += 1 } else { missed += 1 }
+            }
+        }
+        assert!(met > 100 && missed > 100, "both answers must be seen: {met}/{missed}");
     }
 
     #[test]
