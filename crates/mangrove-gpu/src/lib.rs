@@ -32,6 +32,7 @@ mod mem_census;
 mod memline;
 #[cfg(windows)]
 mod memtel;
+mod refresh_cost;
 mod refresh_split;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]

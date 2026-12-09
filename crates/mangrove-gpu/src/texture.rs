@@ -463,11 +463,12 @@ const CHUNKS_KEPT: usize = 16;
 /// Space larger than a chunk is a buffer of its own ([`staging_buffer`]).
 fn staging_space(size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
     if size > CHUNK {
+        let _own = crate::refresh_cost::time_sub(crate::refresh_cost::Sub::BigBuffer);
         return staging_buffer(size).map(|(b, data)| (b, 0, data));
     }
     let slot =
         ACTIVE_SLOT.load(std::sync::atomic::Ordering::Acquire) % crate::host::MAX_FLIGHTS_CAP;
-    let mut c = CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut c = crate::refresh_cost::lock_chunks(&CHUNKS);
     loop {
         if let Some((ref buffer, data)) = c.current {
             let at = c.used.next_multiple_of(512);
@@ -484,6 +485,7 @@ fn staging_space(size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
         let next = match c.free.pop() {
             Some(chunk) => chunk,
             None => {
+                let _new = crate::refresh_cost::time_sub(crate::refresh_cost::Sub::NewChunk);
                 let (buffer, data) = host()?.upload_buffer(CHUNK)?;
                 crate::host::name(&buffer, || "texture staging chunk".into());
                 (buffer, data as usize)
@@ -1087,9 +1089,12 @@ pub(crate) fn refresh_all(
         .filter(|&i| work[i].0.maybe_changed())
         .collect();
     let results: Vec<Mutex<Option<Upload>>> = changed.iter().map(|_| Mutex::new(None)).collect();
+    let dispatch = crate::refresh_cost::dispatched(changed.len());
     in_parallel(changed.len(), |k| {
+        dispatch.job_started();
         *results[k].lock().unwrap_or_else(|e| e.into_inner()) = work[changed[k]].0.refresh();
     });
+    drop(dispatch);
     let mut out: Vec<Option<Upload>> = vec![None; work.len()];
     for (k, r) in results.into_iter().enumerate() {
         out[changed[k]] = r.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -1219,7 +1224,17 @@ impl Staging {
     /// subresources that changed (only those are detiled and to be copied).
     pub(crate) fn refresh(&self) -> Option<Upload> {
         let started = std::time::Instant::now();
+        let cost = crate::refresh_cost::start();
         let (read, buffer) = self.refresh_now(Self::detile);
+        cost.end(
+            match (&buffer, read) {
+                (Some(_), _) => crate::refresh_cost::Outcome::Upload,
+                (None, 0) => crate::refresh_cost::Outcome::Empty,
+                (None, _) => crate::refresh_cost::Outcome::ReadOnly,
+            },
+            read,
+        );
+        drop(cost);
         crate::host::note_preparing(2, started.elapsed().as_micros() as u64);
         crate::host::note_preparing(3, read as u64);
         buffer
@@ -1405,10 +1420,11 @@ impl Staging {
         };
         let size = self.layout.size as usize;
         let start = self.memory as usize;
-        let mut guard = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = crate::refresh_cost::lock_last(&self.last);
         if guard.snapshot_retired {
             return (0, None);
         }
+        let coming_t = crate::refresh_cost::time(crate::refresh_cost::Phase::Coming);
         // A texture whose memory bytes are coming in from DirectStorage
         // waits for them (MANGROVE_COMING_WAITS): a read now could hold
         // half of them.
@@ -1422,8 +1438,10 @@ impl Staging {
         let forced = self
             .force_refresh
             .swap(false, std::sync::atomic::Ordering::AcqRel);
+        drop(coming_t);
         if let Some(t) = &self.tracked {
             let last = &mut *guard;
+            let take_t = crate::refresh_cost::time(crate::refresh_cost::Phase::Take);
             // Most refreshes find nothing: the tracker's dense bit says so
             // without its lock (123,000 refreshes a frame, run evict3).
             #[cfg(feature = "diagnostics")]
@@ -1443,6 +1461,8 @@ impl Staging {
             }
             let page = crate::watch::PAGE;
             update_unmapped(&mut last.unmapped, &copy, &zero);
+            drop(take_t);
+            let plan_t = crate::refresh_cost::time(crate::refresh_cost::Phase::Plan);
             // Only the subresources in the pages that changed (streamed
             // textures change page by page; a whole re-read and detile of
             // each cost up to 430 MB a frame, run integ2).
@@ -1509,12 +1529,15 @@ impl Staging {
             }
             #[cfg(feature = "diagnostics")]
             drop(planning);
+            drop(plan_t);
             // Read only mapped spans through `copy_mapped`; pages known to be
             // unmapped from `take_split` are zeroed directly so `copy_mapped`
             // never enters its per-region `VirtualQuery` fallback on streamed
             // holes. Only the bytes detiled are written, and only they are
             // hashed and detiled.
+            let scratch_t = crate::refresh_cost::time(crate::refresh_cost::Phase::Scratch);
             let mut scratch = Scratch::take(size);
+            drop(scratch_t);
             let read = &mut scratch.0[..size];
             #[cfg(feature = "diagnostics")]
             let reading = time_texture_upload(C::TextureReadUs);
@@ -1532,6 +1555,7 @@ impl Staging {
                 }
             });
             let reading_time = bytes::time(bytes::Part::Read);
+            let read_t = crate::refresh_cost::time(crate::refresh_cost::Phase::Read);
             let (bytes, zeroed_bytes) = read_tracked_spans(
                 read,
                 start,
@@ -1551,6 +1575,7 @@ impl Staging {
                 },
             );
             drop(reading_time);
+            drop(read_t);
             bytes::tracked_read(bytes);
             #[cfg(feature = "diagnostics")]
             if reading.is_some() {
@@ -1573,6 +1598,7 @@ impl Staging {
             }
             #[cfg(feature = "diagnostics")]
             let classifying = time_texture_upload(C::TextureClassifyUs);
+            let classify_t = crate::refresh_cost::time(crate::refresh_cost::Phase::Classify);
             let mut classifier = SpanClassifier::new();
             let fresh: Vec<Sub> = plan
                 .into_iter()
@@ -1596,6 +1622,7 @@ impl Staging {
                 .collect();
             #[cfg(feature = "diagnostics")]
             drop(classifying);
+            drop(classify_t);
             if fresh.is_empty() {
                 return (bytes, None);
             }
@@ -1634,6 +1661,7 @@ impl Staging {
         // texture held a refresh 6.5 ms on one worker, 2.8 ms on three.
         #[cfg(feature = "diagnostics")]
         let comparing = time_texture_upload(C::TextureCompareUs);
+        let read_t = crate::refresh_cost::time(crate::refresh_cost::Phase::Read);
         let runs;
         (guard, runs) = if guard.valid
             && size > COMPARE_PART
@@ -1649,6 +1677,7 @@ impl Staging {
         };
         #[cfg(feature = "diagnostics")]
         drop(comparing);
+        drop(read_t);
         let last = &mut *guard;
         let Some(runs) = runs else {
             #[cfg(feature = "diagnostics")]
@@ -1801,9 +1830,12 @@ impl Staging {
         #[cfg(feature = "diagnostics")]
         let allocating = time_texture_upload(C::TextureAllocUs);
         let space = bytes::time(bytes::Part::Space);
+        let space_t = crate::refresh_cost::time(crate::refresh_cost::Phase::Space);
         let (buffer, at, data) = alloc(size)?;
+        drop(space_t);
         drop(space);
         let _detiling = bytes::time(bytes::Part::Detile);
+        let _detile_t = crate::refresh_cost::time(crate::refresh_cost::Phase::Detile);
         #[cfg(feature = "diagnostics")]
         drop(allocating);
         #[cfg(feature = "diagnostics")]
@@ -1893,10 +1925,7 @@ impl Scratch {
     /// The thread's buffer, at least `size` bytes.
     fn take(size: usize) -> Self {
         if size > Self::KEEP {
-            let taken = SCRATCH_BIG
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take(size);
+            let taken = crate::refresh_cost::lock_scratch(&SCRATCH_BIG).take(size);
             // Filled without the lock: several workers refresh big textures.
             return Scratch(crate::recent::Pool::filled(taken, size));
         }
