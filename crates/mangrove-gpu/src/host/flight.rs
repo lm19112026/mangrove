@@ -3270,6 +3270,92 @@ fn blocked_line(frames: f64) -> Option<String> {
     ))
 }
 
+/// `MANGROVE_BIG_FLIGHT_STATS=1` (stats only, off by default): the segment
+/// count from which a flight counts as big (`MANGROVE_BIG_FLIGHT_SEGMENTS`,
+/// 32 by default); `None` with the switch off.
+fn big_flight_threshold() -> Option<usize> {
+    static T: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        crate::switch::on("MANGROVE_BIG_FLIGHT_STATS").then(|| {
+            std::env::var("MANGROVE_BIG_FLIGHT_SEGMENTS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(32)
+        })
+    })
+}
+
+const BIG_SLOTS: usize = Blocked::Unknown as usize + UNKNOWNS + Early::Settle as usize + 1;
+
+/// Big flights since the last frame report by what kept each from launching
+/// behind the one in the air (the slots of [`BLOCKED`]), then their count
+/// and their preparation microseconds (landing wait left out), and the
+/// microseconds of those not launched behind.
+static BIG: [AtomicU64; BIG_SLOTS + 3] = [const { AtomicU64::new(0) }; BIG_SLOTS + 3];
+
+fn note_big(slot: usize, segments: usize, prep: std::time::Duration, landing_wait: std::time::Duration) {
+    if big_flight_threshold().is_none_or(|t| segments < t) {
+        return;
+    }
+    let us = prep.saturating_sub(landing_wait).as_micros() as u64;
+    BIG[slot].fetch_add(1, Ordering::Relaxed);
+    BIG[BIG_SLOTS].fetch_add(1, Ordering::Relaxed);
+    BIG[BIG_SLOTS + 1].fetch_add(us, Ordering::Relaxed);
+    if slot != Blocked::Behind as usize {
+        BIG[BIG_SLOTS + 2].fetch_add(us, Ordering::Relaxed);
+    }
+}
+
+/// The `MANGROVE_BIG_FLIGHT_STATS` frame line: per frame, the big flights
+/// (their segments at least the threshold), their preparation, and what kept
+/// each from launching behind the flight in the air.
+fn big_flight_line(frames: f64) -> Option<String> {
+    let n = BIG.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+    let threshold = big_flight_threshold()?;
+    if n[BIG_SLOTS] == 0 {
+        return None;
+    }
+    let f = frames.max(f64::MIN_POSITIVE);
+    let per = |i: usize| n[i] as f64 / f;
+    let u = Blocked::Unknown as usize;
+    let e = u + UNKNOWNS;
+    Some(format!(
+        "big flights (at least {threshold} segments) per frame {:.2}, preparing {:.2} ms (of it {:.2} ms for those not \
+         launched behind): behind one in the air {:.2}; none in the air {:.2}; behind one that landed by itself {:.2}; kept \
+         off by the one in the air's unknown landing writes: title-memory stores {:.2}, a texture read into a buffer {:.2}, \
+         other work after it {:.2}, texture read-backs {:.2}, a bottom-of-pipe write {:.2}, a host copy showing pages \
+         they write {:.2}; prepared behind then landed it for: eviction {:.2}, view remake {:.2}, barrier lists {:.2}, \
+         heap fill {:.2}, title copies {:.2}, marks {:.2}, no second mark {:.2}, what it writes {:.2}, CPU reads {:.2}, \
+         page tables {:.2}, first reads (owing) {:.2}, run done {:.2}, settle {:.2}, in place without GPU wait {:.2}",
+        per(BIG_SLOTS),
+        n[BIG_SLOTS + 1] as f64 / 1e3 / f,
+        n[BIG_SLOTS + 2] as f64 / 1e3 / f,
+        per(Blocked::Behind as usize),
+        per(Blocked::NoneInAir as usize),
+        per(Blocked::Ran as usize),
+        per(u),
+        per(u + 1),
+        per(u + 2),
+        per(u + 3),
+        per(u + 4),
+        per(u + 5),
+        per(e + Early::Eviction as usize),
+        per(e + Early::Remake as usize),
+        per(e + Early::Barriers as usize),
+        per(e + Early::Quiet as usize),
+        per(e + Early::TitleCopy as usize),
+        per(e + Early::Marks as usize),
+        per(e + Early::NoMark as usize),
+        per(e + Early::Overlap as usize),
+        per(e + Early::CpuRead as usize),
+        per(e + Early::Tables as usize),
+        per(e + Early::Owing as usize),
+        per(e + Early::Done as usize),
+        per(e + Early::Settle as usize),
+        per(e + Early::InPlace as usize),
+    ))
+}
+
 /// The frame report's line for asynchronous submission, per frame over
 /// `frames` frames: nothing unless a flight was launched.
 pub(crate) fn log_frame(frames: f64) {
@@ -3305,6 +3391,9 @@ pub(crate) fn log_frame(frames: f64) {
     }
     crate::refresh_split::log(frames);
     if let Some(line) = blocked_line(frames) {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = big_flight_line(frames) {
         tracing::info!("{line}");
     }
     if let Some(line) = marks_behind_line(frames) {
@@ -3877,6 +3966,9 @@ impl Host {
         // (`MANGROVE_PREP_AHEAD=ranges`) has known writes: union what the
         // preparation must keep off.
         let mut shown = false;
+        // `MANGROVE_BIG_FLIGHT_STATS`: what kept this flight from launching
+        // behind the one in the air (the slot of [`BLOCKED`]).
+        let mut big_slot: Option<usize> = None;
         // `MANGROVE_FLIGHTS_OVERLAP=1`: the newest flight in the air whose
         // landing writes into memory read in place, which this one waits
         // for on the GPU; `=check`: whether the flights in the air would
@@ -3945,10 +4037,12 @@ impl Host {
                     Some(first.unwrap_or(other))
                 }
             };
-            note_blocked(match first_unknown {
+            let slot_blocked = match first_unknown {
                 None => Blocked::NoneInAir as usize,
                 Some(u) => Blocked::Unknown as usize + u as usize,
-            });
+            };
+            big_slot = Some(slot_blocked);
+            note_blocked(slot_blocked);
             // `MANGROVE_SYNC_EARLY=1`: what the title wrote into its heaps is
             // mirrored while Flight N-1 still runs, not after it landed.
             if sync_early_enabled() && self.has_in_flight() {
@@ -4219,11 +4313,16 @@ impl Host {
         let holding = hold && still_behind;
         if behind {
             let landed_for = LANDED_FOR.with(std::cell::Cell::take);
-            note_blocked(match (still_behind, landed_for) {
+            let slot_blocked = match (still_behind, landed_for) {
                 (true, _) => Blocked::Behind as usize,
                 (false, Some(why)) => Blocked::Unknown as usize + UNKNOWNS + why as usize,
                 (false, None) => Blocked::Ran as usize,
-            });
+            };
+            big_slot = Some(slot_blocked);
+            note_blocked(slot_blocked);
+        }
+        if let Some(slot_blocked) = big_slot {
+            note_big(slot_blocked, segments.len(), landed.elapsed(), prep_wait);
         }
 
         let mut native_boundaries = prep.native_boundaries;
