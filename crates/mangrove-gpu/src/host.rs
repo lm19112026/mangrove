@@ -7833,10 +7833,40 @@ impl Batch {
         }
         let mut total = self.flush_work_now(safe);
         if !conflicting.is_empty() {
-            flight::land_ahead(flight::Early::Overlap);
-            total += self.flush_work_now(conflicting);
+            // `MANGROVE_REFRESH_BEHIND=1`: copied by the landing of the flight
+            // in the air, after its copy-back; here they only count as done.
+            if flight::defer_refreshes(&conflicting) {
+                for (shadow, ranges) in &conflicting {
+                    self.note_flushed(shadow, ranges);
+                }
+            } else {
+                flight::land_ahead(flight::Early::Overlap);
+                total += self.flush_work_now(conflicting);
+            }
         }
         total
+    }
+
+    /// Records that `ranges` of `shadow` are up to date as of the flush (the
+    /// bookkeeping of [`Self::flush_work_now`] for a copy made later).
+    fn note_flushed(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, ranges: &crate::ranges::Ranges) {
+        if ranges.as_slice().is_empty() {
+            return;
+        }
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let (start, len) = shadow.range();
+        let (_, have) = match self.current.entry(key) {
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                self.extents
+                    .flushed(key, start as usize, (start + len) as usize);
+                vacant.insert((shadow.clone(), Default::default()))
+            }
+            std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
+        };
+        for &(from, to) in ranges.as_slice() {
+            let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
+            have.insert(from, to, 0);
+        }
     }
 
     /// Runs `work` refreshes, recording their covered ranges into `current`

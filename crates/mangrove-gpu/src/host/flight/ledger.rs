@@ -116,15 +116,18 @@ pub(crate) enum Kind {
     /// The declared writes of a flight (`Shadow::writing`: the bytes kept
     /// or the pages armed) into a host copy the flight ahead writes too.
     Writing,
+    /// Refreshes of host copies over what the flight ahead writes.
+    Refresh,
 }
 
-const KINDS: usize = 5;
+const KINDS: usize = 6;
 const NAMES: [&str; KINDS] = [
     "fills",
     "snapshots",
     "texture staging",
     "armings",
     "declared writes",
+    "refreshes",
 ];
 
 /// A declared write of a host copy: (copy, address, bytes, marked).
@@ -152,7 +155,14 @@ pub(crate) enum Effect {
     /// Declared writes of the new flight into copies the flight ahead
     /// writes.
     Writing(Vec<DeclaredWrite>),
+    /// Refreshes of host copies over memory the flight ahead writes
+    /// (`MANGROVE_REFRESH_BEHIND=1`): the bytes are copied from title
+    /// memory after its copy-back.
+    Refresh(Vec<RefreshWork>),
 }
+
+/// A host copy and the title ranges to bring up to date in it.
+pub(crate) type RefreshWork = (std::sync::Arc<crate::shadow::Shadow>, crate::ranges::Ranges);
 
 impl Effect {
     fn kind(&self) -> Kind {
@@ -162,6 +172,7 @@ impl Effect {
             Effect::Stage(_) => Kind::TextureStage,
             Effect::Arm(_) => Kind::Arm,
             Effect::Writing(_) => Kind::Writing,
+            Effect::Refresh(_) => Kind::Refresh,
         }
     }
 
@@ -170,7 +181,7 @@ impl Effect {
         match self {
             Effect::Read(_, q) => (q.src, q.len),
             Effect::Stage(l) => l.range(),
-            Effect::Arm(_) | Effect::Writing(_) => (0, 0),
+            Effect::Arm(_) | Effect::Writing(_) | Effect::Refresh(_) => (0, 0),
         }
     }
 }
@@ -400,7 +411,7 @@ pub(super) fn activate(host: &super::Host, ledger: &Ledger) {
         .iter()
         .filter_map(|e| match &e.effect {
             Effect::Read(_, q) => Some((*q, e.epoch)),
-            Effect::Stage(_) | Effect::Arm(_) | Effect::Writing(_) => None,
+            Effect::Stage(_) | Effect::Arm(_) | Effect::Writing(_) | Effect::Refresh(_) => None,
         })
         .collect();
     let stages: Vec<&staging_behind::Late> = ledger
@@ -408,7 +419,7 @@ pub(super) fn activate(host: &super::Host, ledger: &Ledger) {
         .iter()
         .filter_map(|e| match &e.effect {
             Effect::Stage(l) => Some(l),
-            Effect::Read(..) | Effect::Arm(_) | Effect::Writing(_) => None,
+            Effect::Read(..) | Effect::Arm(_) | Effect::Writing(_) | Effect::Refresh(_) => None,
         })
         .collect();
     if on {
@@ -436,7 +447,7 @@ pub(super) fn activate(host: &super::Host, ledger: &Ledger) {
             match e.effect.kind() {
                 Kind::Fill => fills += 1,
                 Kind::Snapshot => snaps += 1,
-                Kind::TextureStage | Kind::Arm | Kind::Writing => {}
+                Kind::TextureStage | Kind::Arm | Kind::Writing | Kind::Refresh => {}
             }
         }
         time(Kind::Fill, &mut || cpu_reads::run(&plain));
@@ -472,6 +483,26 @@ pub(super) fn activate(host: &super::Host, ledger: &Ledger) {
             BY_KIND[Kind::TextureStage as usize][0]
                 .fetch_add(owned.len() as u64, Ordering::Relaxed);
         }
+    }
+    // The refreshes of host copies over what this landing wrote
+    // (`MANGROVE_REFRESH_BEHIND=1`): copied from title memory now, after the
+    // copy-back, before the declared writes of the flights behind it.
+    let mut refreshes = 0u64;
+    for e in &ledger.entries {
+        if let Effect::Refresh(work) = &e.effect {
+            let t = std::time::Instant::now();
+            for (shadow, ranges) in work {
+                shadow.update_ranges(ranges.as_slice());
+            }
+            refreshes += 1;
+            if on {
+                BY_KIND[Kind::Refresh as usize][1]
+                    .fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+        }
+    }
+    if on && refreshes > 0 {
+        BY_KIND[Kind::Refresh as usize][0].fetch_add(refreshes, Ordering::Relaxed);
     }
     // The declared writes of flights waiting for this landing: the bytes
     // kept or pages armed now, after the copy-back of this flight.

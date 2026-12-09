@@ -429,3 +429,77 @@ fn check_declared_writes_into_the_same_host_copy_are_made_by_the_landing_ahead()
 fn off_declared_writes_into_the_same_host_copy_land_the_flight_ahead() {
     declared(Mode::Off);
 }
+
+/// `MANGROVE_REFRESH_BEHIND` for a test's life (1 off, 2 on).
+struct RefreshBehindMode(u8);
+
+impl RefreshBehindMode {
+    fn new(on: bool) -> Self {
+        Self(TEST_REFRESH_BEHIND.swap(if on { 2 } else { 1 }, Ordering::AcqRel))
+    }
+}
+
+impl Drop for RefreshBehindMode {
+    fn drop(&mut self) {
+        TEST_REFRESH_BEHIND.store(self.0, Ordering::Release);
+    }
+}
+
+/// A flight whose landing writes a word of a tracked page (bottom of pipe,
+/// known), and a flight behind it reading that page through its host copy,
+/// which needs the refresh of the written bytes: with
+/// `MANGROVE_REFRESH_BEHIND=1` the landing makes the refresh after its
+/// copy-back and the second flight flies behind it, waiting on the GPU; off,
+/// the refresh lands the first flight. Both ways the second reads the word.
+fn refresh_once(host: &Host, behind: bool) -> bool {
+    crate::resource::evict_unused();
+    let (b_ptr, b, b_copy) = spec_page(true);
+    let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+    let value = 0x7B7B_0001 + u32::from(behind);
+    let (run, preparing, stale) = (ledger::effects_run(), landed_by_preparing(), ledger::stale());
+    TEST_PAUSE_LANDING.store(true, Ordering::Release);
+    host.execute_flight1(vec![writes_at_landing(host, b, value, true)], vec![]);
+    let first = flights_in_air(host) == 1;
+    host.execute_flight1(vec![reads(host, &b_copy, b, &out)], vec![]);
+    let in_air = flights_in_air(host);
+    let landed_here = landed_by_preparing();
+    let decided = if behind { in_air == 2 } else { in_air == 1 };
+    TEST_PAUSE_LANDING.store(false, Ordering::Release);
+    host.finish_flight_now();
+    // SAFETY: both flights have landed; valid memory.
+    unsafe {
+        assert_eq!(b_ptr.cast::<u32>().read_volatile(), value, "the landing's write");
+        assert_eq!(out_ptr.cast::<u32>().read_volatile(), value, "the next flight read it");
+    }
+    assert_eq!(ledger::stale(), stale, "no stale read");
+    if behind && decided {
+        assert_eq!(landed_here, preparing, "no landing by a preparing thread");
+        assert!(ledger::effects_run() > run, "the landing made the refresh");
+    }
+    crate::shadow::unregister(b_ptr as usize, b);
+    first && decided
+}
+
+fn refresh(behind: bool) {
+    let Some(host) = host() else {
+        return;
+    };
+    let _mode = LedgerMode::new(Mode::On);
+    let _shown = CopyShownOff::new();
+    let _wait = LandWaitMode::new(LandWait::On);
+    let _refresh = RefreshBehindMode::new(behind);
+    if !needs_gpu_wait(host) {
+        return;
+    }
+    with_max_flights(4, || until_taken(|| refresh_once(host, behind)));
+}
+
+#[test]
+fn on_a_refresh_of_what_the_flight_ahead_writes_is_made_by_its_landing() {
+    refresh(true);
+}
+
+#[test]
+fn off_a_refresh_of_what_the_flight_ahead_writes_lands_it() {
+    refresh(false);
+}

@@ -3027,6 +3027,9 @@ pub(crate) fn alias_spans_of(spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
     out
 }
 
+/// The next range of one shift's list: (range, list, position in it).
+type Head = ((usize, usize), usize, usize);
+
 /// [`alias_spans_of`] on `mirror`, with the number of runs (times shifts)
 /// it met. Sorted, disjoint `spans` (what a sealed footprint holds) give,
 /// for each shift, ranges already in order, merged as sorted lists; any
@@ -3075,8 +3078,7 @@ fn alias_spans_in(mirror: &AliasMirror, spans: &[(usize, usize)]) -> (Vec<(usize
         lists.into_iter().flat_map(|l| l.1).for_each(&mut push);
     } else if ordered {
         // K sorted lists: merged by their heads.
-        let mut heads: std::collections::BinaryHeap<std::cmp::Reverse<((usize, usize), usize, usize)>> =
-            std::collections::BinaryHeap::new();
+        let mut heads: std::collections::BinaryHeap<std::cmp::Reverse<Head>> = std::collections::BinaryHeap::new();
         for (i, l) in lists.iter().enumerate() {
             if let Some(&r) = l.1.first() {
                 heads.push(std::cmp::Reverse((r, i, 0)));

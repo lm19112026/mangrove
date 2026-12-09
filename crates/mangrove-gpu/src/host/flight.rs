@@ -1516,6 +1516,62 @@ pub(crate) fn defer_declared_writes(writes: &mut Vec<ledger::DeclaredWrite>) -> 
     true
 }
 
+/// `MANGROVE_REFRESH_BEHIND=1` (off by default; needs
+/// `MANGROVE_FLIGHT_LEDGER`): refreshes of host copies over memory the
+/// flight in the air writes are queued on its landing, which copies the
+/// bytes after its copy-back, and the new flight waits for that landing on
+/// the GPU, instead of landing the flight on the preparing thread.
+pub(crate) fn refresh_behind() -> bool {
+    #[cfg(test)]
+    match TEST_REFRESH_BEHIND.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return ledger::active(),
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MANGROVE_REFRESH_BEHIND");
+        if on {
+            tracing::info!(
+                "MANGROVE_REFRESH_BEHIND=1: refreshes of host copies over memory a flight in the air writes run at its \
+                 landing (needs MANGROVE_FLIGHT_LEDGER)"
+            );
+        }
+        on
+    }) && ledger::active()
+}
+
+/// Tests: [`refresh_behind`] (0 as the environment says, 1 off, 2 on with the ledger).
+#[cfg(test)]
+pub(crate) static TEST_REFRESH_BEHIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `MANGROVE_REFRESH_BEHIND=1`: queues the refreshes `work` (copies over
+/// what the flight in the air writes) on the newest flight in the air. True
+/// where queued (the caller lands nothing and counts the ranges as
+/// refreshed); false where the flight is to be landed as ever.
+pub(crate) fn defer_refreshes(work: &[ledger::RefreshWork]) -> bool {
+    if !refresh_behind() || work.is_empty() {
+        return false;
+    }
+    let Some((host, _)) = PREPARING_AHEAD.with(std::cell::Cell::get) else {
+        return false;
+    };
+    // SAFETY: as in `land_ahead`.
+    let host = unsafe { &*host };
+    let mut state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
+    if state.flights.is_empty() {
+        return false;
+    }
+    let epoch = ledger::epoch_for(state.flights.len() - 1, state.landing);
+    let effect = ledger::Effect::Refresh(work.to_vec());
+    let probe = ledger::note_probe(&effect);
+    if let Some(newest) = state.flights.back_mut() {
+        newest.ledger.push(effect, epoch);
+    }
+    ledger::note_queued_kind(probe);
+    true
+}
+
 /// Whether a read queued for the landing of the newest flight in the air
 /// has a source overlapping `[from, to)`: a write there lands it first.
 fn queued_reads_overlap(from: usize, to: usize) -> bool {
