@@ -32,7 +32,13 @@ static REMADE: AtomicU64 = AtomicU64::new(0);
 /// The threshold in microseconds, from a value in milliseconds: `None` when
 /// unset, `0` or not a number.
 pub(crate) fn parse_threshold_us(value: Option<&str>) -> Option<u64> {
-    let ms: f64 = value?.trim().parse().ok()?;
+    // The leading number only: a value with stray text after it (a queue line
+    // copied with its markdown fence, `100```) still switches the record on.
+    let value = value?.trim();
+    let end = value
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(value.len());
+    let ms: f64 = value[..end].parse().ok()?;
     (ms > 0.0 && ms.is_finite()).then_some((ms * 1000.0) as u64)
 }
 
@@ -315,6 +321,13 @@ mod tests {
         assert_eq!(parse_threshold_us(Some("abc")), None);
         assert_eq!(parse_threshold_us(Some("300")), Some(300_000));
         assert_eq!(parse_threshold_us(Some(" 12.5 ")), Some(12_500));
+        assert_eq!(
+            parse_threshold_us(Some("100```")),
+            Some(100_000),
+            "stray text after the number"
+        );
+        assert_eq!(parse_threshold_us(Some("-5")), None);
+        assert_eq!(parse_threshold_us(Some("")), None);
     }
 
     #[test]
