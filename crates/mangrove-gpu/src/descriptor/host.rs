@@ -21,6 +21,88 @@ mod view_cache;
 pub(crate) fn view_cache_line(frames: f64) -> Option<String> {
     view_cache::frame_line(frames)
 }
+
+/// `MANGROVE_SYNC_LOOP_SPLIT=1` (off by default): times the parts of the
+/// slots' loop of `mirror_synced_batch` (a clock read at each part's end:
+/// the loop is slower while it is on, the shares are what it names).
+mod loop_split {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    pub(super) const NAMES: [&str; 8] = [
+        "reading the slots' live records",
+        "resolving the key (generation, pin)",
+        "null branch",
+        "unchanged check",
+        "preparing the slot (strides, addresses, made)",
+        "making it (template copy / create)",
+        "bookkeeping (marks, viewed, kept, finalize)",
+        "after the loop (copies, keeping, noting, publishing)",
+    ];
+    static NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = crate::switch::on("MANGROVE_SYNC_LOOP_SPLIT");
+            if on {
+                tracing::info!(
+                    "the slots' loop of heap syncs is timed by part (MANGROVE_SYNC_LOOP_SPLIT)"
+                );
+            }
+            on
+        })
+    }
+
+    pub(super) struct Split {
+        on: bool,
+        at: Instant,
+    }
+
+    impl Split {
+        pub(super) fn new() -> Split {
+            Split {
+                on: on(),
+                at: Instant::now(),
+            }
+        }
+
+        /// Adds the time since the last lap to part `i`.
+        #[inline]
+        pub(super) fn lap(&mut self, i: usize) {
+            if self.on {
+                let now = Instant::now();
+                NS[i].fetch_add((now - self.at).as_nanos() as u64, Ordering::Relaxed);
+                self.at = now;
+            }
+        }
+    }
+
+    pub(super) fn line(frames: f64) -> Option<String> {
+        if !on() {
+            return None;
+        }
+        let ms: Vec<f64> = NS
+            .iter()
+            .map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames.max(1.0))
+            .collect();
+        let parts: Vec<String> = NAMES
+            .iter()
+            .zip(&ms)
+            .map(|(name, ms)| format!("{name} {ms:.1}"))
+            .collect();
+        Some(format!(
+            "slots' loop by part (MANGROVE_SYNC_LOOP_SPLIT), ms per frame summed over the sync threads: {}",
+            parts.join(", ")
+        ))
+    }
+}
+
+/// The loop split's line, per frame over `frames`; `None` while off.
+pub(crate) fn loop_split_line(frames: f64) -> Option<String> {
+    loop_split::line(frames)
+}
 use slot_keys::SlotKeys;
 #[cfg(test)]
 mod sync_acceptance;
@@ -3242,17 +3324,21 @@ impl HostHeap {
             let addr_slots = self.address_slots();
             // The live records of every stale slot, read under `self.made`
             // (`live_records`).
+            let mut split = loop_split::Split::new();
             let live = live_records(stale, &at);
+            split.lap(0);
             for (entry_idx, &(index, snapshot)) in stale.iter().enumerate() {
                 // Re-read live title memory under `self.made`: if a title
                 // thread overwrote the slot since the page snapshot (including
                 // during `prepare` or `quick::resolve`), defer to `mirror`
                 // after dropping locks.
                 let Some(live) = live[entry_idx] else {
+                    split.lap(1);
                     continue;
                 };
                 if live != snapshot {
                     again.push(index);
+                    split.lap(1);
                     continue;
                 }
                 let resolved = slot_key_idx[entry_idx].and_then(|kidx| {
@@ -3265,6 +3351,7 @@ impl HostHeap {
                         .filter(|view| is_sampler(view) == self.sampler)
                         .map(|view| (kidx, unique_keys[kidx], view))
                 });
+                split.lap(1);
                 let Some((kidx, key, view)) = resolved else {
                     if self.made.get(index) != Some(0) {
                         nulled += 1;
@@ -3306,10 +3393,12 @@ impl HostHeap {
                         }
                         finalize.push((index, 0, 0));
                     }
+                    split.lap(2);
                     continue;
                 };
                 if self.made.get(index) == Some(key) {
                     unchanged += 1;
+                    split.lap(3);
                     continue;
                 }
                 if probe && crate::descriptor::made_as_before(self.id, index, key) {
@@ -3350,6 +3439,7 @@ impl HostHeap {
                     self.viewed.owed_made(index);
                 }
                 self.made.set(index, key);
+                split.lap(4);
 
                 let (kept, mark) = if later {
                     deferred += 1;
@@ -3394,6 +3484,7 @@ impl HostHeap {
                                     None,
                                     strides[kidx],
                                     is_tex[kidx],
+                                    Some(resolved_buf.proof()),
                                 );
                             }
                             copies.push_one(self.cpu(index), src);
@@ -3474,6 +3565,7 @@ impl HostHeap {
                                 m,
                                 strides[kidx],
                                 is_tex[kidx],
+                                None,
                             );
                         }
                         copies.push_one(self.cpu(index), src);
@@ -3518,6 +3610,7 @@ impl HostHeap {
                     }
                     (k, m)
                 };
+                split.lap(5);
 
                 if !keep_old {
                     self.set_mark(index, mark);
@@ -3550,6 +3643,7 @@ impl HostHeap {
                     kept_updates.push((index, kept));
                 }
                 finalize.push((index, key, ready));
+                split.lap(6);
             }
 
             lap(S::LoopUs, &mut clock);
@@ -3660,6 +3754,7 @@ impl HostHeap {
                 self.made_nonzero[clr_word].fetch_and(!clr_mask, Ordering::Release);
             }
             lap(S::FinishUs, &mut clock);
+            split.lap(7);
         }
 
         crate::host::retire_all(retired);
@@ -8197,6 +8292,268 @@ mod tests {
         assert_eq!(view_cache_stat(view_cache::HITS), hits, "and no hit");
     }
 
+    /// `MANGROVE_VIEW_CACHE_REVALIDATE` on or off for this thread while held.
+    struct Revalidate;
+    impl Revalidate {
+        fn new(on: bool) -> Self {
+            view_cache::set_test_revalidate(Some(on));
+            Revalidate
+        }
+    }
+    impl Drop for Revalidate {
+        fn drop(&mut self) {
+            view_cache::set_test_revalidate(None);
+        }
+    }
+
+    /// A registered test buffer, a heap of `slots`, and the record of a
+    /// constant buffer view of 64 bytes at `offset` in it. Quick syncs of
+    /// slots keep their descriptors in the cache.
+    struct Rig {
+        heap: HostHeap,
+        resource: crate::object::This,
+        start: u64,
+        record: [u32; 3],
+        mem: &'static mut [u8],
+    }
+
+    impl Rig {
+        fn new(slots: u32) -> Option<Rig> {
+            let heap = HostHeap::new(false, slots)?;
+            view_cache::Cache::of(false)?;
+            let resource = crate::resource::test_buffer(4096);
+            let (start, len) = crate::resource::buffer_bytes(resource)?;
+            let start = start as u64;
+            crate::shadow::register(resource as usize, start, len);
+            // Warm: the first lookup of a registered buffer makes its
+            // shadow, which moves the epoch (and keeps nothing).
+            let _ = crate::shadow::find(start + 256, 64)?;
+            let record = cbv_record(start + 256, 64);
+            let mem = private_memory(slots as usize * 32);
+            Some(Rig {
+                heap,
+                resource,
+                start,
+                record,
+                mem,
+            })
+        }
+
+        /// Writes the record into `slot` and syncs all slots, quick.
+        fn sync(&mut self, slot: u32) {
+            write_record(self.mem, slot, self.record);
+            let at = self.mem.as_ptr() as u64;
+            self.heap.sync_slots_bytes_mode(
+                0..self.heap.count,
+                at,
+                32,
+                (at, &*self.mem),
+                true,
+                true,
+                None,
+            );
+            assert!(self.heap.made(slot), "slot {slot}");
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            crate::shadow::unregister(self.resource as usize, self.start);
+            crate::object::release_ref(self.resource);
+        }
+    }
+
+    /// An epoch that moves for a buffer elsewhere leaves a kept buffer view
+    /// exact: it is resolved again, found on the same shadow, and copied.
+    #[test]
+    fn revalidation_keeps_a_buffer_view_when_unrelated_memory_registers() {
+        let _turn = VIEW_CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _on = ViewCacheOn::new(64);
+        let _re = Revalidate::new(true);
+        let Some(mut rig) = Rig::new(8) else { return };
+        rig.sync(0);
+        let other = crate::resource::test_buffer(4096);
+        let (other_at, other_len) = crate::resource::buffer_bytes(other).expect("bytes");
+        crate::shadow::register(other as usize, other_at as u64, other_len);
+        let (kept, hits, stale) = (
+            view_cache_stat(view_cache::REVALIDATED),
+            view_cache_stat(view_cache::HITS),
+            view_cache_stat(view_cache::STALE),
+        );
+        rig.sync(1);
+        assert_eq!(rig.heap.kept_raw.get(1), rig.heap.kept_raw.get(0));
+        assert_eq!(
+            rig.heap.viewed.range_at(1),
+            rig.heap.viewed.range_at(0),
+            "the same shadow range"
+        );
+        assert!(
+            view_cache_stat(view_cache::REVALIDATED) > kept,
+            "revalidated"
+        );
+        assert!(view_cache_stat(view_cache::HITS) > hits, "and copied");
+        assert_eq!(view_cache_stat(view_cache::STALE), stale, "not a miss");
+        crate::shadow::unregister(other as usize, other_at as u64);
+        crate::object::release_ref(other);
+    }
+
+    /// With revalidation off the same epoch move is a miss, as before.
+    #[test]
+    fn without_revalidation_an_epoch_move_is_a_miss() {
+        let _turn = VIEW_CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _on = ViewCacheOn::new(64);
+        let _re = Revalidate::new(false);
+        let Some(mut rig) = Rig::new(8) else { return };
+        rig.sync(0);
+        let other = crate::resource::test_buffer(4096);
+        let (other_at, other_len) = crate::resource::buffer_bytes(other).expect("bytes");
+        crate::shadow::register(other as usize, other_at as u64, other_len);
+        let (kept, stale) = (
+            view_cache_stat(view_cache::REVALIDATED),
+            view_cache_stat(view_cache::STALE),
+        );
+        rig.sync(1);
+        assert_eq!(view_cache_stat(view_cache::REVALIDATED), kept);
+        assert!(
+            view_cache_stat(view_cache::STALE) > stale,
+            "stats {:?}",
+            view_cache::STATS
+                .each_ref()
+                .map(|c| c.load(Ordering::Relaxed))
+        );
+        crate::shadow::unregister(other as usize, other_at as u64);
+        crate::object::release_ref(other);
+    }
+
+    /// A buffer registered inside the view's range (an inner window) changes
+    /// what the view resolves to: not kept, made afresh on the inner shadow.
+    #[test]
+    fn revalidation_drops_a_view_whose_range_resolves_elsewhere() {
+        let _turn = VIEW_CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _on = ViewCacheOn::new(64);
+        let _re = Revalidate::new(true);
+        let Some(mut rig) = Rig::new(8) else { return };
+        rig.sync(0);
+        let outer = rig.heap.viewed.range_at(0);
+        let address = rig.start + 256;
+        crate::shadow::register(address as usize, address, 256);
+        let inner = crate::shadow::find(address, 64).expect("inner shadow");
+        let (kept, stale) = (
+            view_cache_stat(view_cache::REVALIDATED),
+            view_cache_stat(view_cache::STALE),
+        );
+        rig.sync(1);
+        assert_eq!(
+            view_cache_stat(view_cache::REVALIDATED),
+            kept,
+            "not the same"
+        );
+        assert!(view_cache_stat(view_cache::STALE) > stale);
+        let now = rig.heap.viewed.range_at(1);
+        assert_ne!(now, outer);
+        assert_eq!(
+            now.map(|n| n.0),
+            Some(std::sync::Arc::as_ptr(&inner) as usize)
+        );
+        crate::shadow::unregister(address as usize, address);
+    }
+
+    /// The buffer released and another registered at the same address (a
+    /// different identity): the kept view is not copied; the slot views the
+    /// new one.
+    #[test]
+    fn revalidation_drops_a_view_whose_buffer_was_released_and_registered_again() {
+        let _turn = VIEW_CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _on = ViewCacheOn::new(64);
+        let _re = Revalidate::new(true);
+        let Some(mut rig) = Rig::new(8) else { return };
+        rig.sync(0);
+        let old = rig.heap.viewed.range_at(0);
+        crate::shadow::unregister(rig.resource as usize, rig.start);
+        let again = crate::resource::test_buffer(4096);
+        // The same address range, another resource: a new identity.
+        crate::shadow::register(again as usize, rig.start, 4096);
+        let (kept, stale) = (
+            view_cache_stat(view_cache::REVALIDATED),
+            view_cache_stat(view_cache::STALE),
+        );
+        rig.sync(1);
+        assert_eq!(view_cache_stat(view_cache::REVALIDATED), kept);
+        assert!(
+            view_cache_stat(view_cache::STALE) > stale,
+            "stats {:?}",
+            view_cache::STATS
+                .each_ref()
+                .map(|c| c.load(Ordering::Relaxed))
+        );
+        let now = rig.heap.viewed.range_at(1);
+        let found = crate::shadow::find(rig.start + 256, 64).expect("new shadow");
+        assert_eq!(
+            now.map(|n| n.0),
+            Some(std::sync::Arc::as_ptr(&found) as usize)
+        );
+        assert_ne!(now.map(|n| n.0), old.map(|o| o.0), "another shadow");
+        crate::shadow::unregister(again as usize, rig.start);
+        crate::object::release_ref(again);
+        crate::shadow::register(rig.resource as usize, rig.start, 4096);
+    }
+
+    /// With the second chance (`MANGROVE_VIEW_CACHE_EVICT=clock`) a key that
+    /// was copied since it was kept outlives an older one never copied.
+    #[test]
+    fn the_view_cache_gives_a_copied_key_a_second_chance() {
+        let _turn = VIEW_CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(host) = host() else {
+            return;
+        };
+        let Some(cache) = view_cache::Cache::new(false, 2) else {
+            return;
+        };
+        let Some(staging) = StagingHeap::new(
+            false,
+            host.descriptor_increment(DescriptorHeapKind::Resource),
+        ) else {
+            return;
+        };
+        let view = View::Sampler([0; 13]);
+        let samplers = view_cache::Stamp::None;
+        let keep = |key: u64| {
+            cache.keep(
+                key,
+                &view,
+                &samplers,
+                staging.cpu(0),
+                None,
+                None,
+                key as u32 * 10,
+                false,
+                None,
+            );
+        };
+        for clock in [false, true] {
+            view_cache::set_test_clock(Some(clock));
+            keep(1);
+            keep(2);
+            // Key 1 is copied; key 3 needs a slot.
+            assert!(cache.take(1, &view, staging.cpu(1)).is_some());
+            keep(3);
+            let survives = cache.take(1, &view, staging.cpu(1)).is_some();
+            let second = cache.take(2, &view, staging.cpu(1)).is_some();
+            if clock {
+                assert!(survives, "copied since kept: a second chance");
+                assert!(!second, "never copied: gone");
+            } else {
+                assert!(!survives, "oldest first, copied or not");
+                assert!(second);
+            }
+            // Empty for the other order.
+            for key in [1, 2, 3] {
+                cache.drop_key(key);
+            }
+        }
+        view_cache::set_test_clock(None);
+    }
+
     /// A full cache lets its oldest go: each key copies back what was kept
     /// for it, an evicted one is absent.
     #[test]
@@ -8227,6 +8584,7 @@ mod tests {
                 None,
                 stride,
                 false,
+                None,
             );
         }
         assert_eq!(cache.len(), 2);
@@ -8243,7 +8601,17 @@ mod tests {
             Some(30)
         );
         // Kept again under a key: the new one counts.
-        cache.keep(3, &view, &samplers, staging.cpu(0), None, None, 31, true);
+        cache.keep(
+            3,
+            &view,
+            &samplers,
+            staging.cpu(0),
+            None,
+            None,
+            31,
+            true,
+            None,
+        );
         let hit = cache.take(3, &view, staging.cpu(1)).expect("kept");
         assert_eq!((hit.stride, hit.is_tex), (31, true));
         assert_eq!(cache.len(), 2);

@@ -32,6 +32,14 @@
 //! (`view_gen_current`); keys whose generation went stale are dropped once a
 //! frame, so the cache never keeps a released resource alive past a frame.
 //!
+//! With `MANGROVE_VIEW_CACHE_REVALIDATE=1` a kept buffer view whose epoch
+//! moved is not dropped at once: the view is resolved again
+//! (`quick::resolve`, what made it) and if it comes out on the same shadow
+//! buffer, widened copy and descriptor as the kept one's [`Proof`], the
+//! kept descriptor is exact still and its stamp moves to the new epoch. Any
+//! buffer registered or released elsewhere moves the epoch; only what the
+//! view's own address range resolves to decides here.
+//!
 //! A hit is copied into the batch's own staging slot at once, under the
 //! cache's lock: another sync part may evict and reuse the cache slot before
 //! the batch's queued copies run.
@@ -42,7 +50,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{Kept, is_placed_texture, is_sampler};
+use super::{Kept, is_placed_texture, is_sampler, quick};
 use crate::backend::{DescriptorHeapKind, HostDescriptors};
 use crate::descriptor::View;
 
@@ -155,6 +163,88 @@ pub(super) fn stamp_now(view: &View) -> Option<Stamp> {
     Some(Stamp::Epoch(crate::shadow::lookup_epoch()))
 }
 
+/// What a buffer view's descriptor was made from beyond its record: the
+/// shadow found for its range, whether it is the view's own, the widened
+/// copy and the host buffer ([`quick::ResolvedBuffer::proof`]). The same
+/// resolution again gives the same descriptor.
+#[derive(Clone)]
+pub(super) struct Proof {
+    pub(super) shadow: Arc<crate::shadow::Shadow>,
+    pub(super) own: bool,
+    pub(super) widened: Option<Arc<crate::shadow::Widened>>,
+    pub(super) buffer: ID3D12Resource,
+}
+
+/// `MANGROVE_VIEW_CACHE_REVALIDATE=1` (with the cache on): see the module
+/// documentation.
+pub(super) fn revalidate() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_REVALIDATE.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = on()
+            && matches!(
+                std::env::var("MANGROVE_VIEW_CACHE_REVALIDATE").as_deref(),
+                Ok("1" | "on")
+            );
+        if on {
+            tracing::info!(
+                "kept buffer views whose epoch moved are resolved again, kept if the same (MANGROVE_VIEW_CACHE_REVALIDATE)"
+            );
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_REVALIDATE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets this thread's revalidation for a test (`None`: the switch).
+#[cfg(test)]
+pub(super) fn set_test_revalidate(on: Option<bool>) {
+    TEST_REVALIDATE.with(|c| c.set(on));
+}
+
+/// `MANGROVE_VIEW_CACHE_EVICT=clock` (off by default: oldest kept first): a
+/// full cache gives a key that was copied since it was kept a second chance
+/// (its mark is cleared and it goes to the back) before it lets it go, so
+/// the keys the title writes again from one sync to the next stay and the
+/// ones written once go. (A 1 << 20 slot cache holds 32 MiB of CPU
+/// descriptors beside about 100 bytes of table a key.)
+pub(super) fn evict_clock() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CLOCK.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = on()
+            && matches!(
+                std::env::var("MANGROVE_VIEW_CACHE_EVICT").as_deref(),
+                Ok("clock")
+            );
+        if on {
+            tracing::info!("the view cache gives kept keys that were copied a second chance (MANGROVE_VIEW_CACHE_EVICT=clock)");
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CLOCK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets this thread's eviction for a test (`None`: the switch).
+#[cfg(test)]
+pub(super) fn set_test_clock(on: Option<bool>) {
+    TEST_CLOCK.with(|c| c.set(on));
+}
+
 /// What a hit gives the batch.
 pub(super) struct Hit {
     pub(super) kept: Option<Kept>,
@@ -170,6 +260,9 @@ struct Entry {
     stride: u32,
     is_tex: bool,
     stamp: Stamp,
+    proof: Option<Proof>,
+    /// Copied since it was kept or last given its second chance.
+    touched: bool,
 }
 
 struct Table {
@@ -198,13 +291,44 @@ unsafe impl Sync for Cache {}
 /// Counters for the frame line, since the last one: unique record keys
 /// copied from the cache, kept, missed (absent, stale stamp), dropped as
 /// released, and slots the hits served.
-pub(super) static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+pub(super) static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 pub(super) const HITS: usize = 0;
 pub(super) const KEPT: usize = 1;
 pub(super) const ABSENT: usize = 2;
 pub(super) const STALE: usize = 3;
 pub(super) const RELEASED: usize = 4;
 pub(super) const SERVED: usize = 5;
+/// Kept buffer views whose epoch moved and that resolved the same again.
+pub(super) const REVALIDATED: usize = 6;
+/// Absent keys that were kept before and evicted since (the rest of the
+/// absent ones were never kept: a record seen the first time).
+pub(super) const EVICTED: usize = 7;
+
+/// Record keys ever kept, as a Bloom filter (two hashes over 4 Mibit; stats
+/// only: it says whether an absent key is new or was evicted).
+static SEEN: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+
+fn seen_bits(key: u64) -> [(usize, u64); 2] {
+    let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let a = (h >> 40) as usize & ((1 << 22) - 1);
+    let b = (h.rotate_left(21) >> 40) as usize & ((1 << 22) - 1);
+    [(a / 64, 1 << (a % 64)), (b / 64, 1 << (b % 64))]
+}
+
+fn seen_set(key: u64) {
+    let words = SEEN.get_or_init(|| (0..1 << 16).map(|_| AtomicU64::new(0)).collect());
+    for (w, m) in seen_bits(key) {
+        words[w].fetch_or(m, Ordering::Relaxed);
+    }
+}
+
+fn seen_before(key: u64) -> bool {
+    SEEN.get().is_some_and(|words| {
+        seen_bits(key)
+            .iter()
+            .all(|&(w, m)| words[w].load(Ordering::Relaxed) & m != 0)
+    })
+}
 
 pub(super) fn stat(i: usize, n: u64) {
     STATS[i].fetch_add(n, Ordering::Relaxed);
@@ -298,15 +422,52 @@ impl Cache {
         self.sweep(&mut t);
         let Some(entry) = t.entries.get(&key) else {
             stat(ABSENT, 1);
+            if seen_before(key) {
+                stat(EVICTED, 1);
+            }
             return None;
         };
         if !now.as_ref().is_some_and(|now| entry.stamp.holds(now)) {
-            stat(STALE, 1);
             let slot = entry.slot;
-            t.entries.remove(&key);
-            t.free.push(slot);
-            return None;
+            // A kept buffer view whose epoch moved: resolved again with
+            // no lock held (it may register a shadow), and kept if it
+            // comes out as it was made.
+            let proof = (revalidate()
+                && matches!(
+                    (&entry.stamp, &now),
+                    (Stamp::Epoch(_), Some(Stamp::Epoch(_)))
+                ))
+            .then(|| entry.proof.clone())
+            .flatten();
+            let mut again = None;
+            if let Some(proof) = proof {
+                drop(t);
+                let resolved = quick::resolve(view).filter(|r| r.proves(&proof));
+                t = self.table();
+                again = resolved.map(|r| r.epoch);
+            }
+            let still = t.entries.get(&key).is_some_and(|e| e.slot == slot);
+            match again {
+                Some(epoch) if still => {
+                    if let Some(e) = t.entries.get_mut(&key) {
+                        e.stamp = Stamp::Epoch(epoch);
+                    }
+                    stat(REVALIDATED, 1);
+                }
+                _ => {
+                    stat(STALE, 1);
+                    if still {
+                        t.entries.remove(&key);
+                        t.free.push(slot);
+                    }
+                    return None;
+                }
+            }
         }
+        if let Some(e) = t.entries.get_mut(&key) {
+            e.touched = true;
+        }
+        let entry = t.entries.get(&key)?;
         let host = crate::host::host()?;
         host.copy_descriptors_simple(self.kind, 1, to, self.cpu(entry.slot));
         stat(HITS, 1);
@@ -332,6 +493,7 @@ impl Cache {
         mark: Option<(u32, u32)>,
         stride: u32,
         is_tex: bool,
+        proof: Option<Proof>,
     ) {
         if !stamp_now(view).is_some_and(|now| stamp.holds(&now)) {
             return;
@@ -348,7 +510,16 @@ impl Cache {
             None => {
                 // Full: the oldest kept goes.
                 let mut slot = None;
+                let clock = evict_clock();
                 while let Some(old) = t.order.pop_front() {
+                    if clock
+                        && let Some(e) = t.entries.get_mut(&old)
+                        && e.touched
+                    {
+                        e.touched = false;
+                        t.order.push_back(old);
+                        continue;
+                    }
                     if let Some(e) = t.entries.remove(&old) {
                         slot = Some(e.slot);
                         break;
@@ -368,10 +539,23 @@ impl Cache {
                 stride,
                 is_tex,
                 stamp: stamp.clone(),
+                proof,
+                touched: false,
             },
         );
         t.order.push_back(key);
+        seen_set(key);
         stat(KEPT, 1);
+    }
+
+    /// Drops key `key`'s entry (for tests).
+    #[cfg(test)]
+    pub(super) fn drop_key(&self, key: u64) {
+        let mut t = self.table();
+        if let Some(e) = t.entries.remove(&key) {
+            t.free.push(e.slot);
+        }
+        t.order.retain(|k| *k != key);
     }
 
     /// Kept descriptors now.
@@ -402,15 +586,17 @@ pub(crate) fn frame_line(frames: f64) -> Option<String> {
         .sum::<usize>();
     Some(format!(
         "view cache (MANGROVE_VIEW_CACHE) per frame: {:.0} records copied from it ({:.0} slots), {:.0} kept, \
-         {:.0} missed ({:.0} absent, {:.0} stale: buffer memory moved or texture made again), {:.0} dropped as \
-         released; {held} descriptors kept",
+         {:.0} missed ({:.0} absent of which {:.0} kept before and evicted, {:.0} stale: buffer memory moved or texture made again), {:.0} dropped as \
+         released; {:.0} buffer views found the same after their epoch moved (MANGROVE_VIEW_CACHE_REVALIDATE); {held} descriptors kept",
         per(s[HITS]),
         per(s[SERVED]),
         per(s[KEPT]),
         per(s[ABSENT] + s[STALE]),
         per(s[ABSENT]),
+        per(s[EVICTED]),
         per(s[STALE]),
         per(s[RELEASED]),
+        per(s[REVALIDATED]),
     ))
 }
 

@@ -550,6 +550,10 @@ pub(crate) fn log_sync(frames: f64) {
     }
     // The view cache's line (`MANGROVE_VIEW_CACHE`).
     #[cfg(windows)]
+    if let Some(line) = host::loop_split_line(frames) {
+        tracing::info!("{line}");
+    }
+    #[cfg(windows)]
     if let Some(line) = host::view_cache_line(frames) {
         tracing::info!("{line}");
     }

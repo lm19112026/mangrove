@@ -84,7 +84,11 @@ impl Drop for Switches {
 /// in place only. Without the wait N+1 lands N first (a flight ahead not in
 /// place); with it N+1 reaches no host copy and flies behind, whatever N
 /// reaches.
-fn host_copy_then_in_place_once(host: &Host, span: &Arc<crate::shadow::Shadow>, start: usize) -> bool {
+fn host_copy_then_in_place_once(
+    host: &Host,
+    span: &Arc<crate::shadow::Shadow>,
+    start: usize,
+) -> bool {
     crate::resource::evict_unused();
     crate::shadow::copy_back_marks(&[], false);
     let (p, copy) = host_copy();
@@ -109,7 +113,11 @@ fn host_copy_then_in_place_once(host: &Host, span: &Arc<crate::shadow::Shadow>, 
     host.finish_flight_now();
     // SAFETY: the flights have landed; valid memory.
     unsafe {
-        assert_eq!((a as *const u32).read_volatile(), 0x1111_0001, "N went back");
+        assert_eq!(
+            (a as *const u32).read_volatile(),
+            0x1111_0001,
+            "N went back"
+        );
         assert_eq!((b as *const u32).read_volatile(), 0x2222_0002, "N+1 wrote");
     }
     assert!(
@@ -228,8 +236,8 @@ fn texture_back_once(host: &Host, known: bool) -> bool {
     let ocean = crate::texback::test_ocean(host);
     let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
     let preparing = landed_by_preparing();
-    let unknown = BLOCKED[Blocked::Unknown as usize + Unknown::TextureBacks as usize]
-        .load(Ordering::Relaxed);
+    let unknown =
+        BLOCKED[Blocked::Unknown as usize + Unknown::TextureBacks as usize].load(Ordering::Relaxed);
     TEST_PAUSE_LANDING.store(true, Ordering::Release);
     host.execute_flight1(vec![ocean.list.clone()], vec![]);
     let first = flights_in_air(host) == 1;
@@ -310,8 +318,16 @@ fn cut_behind_once(host: &Host, wait: bool) -> bool {
     host.finish_flight_now();
     // SAFETY: the flights have landed; valid memory.
     unsafe {
-        assert_eq!((a as *const u32).read_volatile(), 0x6666_0006, "first went back");
-        assert_eq!((b as *const u32).read_volatile(), 0x7777_0007, "second went back");
+        assert_eq!(
+            (a as *const u32).read_volatile(),
+            0x6666_0006,
+            "first went back"
+        );
+        assert_eq!(
+            (b as *const u32).read_volatile(),
+            0x7777_0007,
+            "second went back"
+        );
     }
     assert!(
         crate::shadow::peek_marks().is_empty(),
@@ -421,10 +437,7 @@ fn the_frames_six_flights_fly_behind_and_never_hang() {
                 seg
             };
             TEST_PAUSE_LANDING.store(true, Ordering::Release);
-            host.execute_flight1(
-                vec![heap_write(host, &copy, p, a, v, false)],
-                vec![],
-            );
+            host.execute_flight1(vec![heap_write(host, &copy, p, a, v, false)], vec![]);
             let one = flights_in_air(host);
             if one == 1 {
                 assert!(crate::shadow::mark_written_for_test(&copy, a as u64));
@@ -438,8 +451,7 @@ fn the_frames_six_flights_fly_behind_and_never_hang() {
             if one == 1 && in_air >= 2 {
                 flew += 1;
                 assert_eq!(
-                    landed_here,
-                    preparing,
+                    landed_here, preparing,
                     "frame {frame}: a preparing thread landed a flight"
                 );
             }
@@ -453,16 +465,31 @@ fn the_frames_six_flights_fly_behind_and_never_hang() {
                 if one == 1 {
                     assert_eq!((a as *const u32).read_volatile(), v, "frame {frame}: copy");
                 }
-                assert_eq!((b as *const u32).read_volatile(), v + 1, "frame {frame}: in place");
-                assert_eq!((c as *const u32).read_volatile(), v + 2, "frame {frame}: owing");
-                assert_eq!(out_ptr.cast::<u32>().read_volatile(), v + 3, "frame {frame}: quiet");
+                assert_eq!(
+                    (b as *const u32).read_volatile(),
+                    v + 1,
+                    "frame {frame}: in place"
+                );
+                assert_eq!(
+                    (c as *const u32).read_volatile(),
+                    v + 2,
+                    "frame {frame}: owing"
+                );
+                assert_eq!(
+                    out_ptr.cast::<u32>().read_volatile(),
+                    v + 3,
+                    "frame {frame}: quiet"
+                );
             }
             drop((copy, ocean));
         }
     });
     owing.owed_made(9);
     assert_eq!(forced(), before.0, "the watchdog let go of a wait");
-    assert!(behind_total() > before.1, "flights were launched behind the one in the air");
+    assert!(
+        behind_total() > before.1,
+        "flights were launched behind the one in the air"
+    );
     assert!(flew > 0, "some frames chained three flights in the air");
 }
 

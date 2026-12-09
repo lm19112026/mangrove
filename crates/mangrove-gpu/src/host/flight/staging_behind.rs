@@ -382,7 +382,8 @@ pub(super) fn run(host: &Host, late: &[Late]) {
         .iter()
         .filter_map(|&(i, _)| {
             let l = &late[i];
-            (TextureState(l.rest) != dest(l)).then(|| (&l.copy.texture, TextureState(l.rest), dest(l)))
+            (TextureState(l.rest) != dest(l))
+                .then(|| (&l.copy.texture, TextureState(l.rest), dest(l)))
         })
         .collect();
     list.texture_barriers(&before);

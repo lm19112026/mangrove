@@ -60,6 +60,31 @@ impl ResolvedBuffer {
         self.epoch == crate::shadow::lookup_epoch()
     }
 
+    /// What the descriptor was made from, for the view cache to resolve
+    /// again later ([`super::view_cache::Proof`]).
+    pub(super) fn proof(&self) -> super::view_cache::Proof {
+        super::view_cache::Proof {
+            shadow: self.shadow.clone(),
+            own: self.own,
+            widened: self.widened.clone(),
+            buffer: self.buffer.clone(),
+        }
+    }
+
+    /// Whether this resolution is the one `proof` was taken from: the same
+    /// shadow, own flag, widened copy and host buffer (the view and the
+    /// record are the same, so the descriptor is).
+    pub(super) fn proves(&self, proof: &super::view_cache::Proof) -> bool {
+        Arc::ptr_eq(&self.shadow, &proof.shadow)
+            && self.own == proof.own
+            && match (&self.widened, &proof.widened) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+            && self.buffer == proof.buffer
+    }
+
     /// Returns the secondary lifetime handle held beside the host buffer in
     /// `HostHeap::kept`, matching `buffer_srv`.
     pub(super) fn held(&self) -> Option<HeldSource> {

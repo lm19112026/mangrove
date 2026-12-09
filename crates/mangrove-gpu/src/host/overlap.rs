@@ -101,7 +101,8 @@ pub(crate) fn mode() -> Mode {
 
 /// Tests: `MANGROVE_SPLIT_LANDED_WAIT` (0: as the environment, 1: off, 2: on).
 #[cfg(test)]
-pub(crate) static TEST_SPLIT_WAIT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub(crate) static TEST_SPLIT_WAIT: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
 
 /// `MANGROVE_SPLIT_LANDED_WAIT=1` (off by default; needs
 /// `MANGROVE_FLIGHTS_OVERLAP=1` or the other switches that wait for a
