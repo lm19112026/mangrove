@@ -3015,7 +3015,7 @@ pub(crate) fn alias_spans(at: usize, len: usize) -> Vec<(usize, usize)> {
 }
 
 /// [`alias_spans`] of many byte ranges `[from, to)` at once (one lock, one
-/// view, no sort): the footprints of flights have thousands of them.
+/// view, one sort): the footprints of flights have thousands of them.
 pub(crate) fn alias_spans_of(spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
     if spans.is_empty() || ALIAS_COUNT.load(Ordering::Acquire) == 0 {
         return Vec::new();
@@ -3027,18 +3027,13 @@ pub(crate) fn alias_spans_of(spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
     out
 }
 
-/// The next range of one shift's list: (range, list, position in it).
-type Head = ((usize, usize), usize, usize);
-
 /// [`alias_spans_of`] on `mirror`, with the number of runs (times shifts)
-/// it met. Sorted, disjoint `spans` (what a sealed footprint holds) give,
-/// for each shift, ranges already in order, merged as sorted lists; any
-/// other input is sorted first.
+/// it met. Every shifted range goes into one list that is sorted once: a
+/// footprint meets 100k runs a call with as many distinct shifts, so
+/// anything per shift (lists, a merge by shifts) is quadratic or worse
+/// (n70: 745 ms a frame for a merge of per-shift lists).
 fn alias_spans_in(mirror: &AliasMirror, spans: &[(usize, usize)]) -> (Vec<(usize, usize)>, u64) {
-    let ordered = spans.windows(2).all(|w| w[0].1 <= w[1].0);
-    // Shift -> the page ranges that show the same memory at it.
-    let mut lists: Vec<(isize, Vec<(usize, usize)>)> = Vec::new();
-    let mut met = 0u64;
+    let mut pages: Vec<(usize, usize)> = Vec::new();
     for &(at, to) in spans {
         if to <= at {
             continue;
@@ -3048,52 +3043,19 @@ fn alias_spans_in(mirror: &AliasMirror, spans: &[(usize, usize)]) -> (Vec<(usize
         for (&from, (to, deltas)) in before.into_iter().chain(mirror.runs.range(first..last)) {
             let (from, to) = (from.max(first), (*to).min(last));
             for &delta in deltas.iter() {
-                met += 1;
-                let i = match lists.iter().position(|l| l.0 == delta) {
-                    Some(i) => i,
-                    None => {
-                        lists.push((delta, Vec::new()));
-                        lists.len() - 1
-                    }
-                };
-                let range = ((from as isize + delta) as usize, (to as isize + delta) as usize);
-                let list = &mut lists[i].1;
-                match list.last_mut() {
-                    Some(last) if ordered && range.0 <= last.1 => last.1 = last.1.max(range.1),
-                    _ => list.push(range),
-                }
+                pages.push(((from as isize + delta) as usize, (to as isize + delta) as usize));
             }
         }
     }
-    let to_bytes = |(from, to): (usize, usize)| (from.saturating_mul(PAGE), to.saturating_mul(PAGE));
-    let mut out: Vec<(usize, usize)> = Vec::new();
-    let mut push = |range: (usize, usize)| {
-        let (from, to) = to_bytes(range);
+    let met = pages.len() as u64;
+    pages.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(pages.len().min(1 << 12));
+    for (from, to) in pages {
+        let (from, to) = (from.saturating_mul(PAGE), to.saturating_mul(PAGE));
         match out.last_mut() {
             Some(last) if from <= last.1 => last.1 = last.1.max(to),
             _ => out.push((from, to)),
         }
-    };
-    if ordered && lists.len() <= 1 {
-        lists.into_iter().flat_map(|l| l.1).for_each(&mut push);
-    } else if ordered {
-        // K sorted lists: merged by their heads.
-        let mut heads: std::collections::BinaryHeap<std::cmp::Reverse<Head>> = std::collections::BinaryHeap::new();
-        for (i, l) in lists.iter().enumerate() {
-            if let Some(&r) = l.1.first() {
-                heads.push(std::cmp::Reverse((r, i, 0)));
-            }
-        }
-        while let Some(std::cmp::Reverse((range, i, at))) = heads.pop() {
-            push(range);
-            if let Some(&r) = lists[i].1.get(at + 1) {
-                heads.push(std::cmp::Reverse((r, i, at + 1)));
-            }
-        }
-    } else {
-        let mut all: Vec<(usize, usize)> = lists.into_iter().flat_map(|l| l.1).collect();
-        all.sort_unstable();
-        all.into_iter().for_each(&mut push);
     }
     (out, met)
 }
@@ -5235,6 +5197,34 @@ pub(crate) mod tests {
             }
             assert_eq!(alias_spans_in(&m, &spans).0, reference(&spans), "{spans:?}");
         }
+    }
+
+    /// A footprint meeting 100k runs, each with a shift of its own, is made
+    /// in well under a second (a merge by shifts took 745 ms a frame).
+    #[test]
+    fn alias_spans_of_many_runs_with_distinct_shifts_is_fast() {
+        let mut m = AliasMirror {
+            map: BTreeMap::new(),
+            chunks: BTreeMap::new(),
+            runs: BTreeMap::new(),
+        };
+        let runs = 100_000usize;
+        for i in 0..runs {
+            // Runs of 2 pages with a gap, each shifted by its own amount.
+            let first = 1000 + i * 4;
+            let delta = 10_000_000 + (i * 7919) as isize;
+            m.runs.insert(first, (first + 2, Arc::from(vec![delta])));
+        }
+        let spans = [(1000 * PAGE, (1000 + runs * 4) * PAGE)];
+        let started = std::time::Instant::now();
+        let (out, met) = alias_spans_in(&m, &spans);
+        assert_eq!(met, runs as u64);
+        assert!(!out.is_empty());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{} ms for {runs} runs",
+            started.elapsed().as_millis()
+        );
     }
 
     #[test]
