@@ -457,6 +457,7 @@ fn refresh_once(host: &Host, behind: bool) -> bool {
     let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
     let value = 0x7B7B_0001 + u32::from(behind);
     let (run, preparing, stale) = (ledger::effects_run(), landed_by_preparing(), ledger::stale());
+    let queued = refreshes_deferred();
     TEST_PAUSE_LANDING.store(true, Ordering::Release);
     host.execute_flight1(vec![writes_at_landing(host, b, value, true)], vec![]);
     let first = flights_in_air(host) == 1;
@@ -475,6 +476,10 @@ fn refresh_once(host: &Host, behind: bool) -> bool {
     if behind && decided {
         assert_eq!(landed_here, preparing, "no landing by a preparing thread");
         assert!(ledger::effects_run() > run, "the landing made the refresh");
+        assert!(refreshes_deferred() > queued, "the refresh was queued on the landing");
+    }
+    if !behind {
+        assert_eq!(refreshes_deferred(), queued, "off: nothing queued");
     }
     crate::shadow::unregister(b_ptr as usize, b);
     first && decided
@@ -488,10 +493,14 @@ fn refresh(behind: bool) {
     let _shown = CopyShownOff::new();
     let _wait = LandWaitMode::new(LandWait::On);
     let _refresh = RefreshBehindMode::new(behind);
-    if !needs_gpu_wait(host) {
-        return;
-    }
+    assert!(needs_gpu_wait(host), "no GPU wait for a CPU-signalled fence here: the test proves nothing");
+    let queued = refreshes_deferred();
     with_max_flights(4, || until_taken(|| refresh_once(host, behind)));
+    // The branch ran (until_taken passes only for a run that decided as
+    // asked; a test that returned early proves nothing).
+    if behind {
+        assert!(refreshes_deferred() > queued, "the queued-refresh branch never ran");
+    }
 }
 
 #[test]

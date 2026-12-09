@@ -1545,6 +1545,16 @@ pub(crate) fn refresh_behind() -> bool {
 #[cfg(test)]
 pub(crate) static TEST_REFRESH_BEHIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// Preparations whose refreshes were queued on a landing (`defer_refreshes`),
+/// all told (tests check the branch ran).
+static REFRESHES_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+/// Refreshes queued on a landing so far.
+#[cfg(test)]
+pub(crate) fn refreshes_deferred() -> u64 {
+    REFRESHES_DEFERRED.load(Ordering::Relaxed)
+}
+
 /// `MANGROVE_REFRESH_BEHIND=1`: queues the refreshes `work` (copies over
 /// what the flight in the air writes) on the newest flight in the air. True
 /// where queued (the caller lands nothing and counts the ranges as
@@ -1563,6 +1573,7 @@ pub(crate) fn defer_refreshes(work: &[ledger::RefreshWork]) -> bool {
         return false;
     }
     let epoch = ledger::epoch_for(state.flights.len() - 1, state.landing);
+    REFRESHES_DEFERRED.fetch_add(1, Ordering::Relaxed);
     let effect = ledger::Effect::Refresh(work.to_vec());
     let probe = ledger::note_probe(&effect);
     if let Some(newest) = state.flights.back_mut() {
