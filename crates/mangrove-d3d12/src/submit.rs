@@ -457,6 +457,10 @@ pub(crate) struct Batch {
     /// (`mtl4::hold_runs_for`): the batch's work stays on Metal 3 for good
     /// (`mtl4::failed`).
     mtl4_off: bool,
+    /// The batch only waits on the GPU for a fence the CPU signals
+    /// (`lanes::wait_cpu`): its command buffer's time is waiting, not work
+    /// (`MANGROVE_GPU_WAIT_SPLIT=1`).
+    pub(crate) cpu_wait: bool,
     /// A render pass has been opened in this batch: its compute and copy
     /// work stays on Metal 3 too (`mtl4`, D6's rest).
     saw_render: bool,
@@ -609,6 +613,7 @@ impl Batch {
             // Behind a queue's wait for a CPU-signalled fence not reached
             // yet, the batch's work stays on Metal 3 (`mtl4::hold_runs_for`).
             mtl4_off: mtl4::cpu_waits_pending(),
+            cpu_wait: false,
             saw_render: false,
             _encoding: encoding,
         }
@@ -687,6 +692,7 @@ impl Batch {
             // Behind a queue's wait for a CPU-signalled fence not reached
             // yet, the batch's work stays on Metal 3 (`mtl4::hold_runs_for`).
             mtl4_off: mtl4::cpu_waits_pending(),
+            cpu_wait: false,
             saw_render: false,
             _encoding: encoding,
         }
@@ -2109,6 +2115,7 @@ impl Batch {
                 tag: self.tag,
                 lane: self.lane as u8,
                 commit_ns: 0,
+                waiting: self.cpu_wait,
             },
             ticket: 0,
             signal,
@@ -2348,6 +2355,7 @@ pub(crate) fn side_buffer(gpu: &'static Gpu, lane: usize, run: impl FnOnce(Handl
             tag: 0,
             lane: lane as u8,
             commit_ns: 0,
+            waiting: false,
         },
         ticket: 0,
         signal: 0,
@@ -2447,6 +2455,8 @@ struct Meta {
     /// Its commit on the counter, just before the call (`fencetime`; 0
     /// unmeasured).
     commit_ns: u64,
+    /// It only waits for a CPU-signalled fence (`Batch::cpu_wait`).
+    waiting: bool,
 }
 
 // SAFETY: Metal objects may be waited for and released on any thread; the
@@ -3248,7 +3258,12 @@ fn finish(gpu: &Gpu, done: Done, report: bool) -> Option<(CommandBufferStatus, S
                 start,
                 end,
             });
-            let own = gpu_time(start, end);
+            let own = if done.meta.waiting && wait_split() {
+                add(S::GpuLandWaitNs, end.saturating_sub(start));
+                0
+            } else {
+                gpu_time(start, end)
+            };
             note_command_buffer(&done.meta, start, end);
             if let Some(what) = &done.what {
                 profiled(what, own);
@@ -3411,6 +3426,17 @@ pub(crate) fn log_command_buffers() {
 
 /// The end of the GPU's busy time so far, in host nanoseconds.
 static GPU_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// `MANGROVE_GPU_WAIT_SPLIT=1` (off by default, statistics only): the
+/// command buffers that only wait on the GPU for a fence the CPU signals
+/// (a flight behind a landing) are not counted as GPU busy; their time is
+/// reported as waiting at the start.
+fn wait_split() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("MANGROVE_GPU_WAIT_SPLIT").is_ok_and(|v| !matches!(v.trim(), "" | "0"))
+    })
+}
 
 /// Adds a command buffer's GPU time to the busy time; the part of it no
 /// command buffer before covered (its own time, as they run one after the
@@ -3587,6 +3613,9 @@ pub(crate) enum S {
     CacheMisses,
     GpuBusyNs,
     GpuSumNs,
+    /// Command buffers that only wait for a landing's fence, their time
+    /// (`MANGROVE_GPU_WAIT_SPLIT=1`: left out of the GPU's busy time).
+    GpuLandWaitNs,
     Presents,
     PresentUs,
     /// Of `PresentUs`: asking the layer for a drawable, and waiting for the
@@ -4083,6 +4112,14 @@ pub(crate) fn report() {
     } else {
         String::new()
     };
+    let waitsplit = if wait_split() {
+        format!(
+            "; waiting at their start for a landing's fence {:.2} ms, not counted as busy",
+            ms(S::GpuLandWaitNs, 1e6)
+        )
+    } else {
+        String::new()
+    };
     // Frame times of the second and why the long ones were long
     // (`MANGROVE_FRAME_STATS`), with the CPU that took per frame.
     let stats = crate::frametimes::take_line().map_or_else(String::new, |l| {
@@ -4107,7 +4144,7 @@ pub(crate) fn report() {
         "mangrove-d3d12: per {unit} ({presents} presents in {secs:.1} s): {:.1} submissions of {:.1} lists, \
          {:.1} command buffers (at most {} in flight), encoders {:.1} render {:.1} compute {:.1} blit; \
          {:.0} draws, {:.0} dispatches, {:.0} copies, {:.1} recorded Metal work; indirect {:.0} on the GPU ({:.1} calls counted there, {:.1} of geometry pipelines), {:.0} read on the CPU; \
-         ms: in ExecuteCommandLists {:.1}, GPU busy {:.1} (command buffers end to end {:.1}); CPU waits \
+         ms: in ExecuteCommandLists {:.1}, GPU busy {:.1} (command buffers end to end {:.1}{waitsplit}); CPU waits \
          for the GPU: {}; pipelines made at a draw {:.1} ({:.1} ms), made {:.1} ({:.1} ms: conversions {:.1}, \
          Metal functions {:.1}, Metal pipeline states {:.1}), shaders converted \
          {:.1} and read from the cache {:.1}; {} failed{parted}{paced}{held}{patched}{buffers}{mtl4}{icb}{stats}{hud}",

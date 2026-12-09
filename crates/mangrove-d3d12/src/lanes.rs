@@ -410,6 +410,7 @@ pub(crate) fn wait_cpu(
         return Ok(true);
     }
     crate::mtl4::hold_runs_for(fence, value);
+    batch.cpu_wait = true;
     batch.metal(None, |cmdbuf, chain| {
         encode_wait(gpu, cmdbuf, chain, event, value)
     });
