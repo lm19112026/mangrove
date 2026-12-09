@@ -31,6 +31,7 @@ pub mod interpolator;
 pub mod mvfg;
 pub mod present;
 pub mod render;
+pub mod shutdown_signal;
 pub mod tghint;
 
 /// A Metal object as `winemetal` names it (`obj_handle_t`; 0 is none).

@@ -1509,7 +1509,7 @@ impl Batch {
                     // SAFETY: a winemetal call on our open command buffer, no
                     // encoder open; the other lane's live event.
                     unsafe {
-                        (events.MTLCommandBuffer_encodeWaitForEvent)(cmdbuf, m.event, m.value)
+                        events.encode_wait(cmdbuf, m.event, m.value)
                     };
                 }
             }

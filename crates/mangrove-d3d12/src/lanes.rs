@@ -195,7 +195,7 @@ pub(crate) fn encode_wait(gpu: &Gpu, cmdbuf: Handle, chain: Handle, event: Handl
         return;
     };
     // SAFETY: a winemetal call on our open command buffer, no encoder open.
-    unsafe { (events.MTLCommandBuffer_encodeWaitForEvent)(cmdbuf, event, value) };
+    unsafe { events.encode_wait(cmdbuf, event, value) };
     submit::fence_encoder(gpu, cmdbuf, chain);
     submit::add(submit::S::LaneWaits, 1);
 }
@@ -428,6 +428,7 @@ impl Drop for Fence {
         {
             // SAFETY: our event, released once; work that waits for it or
             // signals it keeps it (Metal retains what command buffers name).
+            mangrove_metal::shutdown_signal::forget_event(event);
             unsafe { (gpu.wm.NSObject_release)(event) };
         }
     }

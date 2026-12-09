@@ -70,7 +70,7 @@ pub(crate) fn wait_for_runs(gpu: &Gpu, queue: Handle, cmdbuf: Handle) {
         if q == queue {
             // SAFETY: a winemetal call on our open command buffer, no
             // encoder open; the run queue's live event.
-            unsafe { (events.MTLCommandBuffer_encodeWaitForEvent)(cmdbuf, event, value) };
+            unsafe { events.encode_wait(cmdbuf, event, value) };
         }
     }
 }
@@ -197,7 +197,7 @@ impl PartRuns {
         // SAFETY: a winemetal call on our open command buffer, no encoder
         // open; the run queue's live event.
         unsafe {
-            (events.MTLCommandBuffer_encodeWaitForEvent)(cmdbuf, self.event, self.value(k, taken))
+            events.encode_wait(cmdbuf, self.event, self.value(k, taken))
         };
     }
 
