@@ -78,13 +78,28 @@ unsafe impl Send for Gpu {}
 // SAFETY: as above.
 unsafe impl Sync for Gpu {}
 
+/// The most command buffers a Metal queue of ours holds uncompleted at once
+/// (`MANGROVE_QUEUE_DEPTH`, 64 by default, 16 to 4096). Metal's
+/// `commandBuffer` blocks the calling thread once that many are committed or
+/// open and not done, so a flight cut into many command buffers cannot reach
+/// the queue while the one before it still runs.
+pub(crate) fn queue_depth() -> u64 {
+    parse_queue_depth(std::env::var("MANGROVE_QUEUE_DEPTH").ok().as_deref())
+}
+
+fn parse_queue_depth(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(64, |n| n.clamp(16, 4096))
+}
+
 pub(crate) fn gpu() -> Option<&'static Gpu> {
     static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
     GPU.get_or_init(|| {
         let wm = Winemetal::get()?;
         let device = wm.default_device()?;
         // SAFETY: a winemetal call on our device.
-        let queue = unsafe { (wm.MTLDevice_newCommandQueue)(device, 64) };
+        let queue = unsafe { (wm.MTLDevice_newCommandQueue)(device, queue_depth()) };
         // How the end of the process lands our flights in the air
         // (`mangrove_metal::encoding::land`, open-bugs H).
         mangrove_metal::encoding::register_landing(submit::land_for_exit);
@@ -1285,5 +1300,19 @@ mod viewed_tests {
         assert!(super::maybe_viewed(a));
         assert!(!super::maybe_viewed(b));
         super::note_viewed(0);
+    }
+}
+
+#[cfg(test)]
+mod queue_depth_tests {
+    use super::parse_queue_depth;
+
+    #[test]
+    fn depth_defaults_to_64_and_is_clamped() {
+        assert_eq!(parse_queue_depth(None), 64);
+        assert_eq!(parse_queue_depth(Some("junk")), 64);
+        assert_eq!(parse_queue_depth(Some("512")), 512);
+        assert_eq!(parse_queue_depth(Some("1")), 16);
+        assert_eq!(parse_queue_depth(Some("99999")), 4096);
     }
 }

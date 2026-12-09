@@ -89,7 +89,7 @@ pub(crate) fn make(gpu: &'static Gpu) -> bool {
             let events = gpu.wm.events.as_ref()?;
             // SAFETY: winemetal calls on our device.
             let lane = unsafe {
-                let queue = (gpu.wm.MTLDevice_newCommandQueue)(gpu.device, 64);
+                let queue = (gpu.wm.MTLDevice_newCommandQueue)(gpu.device, crate::queue_depth());
                 let chain = (gpu.wm.MTLDevice_newFence)(gpu.device);
                 let event = (events.MTLDevice_newSharedEvent)(gpu.device);
                 let first = (events.MTLDevice_newSharedEvent)(gpu.device);
