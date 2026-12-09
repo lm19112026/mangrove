@@ -666,6 +666,7 @@ pub(crate) fn sync_heaps() {
 pub(crate) fn sync_heaps_held() {
     static HANG: crate::hang::Label = crate::hang::Label("a heap sync (descriptor::sync_heaps)");
     let _sync = crate::hang::within(&HANG);
+    let _frame_piece = crate::slow_frames::timed(crate::slow_frames::Counter::HeapSync);
     if gpu::enabled() {
         crate::host::wait_until_head_drained();
     }

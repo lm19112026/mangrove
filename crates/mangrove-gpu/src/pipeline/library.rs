@@ -583,6 +583,7 @@ pub(crate) fn pipeline(
 ) -> windows::core::Result<ID3D12PipelineState> {
     #[cfg(feature = "diagnostics")]
     LAST.set(Some((name.to_owned(), true)));
+    let _frame_piece = crate::slow_frames::timed(crate::slow_frames::Counter::Pipeline);
     let Some(library) = library() else {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();

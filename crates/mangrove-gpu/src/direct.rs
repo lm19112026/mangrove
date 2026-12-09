@@ -3036,6 +3036,10 @@ pub(crate) fn apply(queue: &ID3D12CommandQueue, batch: Batch) {
         }
     }
     let took = started.elapsed();
+    crate::slow_frames::add(
+        crate::slow_frames::Counter::MapBatch,
+        took.as_nanos() as u64,
+    );
     if tiles + zeros >= MAP_LOG_TILES || took.as_millis() >= 20 || !first_heaps.is_empty() {
         let heaps: Vec<String> = first_heaps
             .iter()

@@ -2845,6 +2845,7 @@ extern "system" fn present(
     #[cfg(windows)]
     if crate::host::async_submit_enabled() || crate::host::flight1_enabled() {
         note_drain(Drain::Present);
+        let _frame_piece = crate::slow_frames::timed(crate::slow_frames::Counter::PresentDrain);
         drain_submit(Why::Present);
     } else {
         pump_held(Why::Present);

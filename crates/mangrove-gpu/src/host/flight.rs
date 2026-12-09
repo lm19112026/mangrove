@@ -825,6 +825,20 @@ enum Step {
 
 fn add_step(step: Step, d: std::time::Duration) {
     FLIGHT_US[step as usize].fetch_add(d.as_micros() as u64, Ordering::Relaxed);
+    match step {
+        Step::Landing => {
+            crate::slow_frames::add(crate::slow_frames::Counter::FlightWait, d.as_nanos() as u64)
+        }
+        Step::Preparing => crate::slow_frames::add(
+            crate::slow_frames::Counter::FlightPrepare,
+            d.as_nanos() as u64,
+        ),
+        Step::Launching => crate::slow_frames::add(
+            crate::slow_frames::Counter::FlightLaunch,
+            d.as_nanos() as u64,
+        ),
+        _ => {}
+    }
     // The submit worker's own share of the first three: what its busy line
     // breaks its host submissions into (other threads run flights too, a
     // present's drain).

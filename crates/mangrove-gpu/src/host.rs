@@ -3661,6 +3661,7 @@ impl Host {
     ) {
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        crate::slow_frames::add(crate::slow_frames::Counter::GpuRun, gpu.as_nanos() as u64);
         // The host resets a device whose submission runs for about 2 s.
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines = pipeline_names(runs.iter().map(|l| {
