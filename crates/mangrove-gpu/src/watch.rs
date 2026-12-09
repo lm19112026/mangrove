@@ -446,14 +446,14 @@ const ALIAS_CHUNK_SHIFT: u32 = 8;
 struct AliasMirror {
     map: BTreeMap<usize, Vec<usize>>,
     chunks: BTreeMap<usize, u32>,
-    /// `map` as runs, kept up to date page by page: `first -> (last, delta)`
-    /// where every page in `[first, last)` shows the same memory as exactly
-    /// one other page, at `page + delta`. A big aliased write is a few runs,
-    /// and the flights' footprints walk runs, not pages (35 ms a frame in
-    /// the 4K boat save when they walked pages).
-    runs: BTreeMap<usize, (usize, isize)>,
-    /// The pages of `map` with several links.
-    multi: BTreeMap<usize, Vec<usize>>,
+    /// `map` as runs, kept up to date page by page: `first -> (last, deltas)`
+    /// where every page `p` in `[first, last)` shows the same memory as the
+    /// pages `p + delta` for each delta (sorted). A mapping of a long range
+    /// at another address is one run however many pages it has, and the
+    /// flights' footprints walk runs, not pages (35 ms a frame in the 4K
+    /// boat save when they walked pages, and when the run held one delta
+    /// each, because the pages shown at several addresses had to be walked).
+    runs: BTreeMap<usize, (usize, Arc<[isize]>)>,
 }
 
 /// Page refreshes of the run view, and the microseconds they took.
@@ -463,41 +463,38 @@ impl AliasMirror {
     /// Makes the run view say what `map` says of `page`.
     fn refresh_runs(&mut self, page: usize) {
         let started = std::time::Instant::now();
-        if let Some((&first, &(last, delta))) = self.runs.range(..=page).next_back()
-            && last > page
+        if let Some((&first, (last, deltas))) = self.runs.range(..=page).next_back()
+            && *last > page
         {
+            let (last, deltas) = (*last, deltas.clone());
             self.runs.remove(&first);
             if first < page {
-                self.runs.insert(first, (page, delta));
+                self.runs.insert(first, (page, deltas.clone()));
             }
             if page + 1 < last {
-                self.runs.insert(page + 1, (last, delta));
+                self.runs.insert(page + 1, (last, deltas));
             }
         }
-        self.multi.remove(&page);
-        match self.map.get(&page).map(Vec::as_slice) {
-            Some([other]) => {
-                let delta = *other as isize - page as isize;
-                let (mut first, mut last) = (page, page + 1);
-                if let Some((&pf, &(pl, pd))) = self.runs.range(..page).next_back()
-                    && pl == page
-                    && pd == delta
-                {
-                    self.runs.remove(&pf);
-                    first = pf;
-                }
-                if let Some(&(nl, nd)) = self.runs.get(&(page + 1))
-                    && nd == delta
-                {
-                    self.runs.remove(&(page + 1));
-                    last = nl;
-                }
-                self.runs.insert(first, (last, delta));
+        if let Some(links) = self.map.get(&page).filter(|l| !l.is_empty()) {
+            let mut deltas: Vec<isize> = links.iter().map(|&o| o as isize - page as isize).collect();
+            deltas.sort_unstable();
+            let (mut first, mut last) = (page, page + 1);
+            let mut shared: Arc<[isize]> = deltas.into();
+            if let Some((&pf, (pl, pd))) = self.runs.range(..page).next_back()
+                && *pl == page
+                && **pd == *shared
+            {
+                shared = pd.clone();
+                first = pf;
+                self.runs.remove(&pf);
             }
-            Some(links) if !links.is_empty() => {
-                self.multi.insert(page, links.to_vec());
+            if let Some((nl, nd)) = self.runs.get(&(page + 1))
+                && **nd == *shared
+            {
+                last = *nl;
+                self.runs.remove(&(page + 1));
             }
-            _ => {}
+            self.runs.insert(first, (last, shared));
         }
         ALIAS_RUNS_BUILT[0].fetch_add(1, Ordering::Relaxed);
         ALIAS_RUNS_BUILT[1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -563,7 +560,6 @@ static ALIAS_MIRROR: RwLock<AliasMirror> = RwLock::new(AliasMirror {
     map: BTreeMap::new(),
     chunks: BTreeMap::new(),
     runs: BTreeMap::new(),
-    multi: BTreeMap::new(),
 });
 
 thread_local! {
@@ -3032,12 +3028,11 @@ pub(crate) fn alias_spans_of(spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
         }
         let (first, last) = (at / PAGE, to.div_ceil(PAGE));
         let before = mirror.runs.range(..first).next_back().filter(|(_, r)| r.0 > first);
-        for (&from, &(to, delta)) in before.into_iter().chain(mirror.runs.range(first..last)) {
-            let (from, to) = (from.max(first), to.min(last));
-            pages.push(((from as isize + delta) as usize, (to as isize + delta) as usize));
-        }
-        for (_, links) in mirror.multi.range(first..last) {
-            pages.extend(links.iter().map(|&p| (p, p + 1)));
+        for (&from, (to, deltas)) in before.into_iter().chain(mirror.runs.range(first..last)) {
+            let (from, to) = (from.max(first), (*to).min(last));
+            for &delta in deltas.iter() {
+                pages.push(((from as isize + delta) as usize, (to as isize + delta) as usize));
+            }
         }
     }
     drop(mirror);
@@ -5059,40 +5054,41 @@ pub(crate) mod tests {
         title_memory_remapped(b, 2 * PAGE);
     }
 
-    /// The run view says, page by page, what the map says (pages with one
-    /// link as runs, the rest as `multi`), whatever the order of changes.
+    /// The run view says, page by page, what the map says, whatever the
+    /// order of changes, and neighbouring pages with the same shifts are one
+    /// run.
     #[test]
     fn alias_mirror_runs_follow_random_links_and_removals() {
-        fn check(m: &AliasMirror) {
-            let mut from_runs: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-            let mut prev_end = None;
-            for (&first, &(last, delta)) in &m.runs {
-                assert!(first < last);
-                if let Some(end) = prev_end {
-                    assert!(first >= end, "runs overlap");
-                }
-                prev_end = Some(last);
-                for p in first..last {
-                    from_runs.insert(p, vec![(p as isize + delta) as usize]);
-                }
-            }
-            for (&p, l) in &m.multi {
-                assert!(l.len() > 1);
-                assert!(from_runs.insert(p, l.clone()).is_none());
-            }
-            assert_eq!(from_runs, m.map);
-            // Neighbouring pages with the same delta are one run.
-            let runs: Vec<_> = m.runs.iter().collect();
-            for w in runs.windows(2) {
-                assert!(!(w[0].1.0 == *w[1].0 && w[0].1.1 == w[1].1.1), "runs not joined");
+        fn empty() -> AliasMirror {
+            AliasMirror {
+                map: BTreeMap::new(),
+                chunks: BTreeMap::new(),
+                runs: BTreeMap::new(),
             }
         }
-        let mut m = AliasMirror {
-            map: BTreeMap::new(),
-            chunks: BTreeMap::new(),
-            runs: BTreeMap::new(),
-            multi: BTreeMap::new(),
-        };
+        fn check(m: &AliasMirror) {
+            let mut from_runs: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            let mut prev: Option<(usize, &Arc<[isize]>)> = None;
+            for (&first, (last, deltas)) in &m.runs {
+                assert!(first < *last && !deltas.is_empty());
+                if let Some((end, d)) = prev {
+                    assert!(first >= end, "runs overlap");
+                    assert!(!(first == end && **d == **deltas), "runs not joined");
+                }
+                prev = Some((*last, deltas));
+                for p in first..*last {
+                    let mut links: Vec<usize> = deltas.iter().map(|d| (p as isize + d) as usize).collect();
+                    links.sort_unstable();
+                    from_runs.insert(p, links);
+                }
+            }
+            let mut sorted = m.map.clone();
+            for l in sorted.values_mut() {
+                l.sort_unstable();
+            }
+            assert_eq!(from_runs, sorted);
+        }
+        let mut m = empty();
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move |n: usize| {
             seed ^= seed << 13;
@@ -5105,23 +5101,24 @@ pub(crate) mod tests {
             if next(4) == 0 {
                 m.remove_page(x);
             } else {
-                // Mostly a constant shift (runs), sometimes a second link.
+                // Mostly a constant shift (runs), sometimes another address.
                 let y = if next(5) == 0 { 2000 + next(60) } else { x + 5000 };
+                let z = x + 9000;
                 m.insert_link(x, y);
                 m.insert_link(y, x);
+                if next(3) == 0 {
+                    m.insert_link(x, z);
+                    m.insert_link(z, x);
+                }
             }
             if step % 7 == 0 {
                 check(&m);
             }
         }
         check(&m);
-        let mut mm = std::mem::replace(
-            &mut m,
-            AliasMirror { map: BTreeMap::new(), chunks: BTreeMap::new(), runs: BTreeMap::new(), multi: BTreeMap::new() },
-        );
         for p in 1000..1060 {
-            mm.remove_page(p);
-            check(&mm);
+            m.remove_page(p);
+            check(&m);
         }
     }
 
@@ -5131,7 +5128,6 @@ pub(crate) mod tests {
             map: BTreeMap::new(),
             chunks: BTreeMap::new(),
             runs: BTreeMap::new(),
-            multi: BTreeMap::new(),
         };
         let c0_p0 = 1usize << ALIAS_CHUNK_SHIFT;
         let c0_p2 = c0_p0 + 2;
