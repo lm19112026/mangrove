@@ -217,9 +217,34 @@ pub(crate) enum Count {
     /// on the host queue instead because the landing they wait for stages
     /// textures on the second lane.
     StagingHostQueue,
+    /// Flights to cut over both host queues that wait for a landing that
+    /// stages textures on the second lane, and of those the ones flown whole
+    /// on the host queue instead (`MANGROVE_CUT_STAGING_WHOLE=1`).
+    CutWithStages,
+    CutWhole,
 }
 
-const COUNTS: usize = Count::StagingHostQueue as usize + 1;
+const COUNTS: usize = Count::CutWhole as usize + 1;
+
+/// Tests: `MANGROVE_CUT_STAGING_WHOLE` (0: as the environment, 1: off, 2: on).
+#[cfg(test)]
+pub(crate) static TEST_CUT_WHOLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `MANGROVE_CUT_STAGING_WHOLE=1` (off by default; with
+/// `MANGROVE_SPLIT_LANDED_WAIT=1`): a flight that would be cut over both
+/// host queues and waits for a landing that stages textures on the second
+/// lane flies whole on the host queue behind the GPU wait, instead of
+/// landing that flight first on the CPU.
+pub(crate) fn cut_staging_whole() -> bool {
+    #[cfg(test)]
+    match TEST_CUT_WHOLE.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MANGROVE_CUT_STAGING_WHOLE"))
+}
 
 static COUNTERS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -595,7 +620,9 @@ pub(crate) fn log(frames: f64) {
                  done with a flight to its landing signal {:.2} ms per landing ({} landings); waits let go by the \
                  watchdog {}; of the flights prepared behind them, cut over both host queues: waiting on the GPU \
                  {:.1}, landed first for being cut {:.1} (MANGROVE_SPLIT_LANDED_WAIT {}); landed first for no GPU \
-                 wait here {:.1}; flown on the host queue instead of the second one for a landing that stages on it {:.1}",
+                 wait here {:.1}; flown on the host queue instead of the second one for a landing that stages on it {:.1}; \
+                 cut flights behind a landing with staging {:.1}, flown whole instead of cut for it {:.1} \
+                 (MANGROVE_CUT_STAGING_WHOLE {})",
                 per(Count::Behind as usize),
                 per(Count::GpuWaits as usize),
                 per(Count::Landed as usize),
@@ -608,6 +635,9 @@ pub(crate) fn log(frames: f64) {
                 if split_landed_wait() { "on" } else { "off" },
                 per(Count::NoWaitLanded as usize),
                 per(Count::StagingHostQueue as usize),
+                per(Count::CutWithStages as usize),
+                per(Count::CutWhole as usize),
+                if cut_staging_whole() { "on" } else { "off" },
             )
         }
     };

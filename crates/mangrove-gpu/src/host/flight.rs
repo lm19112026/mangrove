@@ -4030,7 +4030,7 @@ impl Host {
         // An all-compute piece flies whole on the second host queue instead
         // (`MANGROVE_ASYNC_COMPUTE_DIRECT=1`, D7): the cut is for mixed
         // pieces, which such a piece never is.
-        let splitting = split::applies()
+        let mut splitting = split::applies()
             && segments.iter().any(|s| split::is_compute(s))
             && !(use_async_queue && crate::host::async_compute_direct());
         let in_place_marks = marks_behind_enabled().then(|| marks_in_place(&segments, &prep.heaps));
@@ -4111,6 +4111,33 @@ impl Host {
         } else {
             None
         };
+        // `MANGROVE_CUT_STAGING_WHOLE=1`: a flight to cut over both host
+        // queues that waits on the GPU for a landing that stages textures
+        // on the second lane is not cut: the wait would stand at the head
+        // of that lane ahead of the staging copies the landing waits for
+        // (it landed the flight first on the CPU, site `InPlace`). It flies
+        // whole on the host queue behind the wait; the cut only spreads
+        // work over two queues, so nothing else changes.
+        if splitting && !hold && behind {
+            let waits_for_stages = landed_wait
+                .max(queued_wait)
+                .max(marks_wait)
+                .is_some_and(|v| {
+                    self.flight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .flights
+                        .iter()
+                        .any(|f| f.fence_value <= v && f.ledger.has_stages())
+                });
+            if waits_for_stages {
+                super::overlap::add(super::overlap::Count::CutWithStages, 1);
+                if super::overlap::cut_staging_whole() {
+                    super::overlap::add(super::overlap::Count::CutWhole, 1);
+                    splitting = false;
+                }
+            }
+        }
         let mut async_here = use_async_queue
             && !splitting
             && crate::host::async_compute_enabled()

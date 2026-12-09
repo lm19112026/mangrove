@@ -292,6 +292,10 @@ impl Fixture {
 /// Whether the flight behind flies whole on the second host queue
 /// (`MANGROVE_ASYNC_COMPUTE_DIRECT=1`), where the staging copies of the
 /// landing it waits for run too.
+/// B is taken for a title compute queue, so its flight is cut over both host
+/// queues (`split::note_queue`; needs `AnyMemory`).
+static B_CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 static B_ON_SECOND_QUEUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// How a list's texture is brought up to date.
@@ -375,7 +379,12 @@ fn once(host: &Host, mode: Mode, shape: Shape, writes: Writes, pause: bool, via:
     let b = fixture.reader_via(host, &out, via);
     let by_preparing = super::super::landed_by_preparing();
     let second = B_ON_SECOND_QUEUE.load(Ordering::Acquire);
-    if second {
+    let cut = B_CUT.load(Ordering::Acquire);
+    if cut {
+        super::super::split::note_queue(&b, true);
+        host.execute_flight1(vec![b.clone()], vec![]);
+        super::super::split::note_queue(&b, false);
+    } else if second {
         host.execute_flight1_on(vec![b], vec![], true, &[]);
     } else {
         host.execute_flight1(vec![b], vec![]);
@@ -399,12 +408,17 @@ fn once(host: &Host, mode: Mode, shape: Shape, writes: Writes, pause: bool, via:
     // landing whose staging copies run on that queue: it flies on the host
     // queue, behind the flight in the air all the same.
     let expected_in_air = match (queued_on, writes) {
+        // A flight cut over both queues behind a landing that stages
+        // textures lands it first, unless it flies whole
+        // (`MANGROVE_CUT_STAGING_WHOLE`).
+        (true, Writes::TheTexture) if cut && !overlap::cut_staging_whole() => 1,
         (true, _) | (_, Writes::Elsewhere) => 2,
         _ => 1,
     };
-    let expected_queued = usize::from(queued_on && matches!(writes, Writes::TheTexture));
+    let expected_queued =
+        usize::from(queued_on && matches!(writes, Writes::TheTexture) && expected_in_air == 2);
     let taken = first && in_air == expected_in_air;
-    if taken && queued_on && matches!(writes, Writes::TheTexture) {
+    if taken && queued_on && matches!(writes, Writes::TheTexture) && expected_in_air == 2 {
         assert_eq!(
             by_preparing, 0,
             "the preparation landed the flight in the air ({mode:?}, {writes:?}, {shape:?}, {via:?})"
@@ -763,5 +777,55 @@ fn ledger_on_a_flight_on_the_second_queue_never_waits_for_a_landing_that_stages_
             );
         });
     });
+    assert_eq!(forced(), before, "the watchdog let go of a wait");
+}
+
+/// `MANGROVE_CUT_STAGING_WHOLE=1`: a flight that would be cut over both host
+/// queues, behind a landing that stages the texture it reads on the second
+/// lane, flies whole on the host queue behind the GPU wait (no landing on the
+/// CPU, the texels those of a staging after the landing, nothing waits for
+/// anything); off, it lands that flight first, as before. Fast either way.
+#[test]
+fn a_cut_flight_behind_a_landing_with_stages_flies_whole_with_the_switch() {
+    let Some(host) = host() else {
+        return;
+    };
+    struct Reset(u8, u8);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::host::flight::ledger::TEST_MODE.store(self.0, Ordering::Release);
+            overlap::TEST_SPLIT_WAIT.store(self.1, Ordering::Release);
+            overlap::TEST_CUT_WHOLE.store(0, Ordering::Release);
+            B_CUT.store(false, Ordering::Release);
+        }
+    }
+    let _reset = Reset(
+        crate::host::flight::ledger::TEST_MODE.swap(
+            1 + crate::host::flight::ledger::Mode::On as u8,
+            Ordering::AcqRel,
+        ),
+        overlap::TEST_SPLIT_WAIT.swap(2, Ordering::AcqRel),
+    );
+    let _mode = StagingMode::new(Mode::On);
+    let _any = super::frame_pattern_tests::AnyMemory::on();
+    if !needs_gpu_wait(host) || !staging_behind::available(host) || !crate::host::gpu_copies::async_queue() {
+        return;
+    }
+    let forced = || overlap::counts()[overlap::Count::Forced as usize];
+    let before = forced();
+    B_CUT.store(true, Ordering::Release);
+    for whole in [false, true] {
+        overlap::TEST_CUT_WHOLE.store(if whole { 2 } else { 1 }, Ordering::Release);
+        let flown = || overlap::counts()[overlap::Count::CutWhole as usize];
+        let seen = || overlap::counts()[overlap::Count::CutWithStages as usize];
+        let (whole_before, seen_before) = (flown(), seen());
+        let started = Instant::now();
+        for via in [Via::List, Via::Heap] {
+            until_taken(|| once(host, Mode::On, TEXTURE_2D, Writes::TheTexture, true, via));
+        }
+        assert!(started.elapsed() < Duration::from_secs(2), "the flights waited for each other");
+        assert!(seen() > seen_before, "a cut flight met a landing with stages");
+        assert_eq!(flown() > whole_before, whole, "flown whole only with the switch");
+    }
     assert_eq!(forced(), before, "the watchdog let go of a wait");
 }
