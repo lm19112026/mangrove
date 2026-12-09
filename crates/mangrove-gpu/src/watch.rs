@@ -457,7 +457,7 @@ struct AliasMirror {
 }
 
 /// Page refreshes of the run view, and the microseconds they took.
-pub(crate) static ALIAS_RUNS_BUILT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+pub(crate) static ALIAS_RUNS_BUILT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 impl AliasMirror {
     /// Makes the run view say what `map` says of `page`.
@@ -3036,6 +3036,7 @@ pub(crate) fn alias_spans_of(spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
         }
     }
     drop(mirror);
+    ALIAS_RUNS_BUILT[2].fetch_add(pages.len() as u64, Ordering::Relaxed);
     pages.sort_unstable();
     let mut out: Vec<(usize, usize)> = Vec::with_capacity(pages.len());
     for (from, to) in pages {
