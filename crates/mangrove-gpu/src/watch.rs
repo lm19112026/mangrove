@@ -3015,13 +3015,27 @@ pub(crate) fn alias_spans(at: usize, len: usize) -> Vec<(usize, usize)> {
 }
 
 /// [`alias_spans`] of many byte ranges `[from, to)` at once (one lock, one
-/// view, one sort): the footprints of flights have thousands of them.
+/// view, no sort): the footprints of flights have thousands of them.
 pub(crate) fn alias_spans_of(spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
     if spans.is_empty() || ALIAS_COUNT.load(Ordering::Acquire) == 0 {
         return Vec::new();
     }
     let mirror = ALIAS_MIRROR.read().unwrap_or_else(|e| e.into_inner());
-    let mut pages: Vec<(usize, usize)> = Vec::new();
+    let (out, met) = alias_spans_in(&mirror, spans);
+    drop(mirror);
+    ALIAS_RUNS_BUILT[2].fetch_add(met, Ordering::Relaxed);
+    out
+}
+
+/// [`alias_spans_of`] on `mirror`, with the number of runs (times shifts)
+/// it met. Sorted, disjoint `spans` (what a sealed footprint holds) give,
+/// for each shift, ranges already in order, merged as sorted lists; any
+/// other input is sorted first.
+fn alias_spans_in(mirror: &AliasMirror, spans: &[(usize, usize)]) -> (Vec<(usize, usize)>, u64) {
+    let ordered = spans.windows(2).all(|w| w[0].1 <= w[1].0);
+    // Shift -> the page ranges that show the same memory at it.
+    let mut lists: Vec<(isize, Vec<(usize, usize)>)> = Vec::new();
+    let mut met = 0u64;
     for &(at, to) in spans {
         if to <= at {
             continue;
@@ -3031,22 +3045,55 @@ pub(crate) fn alias_spans_of(spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
         for (&from, (to, deltas)) in before.into_iter().chain(mirror.runs.range(first..last)) {
             let (from, to) = (from.max(first), (*to).min(last));
             for &delta in deltas.iter() {
-                pages.push(((from as isize + delta) as usize, (to as isize + delta) as usize));
+                met += 1;
+                let i = match lists.iter().position(|l| l.0 == delta) {
+                    Some(i) => i,
+                    None => {
+                        lists.push((delta, Vec::new()));
+                        lists.len() - 1
+                    }
+                };
+                let range = ((from as isize + delta) as usize, (to as isize + delta) as usize);
+                let list = &mut lists[i].1;
+                match list.last_mut() {
+                    Some(last) if ordered && range.0 <= last.1 => last.1 = last.1.max(range.1),
+                    _ => list.push(range),
+                }
             }
         }
     }
-    drop(mirror);
-    ALIAS_RUNS_BUILT[2].fetch_add(pages.len() as u64, Ordering::Relaxed);
-    pages.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(pages.len());
-    for (from, to) in pages {
-        let (from, to) = (from.saturating_mul(PAGE), to.saturating_mul(PAGE));
+    let to_bytes = |(from, to): (usize, usize)| (from.saturating_mul(PAGE), to.saturating_mul(PAGE));
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut push = |range: (usize, usize)| {
+        let (from, to) = to_bytes(range);
         match out.last_mut() {
             Some(last) if from <= last.1 => last.1 = last.1.max(to),
             _ => out.push((from, to)),
         }
+    };
+    if ordered && lists.len() <= 1 {
+        lists.into_iter().flat_map(|l| l.1).for_each(&mut push);
+    } else if ordered {
+        // K sorted lists: merged by their heads.
+        let mut heads: std::collections::BinaryHeap<std::cmp::Reverse<((usize, usize), usize, usize)>> =
+            std::collections::BinaryHeap::new();
+        for (i, l) in lists.iter().enumerate() {
+            if let Some(&r) = l.1.first() {
+                heads.push(std::cmp::Reverse((r, i, 0)));
+            }
+        }
+        while let Some(std::cmp::Reverse((range, i, at))) = heads.pop() {
+            push(range);
+            if let Some(&r) = lists[i].1.get(at + 1) {
+                heads.push(std::cmp::Reverse((r, i, at + 1)));
+            }
+        }
+    } else {
+        let mut all: Vec<(usize, usize)> = lists.into_iter().flat_map(|l| l.1).collect();
+        all.sort_unstable();
+        all.into_iter().for_each(&mut push);
     }
-    out
+    (out, met)
 }
 
 /// Alias links `(page, linked_pages)` for pages in `[at, at + len)` under
@@ -5120,6 +5167,71 @@ pub(crate) mod tests {
         for p in 1000..1060 {
             m.remove_page(p);
             check(&m);
+        }
+    }
+
+    /// The merge of sorted shift lists gives what sorting every range does,
+    /// on random maps and footprints (sorted or not).
+    #[test]
+    fn alias_spans_merge_equals_the_sort_of_every_range() {
+        let mut m = AliasMirror {
+            map: BTreeMap::new(),
+            chunks: BTreeMap::new(),
+            runs: BTreeMap::new(),
+        };
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..300 {
+            let x = 100 + next(400);
+            let shift = [7000usize, 9000, 13000][next(3)];
+            for z in [x + shift, x + shift * 2].into_iter().take(1 + next(2)) {
+                m.insert_link(x, z);
+                m.insert_link(z, x);
+            }
+        }
+        let reference = |spans: &[(usize, usize)]| {
+            let mut pages: Vec<(usize, usize)> = Vec::new();
+            for &(at, to) in spans {
+                let (first, last) = (at / PAGE, to.div_ceil(PAGE));
+                for p in first..last {
+                    pages.extend(m.map.get(&p).into_iter().flatten().map(|&o| (o, o + 1)));
+                }
+            }
+            pages.sort_unstable();
+            let mut out: Vec<(usize, usize)> = Vec::new();
+            for (f, t) in pages {
+                let (f, t) = (f * PAGE, t * PAGE);
+                match out.last_mut() {
+                    Some(l) if f <= l.1 => l.1 = l.1.max(t),
+                    _ => out.push((f, t)),
+                }
+            }
+            out
+        };
+        for round in 0..400 {
+            let mut spans: Vec<(usize, usize)> = (0..1 + next(6))
+                .map(|_| {
+                    let at = (50 + next(500)) * PAGE + next(PAGE);
+                    (at, at + 1 + next(40 * PAGE))
+                })
+                .collect();
+            if round % 2 == 0 {
+                spans.sort_unstable();
+                let mut joined: Vec<(usize, usize)> = Vec::new();
+                for s in spans {
+                    match joined.last_mut() {
+                        Some(l) if s.0 < l.1 => l.1 = l.1.max(s.1),
+                        _ => joined.push(s),
+                    }
+                }
+                spans = joined;
+            }
+            assert_eq!(alias_spans_in(&m, &spans).0, reference(&spans), "{spans:?}");
         }
     }
 
