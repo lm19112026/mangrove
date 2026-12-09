@@ -313,6 +313,35 @@ pub(crate) fn under_wine() -> bool {
     *WINE.get_or_init(shader_cache::under_wine)
 }
 
+/// `MANGROVE_NO_VOLUME_QUERY=1` (off by default): the pipeline workers'
+/// file calls that Wine answers through its mount manager
+/// (`File::metadata`, `fs::metadata`, `Path::is_file`, `fs::read`'s size
+/// hint, `canonicalize`) are replaced by ones that are not (a seek for the
+/// length, an open, no size hint). Such a call's completion runs as a system
+/// APC inside Wine's virtual memory lock; under Rosetta a thread was paused
+/// there by SIGUSR1 with the lock held, and every other thread then waited
+/// on it for good (#50; seen again in n128-spikes-s3-a: `mangrove-pipelines-0`
+/// in `NtQueryVolumeInformationFile`, nine threads on `virtual_mutex`).
+pub fn no_volume_query() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MANGROVE_NO_VOLUME_QUERY").is_some_and(|v| v != "0"))
+}
+
+/// `file`'s length: its metadata, or with [`no_volume_query`] a seek to the
+/// end and back (the file's position is kept).
+pub fn file_len(file: &mut std::fs::File) -> std::io::Result<u64> {
+    use std::io::{Seek, SeekFrom};
+    if !no_volume_query() {
+        return file.metadata().map(|m| m.len());
+    }
+    let here = file.stream_position()?;
+    let end = file.seek(SeekFrom::End(0))?;
+    if end != here {
+        file.seek(SeekFrom::Start(here))?;
+    }
+    Ok(end)
+}
+
 /// A whole file, read without asking for its size or other metadata.
 /// `std::fs::read` and `read_to_end` call `File::metadata()`, which Wine
 /// answers with `NtQueryVolumeInformationFile`: an ioctl to its mount
@@ -365,5 +394,23 @@ mod read_file_tests {
             assert_eq!(super::read_file(&path).unwrap(), data, "{len} bytes");
         }
         assert!(super::read_file(&dir.path().join("missing")).is_err());
+    }
+
+    /// `file_len` by seeking keeps the position and reports the length (the
+    /// switch is read once per process, so the seek path is run directly).
+    #[test]
+    fn a_seek_length_keeps_the_position() {
+        use std::io::{Read, Seek, SeekFrom};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        file.seek(SeekFrom::Start(3)).unwrap();
+        let end = file.seek(SeekFrom::End(0)).unwrap();
+        file.seek(SeekFrom::Start(3)).unwrap();
+        assert_eq!(end, super::file_len(&mut file).unwrap());
+        let mut rest = String::new();
+        file.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "3456789");
     }
 }

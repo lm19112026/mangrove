@@ -133,14 +133,19 @@ impl Cache {
         // Hash-identical misses in the same cache share one conversion.
         // Canonicalize the existing root so independent Cache instances and
         // root aliases converge, without changing the returned path.
-        let gate_path = std::fs::canonicalize(&self.root)?.join(
+        let root = if no_volume_query() {
+            std::path::absolute(&self.root)?
+        } else {
+            std::fs::canonicalize(&self.root)?
+        };
+        let gate_path = root.join(
             path.strip_prefix(&self.root)
                 .expect("cache key is under root"),
         );
         let flight = Flight::acquire(&gate_path);
         let _guard = flight.lock();
         // A preceding converter may have published while we were waiting.
-        if path.is_file() {
+        if published(&path) {
             return Ok(path);
         }
         let output = converter
@@ -166,11 +171,18 @@ impl Cache {
     }
 }
 
+/// `MANGROVE_NO_VOLUME_QUERY=1` (off by default; `mangrove_gpu::no_volume_query`): no file call that
+/// Wine answers through its mount manager (issue #50).
+fn no_volume_query() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MANGROVE_NO_VOLUME_QUERY").is_some_and(|v| v != "0"))
+}
+
 /// Whether `path` holds an entry. On Windows the file is opened instead of
 /// asked for its metadata (`Path::is_file`), whose volume serial number Wine
 /// gets from its mount manager. A folder does not open as a file there.
 fn published(path: &Path) -> bool {
-    if cfg!(windows) {
+    if cfg!(windows) || no_volume_query() {
         File::open(path).is_ok()
     } else {
         path.is_file()

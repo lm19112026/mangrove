@@ -49,6 +49,13 @@ fn dir() -> Option<&'static Path> {
     .as_deref()
 }
 
+/// `MANGROVE_NO_VOLUME_QUERY=1` (off by default; `mangrove_gpu::no_volume_query`): no file call that
+/// Wine answers through its mount manager (issue #50).
+fn no_volume_query() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MANGROVE_NO_VOLUME_QUERY").is_some_and(|v| v != "0"))
+}
+
 /// A file's size and modification time, as one number (0 if it is not there).
 fn identity(path: &Path) -> u64 {
     std::fs::metadata(path).map_or(0, |m| {
@@ -159,7 +166,23 @@ fn key_with(parts: &[&[u8]], env: &dyn Fn(&str) -> Option<String>) -> u128 {
 }
 
 fn read(path: &Path) -> Option<Converted> {
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = if no_volume_query() {
+        // `fs::read` asks the file's metadata for a size hint: a mount manager call under Wine.
+        use std::io::Read;
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut out = Vec::new();
+        let mut chunk = vec![0u8; 1 << 16];
+        loop {
+            match file.read(&mut chunk) {
+                Ok(0) => break out,
+                Ok(n) => out.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+    } else {
+        std::fs::read(path).ok()?
+    };
     let word = |at: usize| -> Option<u32> {
         Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
     };

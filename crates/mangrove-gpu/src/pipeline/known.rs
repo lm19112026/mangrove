@@ -86,8 +86,8 @@ fn book() -> Option<&'static Recorder> {
         ];
         for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
             let path = dir.join(file);
-            if std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
-                && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path)
+            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&path)
+                && crate::file_len(&mut f).is_ok_and(|len| len > end)
             {
                 let _ = f.set_len(end);
             }
@@ -239,10 +239,10 @@ fn append_bytes(mut out: impl Write, bytes: &mut Vec<u8>) -> std::io::Result<()>
 /// Calls `f` with each container's stage, hash, place and length; where the
 /// last whole one ends.
 fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
-    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else {
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else {
         return 0;
     };
-    let len = file.metadata().map_or(0, |m| m.len());
+    let len = crate::file_len(&mut file).unwrap_or(0);
     let mut file = std::io::BufReader::new(file);
     let mut at = 0;
     let mut head = [0u8; 37];
@@ -262,11 +262,11 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
 /// Calls `f` with each pipeline's number and entry; where the last whole one
 /// ends.
 fn walk_pipelines(dir: &Path, f: impl FnMut(usize, &[u8])) -> io::Result<u64> {
-    let file = match std::fs::File::open(dir.join(PIPELINES)) {
+    let mut file = match std::fs::File::open(dir.join(PIPELINES)) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         other => other?,
     };
-    let len = file.metadata()?.len();
+    let len = crate::file_len(&mut file)?;
     // Snapshot the length: writers may append while warm workers scan.
     scan_records(BufReader::with_capacity(64 << 10, file.take(len)), len, f)
 }
