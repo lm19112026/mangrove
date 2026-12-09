@@ -59,6 +59,67 @@ pub(crate) fn on() -> bool {
 /// `[busy_ns, detile_ns, batches, shown, stale_slot, skipped_written]`.
 pub(crate) static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// `MANGROVE_HEAP_WORKER_STATS=1`: the worker logs where its time and its lock
+/// waits go (the frame log's `diagnostics` build is not needed).
+fn stats_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MANGROVE_HEAP_WORKER_STATS"))
+}
+
+/// Contention counters, ns or counts since the last stats line:
+/// `[passes, loop1, loop2, snapshot, holds, swept, considered, push_wait, take_wait]`.
+const PASSES: usize = 0;
+const LOOP1: usize = 1;
+const LOOP2: usize = 2;
+const SNAPSHOT: usize = 3;
+const HOLDS: usize = 4;
+const SWEPT: usize = 5;
+const CONSIDERED: usize = 6;
+const PUSH_WAIT: usize = 7;
+const TAKE_WAIT: usize = 8;
+static CONT: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// Runs `f`, adding its wall time in ns to `CONT[slot]` when stats are on.
+fn timed<R>(slot: usize, f: impl FnOnce() -> R) -> R {
+    if !stats_on() {
+        return f();
+    }
+    let started = Instant::now();
+    let out = f();
+    CONT[slot].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    out
+}
+
+/// Prints and resets the contention counters, at most every 5 s.
+fn log_contention(last: &mut Instant, frames: &mut u64) {
+    if !stats_on() || last.elapsed().as_secs() < 5 {
+        return;
+    }
+    let presented = crate::queue::presented();
+    let n = presented.saturating_sub(*frames).max(1) as f64;
+    *frames = presented;
+    *last = Instant::now();
+    let c: [f64; 9] = std::array::from_fn(|i| CONT[i].swap(0, Relaxed) as f64);
+    let busy = STATS[0].load(Relaxed) as f64;
+    let ms = |i: usize| c[i] / 1e6 / n;
+    tracing::info!(
+        "heap worker stats per frame: {:.1} passes; ms: loop 1 {:.1}, loop 2 {:.1} \
+         (view snapshot {:.1}, holds {:.1}); {:.0} views swept, {:.0} considered; \
+         lock waits ms: ready push {:.2}, ready take (submit side) {:.2}; \
+         busy since start {:.0} ms",
+        c[PASSES] / n,
+        ms(LOOP1),
+        ms(LOOP2),
+        ms(SNAPSHOT),
+        ms(HOLDS),
+        c[SWEPT] / n,
+        c[CONSIDERED] / n,
+        ms(PUSH_WAIT),
+        ms(TAKE_WAIT),
+        busy / 1e6,
+    );
+}
+
 /// Flush a ready batch to `Host::execute` once it accumulates this many staging
 /// bytes or this much wall time, so newly streamed textures appear promptly.
 const BATCH_BYTES: u64 = 48 << 20;
@@ -310,7 +371,7 @@ pub(crate) fn take_ready() -> ReadyDrain {
         };
     }
     let batches = {
-        let mut ready = lock(&READY);
+        let mut ready = timed(TAKE_WAIT, || lock(&READY));
         READY_COUNT.store(0, Relaxed);
         READY_BYTES.store(0, Relaxed);
         std::mem::take(&mut *ready)
@@ -403,7 +464,7 @@ impl Batch {
             return_staging(chunks, oversize);
             return;
         };
-        let mut ready = lock(&READY);
+        let mut ready = timed(PUSH_WAIT, || lock(&READY));
         ready.push(ReadyBatch {
             uploads,
             chunks,
@@ -519,7 +580,10 @@ fn worker() {
     let Some(job) = JOB.get() else {
         return;
     };
+    let mut last_log = Instant::now();
+    let mut last_frames = crate::queue::presented();
     loop {
+        log_contention(&mut last_log, &mut last_frames);
         let heap = {
             let mut heaps = lock(&job.heaps);
             loop {
@@ -543,6 +607,7 @@ fn worker() {
             process_heap(heap.heap());
         }
         STATS[0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        CONT[PASSES].fetch_add(1, Relaxed);
         while make_way() {
             std::thread::yield_now();
         }
@@ -569,6 +634,7 @@ fn process_heap(heap: &Heap) {
 
     // 1. Queued texture slots: Tier-0 GPU read-marks first, then PR #1246 fair
     //    1:1 interleaving of retries and fresh slots.
+    let loop1 = Instant::now();
     let due = host.texture_slots_due(frame, 4096);
     for (index, write) in due {
         if make_way() || READY_BYTES.load(Relaxed) >= MAX_READY_BYTES {
@@ -698,19 +764,27 @@ fn process_heap(heap: &Heap) {
 
     // 2. Refresh already-published `used_recently()` textures whose title memory
     //    changed (e.g. streamed mip arrivals or dynamic CPU-updated textures).
-    for r in host.viewed.texture_resources() {
+    if stats_on() {
+        CONT[LOOP1].fetch_add(loop1.elapsed().as_nanos() as u64, Relaxed);
+    }
+    let loop2 = Instant::now();
+    let views = timed(SNAPSHOT, || host.viewed.texture_resources());
+    CONT[SWEPT].fetch_add(views.len() as u64, Relaxed);
+    let _loop2 = Loop2(loop2);
+    for r in views {
         if make_way() || READY_BYTES.load(Relaxed) >= MAX_READY_BYTES {
             break;
         }
         if !handled_resources.insert(r) {
             continue;
         }
-        let Some(held) = crate::resource::hold(r as This) else {
+        let Some(held) = timed(HOLDS, || crate::resource::hold(r as This)) else {
             continue;
         };
         let Some(copy) = crate::resource::made_copy(r as This) else {
             continue;
         };
+        CONT[CONSIDERED].fetch_add(1, Relaxed);
         if !copy.used_recently()
             || !copy.title_written()
             || copy.host_written.load(Relaxed)
@@ -740,6 +814,17 @@ fn process_heap(heap: &Heap) {
                 },
                 sz,
             );
+        }
+    }
+}
+
+/// Adds loop 2's wall time to the stats when it ends, however it ends.
+struct Loop2(Instant);
+
+impl Drop for Loop2 {
+    fn drop(&mut self) {
+        if stats_on() {
+            CONT[LOOP2].fetch_add(self.0.elapsed().as_nanos() as u64, Relaxed);
         }
     }
 }
