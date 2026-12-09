@@ -3289,6 +3289,9 @@ pub(crate) fn log_frame(frames: f64) {
     super::held::log(frames);
     super::overlap::log(frames);
     super::launchwaits::log(frames);
+    if let Some(l) = super::launchwaits::lock_line(frames, &LAND_NAMES) {
+        tracing::info!("{l}");
+    }
     cpu_reads::log(frames);
     staging_behind::log(frames);
     ledger::log(frames, LAND_US[1][LAND_PHASES].load(Ordering::Relaxed) as f64 / frames.max(f64::MIN_POSITIVE));
@@ -3865,7 +3868,10 @@ impl Host {
         let asked = std::time::Instant::now();
         let mut submitted = {
             let _t = super::launchwaits::time(super::launchwaits::Site::SubmittedLock);
-            crate::hang::lock(&self.submitted, &HANG_SUBMITTED)
+            let begun = super::launchwaits::lock_wait_begin();
+            let held = crate::hang::lock(&self.submitted, &HANG_SUBMITTED);
+            super::launchwaits::lock_wait_end(begun);
+            held
         };
         let _holding = Holding::enter();
         let ahead = prep_ahead_enabled();
@@ -5360,6 +5366,7 @@ impl LandClock {
 
     fn lap(&mut self, phase: LandPhase) {
         let now = std::time::Instant::now();
+        super::launchwaits::lock_phase(phase as usize, self.last, now);
         self.us[phase as usize] += now.duration_since(self.last).as_micros() as u64;
         self.last = now;
     }
