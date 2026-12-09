@@ -2199,7 +2199,8 @@ pub(crate) fn ahead_of_unknown() -> bool {
 /// land it meanwhile, and what waits on its fences or bottom-of-pipe writes
 /// would wait for the rest of the preparation.
 pub(crate) fn land_if_done() {
-    if !spec_prep_enabled() {
+    // Only the settle's flights, with `MANGROVE_COPY_SHOWN_SETTLE` alone.
+    if !spec_prep_enabled() && !(copy_shown_settle_enabled() && ahead_of_unknown()) {
         return;
     }
     let Some((host, _)) = PREPARING_AHEAD.with(std::cell::Cell::get) else {
@@ -2296,6 +2297,50 @@ pub(crate) fn spec_prep_enabled() -> bool {
     })
 }
 
+/// Tests: `MANGROVE_COPY_SHOWN_SETTLE` (0: as the environment, 1: off, 2: on).
+#[cfg(test)]
+pub(crate) static TEST_COPY_SHOWN_SETTLE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// `MANGROVE_COPY_SHOWN_SETTLE=1` (off by default; needs
+/// `MANGROVE_PREP_AHEAD=ranges`): `MANGROVE_SPEC_PREP`'s settle, only for a
+/// flight whose landing writes are all known except that a host copy shows
+/// pages they write ([`Unknown::CopyShown`]). A preparation behind it runs
+/// the lists' steps first, noting every ask a clean copy answered; the
+/// flight then lands, and each noted copy that is not clean now (its tracker
+/// heard of the write at the landing) is asked again, as after a landing.
+/// Flights with any other unknown write are landed first as without it, and
+/// nothing else of `MANGROVE_SPEC_PREP` (title copies behind, heap syncs on
+/// another thread) is switched on.
+pub(crate) fn copy_shown_settle_enabled() -> bool {
+    #[cfg(test)]
+    match TEST_COPY_SHOWN_SETTLE.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return prep_ranges_enabled(),
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MANGROVE_COPY_SHOWN_SETTLE");
+        if on && !prep_ranges_enabled() {
+            tracing::warn!("MANGROVE_COPY_SHOWN_SETTLE=1 needs MANGROVE_PREP_AHEAD=ranges, and is off without it");
+        } else if on {
+            tracing::info!(
+                "host submissions prepared behind flights writing pages a host copy shows settle after their landing (MANGROVE_COPY_SHOWN_SETTLE=1)"
+            );
+        }
+        on
+    }) && prep_ranges_enabled()
+}
+
+/// Whether a preparation behind a flight with unknown landing writes settles
+/// (`MANGROVE_SPEC_PREP=1`, or `MANGROVE_COPY_SHOWN_SETTLE=1` where the
+/// flight's only unknown write is [`Unknown::CopyShown`]; the other unknowns
+/// are never taken without the first, [`HostList::ahead_writes`]).
+pub(crate) fn settle_enabled() -> bool {
+    spec_prep_enabled() || copy_shown_settle_enabled()
+}
+
 /// Whether a landing since the last [`take_made_read`] made views shaders
 /// read ([`note_made_read`]).
 static MADE_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2303,7 +2348,7 @@ static MADE_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// A landing made the views shaders read and found null
 /// (`descriptor::make_read`): a settle syncs the heaps again.
 pub(crate) fn note_made_read() {
-    if spec_prep_enabled() {
+    if settle_enabled() {
         MADE_READ.store(true, Ordering::Release);
     }
 }
@@ -3158,7 +3203,7 @@ fn note_settle_why(why: u8) {
 /// `MANGROVE_SPEC_PREP=1`.
 fn settle_why_line(frames: f64) -> Option<String> {
     let n = SETTLE_WHY.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    if !spec_prep_enabled() {
+    if !settle_enabled() {
         return None;
     }
     let per = |i: usize| n[i] as f64 / frames.max(f64::MIN_POSITIVE);
@@ -3487,7 +3532,7 @@ pub(crate) fn log_frame(frames: f64) {
         );
     }
     let spec = crate::spec_prep::take();
-    if spec_prep_enabled()
+    if settle_enabled()
         && let Some(line) = crate::spec_prep::report(&spec, frames)
     {
         tracing::info!("{line}");
@@ -4012,7 +4057,7 @@ impl Host {
                 // A host copy shows what they write and nothing settles
                 // (`Writes::behind`): they land first, as flights whose
                 // writes are not known.
-                if all.unknown != 0 && !spec_prep_enabled() {
+                if all.unknown != 0 && !settle_enabled() {
                     shown = true;
                     (false, None)
                 } else {
@@ -8453,6 +8498,25 @@ void main() {
         ] {
             assert!(line.contains(part), "{part:?} in {line:?}");
         }
+    }
+
+    /// `MANGROVE_COPY_SHOWN_SETTLE`: the settle is on for flights whose only
+    /// unknown write is a host copy showing their pages, without the rest of
+    /// `MANGROVE_SPEC_PREP` (which also takes the other unknowns, title
+    /// copies behind and the early landing of any flight).
+    #[test]
+    fn copy_shown_settle_is_not_spec_prep() {
+        let _mode = ModeGuard::with_mode(true, false, 3, false);
+        assert!(!settle_enabled());
+        TEST_COPY_SHOWN_SETTLE.store(2, Ordering::Release);
+        assert!(settle_enabled(), "the settle for a shown copy");
+        assert!(!spec_prep_enabled(), "nothing else of the spec prep");
+        // No flight is being prepared behind: no early landing either.
+        assert!(!ahead_of_unknown());
+        land_if_done();
+        TEST_COPY_SHOWN_SETTLE.store(1, Ordering::Release);
+        assert!(!settle_enabled());
+        TEST_COPY_SHOWN_SETTLE.store(0, Ordering::Release);
     }
 
     /// `MANGROVE_SYNC_LANDS=1`: behind a flight whose landing writes title

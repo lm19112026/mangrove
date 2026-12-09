@@ -3340,7 +3340,7 @@ impl Host {
         // heaps' views are brought up to date below.
         // `MANGROVE_SPEC_PREP=1`: views a landing makes from here on are
         // synced again at a settle.
-        if flight::spec_prep_enabled() {
+        if flight::settle_enabled() {
             flight::take_made_read();
         }
         #[cfg(feature = "diagnostics")]
