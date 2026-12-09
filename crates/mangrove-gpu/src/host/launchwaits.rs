@@ -154,12 +154,78 @@ fn line(parts: &[(usize, f64, f64, f64, f64)]) -> String {
     )
 }
 
+/// One landing site: where `finish_flight_locked` was called from, on which
+/// thread: landings, microseconds, the longest in microseconds.
+type Caller = (&'static str, u32, String, u64, u64, u64);
+
+static CALLERS: std::sync::Mutex<Vec<Caller>> = std::sync::Mutex::new(Vec::new());
+
+/// Times a landing of flights in the air asked for from `at`, by caller and
+/// thread (`flights in the air` false: nothing is timed, nothing lands).
+pub(crate) fn time_caller(at: &'static std::panic::Location<'static>, in_air: bool) -> CallerTimer {
+    CallerTimer((on() && in_air).then(|| (at, Instant::now())))
+}
+
+pub(crate) struct CallerTimer(Option<(&'static std::panic::Location<'static>, Instant)>);
+
+impl Drop for CallerTimer {
+    fn drop(&mut self) {
+        let Some((at, started)) = self.0 else { return };
+        let us = started.elapsed().as_micros() as u64;
+        let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+        let mut callers = CALLERS.lock().unwrap_or_else(|e| e.into_inner());
+        match callers
+            .iter_mut()
+            .find(|c| c.0 == at.file() && c.1 == at.line() && c.2 == thread)
+        {
+            Some(c) => {
+                c.3 += 1;
+                c.4 += us;
+                c.5 = c.5.max(us);
+            }
+            None => callers.push((at.file(), at.line(), thread, 1, us, us)),
+        }
+    }
+}
+
+/// The landings with flights in the air since the last line, per frame, by
+/// caller (file:line) and thread, longest total first.
+fn callers_line(frames: f64) -> Option<String> {
+    let mut callers = std::mem::take(&mut *CALLERS.lock().unwrap_or_else(|e| e.into_inner()));
+    if callers.is_empty() {
+        return None;
+    }
+    let frames = frames.max(f64::MIN_POSITIVE);
+    callers.sort_by_key(|c| std::cmp::Reverse(c.4));
+    let text: Vec<String> = callers
+        .iter()
+        .map(|c| {
+            format!(
+                "{}:{} on {} {:.2} ms ({:.1} landings, longest {:.2} ms)",
+                c.0.rsplit(['/', '\\']).next().unwrap_or(c.0),
+                c.1,
+                c.2,
+                c.4 as f64 / 1e3 / frames,
+                c.3 as f64 / frames,
+                c.5 as f64 / 1e3
+            )
+        })
+        .collect();
+    Some(format!(
+        "MANGROVE_LAUNCH_WAITS: landings of flights in the air per frame, by who asked: {}",
+        text.join("; ")
+    ))
+}
+
 /// The frame report's line over `frames` frames.
 pub(crate) fn log(frames: f64) {
     if !on() {
         return;
     }
     tracing::info!("{}", line(&take(frames)));
+    if let Some(l) = callers_line(frames) {
+        tracing::info!("{l}");
+    }
 }
 
 #[cfg(test)]

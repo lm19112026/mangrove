@@ -2043,6 +2043,7 @@ pub(crate) fn land_ahead(why: Early) {
         let prepared = PREP_AT.with(|c| c.get()).map(|at| landing.duration_since(at));
         {
             let _t = super::launchwaits::time(super::launchwaits::Site::LandAhead);
+            let _by = super::launchwaits::time_caller(std::panic::Location::caller(), true);
             host.finish_flight_locked_for(submitted, None, None, Some(why));
         }
         crate::frame_note::note(crate::frame_note::Kind::Landing, landing.elapsed());
@@ -5018,6 +5019,7 @@ impl Host {
 
     /// Waits for and lands every flight in the air now. Returns `true` if a
     /// flight was landed by this call.
+    #[track_caller]
     pub(crate) fn finish_flight_now(&self) -> bool {
         if !self.has_in_flight() {
             return false;
@@ -5034,12 +5036,14 @@ impl Host {
     /// `waited_at`, when provided by `mangrove-flight`, records the exact
     /// instant the GPU fence completed so lock-wait latency is never billed
     /// as GPU execution time.
+    #[track_caller]
     pub(super) fn finish_flight_locked(
         &self,
         submitted: &mut u64,
         only_if_fence: Option<u64>,
         waited_at: Option<std::time::Instant>,
     ) -> bool {
+        let _by = super::launchwaits::time_caller(std::panic::Location::caller(), self.has_in_flight());
         self.finish_flight_locked_for(submitted, only_if_fence, waited_at, None)
     }
 
