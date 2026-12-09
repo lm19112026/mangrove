@@ -104,6 +104,24 @@ pub(crate) fn config() -> Config {
 pub(crate) static PARTS_ON_WORKERS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// `MANGROVE_ENCODE_LANE_PARTS=1` (off by default; needs the relaxed
+/// `MANGROVE_ENCODE_PARALLEL`): a submission on the second lane is cut into
+/// parts like one on the first. A part carries its lane (`Batch::part_of`):
+/// the lane's Metal queue, fence chain and order, and its commits keep
+/// the lane's order through the submission's `Gate`; the caller still
+/// returns only once every part is committed, so the two lanes' commit
+/// order is what it was from one thread.
+pub(crate) fn lane_parts() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MANGROVE_ENCODE_LANE_PARTS").is_ok_and(|v| !v.is_empty() && v != "0");
+        if on {
+            eprintln!("mangrove-d3d12: second-lane submissions are encoded in parts too (MANGROVE_ENCODE_LANE_PARTS)");
+        }
+        on
+    })
+}
+
 /// Commands a part takes at least (`MANGROVE_D3D12_ENCODE_PART_MIN`, 384;
 /// 1 in tests, to cut small submissions too): smaller submissions stay on
 /// one thread.
@@ -237,7 +255,7 @@ pub(crate) fn decide(lists: &[Arc<Recorded>], batch: &Batch) -> Plan {
     if order::mode() != order::Mode::Chain || submit::sync() || submit::profile() || trace_on() {
         return Plan::Serial(Why::Order);
     }
-    if batch.lane != 0 || (!cfg.relaxed && lanes::active()) {
+    if (batch.lane != 0 && !(cfg.relaxed && lane_parts())) || (!cfg.relaxed && lanes::active()) {
         return Plan::Serial(Why::Lane);
     }
     if submit::hold_state() != 0 {

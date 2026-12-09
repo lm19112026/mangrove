@@ -225,6 +225,7 @@ impl SpanClassifier {
         } else {
             #[cfg(test)]
             SPAN_HASHES.with(|c| c.set(c.get() + 1));
+            let _t = bytes::time(bytes::Part::Hash);
             TrackedSubresource::Hashed(span_hash::hash(&read[a..b]))
         };
         if let Some((prev_span, prev_state)) = self.last.replace((span, state)) {
@@ -808,12 +809,12 @@ fn copies(
     (buffer, at): (&ID3D12Resource, u64),
     subresources: &[Sub],
 ) {
-    let packed = staging.packed_band(subresources);
-    for (i, band) in subresources {
+    let _t = bytes::time(bytes::Part::Copies);
+    let place = staging.placement(subresources);
+    let packed = place.band();
+    for (k, (i, band)) in subresources.iter().enumerate() {
         let i = *i as usize;
-        let mut footprint = packed
-            .as_ref()
-            .map_or(staging.footprints[i], |b| b.footprint);
+        let mut footprint = place.footprint(staging, k, i);
         footprint.Offset += at;
         let footprint = &footprint;
         #[cfg(feature = "diagnostics")]
@@ -821,7 +822,7 @@ fn copies(
             let f = footprint.Footprint;
             // SAFETY: live resources.
             let (gpu, d) = unsafe { (buffer.GetGPUVirtualAddress(), texture.GetDesc()) };
-            let rows = packed.as_ref().map_or(staging.rows[i], |b| b.rows);
+            let rows = place.rows(staging, i);
             let len = u64::from(f.RowPitch) * u64::from(rows) * u64::from(f.Depth);
             list.note_read(
                 || {
@@ -856,7 +857,7 @@ fn copies(
         // its last user left.
         let f = footprint.Footprint;
         let block = staging.layout.desc.block.max(1);
-        match (&packed, band) {
+        match (packed, band) {
             (Some(band), _) => list.copy_texture_region(&to, 0, band.top, 0, &from, None),
             (None, Some(r)) if *r != (0..staging.rows[i]) => {
                 let (top, bottom) = (r.start * block, (r.end * block).min(f.Height));
@@ -886,6 +887,95 @@ pub(crate) type Upload = (ID3D12Resource, u64, Vec<Sub>);
 /// A subresource a refresh detiled, and its rows (in elements, every depth
 /// slice) if only those were.
 pub(crate) type Sub = (u32, Option<std::ops::Range<u32>>);
+
+/// Where an upload's subresources lie in its staging space
+/// ([`Staging::placement`]).
+enum Placement {
+    /// One 2D band, staged from row zero ([`Staging::packed_band`]).
+    Band(PackedBand),
+    /// At the texture's copyable footprints' offsets: space for the whole
+    /// texture.
+    Footprints,
+    /// One after another, each at the offset given (by its place in the
+    /// upload's list), in that many bytes.
+    Compact(Vec<u64>, u64),
+}
+
+impl Placement {
+    fn band(&self) -> Option<&PackedBand> {
+        match self {
+            Placement::Band(band) => Some(band),
+            _ => None,
+        }
+    }
+
+    /// The staging space it takes, of a texture whose whole staging is
+    /// `whole` bytes.
+    fn bytes(&self, whole: u64) -> u64 {
+        match self {
+            Placement::Band(band) => band.bytes(),
+            Placement::Footprints => whole,
+            Placement::Compact(_, bytes) => *bytes,
+        }
+    }
+
+    /// The footprint of the `k`th subresource of the upload, subresource
+    /// `i` of `staging`, from the space's start.
+    fn footprint(
+        &self,
+        staging: &Staging,
+        k: usize,
+        i: usize,
+    ) -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+        match self {
+            Placement::Band(band) => band.footprint,
+            Placement::Footprints => staging.footprints[i],
+            Placement::Compact(offsets, _) => {
+                let mut f = staging.footprints[i];
+                f.Offset = offsets[k];
+                f
+            }
+        }
+    }
+
+    /// Rows of the `k`th subresource of the upload, subresource `i`.
+    fn rows(&self, staging: &Staging, i: usize) -> u32 {
+        match self {
+            Placement::Band(band) => band.rows,
+            _ => staging.rows[i],
+        }
+    }
+}
+
+/// `MANGROVE_STAGING_COMPACT=1` (off by default): a texture refresh that
+/// detiles only some of the texture's subresources takes staging space for
+/// those only, one after another ([`Staging::placement`]), not for the whole
+/// texture at its copyable footprints' offsets. Constant for the process
+/// (the detile and the copy recording both ask).
+fn staging_compact() -> bool {
+    #[cfg(test)]
+    match TEST_COMPACT.with(std::cell::Cell::get) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MANGROVE_STAGING_COMPACT");
+        if on {
+            tracing::info!(
+                "texture refreshes take staging space for the subresources they detile only (MANGROVE_STAGING_COMPACT=1)"
+            );
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests, for the thread: 1 off, 2 on, 0 the switch.
+    pub(crate) static TEST_COMPACT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
 
 /// A partial 2D subresource staged starting at row zero.
 struct PackedBand {
@@ -1441,6 +1531,7 @@ impl Staging {
                     ranges += 1;
                 }
             });
+            let reading_time = bytes::time(bytes::Part::Read);
             let (bytes, zeroed_bytes) = read_tracked_spans(
                 read,
                 start,
@@ -1459,6 +1550,7 @@ impl Staging {
                     crate::host::copy_tracked_texture(dst, src);
                 },
             );
+            drop(reading_time);
             bytes::tracked_read(bytes);
             #[cfg(feature = "diagnostics")]
             if reading.is_some() {
@@ -1620,6 +1712,43 @@ impl Staging {
         (size, buffer.map(|(b, at)| (b, at, fresh)))
     }
 
+    /// Where the subresources of an upload lie in its staging space: one 2D
+    /// band from row zero ([`Staging::packed_band`]); else, with
+    /// [`staging_compact`], only they, one after another (512-byte aligned,
+    /// as placed footprints must be), each with its footprint's pitch and
+    /// rows, if that takes less than the whole texture; else at the
+    /// texture's copyable footprints, space for the whole texture.
+    ///
+    /// The whole texture's space was taken for any detile but a single band:
+    /// one mip of a 4096x4096 BC7 texture took 22 MB, a staging chunk of its
+    /// own (made new, about 4 ms under Wine), a texture over 32 MB a buffer of
+    /// its own (old line, run mt167: the "detiling" of 0.7 MB of rows cost
+    /// 21 ms a frame, where the detile itself runs at about 20 GB/s).
+    fn placement(&self, subresources: &[Sub]) -> Placement {
+        if let Some(band) = self.packed_band(subresources) {
+            return Placement::Band(band);
+        }
+        if !staging_compact() {
+            return Placement::Footprints;
+        }
+        let mut at = 0u64;
+        let offsets: Vec<u64> = subresources
+            .iter()
+            .map(|(i, _)| {
+                let i = *i as usize;
+                let offset = at.next_multiple_of(512);
+                let f = self.footprints[i].Footprint;
+                at = offset
+                    + u64::from(f.RowPitch) * u64::from(self.rows[i]) * u64::from(f.Depth);
+                offset
+            })
+            .collect();
+        if at.max(1) >= self.size {
+            return Placement::Footprints;
+        }
+        Placement::Compact(offsets, at.max(1))
+    }
+
     /// A single partial 2D band can use a short placed footprint. Other
     /// uploads keep the staging layout returned by GetCopyableFootprints.
     fn packed_band(&self, subresources: &[Sub]) -> Option<PackedBand> {
@@ -1666,11 +1795,15 @@ impl Staging {
         subresources: &[Sub],
         alloc: &mut dyn FnMut(u64) -> Option<(ID3D12Resource, u64, *mut u8)>,
     ) -> Option<(ID3D12Resource, u64)> {
-        let packed = self.packed_band(subresources);
-        let size = packed.as_ref().map_or(self.size, PackedBand::bytes);
+        let place = self.placement(subresources);
+        let packed = place.band();
+        let size = place.bytes(self.size);
         #[cfg(feature = "diagnostics")]
         let allocating = time_texture_upload(C::TextureAllocUs);
+        let space = bytes::time(bytes::Part::Space);
         let (buffer, at, data) = alloc(size)?;
+        drop(space);
+        let _detiling = bytes::time(bytes::Part::Detile);
         #[cfg(feature = "diagnostics")]
         drop(allocating);
         #[cfg(feature = "diagnostics")]
@@ -1689,13 +1822,11 @@ impl Staging {
         }
         #[cfg(feature = "diagnostics")]
         let _detiling = time_texture_upload(C::TextureDetileUs);
-        for (i, band) in subresources {
+        for (k, (i, band)) in subresources.iter().enumerate() {
             let i = *i;
             let (mip, slice) = (i % self.mips, i / self.mips);
-            let footprint = packed
-                .as_ref()
-                .map_or(self.footprints[i as usize], |b| b.footprint);
-            let rows = packed.as_ref().map_or(self.rows[i as usize], |b| b.rows);
+            let footprint = place.footprint(self, k, i as usize);
+            let rows = place.rows(self, i as usize);
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
             let len = subresource_len(footprint.Offset, pitch, rows, f.Depth, size);
@@ -1704,7 +1835,7 @@ impl Staging {
             // GetCopyableFootprints does not pad the final row of the last subresource.
             let linear =
                 unsafe { std::slice::from_raw_parts_mut(data.add(footprint.Offset as usize), len) };
-            let done = match (&packed, band) {
+            let done = match (packed, band) {
                 (Some(_), Some(r)) => {
                     self.layout
                         .detile_packed_rows(tiled, mip, slice, linear, pitch, r.clone())
@@ -1829,6 +1960,7 @@ fn read_changed(
     scratch: &mut [u8],
     read: impl Fn(usize, &mut [u8]) -> bool,
 ) -> Option<Vec<(usize, usize)>> {
+    let _t = bytes::time(bytes::Part::Read);
     last.read.resize(size, 0);
     if !last.valid {
         // Not the memory's yet (never read, or a read failed part way):
@@ -2261,6 +2393,7 @@ pub(crate) mod tests {
     use super::*;
 
     mod compact_upload;
+    mod compact_placement;
     mod direct_tracked;
 
     pub(crate) fn untracked_bytes(staging: &Staging) -> Vec<(usize, usize)> {
@@ -3188,8 +3321,8 @@ pub(crate) mod tests {
                 .Map(0, None, Some(&mut ptr))
                 .expect("map upload buffer")
         };
-        let packed = staging.packed_band(subresources);
-        let byte_off = match packed {
+        let place = staging.placement(subresources);
+        let byte_off = match place.band() {
             Some(band) => {
                 let first = band.top / staging.layout.desc.block.max(1);
                 let first = first as usize * band.footprint.Footprint.RowPitch as usize;
@@ -3198,7 +3331,13 @@ pub(crate) mod tests {
                         .checked_sub(first)
                         .expect("row is in the packed band")
             }
-            None => (*at + staging.footprints[sub].Offset) as usize + offset,
+            None => {
+                let k = subresources
+                    .iter()
+                    .position(|s| s.0 as usize == sub)
+                    .expect("the subresource was uploaded");
+                (*at + place.footprint(staging, k, sub).Offset) as usize + offset
+            }
         };
         // SAFETY: `byte_off` is inside the mapped staging buffer.
         let value = unsafe { ptr.cast::<u8>().add(byte_off).read() };

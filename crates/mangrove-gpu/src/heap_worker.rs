@@ -59,6 +59,67 @@ pub(crate) fn on() -> bool {
 /// `[busy_ns, detile_ns, batches, shown, stale_slot, skipped_written]`.
 pub(crate) static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// `MANGROVE_HEAP_WORKER_STATS=1`: the worker logs where its time and its lock
+/// waits go (the frame log's `diagnostics` build is not needed).
+fn stats_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MANGROVE_HEAP_WORKER_STATS"))
+}
+
+/// Contention counters, ns or counts since the last stats line:
+/// `[passes, loop1, loop2, snapshot, holds, swept, considered, push_wait, take_wait]`.
+const PASSES: usize = 0;
+const LOOP1: usize = 1;
+const LOOP2: usize = 2;
+const SNAPSHOT: usize = 3;
+const HOLDS: usize = 4;
+const SWEPT: usize = 5;
+const CONSIDERED: usize = 6;
+const PUSH_WAIT: usize = 7;
+const TAKE_WAIT: usize = 8;
+static CONT: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// Runs `f`, adding its wall time in ns to `CONT[slot]` when stats are on.
+fn timed<R>(slot: usize, f: impl FnOnce() -> R) -> R {
+    if !stats_on() {
+        return f();
+    }
+    let started = Instant::now();
+    let out = f();
+    CONT[slot].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    out
+}
+
+/// Prints and resets the contention counters, at most every 5 s.
+fn log_contention(last: &mut Instant, frames: &mut u64) {
+    if !stats_on() || last.elapsed().as_secs() < 5 {
+        return;
+    }
+    let presented = crate::queue::presented();
+    let n = presented.saturating_sub(*frames).max(1) as f64;
+    *frames = presented;
+    *last = Instant::now();
+    let c: [f64; 9] = std::array::from_fn(|i| CONT[i].swap(0, Relaxed) as f64);
+    let busy = STATS[0].load(Relaxed) as f64;
+    let ms = |i: usize| c[i] / 1e6 / n;
+    tracing::info!(
+        "heap worker stats per frame: {:.1} passes; ms: loop 1 {:.1}, loop 2 {:.1} \
+         (view snapshot {:.1}, holds {:.1}); {:.0} views swept, {:.0} considered; \
+         lock waits ms: ready push {:.2}, ready take (submit side) {:.2}; \
+         busy since start {:.0} ms",
+        c[PASSES] / n,
+        ms(LOOP1),
+        ms(LOOP2),
+        ms(SNAPSHOT),
+        ms(HOLDS),
+        c[SWEPT] / n,
+        c[CONSIDERED] / n,
+        ms(PUSH_WAIT),
+        ms(TAKE_WAIT),
+        busy / 1e6,
+    );
+}
+
 /// Flush a ready batch to `Host::execute` once it accumulates this many staging
 /// bytes or this much wall time, so newly streamed textures appear promptly.
 const BATCH_BYTES: u64 = 48 << 20;
@@ -92,6 +153,15 @@ pub(crate) struct ReadyUpload {
     pub(crate) copy: Arc<HostTexture>,
     pub(crate) upload: Option<Upload>,
     pub(crate) publish: Option<Publish>,
+    /// A COM reference to `resource`, so the title cannot free it between
+    /// the worker's pass and the submission that records and publishes this
+    /// upload (which look it up by address: `made_copy`, `staging`). Without
+    /// it a texture the title released meanwhile was read and locked through
+    /// a dangling pointer, and the lock word it flipped lay in whatever the
+    /// allocator had put there since (a crash in a later `Release` through a
+    /// table that was no longer there, run n51-hw).
+    #[allow(dead_code)]
+    pub(crate) held: Option<crate::resource::Held>,
 }
 
 // SAFETY: `ID3D12Resource`, `Staging`, and `HostTexture` are free-threaded;
@@ -106,10 +176,10 @@ struct HeldHeap(This);
 unsafe impl Send for HeldHeap {}
 
 impl HeldHeap {
-    fn new(heap: &Heap) -> Self {
-        let this = std::ptr::from_ref(heap).cast();
-        crate::object::add_ref(this);
-        HeldHeap(this)
+    /// `None` if the heap is being destroyed (or is not a registered
+    /// shader-visible heap): nothing may be staged for it then.
+    fn new(heap: &Heap) -> Option<Self> {
+        crate::descriptor::try_hold(heap).map(HeldHeap)
     }
 
     fn ptr(&self) -> This {
@@ -301,7 +371,7 @@ pub(crate) fn take_ready() -> ReadyDrain {
         };
     }
     let batches = {
-        let mut ready = lock(&READY);
+        let mut ready = timed(TAKE_WAIT, || lock(&READY));
         READY_COUNT.store(0, Relaxed);
         READY_BYTES.store(0, Relaxed);
         std::mem::take(&mut *ready)
@@ -388,8 +458,13 @@ impl Batch {
         // full capacity until the submitting thread drains this batch.
         let bytes = chunks.len() as u64 * WORKER_CHUNK
             + oversize.iter().map(|&(capacity, ..)| capacity).sum::<u64>();
-        let heap = HeldHeap::new(crate::descriptor::heap(self.heap));
-        let mut ready = lock(&READY);
+        let Some(heap) = HeldHeap::new(crate::descriptor::heap(self.heap)) else {
+            // The heap is going away: its uploads have no consumer.
+            drop(uploads);
+            return_staging(chunks, oversize);
+            return;
+        };
+        let mut ready = timed(PUSH_WAIT, || lock(&READY));
         ready.push(ReadyBatch {
             uploads,
             chunks,
@@ -457,7 +532,10 @@ pub(crate) fn kick(heap: &Heap) -> bool {
     let this: This = std::ptr::from_ref(heap).cast();
     let mut heaps = lock(&job.heaps);
     if !heaps.iter().any(|h| h.ptr() == this) {
-        heaps.push(HeldHeap::new(heap));
+        let Some(held) = HeldHeap::new(heap) else {
+            return false;
+        };
+        heaps.push(held);
     }
     job.wake.notify_one();
     true
@@ -502,7 +580,11 @@ fn worker() {
     let Some(job) = JOB.get() else {
         return;
     };
+    let mut sweep = Sweep::new(false);
+    let mut last_log = Instant::now();
+    let mut last_frames = crate::queue::presented();
     loop {
+        log_contention(&mut last_log, &mut last_frames);
         let heap = {
             let mut heaps = lock(&job.heaps);
             loop {
@@ -523,9 +605,10 @@ fn worker() {
         let started = Instant::now();
         {
             let _pass = lock(&PASS);
-            process_heap(heap.heap());
+            process_heap(heap.heap(), &mut sweep);
         }
         STATS[0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        CONT[PASSES].fetch_add(1, Relaxed);
         while make_way() {
             std::thread::yield_now();
         }
@@ -535,7 +618,50 @@ fn worker() {
 /// Sweeps due slots from `heap`'s `UploadQueue` and dirty `Viewed::textures`,
 /// staging uploads into `Batch` without touching `Host::submitted`,
 /// `SHADER_HEAPS`, or `crate::texture::workers`.
-fn process_heap(heap: &Heap) {
+/// How the worker revisits already published views (loop 2). Walking every
+/// view each pass cost 60 to 95 ms of CPU a frame with ~85k views (n73-hw-stats),
+/// nearly all of it `hold()` on textures the title is not using. Now the full
+/// walk runs every [`FULL_SWEEP`], and keeps the views a list used by then;
+/// the passes between visit only those, once per presented frame. A texture
+/// that starts being used between two full walks is refreshed by the
+/// submitting thread meanwhile (the synchronous path), as without the worker.
+struct Sweep {
+    /// Every pass walks every view (tests).
+    always: bool,
+    frame: u64,
+    full_at: Option<Instant>,
+    active: Vec<usize>,
+}
+
+const FULL_SWEEP: std::time::Duration = std::time::Duration::from_millis(400);
+
+impl Sweep {
+    fn new(always: bool) -> Self {
+        Sweep {
+            always,
+            frame: u64::MAX,
+            full_at: None,
+            active: Vec::new(),
+        }
+    }
+
+    /// The views to visit this pass and whether it is a full walk, or `None`
+    /// to skip loop 2 (already visited this frame).
+    fn plan(&mut self, frame: u64) -> Option<bool> {
+        let full = self.always || self.full_at.is_none_or(|t| t.elapsed() >= FULL_SWEEP);
+        if !full && self.frame == frame {
+            return None;
+        }
+        self.frame = frame;
+        if full {
+            self.full_at = Some(Instant::now());
+            self.active.clear();
+        }
+        Some(full)
+    }
+}
+
+fn process_heap(heap: &Heap, sweep: &mut Sweep) {
     let Some(host) = heap.made_host() else {
         return;
     };
@@ -552,6 +678,7 @@ fn process_heap(heap: &Heap) {
 
     // 1. Queued texture slots: Tier-0 GPU read-marks first, then PR #1246 fair
     //    1:1 interleaving of retries and fresh slots.
+    let loop1 = Instant::now();
     let due = host.texture_slots_due(frame, 4096);
     for (index, write) in due {
         if make_way() || READY_BYTES.load(Relaxed) >= MAX_READY_BYTES {
@@ -565,7 +692,7 @@ fn process_heap(heap: &Heap) {
             host.texture_slot_done(index, write);
             continue;
         };
-        let (resource, _held) = match &*view {
+        let (resource, held) = match &*view {
             View::Placed(false, ..) => {
                 let Some(View::Shader(r, _)) = crate::descriptor::host::placed_texture(&view)
                 else {
@@ -614,6 +741,7 @@ fn process_heap(heap: &Heap) {
                             handle,
                             key,
                         }),
+                        held,
                     },
                     0,
                 );
@@ -644,6 +772,7 @@ fn process_heap(heap: &Heap) {
                             handle,
                             key,
                         }),
+                        held,
                     },
                     sz,
                 );
@@ -664,6 +793,7 @@ fn process_heap(heap: &Heap) {
                                 handle,
                                 key,
                             }),
+                            held,
                         },
                         0,
                     );
@@ -678,19 +808,37 @@ fn process_heap(heap: &Heap) {
 
     // 2. Refresh already-published `used_recently()` textures whose title memory
     //    changed (e.g. streamed mip arrivals or dynamic CPU-updated textures).
-    for r in host.viewed.texture_resources() {
+    if stats_on() {
+        CONT[LOOP1].fetch_add(loop1.elapsed().as_nanos() as u64, Relaxed);
+    }
+    let loop2 = Instant::now();
+    let Some(full) = sweep.plan(frame) else {
+        return;
+    };
+    let views = if full {
+        timed(SNAPSHOT, || host.viewed.texture_resources())
+    } else {
+        sweep.active.clone()
+    };
+    CONT[SWEPT].fetch_add(views.len() as u64, Relaxed);
+    let _loop2 = Loop2(loop2);
+    for r in views {
         if make_way() || READY_BYTES.load(Relaxed) >= MAX_READY_BYTES {
             break;
         }
         if !handled_resources.insert(r) {
             continue;
         }
-        let Some(_held) = crate::resource::hold(r as This) else {
+        let Some(held) = timed(HOLDS, || crate::resource::hold(r as This)) else {
             continue;
         };
         let Some(copy) = crate::resource::made_copy(r as This) else {
             continue;
         };
+        CONT[CONSIDERED].fetch_add(1, Relaxed);
+        if full && copy.used_recently() {
+            sweep.active.push(r);
+        }
         if !copy.used_recently()
             || !copy.title_written()
             || copy.host_written.load(Relaxed)
@@ -716,9 +864,21 @@ fn process_heap(heap: &Heap) {
                     copy,
                     upload: Some(upload),
                     publish: None,
+                    held: Some(held),
                 },
                 sz,
             );
+        }
+    }
+}
+
+/// Adds loop 2's wall time to the stats when it ends, however it ends.
+struct Loop2(Instant);
+
+impl Drop for Loop2 {
+    fn drop(&mut self) {
+        if stats_on() {
+            CONT[LOOP2].fetch_add(self.0.elapsed().as_nanos() as u64, Relaxed);
         }
     }
 }
@@ -763,7 +923,7 @@ impl EnableForTest {
     /// without racing wall-clock sleeps.
     pub(crate) fn step_heap(&self, heap: &Heap) {
         let _pass = lock(&PASS);
-        process_heap(heap);
+        process_heap(heap, &mut Sweep::new(true));
     }
 }
 
@@ -780,6 +940,107 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
     use std::time::Duration;
+
+    /// Loop 2 walks every view only every `FULL_SWEEP`, otherwise the views
+    /// used at the last full walk and once per frame: with 100k views the
+    /// passes between full walks cost nothing that grows with them.
+    #[test]
+    fn sweep_walks_all_views_rarely_and_the_active_ones_once_a_frame() {
+        let mut sweep = Sweep::new(false);
+        assert_eq!(sweep.plan(10), Some(true), "the first pass walks all");
+        sweep.active.extend(0..100);
+        assert_eq!(sweep.plan(10), None, "same frame: nothing to do");
+        assert_eq!(sweep.plan(11), Some(false), "next frame: the active only");
+        let started = Instant::now();
+        for frame in 12..100_012 {
+            assert_ne!(sweep.plan(frame), None);
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "planning is independent of the view count"
+        );
+        sweep.full_at = Some(Instant::now() - FULL_SWEEP);
+        assert_eq!(sweep.plan(100_012), Some(true), "a full walk is due");
+        assert!(sweep.active.is_empty(), "and rebuilds the active set");
+        let mut always = Sweep::new(true);
+        assert_eq!(always.plan(1), Some(true));
+        assert_eq!(always.plan(1), Some(true), "tests walk all every time");
+    }
+
+    /// An upload the worker staged holds a reference to its texture until the
+    /// submission that publishes it is done with it (n51-hw: the upload named
+    /// the texture by address only, and a later `Release` went through freed
+    /// memory).
+    #[test]
+    fn a_staged_upload_holds_its_texture() {
+        let Some(_host) = crate::host::host() else {
+            return;
+        };
+        let worker = EnableForTest::new();
+        let null = std::ptr::null();
+        let heap_iid = crate::object::guid(
+            0x8efb471d,
+            0x616c,
+            0x4f49,
+            [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
+        );
+        let pool = crate::watch::tests::pool(1);
+        // SAFETY: a dedicated pool page.
+        unsafe { std::ptr::write_bytes(pool as *mut u8, 0x44, 64 * 1024) };
+        let placed_res = [3u32, 0, 0, 0, 4, 0, 1, 1 | (1 << 16), 28, 1, 0, 0x100, 0, 0];
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[2], desc[5]) = (28, 4, 0x1688, 1);
+        (desc[10], desc[11]) = (pool as u32, (pool as u64 >> 32) as u32);
+        let heap_desc: [u32; 8] = [0, 16, 1, 0, 0, 0, 0, 0];
+        let mut heap_object = null;
+        assert_eq!(
+            crate::descriptor::create_heap(
+                null,
+                heap_desc.as_ptr().cast(),
+                &heap_iid,
+                &mut heap_object
+            ),
+            0
+        );
+        let heap = crate::descriptor::heap(heap_object);
+        // The worker only stages heaps whose host view already exists.
+        heap.host().expect("host view heap");
+        crate::descriptor::create_placed_srv(null, &placed_res, &desc, heap.start);
+        worker.step_heap(heap);
+        assert!(has_ready(), "the worker staged the texture");
+        let texture = crate::resource::texture_at(pool as u64, &placed_res).expect("texture");
+        let with_upload = crate::object::refs(texture);
+        drop(take_ready());
+        assert_eq!(
+            crate::object::refs(texture),
+            with_upload - 1,
+            "the staged upload held a reference to the texture, given back with it"
+        );
+        // A registered heap can be held; one that is not registered (a heap
+        // being destroyed unregisters before its memory goes) cannot.
+        let before = crate::object::refs(heap_object);
+        let held = HeldHeap::new(heap).expect("a live shader-visible heap");
+        assert_eq!(crate::object::refs(heap_object), before + 1);
+        drop(held);
+        assert_eq!(crate::object::refs(heap_object), before);
+        let hidden_desc: [u32; 8] = [0, 16, 0, 0, 0, 0, 0, 0];
+        let mut hidden = null;
+        assert_eq!(
+            crate::descriptor::create_heap(null, hidden_desc.as_ptr().cast(), &heap_iid, &mut hidden),
+            0
+        );
+        assert!(
+            HeldHeap::new(crate::descriptor::heap(hidden)).is_none(),
+            "an unregistered heap is skipped"
+        );
+        // Holding what is no live texture takes nothing and releases nothing.
+        let before = crate::object::refs(hidden);
+        assert!(crate::resource::hold(hidden).is_none());
+        assert_eq!(crate::object::refs(hidden), before);
+        crate::object::release_ref(hidden);
+        crate::object::release_ref(heap_object);
+        crate::watch::tests::free(pool);
+    }
 
     /// Urgent preemption hands `PASS` from a busy worker loop to the urgent
     /// caller promptly without deadlock.
