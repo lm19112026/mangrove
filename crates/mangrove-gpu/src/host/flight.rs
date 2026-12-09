@@ -3274,6 +3274,10 @@ fn blocked_line(frames: f64) -> Option<String> {
 /// count from which a flight counts as big (`MANGROVE_BIG_FLIGHT_SEGMENTS`,
 /// 32 by default); `None` with the switch off.
 fn big_flight_threshold() -> Option<usize> {
+    #[cfg(test)]
+    if let t @ 1.. = TEST_BIG.load(Ordering::Acquire) {
+        return Some(t);
+    }
     static T: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *T.get_or_init(|| {
         crate::switch::on("MANGROVE_BIG_FLIGHT_STATS").then(|| {
@@ -3284,6 +3288,10 @@ fn big_flight_threshold() -> Option<usize> {
         })
     })
 }
+
+/// Tests: the big-flight threshold (0: as the environment).
+#[cfg(test)]
+pub(crate) static TEST_BIG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 const BIG_SLOTS: usize = Blocked::Unknown as usize + UNKNOWNS + Early::Settle as usize + 1;
 

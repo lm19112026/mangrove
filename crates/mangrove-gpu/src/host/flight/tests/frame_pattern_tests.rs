@@ -465,3 +465,27 @@ fn the_frames_six_flights_fly_behind_and_never_hang() {
     assert!(behind_total() > before.1, "flights were launched behind the one in the air");
     assert!(flew > 0, "some frames chained three flights in the air");
 }
+
+/// `MANGROVE_BIG_FLIGHT_STATS`: only flights of at least the threshold count,
+/// by the reason that kept them off, with their preparation; game-sized
+/// flights (65 segments) and a hundred thousand notes stay cheap.
+#[test]
+fn big_flight_stats_count_big_flights_by_reason() {
+    let _ = big_flight_line(1.0);
+    TEST_BIG.store(32, Ordering::Release);
+    let us = std::time::Duration::from_micros;
+    note_big(Blocked::Behind as usize, 3, us(500), us(0));
+    note_big(Blocked::Unknown as usize + Unknown::TextureBacks as usize, 65, us(40_000), us(10_000));
+    note_big(Blocked::Behind as usize, 65, us(2_000), us(0));
+    let line = big_flight_line(2.0).expect("a line");
+    assert!(line.contains("per frame 1.00, preparing 16.00 ms (of it 15.00 ms"), "{line}");
+    assert!(line.contains("behind one in the air 0.50"), "{line}");
+    assert!(line.contains("texture read-backs 0.50"), "{line}");
+    let started = std::time::Instant::now();
+    for _ in 0..100_000 {
+        note_big(Blocked::NoneInAir as usize, 65, us(30_000), us(1_000));
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    let _ = big_flight_line(1.0);
+    TEST_BIG.store(0, Ordering::Release);
+}
