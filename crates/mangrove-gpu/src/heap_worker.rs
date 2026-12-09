@@ -868,6 +868,10 @@ mod tests {
             HeldHeap::new(crate::descriptor::heap(hidden)).is_none(),
             "an unregistered heap is skipped"
         );
+        // Holding what is no live texture takes nothing and releases nothing.
+        let before = crate::object::refs(hidden);
+        assert!(crate::resource::hold(hidden).is_none());
+        assert_eq!(crate::object::refs(hidden), before);
         crate::object::release_ref(hidden);
         crate::object::release_ref(heap_object);
         crate::watch::tests::free(pool);
