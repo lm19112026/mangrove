@@ -563,6 +563,137 @@ pub(crate) fn lines(s: &Snapshot, frames: f64, split_names: &[&str]) -> Vec<Stri
     out
 }
 
+/// Who takes `PROTECT_SYSCALL` (the process-wide lock around a take's
+/// `GetWriteWatch` / `VirtualQuery` filter and `VirtualProtect` calls).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ProtectSite {
+    /// `Tracked::take_split_many` (the batched take).
+    TakeMany = 0,
+    /// `Tracked::take_split` (one texture's or heap's take).
+    Take = 1,
+    /// `Tracked::taken` (pages re-guarded after a copy).
+    Taken = 2,
+    /// `protect` from a mapping notice (`title_memory_aliased`, the title's
+    /// own thread).
+    Remap = 3,
+}
+
+const PROTECT_SITES: usize = 4;
+const PROTECT_SITE_NAMES: [&str; PROTECT_SITES] = [
+    "take_split_many",
+    "take_split",
+    "taken (re-guard)",
+    "remap notice (title thread)",
+];
+
+struct ProtectStat {
+    locks: AtomicU64,
+    wait_ns: AtomicU64,
+    held_ns: AtomicU64,
+    max_held_ns: AtomicU64,
+}
+
+#[allow(clippy::declare_interior_mutable_const)]
+const PROTECT_ZERO: ProtectStat = ProtectStat {
+    locks: AtomicU64::new(0),
+    wait_ns: AtomicU64::new(0),
+    held_ns: AtomicU64::new(0),
+    max_held_ns: AtomicU64::new(0),
+};
+static PROTECT_STATS: [ProtectStat; PROTECT_SITES] = [PROTECT_ZERO; PROTECT_SITES];
+/// Filter probes (`GetWriteWatch`) and region queries (`VirtualQuery`).
+static FILTER_PROBES: AtomicU64 = AtomicU64::new(0);
+static FILTER_QUERIES: AtomicU64 = AtomicU64::new(0);
+
+/// A `PROTECT_SYSCALL` guard that, with the switch on, adds how long it was
+/// waited for and held to its site's counters.
+pub(crate) struct ProtectHold<'a> {
+    _guard: std::sync::MutexGuard<'a, ()>,
+    held: Option<(Instant, ProtectSite)>,
+}
+
+/// Takes `m` for `site`; timed only with `MANGROVE_REFRESH_COST=1`.
+pub(crate) fn lock_protect(m: &std::sync::Mutex<()>, site: ProtectSite) -> ProtectHold<'_> {
+    if !on() {
+        return ProtectHold {
+            _guard: m.lock().unwrap_or_else(|e| e.into_inner()),
+            held: None,
+        };
+    }
+    let asked = Instant::now();
+    let guard = m.lock().unwrap_or_else(|e| e.into_inner());
+    let got = Instant::now();
+    let stat = &PROTECT_STATS[site as usize];
+    stat.locks.fetch_add(1, Relaxed);
+    stat.wait_ns
+        .fetch_add(got.duration_since(asked).as_nanos() as u64, Relaxed);
+    ProtectHold {
+        _guard: guard,
+        held: Some((got, site)),
+    }
+}
+
+impl Drop for ProtectHold<'_> {
+    fn drop(&mut self) {
+        if let Some((got, site)) = self.held {
+            let ns = got.elapsed().as_nanos() as u64;
+            let stat = &PROTECT_STATS[site as usize];
+            stat.held_ns.fetch_add(ns, Relaxed);
+            stat.max_held_ns.fetch_max(ns, Relaxed);
+        }
+    }
+}
+
+/// Counts one filter syscall (`query`: `VirtualQuery`, else `GetWriteWatch`).
+pub(crate) fn protect_filter_call(query: bool) {
+    if on() {
+        let c = if query {
+            &FILTER_QUERIES
+        } else {
+            &FILTER_PROBES
+        };
+        c.fetch_add(1, Relaxed);
+    }
+}
+
+/// The lock holders' lines, per frame; counters reset. Empty if idle.
+fn protect_lines(frames: f64) -> Vec<String> {
+    let frames = frames.max(1.0);
+    let ms = |ns: u64| ns as f64 / 1e6 / frames;
+    let mut out = Vec::new();
+    for (i, name) in PROTECT_SITE_NAMES.iter().enumerate() {
+        let st = &PROTECT_STATS[i];
+        let locks = st.locks.swap(0, Relaxed);
+        let (wait, held, max) = (
+            st.wait_ns.swap(0, Relaxed),
+            st.held_ns.swap(0, Relaxed),
+            st.max_held_ns.swap(0, Relaxed),
+        );
+        if locks > 0 {
+            out.push(format!(
+                "  protect-syscall lock, {name}: {:.1} locks/frame, waited {:.2} ms/frame, held {:.2} ms/frame (mean {:.0} us, max {:.2} ms)",
+                locks as f64 / frames,
+                ms(wait),
+                ms(held),
+                held as f64 / 1e3 / locks as f64,
+                max as f64 / 1e6,
+            ));
+        }
+    }
+    let (probes, queries) = (
+        FILTER_PROBES.swap(0, Relaxed),
+        FILTER_QUERIES.swap(0, Relaxed),
+    );
+    if probes + queries > 0 {
+        out.push(format!(
+            "  runtime-page filter syscalls per frame: {:.1} GetWriteWatch, {:.1} VirtualQuery",
+            probes as f64 / frames,
+            queries as f64 / frames,
+        ));
+    }
+    out
+}
+
 /// The frame report's lines (nothing with the switch off).
 pub(crate) fn log(frames: f64) {
     if !on() {
@@ -576,6 +707,9 @@ pub(crate) fn log(frames: f64) {
     let snapshot = take(faults);
     let names: Vec<&str> = crate::refresh_split::part_names().to_vec();
     for line in lines(&snapshot, frames, &names) {
+        tracing::info!("{line}");
+    }
+    for line in protect_lines(frames) {
         tracing::info!("{line}");
     }
 }
@@ -686,3 +820,54 @@ mod tests {
         assert_eq!(take(0).refreshes(), 0);
     }
 }
+
+#[cfg(test)]
+mod protect_tests {
+    use super::*;
+
+    #[test]
+    fn the_lock_holder_lines_name_the_site_and_reset() {
+        let _serial = PROTECT_TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let st = &PROTECT_STATS[ProtectSite::Remap as usize];
+        st.locks.store(4, Relaxed);
+        st.wait_ns.store(2_000_000, Relaxed);
+        st.held_ns.store(8_000_000, Relaxed);
+        st.max_held_ns.store(5_000_000, Relaxed);
+        FILTER_PROBES.store(10, Relaxed);
+        FILTER_QUERIES.store(4, Relaxed);
+        let lines = protect_lines(2.0);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("remap notice"), "{}", lines[0]);
+        assert!(lines[0].contains("2.0 locks/frame"), "{}", lines[0]);
+        assert!(lines[0].contains("held 4.00 ms/frame"), "{}", lines[0]);
+        assert!(lines[0].contains("max 5.00 ms"), "{}", lines[0]);
+        assert!(
+            lines[1].contains("5.0 GetWriteWatch, 2.0 VirtualQuery"),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            protect_lines(2.0).is_empty(),
+            "counters reset by the first read"
+        );
+    }
+
+    #[test]
+    fn nothing_is_counted_with_the_switch_off() {
+        let _serial = PROTECT_TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if on() {
+            return;
+        }
+        let m = std::sync::Mutex::new(());
+        drop(lock_protect(&m, ProtectSite::Take));
+        protect_filter_call(true);
+        assert!(protect_lines(1.0).is_empty());
+    }
+}
+
+#[cfg(test)]
+static PROTECT_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());

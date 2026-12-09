@@ -430,7 +430,34 @@ static OPENING_CV: Condvar = Condvar::new();
 /// `virtual_mutex` while write-fault handlers remain completely independent of
 /// it. Never acquired while holding [`GUARDS`], and [`GUARDS`] is never
 /// acquired while holding this lock.
+///
+/// Why it exists (checked against the code and notes, 9 Dec 2026): purely a
+/// throttle. Wine's `virtual_mutex` already serializes every `VirtualProtect`,
+/// `VirtualQuery` and `GetWriteWatch` of the process, so this lock adds no
+/// exclusion any state depends on: the pages of a batch are marked in
+/// `Guards::guarding` (a different, authoritative record) before the lock is
+/// taken, and the filter only reads. The old scope covered the filter
+/// (`GetWriteWatch` / `VirtualQuery` probes) and every `VirtualProtect` of a
+/// take. With `MANGROVE_PROTECT_FILTER_FREE=1` the filter runs before the lock;
+/// with `MANGROVE_PROTECT_LOCK_PER_CALL=1` the lock covers one
+/// `VirtualProtect` call at a time (and no filter). `MANGROVE_REFRESH_COST=1`
+/// itemizes the holders ([`crate::refresh_cost::ProtectSite`]).
 static PROTECT_SYSCALL: Mutex<()> = Mutex::new(());
+
+/// `MANGROVE_PROTECT_FILTER_FREE=1` (off by default): a take's runtime-page
+/// filter runs before taking [`PROTECT_SYSCALL`], not under it.
+fn protect_filter_free() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MANGROVE_PROTECT_FILTER_FREE"))
+}
+
+/// `MANGROVE_PROTECT_LOCK_PER_CALL=1` (off by default): [`PROTECT_SYSCALL`]
+/// is held around each single `VirtualProtect` call only, so other takes
+/// interleave between runs and the filter never runs under it.
+fn protect_lock_per_call() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MANGROVE_PROTECT_LOCK_PER_CALL"))
+}
 
 /// Number of virtual pages currently recorded in [`ALIAS_MIRROR`] so unaliased
 /// reads can skip locking entirely.
@@ -476,7 +503,8 @@ impl AliasMirror {
             }
         }
         if let Some(links) = self.map.get(&page).filter(|l| !l.is_empty()) {
-            let mut deltas: Vec<isize> = links.iter().map(|&o| o as isize - page as isize).collect();
+            let mut deltas: Vec<isize> =
+                links.iter().map(|&o| o as isize - page as isize).collect();
             deltas.sort_unstable();
             let (mut first, mut last) = (page, page + 1);
             let mut shared: Arc<[isize]> = deltas.into();
@@ -1397,17 +1425,25 @@ impl Tracked {
         // A sorted list, not a set: one allocation instead of a node a page
         // (VIne 665f4ead5c).
         committed.reserve(whole.len());
-        protect_with_aliases(&mut g, &whole, &[], true, Some(&mut unmapped), |pages| {
-            let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Commit);
-            let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
-            for &page in pages {
-                changed.remove(&page);
-                committed.push(page);
-            }
-            set_dirty(self.changed.2, !changed.is_empty());
-            drop(changed);
-            self.changed.taken_many(pages);
-        });
+        protect_with_aliases(
+            &mut g,
+            &whole,
+            &[],
+            true,
+            Some(&mut unmapped),
+            crate::refresh_cost::ProtectSite::TakeMany,
+            |pages| {
+                let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Commit);
+                let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+                for &page in pages {
+                    changed.remove(&page);
+                    committed.push(page);
+                }
+                set_dirty(self.changed.2, !changed.is_empty());
+                drop(changed);
+                self.changed.taken_many(pages);
+            },
+        );
         {
             let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Unlock);
             drop(g);
@@ -1507,16 +1543,25 @@ impl Tracked {
             drop(waited);
             // This is the only call under this guard. The protection
             // routine already checks its current aliases before unlocking.
-            protect_with_aliases(&mut g, whole, &[], true, Some(&mut unmapped), |taken| {
-                let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Commit);
-                let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
-                for &page in taken {
-                    changed.remove(&page);
-                }
-                set_dirty(self.changed.2, !changed.is_empty());
-                drop(changed);
-                self.changed.taken_many(taken);
-            });
+            protect_with_aliases(
+                &mut g,
+                whole,
+                &[],
+                true,
+                Some(&mut unmapped),
+                crate::refresh_cost::ProtectSite::Take,
+                |taken| {
+                    let _t =
+                        crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Commit);
+                    let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+                    for &page in taken {
+                        changed.remove(&page);
+                    }
+                    set_dirty(self.changed.2, !changed.is_empty());
+                    drop(changed);
+                    self.changed.taken_many(taken);
+                },
+            );
             let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Unlock);
             drop(g);
         }
@@ -1630,16 +1675,24 @@ impl Tracked {
         }
         let mut g = guards();
         let others = aliases(&g, &tracked_pages);
-        protect_with_aliases(&mut g, &tracked_pages, &others, true, None, |taken| {
-            {
-                let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
-                for &page in taken {
-                    changed.remove(&page);
+        protect_with_aliases(
+            &mut g,
+            &tracked_pages,
+            &others,
+            true,
+            None,
+            crate::refresh_cost::ProtectSite::Taken,
+            |taken| {
+                {
+                    let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+                    for &page in taken {
+                        changed.remove(&page);
+                    }
+                    set_dirty(self.changed.2, !changed.is_empty());
                 }
-                set_dirty(self.changed.2, !changed.is_empty());
-            }
-            self.changed.taken_many(taken);
-        });
+                self.changed.taken_many(taken);
+            },
+        );
     }
 
     /// Whether any byte of page `page` (a page number) lies in the tracker's
@@ -1745,7 +1798,15 @@ impl Tracked {
 /// mapped (taken either way); a page that is mapped but cannot be guarded or
 /// was concurrently opened/cancelled is left out (it stays changed).
 fn protect(g: &mut Held, pages: &[usize]) -> Vec<usize> {
-    protect_with_aliases(g, pages, &[], false, None, |_| {})
+    protect_with_aliases(
+        g,
+        pages,
+        &[],
+        false,
+        None,
+        crate::refresh_cost::ProtectSite::Remap,
+        |_| {},
+    )
 }
 
 /// Guards `primary` (and, when `check_aliases` is true, every alias mapping of
@@ -1759,6 +1820,7 @@ fn protect_with_aliases(
     alias_pairs: &[(usize, usize)],
     check_aliases: bool,
     mut unmapped_pages: Option<&mut Vec<usize>>,
+    site: crate::refresh_cost::ProtectSite,
     mut on_commit: impl FnMut(&[usize]),
 ) -> Vec<usize> {
     use windows_sys::Win32::System::Memory::{
@@ -1884,10 +1946,14 @@ fn protect_with_aliases(
     // (#523).
     drop(partition_t);
     let (succeeded, unmapped_found, soft_found) = g.unlock_for(|| {
-        let _syscall = {
+        let (filter_free, per_call) = (protect_filter_free(), protect_lock_per_call());
+        let lock_syscall = || {
             let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::ProtectLock);
-            PROTECT_SYSCALL.lock().unwrap_or_else(|e| e.into_inner())
+            crate::refresh_cost::lock_protect(&PROTECT_SYSCALL, site)
         };
+        // Default: the lock covers filter and protect loop. FILTER_FREE: the
+        // loop only. PER_CALL: one `VirtualProtect` at a time.
+        let _syscall_all = (!filter_free && !per_call).then(lock_syscall);
         #[cfg(feature = "diagnostics")]
         let _timed = Timed(std::time::Instant::now(), crate::copystat::C::ProtectUs);
         debug_assert!(
@@ -1908,6 +1974,7 @@ fn protect_with_aliases(
                 crate::refresh_split::Count::ProtectPages,
                 (to - from) as u64,
             );
+            let _call_lock = per_call.then(lock_syscall);
             let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Protect);
             // SAFETY: title memory; only its protection changes.
             let ok = unsafe {
@@ -1948,11 +2015,16 @@ fn protect_with_aliases(
             &candidates,
             &empty,
             |first, count| {
+                crate::refresh_cost::protect_filter_call(false);
                 write_watched_range(first * PAGE, count * PAGE) || guards_in_place(first, count)
             },
-            query_runtime_region,
+            |page| {
+                crate::refresh_cost::protect_filter_call(true);
+                query_runtime_region(page)
+            },
         );
         drop(filter_t);
+        let _syscall_loop = (filter_free && !per_call).then(lock_syscall);
 
         let _loop_t = time_in_refresh(Part::ProtectLoop);
         let mut ok = BTreeSet::new();
