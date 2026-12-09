@@ -69,7 +69,7 @@ pub(super) fn level() -> u8 {
         }
         // The other tests of the module count the Wine views of the copies:
         // the table is off for them unless a test turns it on.
-        return 0;
+        0
     }
     #[cfg(not(test))]
     mangrove_gpu::soft_pages_level()
