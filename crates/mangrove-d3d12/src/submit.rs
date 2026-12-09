@@ -728,7 +728,10 @@ impl Batch {
         if part.turn {
             return;
         }
-        part.gate.wait_for(part.index);
+        {
+            let _t = prof::time(prof::P::TurnWait);
+            part.gate.wait_for(part.index);
+        }
         part.turn = true;
         for done in std::mem::take(&mut part.held) {
             self.release(done);
@@ -801,8 +804,14 @@ impl Batch {
                 {
                     // In a part: the runs of its own and the end of the part
                     // before it (`mtl4::PartRuns`).
-                    Some((runs, p)) => runs.wait(self.gpu, c, p.index, p.taken),
-                    None => mtl4::wait_for_runs(self.gpu, queue, c),
+                    Some((runs, p)) => {
+                        let _t = prof::time(prof::P::RunsWait);
+                        runs.wait(self.gpu, c, p.index, p.taken)
+                    }
+                    None => {
+                        let _t = prof::time(prof::P::RunsWait);
+                        mtl4::wait_for_runs(self.gpu, queue, c)
+                    }
                 }
             }
             phase(Phase::Encoding);
@@ -2201,7 +2210,10 @@ impl Batch {
         // a fence this lane waited for on the GPU; waiting for the other
         // lane too could wait for work held on the GPU for a signal this
         // lane has yet to make.
-        wait_lane_idle(self.lane);
+        {
+            let _t = prof::time(prof::P::DrainWait);
+            wait_lane_idle(self.lane);
+        }
         phase(Phase::Encoding);
         let (n, us) = match why {
             Drain::Counted => (S::DrainsCounted, S::DrainCountedUs),
@@ -2784,6 +2796,7 @@ pub(crate) fn wait_for_release() {
     add(S::HoldWaits, 1);
     let before = PHASE.load(Ordering::Relaxed);
     phase(Phase::HoldWait);
+    let _t = prof::time(prof::P::ReleaseWait);
     while h.holding {
         h = HOLD_RELEASED.wait(h).unwrap_or_else(|e| e.into_inner());
     }

@@ -134,9 +134,11 @@ fn ensure_launch_worker() {
                 loop {
                     let job = {
                         let mut q = LAUNCH_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                        let idle = super::launchwaits::time(super::launchwaits::Site::LaunchIdle);
                         while q.is_empty() {
                             q = LAUNCH_WORK.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
+                        drop(idle);
                         q.pop_front().expect("non-empty queue")
                     };
                     let queue = if job.is_async {
@@ -172,6 +174,7 @@ fn ensure_launch_worker() {
                     // Refused: given to the queue once the flights ahead
                     // landed and it was armed (slower, as exact).
                     if refused && let Some(held) = &job.held {
+                        let _t = super::launchwaits::time(super::launchwaits::Site::HeldRelease);
                         held.wait_released();
                     }
 
@@ -203,9 +206,13 @@ fn ensure_launch_worker() {
                         // a flight whose bottom-of-pipe writes it may read in
                         // place, on the GPU.
                         if let Some(v) = job.landed_wait {
+                            let _t = super::launchwaits::time(super::launchwaits::Site::QueueWait);
                             super::overlap::gpu_wait(host, &queue, v);
                         }
+                        let executing = super::launchwaits::time(super::launchwaits::Site::ExecuteLists);
                         queue.ExecuteCommandLists(&job.lists.0);
+                        drop(executing);
+                        let _signalling = super::launchwaits::time(super::launchwaits::Site::SignalAfter);
                         if let Err(e) = queue.Signal(fence, job.queue_fence_value).and_then(|()| {
                             fence.SetEventOnCompletion(job.queue_fence_value, host.event)?;
                             fence.SetEventOnCompletion(job.queue_fence_value, host.flight_event)
@@ -359,6 +366,7 @@ pub(crate) fn wait_until_head_drained() {
     if !async_launch_enabled() {
         return;
     }
+    let _t = super::launchwaits::time(super::launchwaits::Site::HeadDrained);
     let target_seq = ENQUEUED_LAUNCHES.load(Ordering::Acquire);
     if target_seq == 0 || LAUNCHED_COUNT.load(Ordering::Acquire) >= target_seq {
         return;
@@ -2033,7 +2041,10 @@ pub(crate) fn land_ahead(why: Early) {
         AHEAD_OF.with(|w| w.borrow_mut().take());
         let landing = std::time::Instant::now();
         let prepared = PREP_AT.with(|c| c.get()).map(|at| landing.duration_since(at));
-        host.finish_flight_locked_for(submitted, None, None, Some(why));
+        {
+            let _t = super::launchwaits::time(super::launchwaits::Site::LandAhead);
+            host.finish_flight_locked_for(submitted, None, None, Some(why));
+        }
         crate::frame_note::note(crate::frame_note::Kind::Landing, landing.elapsed());
         PREP_LANDING_US.with(|c| c.set(c.get() + landing.elapsed().as_micros() as u64));
         note_land_site(site, why, prepared.unwrap_or_default(), landing.elapsed());
@@ -3276,6 +3287,7 @@ pub(crate) fn log_frame(frames: f64) {
     crate::slot_group::log(frames);
     super::held::log(frames);
     super::overlap::log(frames);
+    super::launchwaits::log(frames);
     cpu_reads::log(frames);
     staging_behind::log(frames);
     ledger::log(frames, LAND_US[1][LAND_PHASES].load(Ordering::Relaxed) as f64 / frames.max(f64::MIN_POSITIVE));
@@ -3850,7 +3862,10 @@ impl Host {
         }
 
         let asked = std::time::Instant::now();
-        let mut submitted = crate::hang::lock(&self.submitted, &HANG_SUBMITTED);
+        let mut submitted = {
+            let _t = super::launchwaits::time(super::launchwaits::Site::SubmittedLock);
+            crate::hang::lock(&self.submitted, &HANG_SUBMITTED)
+        };
         let _holding = Holding::enter();
         let ahead = prep_ahead_enabled();
         let limit = max_flights();
@@ -3870,6 +3885,7 @@ impl Host {
                     slot = next_slot;
                     break;
                 };
+                let _t = super::launchwaits::time(super::launchwaits::Site::WindowFull);
                 self.finish_flight_locked(&mut submitted, Some(v), None);
             }
         }
@@ -3961,7 +3977,10 @@ impl Host {
             // Wait-Before-Prep: drain Flight N-1 completely before Flight N
             // touches any shared Shadow, upload staging pool, or Mark
             // buffer (and, without `MANGROVE_SYNC_EARLY`, descriptor heap).
-            self.finish_flight_locked(&mut submitted, None, None);
+            {
+                let _t = super::launchwaits::time(super::launchwaits::Site::LandBeforePrep);
+                self.finish_flight_locked(&mut submitted, None, None);
+            }
             if would_overlap {
                 super::overlap::add(super::overlap::Count::Would, 1);
                 super::overlap::add_wait(asked.elapsed());
@@ -4339,7 +4358,10 @@ impl Host {
             fence_value
         };
         let launched = std::time::Instant::now();
-        crate::backend::HostMemory::make_title_memory_resident(self);
+        {
+            let _t = super::launchwaits::time(super::launchwaits::Site::MakeResident);
+            crate::backend::HostMemory::make_title_memory_resident(self);
+        }
         let writes_shared_direct = segments.iter().any(|s| s.writes_shared_direct());
         debug_assert!(
             !holding || (async_launch_enabled() && native_boundaries.is_empty() && !splitting)
@@ -4368,11 +4390,17 @@ impl Host {
             LAUNCH_WORK.notify_one();
             true
         } else {
-            wait_all_launched();
+            {
+                let _t = super::launchwaits::time(super::launchwaits::Site::WaitAllLaunched);
+                wait_all_launched();
+            }
             // Direct title memory: the arena's changes made before this
             // hand-off are mapped on the queue ahead of its lists.
-            crate::direct::launching(&queue, fence_value);
-            crate::direct::launched(fence_value, writes_shared_direct);
+            {
+                let _t = super::launchwaits::time(super::launchwaits::Site::DirectLaunching);
+                crate::direct::launching(&queue, fence_value);
+                crate::direct::launched(fence_value, writes_shared_direct);
+            }
             let plan = splitting
                 .then(|| {
                     split::plan(
@@ -4406,8 +4434,10 @@ impl Host {
                 // (`MANGROVE_SPLIT_LANDED_WAIT=1`) hands the second queue its
                 // work after that wait.
                 if let Some(v) = landed_wait {
+                    let _t = super::launchwaits::time(super::launchwaits::Site::QueueWait);
                     super::overlap::gpu_wait(self, &queue, v);
                 }
+                let executing = super::launchwaits::time(super::launchwaits::Site::ExecuteLists);
                 if let Some(plan) = &plan {
                     #[cfg(test)]
                     super::tests::native_call(plan.lists);
@@ -4434,6 +4464,8 @@ impl Host {
                     super::calls::submission(Path::Flight);
                     queue.ExecuteCommandLists(&group[first..]);
                 }
+                drop(executing);
+                let _signalling = super::launchwaits::time(super::launchwaits::Site::SignalAfter);
                 match queue.Signal(fence, queue_fence_value).and_then(|()| {
                     fence.SetEventOnCompletion(queue_fence_value, self.event)?;
                     fence.SetEventOnCompletion(queue_fence_value, self.flight_event)

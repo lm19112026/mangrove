@@ -16,6 +16,7 @@ mod flight;
 pub(crate) mod gpu_copies;
 mod held;
 mod known;
+mod launchwaits;
 mod overlap;
 mod pipelines;
 #[cfg(test)]
