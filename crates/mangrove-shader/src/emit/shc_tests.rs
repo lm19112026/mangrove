@@ -317,7 +317,7 @@ pub(super) fn lowered_variant(
         halves_reduce_meet: false,
         halves_wide_meet: false,
         halves_exchange: variant,
-        bounds_proof: lower::BoundsProof::Off,
+        bounds_proof: crate::emit::BoundsProof::Off,
         host_wave32: true,
     };
     lower::lower_limited(&parts, None, false, false, false)
