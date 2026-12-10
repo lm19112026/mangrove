@@ -317,6 +317,8 @@ mod sampler;
 #[cfg(all(test, windows))]
 mod semantics_tests;
 #[cfg(test)]
+mod real_programs;
+#[cfg(test)]
 mod shc_tests;
 mod shader;
 #[cfg(target_os = "macos")]
