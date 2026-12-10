@@ -721,6 +721,117 @@ fn make_thread_limited(shader: &Shader) -> Option<&'static host::HostPipeline> {
     Some(Box::leak(Box::new(p)))
 }
 
+/// `MANGROVE_BOUNDS_PROOF`: which compute programs run as a pair that
+/// proves their reads of buffer views in bounds
+/// ([`mangrove_shader::emit::BoundsProof`]): `1` or `all` for every program
+/// that has such a pair, else a list of DXIL digests (hex, separated by
+/// commas or spaces). Off when unset.
+#[cfg(windows)]
+fn bounds_proof_wanted(dxil: &[u8]) -> bool {
+    static LIST: OnceLock<Option<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        std::env::var("MANGROVE_BOUNDS_PROOF")
+            .ok()
+            .map(|v| v.to_ascii_lowercase())
+            .filter(|v| !v.is_empty() && v != "0")
+    });
+    let Some(list) = list else { return false };
+    if list == "1" || list == "all" {
+        return true;
+    }
+    let digest: String = dxil
+        .get(4..12)
+        .unwrap_or_default()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    !digest.is_empty()
+        && list
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .any(|n| n.trim_start_matches("cs").trim_start_matches("0x") == digest)
+}
+
+/// The two host pipelines of compute pipeline `p` that share its work by a
+/// bounds proof: the one run without the converter's bounds checks where
+/// every constant-offset read of a heap view lies inside its view, and the
+/// one with them, run where that does not hold (`lower::bounds`); a dispatch
+/// runs both, one of which leaves at once. Made on the first dispatch; None
+/// where the switch is off, the program has no pair (any store, atomic,
+/// typed read or computed-offset read through a heap view), or a translation
+/// or pipeline fails. Asked once per shader.
+#[cfg(windows)]
+pub(crate) fn bounds_pair(
+    p: &host::HostPipeline,
+) -> Option<(&'static host::HostPipeline, &'static host::HostPipeline)> {
+    type Pair = Option<(&'static host::HostPipeline, &'static host::HostPipeline)>;
+    static MADE: Mutex<Option<HashMap<[u8; 32], Pair>>> = Mutex::new(None);
+    let shader = &p.stages.first().filter(|_| p.compute)?.shader;
+    if !bounds_proof_wanted(&shader.translated()?.host.dxil) {
+        return None;
+    }
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&hit) = made.as_ref().and_then(|m| m.get(&shader.full_hash)) {
+        return hit;
+    }
+    let started = std::time::Instant::now();
+    let pair = make_bounds_pair(shader);
+    tracing::info!(
+        hash = %shader.hash,
+        made = pair.is_some(),
+        ms = started.elapsed().as_millis() as u64,
+        "a compute pipeline run as a pair by a bounds proof"
+    );
+    made.get_or_insert_with(HashMap::new)
+        .insert(shader.full_hash, pair);
+    pair
+}
+
+#[cfg(windows)]
+fn make_bounds_pair(
+    shader: &Shader,
+) -> Option<(&'static host::HostPipeline, &'static host::HostPipeline)> {
+    use mangrove_shader::emit::BoundsProof;
+    let t = shader.translated()?;
+    let mut bytes = shader
+        .container
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if bytes.is_empty()
+        && let (Some(full), Some(dir)) = (shader.spilled.get(), SPILL_DIR.get())
+    {
+        bytes = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
+    }
+    if bytes.is_empty() {
+        tracing::warn!(hash = %shader.hash, "no container left to translate with a bounds proof");
+        return None;
+    }
+    let make = |form: BoundsProof| -> Option<&'static host::HostPipeline> {
+        let options = mangrove_shader::emit::Options {
+            bounds_proof: form,
+            ..crate::shader_cache::runtime_options()
+        };
+        let host = match crate::shader_cache::host_shader_with(&bytes, options).0 {
+            Ok(host) => host,
+            Err(e) => {
+                tracing::info!(hash = %shader.hash, error = %e, ?form, "no bounds-proof pair");
+                return None;
+            }
+        };
+        let variant = shader.with_translation(Translated {
+            host,
+            used: t.used.clone(),
+            used_written: t.used_written.clone(),
+            write_unknown: t.write_unknown,
+            threads: t.threads,
+        });
+        let p = host::HostPipeline::new(&[variant], None, |_, _| {})?;
+        Some(Box::leak(Box::new(p)))
+    };
+    // Both or neither: the pair does the program's work once.
+    Some((make(BoundsProof::Unchecked)?, make(BoundsProof::Checked)?))
+}
+
 #[cfg(windows)]
 fn link_mesh_outputs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

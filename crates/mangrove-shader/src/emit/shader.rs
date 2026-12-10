@@ -7,6 +7,10 @@ use super::container::{self, Binding, Psv, SigElement};
 use crate::native::HwStage;
 use crate::structure::Map;
 
+/// The private-data part of a container whose program proves its reads of
+/// buffer views in bounds itself (`lower::bounds`, `msc::bounds_check`).
+pub(crate) const BOUNDS_PROVEN: &[u8] = b"mangrove.bounds_proven";
+
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
 /// Where immediate samplers are bound: `s<n>` in this space.
@@ -207,6 +211,10 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// The module marks itself as one whose heap buffer reads the program
+    /// proves in bounds, for the converter to leave its checks out of
+    /// (`lower::bounds`).
+    pub bounds_proven: bool,
 }
 
 impl Shader {
@@ -274,6 +282,7 @@ impl Shader {
             lds: None,
             main,
             entry,
+            bounds_proven: false,
         }
     }
 
@@ -1112,6 +1121,10 @@ impl Shader {
             vec![(b"SFI0", &sfi0), (b"ISG1", &isg1), (b"OSG1", &osg1)];
         if self.mesh.is_some() {
             parts.push((b"PSG1", &psg1));
+        }
+        if self.bounds_proven {
+            // For the converter (`msc::bounds_check`): no bounds checks.
+            parts.push((b"PRIV", BOUNDS_PROVEN));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
         container::build(&parts)

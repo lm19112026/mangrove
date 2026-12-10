@@ -49,6 +49,7 @@ pub(super) mod records;
 mod retry;
 mod root_views;
 mod round_mode;
+mod bounds;
 mod thread_limits;
 mod typed_raw;
 mod wave_shape;
@@ -286,6 +287,9 @@ pub(crate) struct Parts<'a> {
     /// A size query on a writable image asks for level 0, not an undefined
     /// level ([`Options::uav_size_level0`](super::Options)).
     pub uav_size_level0: bool,
+    /// The program of a pair sharing the work by a bounds proof
+    /// ([`super::BoundsProof`], `lower::bounds`).
+    pub bounds_proof: super::BoundsProof,
 }
 
 enum Stop {
@@ -409,6 +413,9 @@ struct Lower<'a> {
     root_views: Map<u32, V>,
     /// Each raw root SRV's farthest read, or unknown if it has a dynamic offset.
     root_srv_reads: BTreeMap<u8, Option<u32>>,
+    /// Raw loads through heap views that make their own robust form
+    /// (`lower::bounds`).
+    bounds_safe: Vec<V>,
     samplers: Vec<[u32; 4]>,
     descriptors: Map<(Site, bool), &'a Source>,
     scalar: Map<Site, Address>,
@@ -1101,6 +1108,7 @@ impl<'a> Lower<'a> {
             halves_only: BTreeSet::new(),
             root_views: Map::default(),
             root_srv_reads: BTreeMap::new(),
+            bounds_safe: Vec::new(),
             samplers: Vec::new(),
             descriptors: x
                 .res
@@ -1840,6 +1848,8 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        // A program of a bounds-proof pair tests its reads first.
+        self.bounds_guard().map_err(|why| unsupported(0, why))?;
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();

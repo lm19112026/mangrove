@@ -122,6 +122,7 @@ pub(super) fn lowered(words: &[u32]) -> lower::Lowered {
         uav_size_level0: false,
         view_marks: false,
         write_marks: Default::default(),
+        bounds_proof: Default::default(),
     })
     .expect("lower")
 }

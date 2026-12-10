@@ -164,6 +164,7 @@ fn lower_valu_cs(native: &NativeProgram) -> Result<HostShader, crate::ShaderErro
         uav_size_level0: false,
         view_marks: false,
         write_marks: Default::default(),
+        bounds_proof: Default::default(),
     })?;
 
     let shader = HostShader {
@@ -1836,6 +1837,7 @@ fn lower_cs32_with(
         uav_size_level0: false,
         view_marks: false,
         write_marks: Default::default(),
+        bounds_proof: Default::default(),
     })
     .expect("lower");
     let shader = HostShader {
@@ -3054,6 +3056,7 @@ fn halves_go_through_a_table_as_they_are_and_name_their_views() {
         host_wave32: false,
         view_marks: false,
         write_marks: Default::default(),
+        bounds_proof: Default::default(),
     })
     .expect("lower");
     assert_eq!(lowered.half_views, [(1, 0), (1, 8)]);
@@ -3233,6 +3236,7 @@ fn half_places_are_the_descriptors_the_program_loads() {
             host_wave32: false,
             view_marks: false,
             write_marks: Default::default(),
+            bounds_proof: Default::default(),
         })
         .expect("lower")
     };
@@ -3370,6 +3374,7 @@ fn a_format_load_read_as_halves_loads_the_integer() {
             host_wave32: false,
             view_marks: false,
             write_marks: Default::default(),
+            bounds_proof: Default::default(),
         })
         .expect("lower");
         HostShader {

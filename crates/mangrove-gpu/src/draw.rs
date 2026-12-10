@@ -2081,7 +2081,23 @@ impl State {
             [x, y, z],
             p.stages.first().and_then(|s| s.translated().threads),
         );
-        list.dispatch(x, y, z);
+        // A program that proves its reads in bounds (`pipeline::bounds_pair`,
+        // `MANGROVE_BOUNDS_PROOF`): its unchecked and checked forms both run,
+        // the one the proof does not hold for leaves at once.
+        if limit.is_none()
+            && let Some((unchecked, checked)) = crate::pipeline::bounds_pair(p)
+        {
+            for form in [unchecked, checked] {
+                if !self.bind(list, form, true) {
+                    DROPPED.fetch_add(1, Ordering::Relaxed);
+                    dropped(list, self.pipeline, "dispatch");
+                    return;
+                }
+                list.dispatch(x, y, z);
+            }
+        } else {
+            list.dispatch(x, y, z);
+        }
         self.probe_hdr_compute(list);
         #[cfg(feature = "diagnostics")]
         self.probe_written(list);

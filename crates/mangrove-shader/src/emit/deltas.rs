@@ -288,6 +288,7 @@ mod tests {
                 host_wave32: false,
                 view_marks: false,
                 write_marks: Default::default(),
+                bounds_proof: Default::default(),
             },
             None,
             per_vertex_center,

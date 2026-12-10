@@ -161,6 +161,7 @@ fn lower(native: &NativeProgram) -> Result<HostShader, ShaderError> {
         uav_size_level0: false,
         view_marks: false,
         write_marks: Default::default(),
+        bounds_proof: Default::default(),
     })?;
     Ok(HostShader {
         stage: HwStage::Cs,

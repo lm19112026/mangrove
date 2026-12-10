@@ -131,6 +131,7 @@ fn run(words: &[u32], dims: [u32; 4]) -> Run {
             uav_size_level0: false,
             view_marks: false,
             write_marks: Default::default(),
+            bounds_proof: Default::default(),
         })
     });
     lowered.expect("translates");
@@ -260,6 +261,7 @@ mod on_the_gpu {
             uav_size_level0: level0,
             view_marks: false,
             write_marks: Default::default(),
+            bounds_proof: Default::default(),
         })
         .expect("translates");
         HostShader {

@@ -128,6 +128,7 @@ fn lowered_with_marks(view_marks: bool) -> lower::Lowered {
         host_wave32: false,
         view_marks,
         write_marks: Default::default(),
+        bounds_proof: Default::default(),
     })
     .expect("lower")
 }

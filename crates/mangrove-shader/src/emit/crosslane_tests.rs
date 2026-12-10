@@ -424,6 +424,7 @@ fn build_wave32_cs(pattern: MaskPattern, div: Divergence, op_words: &[u32]) -> H
         host_wave32: false,
         view_marks: false,
         write_marks: Default::default(),
+        bounds_proof: Default::default(),
     })
     .expect("lower");
 
@@ -1191,6 +1192,7 @@ fn lower_wave32_cs_raw(words: &[u32], threads: [u32; 3]) -> (usize, HostShader) 
     let io = io::raise(&p, &native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
         write_marks: Default::default(),
+        bounds_proof: Default::default(),
         halves_rendezvous: false,
         halves_first_meet: false,
         halves_reduce_meet: false,

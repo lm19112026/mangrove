@@ -90,6 +90,7 @@ fn build_with(words: &[u32], buffers: bool, nonuniform: u32) -> HostShader {
         uav_size_level0: false,
         view_marks: false,
         write_marks: Default::default(),
+        bounds_proof: Default::default(),
     })
     .expect("lower");
     // No wave operation.

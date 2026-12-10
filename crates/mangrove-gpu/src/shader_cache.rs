@@ -255,6 +255,11 @@ fn relevant_build(options: &mangrove_shader::emit::Options, features: Features) 
     }]);
     h.update(&[u8::from(options.per_vertex_center)]);
     h.update(&[u8::from(options.thread_limits)]);
+    // (Only a pair's programs carry it, so no other key moves.)
+    if options.bounds_proof != mangrove_shader::emit::BoundsProof::Off {
+        h.update(b"bounds proof");
+        h.update(&[options.bounds_proof as u8]);
+    }
     if mangrove_shader::emit::cap_barriers_refused() {
         h.update(b"cap barriers");
     }
@@ -640,6 +645,24 @@ pub(crate) fn under_wine() -> bool {
 /// size queries on writable images, literal halves, and unclamped heap
 /// indices): their own cache entries, one per combination.
 pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'static [u8; 32] {
+    // The programs of a bounds-proof pair: their own entries, one per form
+    // (`mangrove_shader::emit::BoundsProof`), keyed as the same translation
+    // without it.
+    if options.bounds_proof != mangrove_shader::emit::BoundsProof::Off {
+        static PAIR: [OnceLock<[u8; 32]>; 2] = [const { OnceLock::new() }; 2];
+        let form = options.bounds_proof as usize - 1;
+        return PAIR[form].get_or_init(|| {
+            let plain = mangrove_shader::emit::Options {
+                bounds_proof: mangrove_shader::emit::BoundsProof::Off,
+                ..options
+            };
+            let mut h = blake3::Hasher::new();
+            h.update(translation_build(plain));
+            h.update(b"bounds proof");
+            h.update(&[form as u8]);
+            *h.finalize().as_bytes()
+        });
+    }
     let locks = options.atomic_locks;
     let bias = options.bias_as_gradients;
     let narrow = options.narrow_waves;
@@ -772,6 +795,8 @@ pub(crate) fn runtime_options() -> mangrove_shader::emit::Options {
         // Only for the pipelines a dispatch counted in threads needs it
         // for (`crate::pipeline::thread_limited`).
         thread_limits: false,
+        // Only for the pipelines of a pair (`crate::pipeline::bounds_pair`).
+        bounds_proof: mangrove_shader::emit::BoundsProof::Off,
     }
 }
 

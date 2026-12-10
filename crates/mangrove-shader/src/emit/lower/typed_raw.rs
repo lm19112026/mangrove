@@ -34,6 +34,8 @@ pub(super) struct RawView {
     phase: V,
     /// The view's end in the raw view's bytes (0 unless `typed`).
     limit: V,
+    /// The raw view's size in bytes, as its descriptor says.
+    bytes: V,
     /// The last channel the format has.
     last: V,
     integer: V,
@@ -184,6 +186,7 @@ impl Lower<'_> {
             size,
             phase,
             limit,
+            bytes,
             last,
             integer,
             signed,
@@ -381,7 +384,12 @@ impl Lower<'_> {
         // Channel `n` starts in dword `n` at most (32-bit channels).
         let (iu, align) = (self.s.m.undef(self.s.t.i32), k(self, 4));
         let mask = self.s.m.i8((1u8 << count) - 1);
-        let r = self.raw_buffer_load(c, &[h, dword, iu, mask, align]);
+        // For a program of a bounds-proof pair (`lower::bounds`): the read as
+        // the converter's own bounds check would have made it, in bounds or
+        // zero.
+        let (at, ok) = self.bounds_clamp(dword, v.bytes);
+        let r = self.raw_buffer_load(c, &[h, at, iu, mask, align]);
+        self.bounds_register(r, ok);
         let words: Vec<V> = (0..count)
             .map(|n| {
                 let x = self.s.m.extract(c, r, n);

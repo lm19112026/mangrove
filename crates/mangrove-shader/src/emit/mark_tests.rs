@@ -111,6 +111,7 @@ fn lower_marked(
         host_wave32: false,
         view_marks,
         write_marks,
+        bounds_proof: Default::default(),
     })
     .expect("lower")
 }

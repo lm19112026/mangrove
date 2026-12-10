@@ -305,6 +305,8 @@ pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
 pub use records_abi::*;
 pub use rect::{rectangle_gs, right_angle};
+#[cfg(test)]
+mod bounds_tests;
 #[cfg(all(test, windows))]
 mod memory_tests;
 #[cfg(all(test, target_os = "macos"))]
@@ -315,6 +317,8 @@ mod sampler;
 #[cfg(all(test, windows))]
 mod semantics_tests;
 mod shader;
+#[cfg(target_os = "macos")]
+pub(crate) use shader::BOUNDS_PROVEN;
 pub mod shader_opt;
 #[cfg(all(test, windows))]
 mod stride_tests;
@@ -800,6 +804,27 @@ pub enum WriteMarks {
     None,
 }
 
+/// Whether a compute program's reads of buffer views are proven in bounds
+/// by the program itself, so that the converter's per-read bounds check can
+/// stay out of one of two pipelines (`MANGROVE_BOUNDS_PROOF`, `lower::bounds`).
+/// Both forms start with the same test (every constant-offset read of a heap
+/// buffer view lies inside the view, the view's size read from its descriptor)
+/// and differ in what they do with its result: the unchecked form runs the
+/// program where the test holds and leaves where it does not, the checked
+/// one the other way round, so a dispatch of the pair does the program's work
+/// exactly once, and the unchecked form's reads are all in bounds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum BoundsProof {
+    /// As the title's program is: no test.
+    #[default]
+    Off,
+    /// The program for the converter without bounds checks.
+    Unchecked,
+    /// The program for the converter with bounds checks, run where the
+    /// unchecked one leaves.
+    Checked,
+}
+
 /// How a translation is made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
@@ -902,6 +927,9 @@ pub struct Options {
     /// The host asks for it only for programs a dispatch counted in threads
     /// ends in a part of a group of (`mangrove_gpu::pipeline::thread_limited`).
     pub thread_limits: bool,
+    /// Compute programs only: the program of a pair that shares the work by
+    /// a bounds proof ([`BoundsProof`]); the shader cache keys on it.
+    pub bounds_proof: BoundsProof,
 }
 
 /// Metal's limit on a mesh shader's outputs per thread group, in bytes
@@ -1432,6 +1460,7 @@ fn emit_pruned(
         halves_first_meet: options.halves_first_meet,
         halves_reduce_meet: options.halves_reduce_meet,
         halves_wide_meet: options.halves_wide_meet,
+        bounds_proof: options.bounds_proof,
     };
     let (literal, limits) = (!options.disable_literal_halves, options.thread_limits);
     let (l, heap_index_sources) = match lower::lower_limited(
