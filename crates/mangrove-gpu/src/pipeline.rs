@@ -291,7 +291,11 @@ impl Shader {
                     // dispatch's count of threads is translated again for
                     // that if one comes (`thread_limited`).
                     let limits = done.0.as_ref().is_ok_and(|t| may_limit_threads(t.threads));
-                    if !keep && !limits {
+                    // The same for a compute program that may run as a bounds-proof
+                    // pair (`bounds_pair`), cached translations included.
+                    let pairs = self.stage == "compute"
+                        && done.0.as_ref().is_ok_and(|t| bounds_proof_wanted(&t.host.dxil));
+                    if !keep && !limits && !pairs {
                         *container = Vec::new();
                     }
                     done
@@ -721,6 +725,16 @@ fn make_thread_limited(shader: &Shader) -> Option<&'static host::HostPipeline> {
     Some(Box::leak(Box::new(p)))
 }
 
+/// A translated program's digest as logged: the hex of `dxil[4..12]`.
+#[cfg(windows)]
+fn dxil_digest(dxil: &[u8]) -> String {
+    dxil.get(4..12)
+        .unwrap_or_default()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// `MANGROVE_BOUNDS_PROOF`: which compute programs run as a pair that
 /// proves their reads of buffer views in bounds
 /// ([`mangrove_shader::emit::BoundsProof`]): `1` or `all` for every program
@@ -739,12 +753,7 @@ fn bounds_proof_wanted(dxil: &[u8]) -> bool {
     if list == "1" || list == "all" {
         return true;
     }
-    let digest: String = dxil
-        .get(4..12)
-        .unwrap_or_default()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let digest = dxil_digest(dxil);
     !digest.is_empty()
         && list
             .split(|c: char| c == ',' || c.is_whitespace())
@@ -777,6 +786,7 @@ pub(crate) fn bounds_pair(
     let pair = make_bounds_pair(shader);
     tracing::info!(
         hash = %shader.hash,
+        digest = %shader.translated().map(|t| dxil_digest(&t.host.dxil)).unwrap_or_default(),
         made = pair.is_some(),
         ms = started.elapsed().as_millis() as u64,
         "a compute pipeline run as a pair by a bounds proof"
