@@ -6,6 +6,7 @@
 //! unchecked program, makes a smaller library than for the checked one.
 
 use super::{BoundsProof, lower};
+#[cfg(target_os = "macos")]
 use crate::msc::Converter;
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -140,8 +141,8 @@ fn lowered(words: &[u32], heap_store: bool, mode: BoundsProof) -> Result<lower::
 }
 
 fn marked(dxil: &[u8]) -> bool {
-    dxil.windows(super::shader::BOUNDS_PROVEN.len())
-        .any(|w| w == super::shader::BOUNDS_PROVEN)
+    let mark = super::shader::BOUNDS_PROVEN;
+    dxil.windows(mark.len()).any(|w| w == mark)
 }
 
 #[test]
@@ -169,6 +170,7 @@ fn a_store_through_a_heap_view_has_no_pair() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn the_converter_leaves_its_checks_out_of_the_unchecked_program() {
     let Ok(converter) = Converter::load(&Converter::default_path()) else {
