@@ -31,6 +31,7 @@ pub mod interpolator;
 pub mod mvfg;
 pub mod present;
 pub mod render;
+pub mod quit_drain;
 pub mod shutdown_signal;
 pub mod tghint;
 

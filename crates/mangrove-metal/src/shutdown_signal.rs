@@ -66,10 +66,13 @@ impl PendingWaits {
     }
 }
 
-/// Whether `MANGROVE_SHUTDOWN_SIGNAL_ALL` is set (not `0`).
+/// Whether `MANGROVE_SHUTDOWN_SIGNAL_ALL` (or `MANGROVE_QUIT_DRAIN`, which includes it) is set.
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("MANGROVE_SHUTDOWN_SIGNAL_ALL").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| {
+        std::env::var_os("MANGROVE_SHUTDOWN_SIGNAL_ALL").is_some_and(|v| v != "0")
+            || crate::quit_drain::enabled()
+    })
 }
 
 static WAITS: Mutex<Option<PendingWaits>> = Mutex::new(None);

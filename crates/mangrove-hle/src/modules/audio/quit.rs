@@ -541,7 +541,12 @@ fn settle_metal() -> (u32, Option<u32>) {
     if early + late != 0 {
         tracing::info!(early, late, "quit: shared events raised to their largest pending wait");
     }
-    let flights = mangrove_metal::encoding::land(LANDING_LIMIT);
+    // MANGROVE_QUIT_DRAIN lands the flights with its own, longer total limit.
+    let flights = mangrove_metal::encoding::land(if mangrove_metal::quit_drain::enabled() {
+        mangrove_metal::quit_drain::TOTAL_LIMIT
+    } else {
+        LANDING_LIMIT
+    });
     if encoding != 0 {
         tracing::warn!(
             encoding,

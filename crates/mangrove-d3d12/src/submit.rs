@@ -2866,9 +2866,21 @@ pub(crate) fn release_held(gpu: &Gpu) -> bool {
     release_where(gpu, |_| true)
 }
 
+/// [`release_held`] for the end of the process: without the residency
+/// flush, which may itself need Metal work behind the closed encoding gate.
+fn release_held_for_exit(gpu: &Gpu) -> bool {
+    release_inner(gpu, false, |_| true)
+}
+
 /// [`release_held`] where `which` says the lasting hold is the one meant.
 fn release_where(gpu: &Gpu, which: impl FnOnce(&Hold) -> bool) -> bool {
-    residency::flush(gpu);
+    release_inner(gpu, true, which)
+}
+
+fn release_inner(gpu: &Gpu, flush: bool, which: impl FnOnce(&Hold) -> bool) -> bool {
+    if flush {
+        residency::flush(gpu);
+    }
     let mut h = hold();
     if !h.holding || !which(&h) {
         return false;
@@ -2982,7 +2994,107 @@ pub(crate) fn wait_idle_for(limit: Duration) -> u32 {
 /// `timeout_ms` (`mangrove_metal::encoding::register_landing`): how many
 /// command buffers were still in flight then.
 pub(crate) unsafe extern "system" fn land_for_exit(timeout_ms: u32) -> u32 {
-    wait_idle_for(Duration::from_millis(u64::from(timeout_ms)))
+    let limit = Duration::from_millis(u64::from(timeout_ms));
+    if mangrove_metal::quit_drain::enabled() {
+        return drain_for_exit(limit.max(mangrove_metal::quit_drain::TOTAL_LIMIT));
+    }
+    wait_idle_for(limit)
+}
+
+/// `MANGROVE_QUIT_DRAIN=1`: a clean GPU exit, after the encoding gate
+/// closed. Commits what is held, raises every event a flight may wait for
+/// (shared events and the tiles events), waits for the flights in slices,
+/// raising again each slice (a wait encoded late is covered), then makes
+/// each Metal queue idle with an empty command buffer. Logs what was in
+/// flight and for how long. How many flights were left at the end.
+fn drain_for_exit(limit: Duration) -> u32 {
+    use mangrove_metal::quit_drain::Progress;
+    let at = Instant::now();
+    let Some(gpu) = gpu() else {
+        return wait_idle_for(limit);
+    };
+    let held = release_held_for_exit(gpu);
+    let mut raised = 0usize;
+    let mut progress = Progress::default();
+    let mut next_report = 0u64;
+    loop {
+        raised += mangrove_metal::shutdown_signal::signal_all_now();
+        raised += tiles::reserved::signal_for_exit(gpu);
+        let ms = at.elapsed().as_millis() as u64;
+        let left = wait_idle_for(Duration::from_millis(20).min(limit.saturating_sub(at.elapsed())));
+        progress.observe(ms, left);
+        if left == 0 || at.elapsed() >= limit {
+            break;
+        }
+        if ms >= next_report {
+            next_report = ms + 1000;
+            eprintln!(
+                "mangrove-d3d12: quit drain: {left} flight(s) still in the air after {ms} ms (count unchanged for {} ms)",
+                progress.stuck_ms(ms)
+            );
+            for lane in 0..crate::lanes::count() {
+                if let Some(c) = current_of(lane).as_ref() {
+                    eprintln!(
+                        "mangrove-d3d12: quit drain: lane {lane} waits for command buffer #{} (queue {}, work {}) since {} ms",
+                        c.meta.seq,
+                        c.meta.queue,
+                        c.meta.work,
+                        c.since.elapsed().as_millis()
+                    );
+                }
+            }
+        }
+    }
+    let left = progress.left();
+    let idle = if left == 0 { queues_idle(gpu, Duration::from_secs(2)) } else { 0 };
+    let total = at.elapsed().as_millis();
+    eprintln!(
+        "mangrove-d3d12: quit drain: held committed={held}, events raised={raised}, flights {} -> {left} (all done after {:?} ms), queues not idle={idle}, total {total} ms{}",
+        progress.first(),
+        progress.done_ms(),
+        if left != 0 { "; EXITING WITH GPU WORK PENDING" } else { "" }
+    );
+    tracing::info!(held, raised, first = progress.first(), left, idle, total_ms = total as u64, "quit drain");
+    left.saturating_add(idle)
+}
+
+/// An empty command buffer on each Metal queue, waited for (on a helper
+/// thread, at most `limit`): how many queues did not get there. A queue's
+/// buffers run in order, so this reaches every buffer committed before,
+/// including those this module does not count (present, copies).
+fn queues_idle(gpu: &'static Gpu, limit: Duration) -> u32 {
+    let mut queues = vec![gpu.queue];
+    if let Some(l) = crate::lanes::second() {
+        queues.push(l.queue);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    for &q in &queues {
+        let tx = tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("mangrove-d3d12 quit idle".into())
+            .spawn(move || {
+                // SAFETY: winemetal calls on our live queue; the pool holds
+                // the autoreleased command buffer until it is popped.
+                unsafe {
+                    let pool = (gpu.wm.NSAutoreleasePool_alloc_init)();
+                    let cmdbuf = (gpu.wm.MTLCommandQueue_commandBuffer)(q);
+                    (gpu.wm.MTLCommandBuffer_commit)(cmdbuf);
+                    (gpu.wm.MTLCommandBuffer_waitUntilCompleted)(cmdbuf);
+                    (gpu.wm.NSObject_release)(pool);
+                }
+                let _ = tx.send(());
+            });
+    }
+    drop(tx);
+    let until = Instant::now() + limit;
+    let mut got = 0u32;
+    while let Some(rest) = until.checked_duration_since(Instant::now()) {
+        if rx.recv_timeout(rest).is_err() {
+            break;
+        }
+        got += 1;
+    }
+    (queues.len() as u32).saturating_sub(got)
 }
 
 /// Waits until every command buffer lane `lane` (`lanes`) committed so far
