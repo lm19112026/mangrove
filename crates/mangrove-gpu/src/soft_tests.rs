@@ -266,3 +266,29 @@ fn a_tracker_over_the_tables_pages_takes_them_to_read_not_as_zeros() {
     // SAFETY: our reservation.
     unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
 }
+
+/// `all` is true only where every page of the range is the table's: a hole,
+/// a range running past the last page, and an empty range are not.
+#[test]
+fn all_needs_every_page_of_the_range() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let base = 0x7a00_0000_0000usize;
+    title_memory_soft(base, 4 * PAGE, true);
+    title_memory_soft(base + 5 * PAGE, 2 * PAGE, true);
+    assert!(all(base, base + 4 * PAGE));
+    assert!(all(base + PAGE, base + 2 * PAGE));
+    assert!(!all(base, base + 5 * PAGE), "page 4 is a hole");
+    assert!(!all(base + 3 * PAGE, base + 7 * PAGE));
+    assert!(all(base + 5 * PAGE, base + 7 * PAGE));
+    assert!(
+        !all(base + 6 * PAGE, base + 8 * PAGE),
+        "page 7 is not shown"
+    );
+    assert!(!all(base, base), "empty");
+    // 64 pages and more cross word boundaries.
+    title_memory_soft(base + 64 * PAGE, 130 * PAGE, true);
+    assert!(all(base + 64 * PAGE, base + 194 * PAGE));
+    assert!(!all(base + 63 * PAGE, base + 194 * PAGE));
+    title_memory_soft(base, 200 * PAGE, false);
+    assert!(!all(base, base + PAGE));
+}

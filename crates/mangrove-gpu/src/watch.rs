@@ -1009,6 +1009,37 @@ fn guards_in_place(first: usize, n: usize) -> bool {
         && !crate::direct::reserved_over(at, len)
 }
 
+/// `MANGROVE_FILTER_LOCAL_FIRST=1` (off by default): the runtime-page filter
+/// and `runtime_pages` ask what this process knows before they ask Wine.
+/// Each `GetWriteWatch` / `VirtualQuery` takes Wine's `virtual_mutex`, which
+/// the title's mapping calls and the faults that chain to Wine take too; in
+/// the heavy scene ~380 + ~250 of them a frame cost ~125 ms of thread time
+/// (n143), and they answered pages the runtime already knows: title memory
+/// read in place ([`guards_in_place`], whose `GetWriteWatch` always fails,
+/// that memory not being write-watched) and pages the table shows (no view
+/// there, so `VirtualQuery` only said "free or reserved", which counts as the
+/// runtime's).
+fn filter_local_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| fault_tracking() && crate::switch::on("MANGROVE_FILTER_LOCAL_FIRST"))
+}
+
+/// [`runtime_run`] with the real answers.
+fn runtime_run_now(first: usize, n: usize) -> bool {
+    let local_first = filter_local_first();
+    crate::filter_local::runtime_run(
+        first,
+        n,
+        local_first,
+        guards_in_place,
+        |first, n| crate::soft::all(first * PAGE, first.saturating_add(n).saturating_mul(PAGE)),
+        |first, n| {
+            crate::refresh_cost::protect_filter_call(false);
+            write_watched_range(first * PAGE, n * PAGE)
+        },
+    )
+}
+
 fn track_as(
     start: usize,
     len: usize,
@@ -1123,9 +1154,14 @@ fn runtime_pages(start: usize, end: usize, views: bool, in_place: bool) -> Vec<u
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // One pool holds it all (the common case; asking `VirtualQuery` costs
     // milliseconds in the runtime's big pools).
-    if write_watched_range(start & !(4096 - 1), end - (start & !(4096 - 1)))
-        || in_place && guards_in_place(first, last - first)
-    {
+    let in_place_pool = || in_place && guards_in_place(first, last - first);
+    let watched_pool = || write_watched_range(start & !(4096 - 1), end - (start & !(4096 - 1)));
+    // In-process answer first when asked to; the `||` makes the value the
+    // same either way.
+    let local_first = filter_local_first();
+    let pool =
+        (local_first && in_place_pool()) || watched_pool() || (!local_first && in_place_pool());
+    if pool {
         return (first..last).collect();
     }
     let (mut runtime, mut other) = (
@@ -2011,18 +2047,10 @@ fn protect_with_aliases(
         // (`MANGROVE_DIRECT_TEXTURES_TRACKED`) is guarded as a watched
         // pool's: plain committed memory to `query_runtime_region`, which
         // refusing it left those trackers never clean.
-        let (filtered, ends) = filter_runtime_pages(
-            &candidates,
-            &empty,
-            |first, count| {
-                crate::refresh_cost::protect_filter_call(false);
-                write_watched_range(first * PAGE, count * PAGE) || guards_in_place(first, count)
-            },
-            |page| {
-                crate::refresh_cost::protect_filter_call(true);
-                query_runtime_region(page)
-            },
-        );
+        let (filtered, ends) = filter_runtime_pages(&candidates, &empty, runtime_run_now, |page| {
+            crate::refresh_cost::protect_filter_call(true);
+            query_runtime_region(page)
+        });
         drop(filter_t);
         let _syscall_loop = (filter_free && !per_call).then(lock_syscall);
 

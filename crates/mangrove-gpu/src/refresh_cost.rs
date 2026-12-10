@@ -684,11 +684,14 @@ fn protect_lines(frames: f64) -> Vec<String> {
         FILTER_PROBES.swap(0, Relaxed),
         FILTER_QUERIES.swap(0, Relaxed),
     );
-    if probes + queries > 0 {
+    let local = crate::filter_local::take_counts();
+    if probes + queries + local[0] > 0 {
         out.push(format!(
-            "  runtime-page filter syscalls per frame: {:.1} GetWriteWatch, {:.1} VirtualQuery",
+            "  runtime-page filter syscalls per frame: {:.1} GetWriteWatch, {:.1} VirtualQuery; runs answered locally (MANGROVE_FILTER_LOCAL_FIRST) {:.1} for {:.1} pages",
             probes as f64 / frames,
             queries as f64 / frames,
+            local[0] as f64 / frames,
+            local[1] as f64 / frames,
         ));
     }
     out

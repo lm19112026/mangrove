@@ -133,6 +133,22 @@ impl Bits {
             .map_or(0, |p| p[word % WORDS].load(Ordering::Acquire))
     }
 
+    /// Whether every page of `[first, last)` is set (false for none).
+    fn all_in(&self, first: usize, last: usize) -> bool {
+        if first >= last || last > PIECES * WORDS * 64 {
+            return false;
+        }
+        let (mut word, end) = (first / 64, (last - 1) / 64);
+        while word <= end {
+            let want = of_word(word, first, last);
+            if self.word(word) & want != want {
+                return false;
+            }
+            word += 1;
+        }
+        true
+    }
+
     /// Whether a page of `[first, last)` is set.
     fn any_in(&self, first: usize, last: usize) -> bool {
         let last = last.min(PIECES * WORDS * 64);
@@ -190,6 +206,12 @@ pub fn soft_counts() -> [u64; 7] {
 /// Whether `[at, at + len)` holds any page the table shows.
 pub fn any(at: usize, end: usize) -> bool {
     ANY.load(Ordering::Acquire) && SOFT.any_in(at / PAGE, end.div_ceil(PAGE))
+}
+
+/// Whether every page of `[at, end)` is one the table shows (no view at
+/// any address there, so nothing for the host to say about it).
+pub(crate) fn all(at: usize, end: usize) -> bool {
+    ANY.load(Ordering::Acquire) && SOFT.all_in(at / PAGE, end.div_ceil(PAGE))
 }
 
 /// Whether the table ever showed a page (the guards' way out of asking
