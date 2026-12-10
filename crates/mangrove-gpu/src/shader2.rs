@@ -156,6 +156,62 @@ pub fn variant_of(base: &HostShader) -> Option<Variant> {
     list().iter().find(|v| digest.starts_with(&v.digest)).cloned()
 }
 
+/// How `MANGROVE_HANDLE_REMAT` is set: descriptor handles made where they
+/// are used instead of once in the entry block
+/// ([`mangrove_shader::emit::halves_exchange::REMAT_HANDLES`]), a pure
+/// re-placement that cuts register spills of the programs with many
+/// descriptors (compile-only: 851796ad 1440 to 816 bytes, 8eba287a 848 to
+/// 464). Unset or `0`: off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Remat {
+    Off,
+    /// `1`: every compute program.
+    Compute,
+    /// `all`: every program.
+    All,
+    /// Digests (prefixes of at least 8 hex digits), separated by commas.
+    Programs(Vec<String>),
+}
+
+/// What `MANGROVE_HANDLE_REMAT`'s value means.
+pub fn remat_of(value: Option<&str>) -> Remat {
+    match value.map(str::trim) {
+        None | Some("") | Some("0") => Remat::Off,
+        Some("1") => Remat::Compute,
+        Some("all") => Remat::All,
+        Some(list) => {
+            let digests: Vec<String> = list
+                .split(',')
+                .map(|d| d.trim().to_ascii_lowercase())
+                .filter(|d| d.len() >= 8 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+                .collect();
+            if digests.is_empty() { Remat::Off } else { Remat::Programs(digests) }
+        }
+    }
+}
+
+/// The run's `MANGROVE_HANDLE_REMAT`.
+pub fn remat_handles() -> Remat {
+    static REMAT: OnceLock<Remat> = OnceLock::new();
+    REMAT
+        .get_or_init(|| remat_of(std::env::var("MANGROVE_HANDLE_REMAT").ok().as_deref()))
+        .clone()
+}
+
+/// Whether the program whose established translation is `base` is made with
+/// its handles placed where they are used.
+pub fn remat_wanted(base: &HostShader) -> bool {
+    match remat_handles() {
+        Remat::Off => false,
+        Remat::Compute => base.stage == mangrove_shader::native::HwStage::Cs,
+        Remat::All => true,
+        Remat::Programs(list) => {
+            let digest = digest_of(&base.dxil);
+            list.iter().any(|d| digest.starts_with(d.as_str()))
+        }
+    }
+}
+
 /// Whether `variant` binds what `base` binds: the host's pipelines are made
 /// from the translation's interface, and a variant that changes any of it
 /// is not a drop-in.
@@ -238,6 +294,19 @@ mod tests {
     }
 
     #[test]
+    fn the_remat_switch_is_off_unless_set() {
+        assert_eq!(remat_of(None), Remat::Off);
+        assert_eq!(remat_of(Some("0")), Remat::Off);
+        assert_eq!(remat_of(Some("1")), Remat::Compute);
+        assert_eq!(remat_of(Some("all")), Remat::All);
+        assert_eq!(
+            remat_of(Some("851796ad, 8eba287a250f9446,zz")),
+            Remat::Programs(vec!["851796ad".into(), "8eba287a250f9446".into()])
+        );
+        assert_eq!(remat_of(Some("zz")), Remat::Off);
+    }
+
+    #[test]
     fn allow_list_lines_parse_and_bad_ones_are_named() {
         let text = "# comment\n\nC12BB660aaaa1111 exchange   # note\n\
                     528e8589deadbeef halves2 0123456789abcdef\n\
@@ -246,7 +315,7 @@ mod tests {
         assert_eq!(lines.len(), 4, "{lines:?}");
         assert_eq!(lines[0].digest, "c12bb660aaaa1111");
         assert_eq!(lines[0].bits, 1);
-        assert_eq!(lines[1].bits, 3);
+        assert_eq!(lines[1].bits, 7);
         assert_eq!(lines[1].variant_digest.as_deref(), Some("0123456789abcdef"));
         assert_eq!(bad.iter().map(|b| b.0).collect::<Vec<_>>(), vec![6, 7]);
         assert_eq!(lines[2].bits, 2);

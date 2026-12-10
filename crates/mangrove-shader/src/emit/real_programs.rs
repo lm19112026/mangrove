@@ -70,11 +70,22 @@ fn class_of(r: Reg) -> Class {
 
 /// Live values of the console program (its SSA over register dwords) by
 /// class, at the busiest point; and the phis nothing reads.
-pub(super) fn peaks(p: &ir::Program) -> Peaks {
+pub(super) fn peaks(p: &ir::Program, real_vgprs: u8, real_sgprs: u8) -> Peaks {
     let mut class: HashMap<Value, Class> = HashMap::new();
     let mut pk = Peaks::default();
+    // Registers read before any write that the hardware did not set up are
+    // undefined: the lowering reads them as zero, so they hold nothing.
+    let mut undef: std::collections::HashSet<Value> = Default::default();
     for (r, v) in &p.inputs {
         class.insert(*v, class_of(*r));
+        let real = match r {
+            Reg::V(n) => *n < real_vgprs,
+            Reg::S(n) => *n < real_sgprs || *n >= 100,
+            Reg::Scc => true,
+        };
+        if !real {
+            undef.insert(*v);
+        }
     }
     for b in &p.blocks {
         for ph in &b.phis {
@@ -103,7 +114,7 @@ pub(super) fn peaks(p: &ir::Program) -> Peaks {
     for (bi, b) in p.blocks.iter().enumerate() {
         for ph in &b.phis {
             for (k, a) in ph.args.iter().enumerate() {
-                if let Some(&pred) = b.preds.get(k) {
+                if let (Some(&pred), false) = (b.preds.get(k), undef.contains(a)) {
                     phi_args[pred].insert(*a);
                 }
                 let _ = bi;
@@ -131,7 +142,9 @@ pub(super) fn peaks(p: &ir::Program) -> Peaks {
                     live.remove(v);
                 }
                 for (_, v) in &i.reads {
-                    live.insert(*v);
+                    if !undef.contains(v) {
+                        live.insert(*v);
+                    }
                 }
             }
             // The block's phis define values at its start; they are live in
@@ -152,6 +165,23 @@ pub(super) fn peaks(p: &ir::Program) -> Peaks {
                 live_out[bi] = out;
                 changed = true;
             }
+        }
+    }
+    if std::env::var_os("SPILL3_BLOCKS").is_some() {
+        for (bi, b) in p.blocks.iter().enumerate() {
+            let c = |set: &std::collections::HashSet<Value>| {
+                let mut c = [0usize; 4];
+                for v in set {
+                    match class.get(v) {
+                        Some(Class::V) => c[0] += 1,
+                        Some(Class::S) => c[1] += 1,
+                        Some(Class::Mask) => c[2] += 1,
+                        _ => c[3] += 1,
+                    }
+                }
+                c
+            };
+            eprintln!("IRBLOCK {bi} insts {} live_out v/s/mask/scc {:?}", b.insts.len(), c(&live_out[bi]));
         }
     }
     // Peak scan.
@@ -180,7 +210,9 @@ pub(super) fn peaks(p: &ir::Program) -> Peaks {
                 live.remove(v);
             }
             for (_, v) in &i.reads {
-                live.insert(*v);
+                if !undef.contains(v) {
+                    live.insert(*v);
+                }
                 read_anywhere.insert(*v);
             }
             count(&live, &mut pk);
@@ -217,7 +249,12 @@ fn facts_of_the_captured_programs() {
     for (name, bytes) in &progs {
         let Some(n) = native_of(bytes) else { continue };
         let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir");
-        let pk = peaks(&p);
+        eprintln!("IRPROG {name}");
+        let (rv, rs) = match &n.io {
+            StageIo::Cs(cs) => (cs.thread_id_vgprs(), cs.initialized_sgprs()),
+            _ => (1, 0),
+        };
+        let pk = peaks(&p, rv, rs);
         let (us, is, lds, th) = match &n.io {
             StageIo::Cs(cs) => (
                 cs.user_sgprs() as u32,
@@ -237,4 +274,70 @@ fn facts_of_the_captured_programs() {
         std::fs::write(std::path::Path::new(&out).join("facts.tsv"), &table).unwrap();
     }
     eprintln!("{table}");
+}
+
+/// Per program: exchanges, the batches independent adjacent exchanges of a
+/// block would form, and the group barriers each protocol variant spends
+/// (v0 two per exchange, v4 one).
+fn exchange_census(bytes: &[u8]) -> Option<(usize, usize, usize)> {
+    super::lower::EXCHANGE_SITES.with(|l| l.borrow_mut().clear());
+    super::lower::EXCHANGE_LOG.with(|l| l.borrow_mut().clear());
+    super::translate_with(bytes, super::shc_tests::host_options(4)).ok()?;
+    let sites = super::lower::EXCHANGE_SITES.with(|l| l.borrow().clone());
+    let batches: std::collections::HashSet<(usize, usize)> =
+        sites.iter().map(|&(b, _, s)| (b, s)).collect();
+    let blocks: std::collections::HashSet<usize> = sites.iter().map(|s| s.0).collect();
+    Some((sites.len(), batches.len(), blocks.len()))
+}
+
+#[test]
+fn exchange_batching_census_of_the_captured_programs() {
+    let progs = captured();
+    if progs.is_empty() {
+        return;
+    }
+    let mut out = String::from("program\texchanges\tbatches\tir_blocks\n");
+    for (name, bytes) in &progs {
+        let Some((n, b, k)) = exchange_census(bytes) else { continue };
+        assert!(b <= n && (n == 0) == (b == 0), "{name}");
+        out.push_str(&format!("{name}\t{n}\t{b}\t{k}\n"));
+    }
+    eprintln!("{out}");
+    if let Some(dir) = std::env::var_os("SPILL3_OUT") {
+        std::fs::write(std::path::Path::new(&dir).join("batching.tsv"), &out).unwrap();
+    }
+}
+
+/// The exchange counts of the title's wave64 programs (golden; the programs
+/// are read from the host cache and the test skips when they are absent):
+/// batching independent adjacent exchanges saves 12 of 189 in c12bb660 and
+/// 25 of 46 in 528e8589.
+#[test]
+fn exchange_counts_of_the_big_halves_programs_are_golden() {
+    for (name, bytes) in captured() {
+        let want = match name.as_str() {
+            "program-0a5ecfee6b79e13b.bin" => (189, 177, 133),
+            "program-be6ce5d849d51127.bin" => (46, 21, 16),
+            "program-f0c91b4d2578f5bf.bin" => (3, 3, 3),
+            _ => continue,
+        };
+        assert_eq!(exchange_census(&bytes), Some(want), "{name}");
+    }
+}
+
+/// The handle re-placement (`halves_exchange::REMAT_HANDLES`) changes the
+/// program only: what the host binds is what the established translation
+/// binds, for every captured program.
+#[test]
+fn remat_handles_keep_the_interface_of_every_captured_program() {
+    for (name, bytes) in captured() {
+        let base = super::translate_with(&bytes, super::shc_tests::host_options(0));
+        let remat = super::translate_with(
+            &bytes,
+            super::shc_tests::host_options(super::halves_exchange::REMAT_HANDLES),
+        );
+        let (Ok(base), Ok(remat)) = (base, remat) else { continue };
+        let strip = |h: &super::HostShader| super::HostShader { dxil: Vec::new(), ..h.clone() };
+        assert!(strip(&base) == strip(&remat), "{name}: interface differs");
+    }
 }

@@ -140,6 +140,10 @@ std::thread_local! {
     /// and exchange sites with words of their own, for the offline census.
     /// Test-only: the IR block of every exchange the last lowering made.
     pub(crate) static EXCHANGE_LOG: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Test-only: for every exchange the last lowering made, its IR block and
+    /// instruction and the first instruction of the batch it could join (an
+    /// earlier exchange of the block whose position all its operands precede).
+    pub(crate) static EXCHANGE_SITES: std::cell::RefCell<Vec<(usize, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static LAST_LOWERED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
@@ -619,6 +623,9 @@ struct Lower<'a> {
     def_index: Map<Value, usize>,
     /// IR block being lowered.
     cur_ir: usize,
+    /// Test-only: index of the instruction being lowered in `cur_ir`.
+    #[cfg(test)]
+    cur_inst: usize,
     /// Whole-wave sections by block and start index.
     sections: HashMap<usize, HashMap<usize, super::wave::Section>>,
     /// Values written in a section that code outside it reads.
@@ -1271,6 +1278,8 @@ impl<'a> Lower<'a> {
                 at
             },
             cur_ir: 0,
+            #[cfg(test)]
+            cur_inst: 0,
             sections: HashMap::new(),
             section_out: Set::default(),
             code_table: None,
@@ -1882,11 +1891,19 @@ impl<'a> Lower<'a> {
                 }
                 self.meet_masks(b, Some(i));
                 self.level = self.cur;
+                #[cfg(test)]
+                {
+                    self.cur_inst = i;
+                }
                 self.inst(b, i)?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
                         self.level = self.cur;
+                        #[cfg(test)]
+                        {
+                            self.cur_inst = j;
+                        }
                         self.section_inst(b, j, i);
                         self.mode16 = round16_after(&p.blocks[b].insts[j], self.mode16);
                     }

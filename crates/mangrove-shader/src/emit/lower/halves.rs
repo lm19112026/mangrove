@@ -358,6 +358,33 @@ impl Lower<'_> {
         Ok((lo, hi))
     }
 
+    /// Test-only census of the exchanges a batch could hold: the first
+    /// instruction of the batch this one joins. An exchange joins the batch
+    /// of the one before it in the IR block if nothing it reads is written
+    /// from that batch's first exchange up to it (so its payload could be
+    /// made where the batch's exchange is).
+    #[cfg(test)]
+    fn log_exchange_site(&mut self) {
+        let (b, i) = (self.cur_ir, self.cur_inst);
+        let blk = &self.x.p.blocks[b];
+        let start = super::EXCHANGE_SITES.with(|l| {
+            let l = l.borrow();
+            match l.last() {
+                Some(&(pb, pi, ps)) if pb == b && pi < i => {
+                    let first = ps;
+                    let mut written = std::collections::HashSet::new();
+                    for inst in &blk.insts[first..i] {
+                        written.extend(inst.writes.iter().map(|w| w.1));
+                    }
+                    let independent = !blk.insts[i].reads.iter().any(|r| written.contains(&r.1));
+                    if independent { first } else { i }
+                }
+                _ => i,
+            }
+        });
+        super::EXCHANGE_SITES.with(|l| l.borrow_mut().push((b, i, start)));
+    }
+
     /// Every half publishes all of its payload between the same two group
     /// barriers. None of these slots may be reused before all halves read
     /// them, even across consecutive exchanges.
@@ -370,7 +397,10 @@ impl Lower<'_> {
         at: usize,
     ) -> [[V; N]; 2] {
         #[cfg(test)]
-        super::EXCHANGE_LOG.with(|l| l.borrow_mut().push(self.cur_ir));
+        {
+            super::EXCHANGE_LOG.with(|l| l.borrow_mut().push(self.cur_ir));
+            self.log_exchange_site();
+        }
         let group: u32 = self.s.threads.map_or(0, |t| t.iter().product());
         // `HalvesExchange::SITE_SLOTS`: an exchange every lane runs once has
         // words of its own, so nothing of an earlier exchange can be

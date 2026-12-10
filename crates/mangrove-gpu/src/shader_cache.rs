@@ -1018,12 +1018,36 @@ pub(crate) fn host_shader_with(
     options: mangrove_shader::emit::Options,
 ) -> (Result<HostShader, String>, bool) {
     let base = host_shader_plain(container, options);
-    if !crate::shader2::enabled() || options.halves_exchange != 0 {
+    if options.halves_exchange != 0 {
+        return base;
+    }
+    let remat = crate::shader2::remat_handles();
+    if !crate::shader2::enabled() && remat == crate::shader2::Remat::Off {
         return base;
     }
     let Ok(host) = &base.0 else { return base };
-    let Some(variant) = crate::shader2::variant_of(host) else {
+    let named = crate::shader2::enabled()
+        .then(|| crate::shader2::variant_of(host))
+        .flatten();
+    let rematerialise = crate::shader2::remat_wanted(host);
+    let Some(variant) = named.or_else(|| {
+        rematerialise.then(|| crate::shader2::Variant {
+            digest: crate::shader2::digest_of(&host.dxil),
+            name: "remat".to_owned(),
+            bits: mangrove_shader::emit::halves_exchange::REMAT_HANDLES,
+            variant_digest: None,
+        })
+    }) else {
         return base;
+    };
+    let variant = crate::shader2::Variant {
+        bits: variant.bits
+            | if rematerialise {
+                mangrove_shader::emit::halves_exchange::REMAT_HANDLES
+            } else {
+                0
+            },
+        ..variant
     };
     match host_shader_plain(
         container,

@@ -326,7 +326,7 @@ pub(super) fn lowered_variant(
 /// The options a run under Wine on an M-series host translates with
 /// (`mangrove-gpu`'s `runtime_options`), the halves meets as a retry turns
 /// them on, and `exchange` bits.
-fn host_options(exchange: u8) -> super::Options {
+pub(super) fn host_options(exchange: u8) -> super::Options {
     super::Options {
         view_marks: true,
         atomic_locks: true,
