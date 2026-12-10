@@ -66,7 +66,7 @@ pub unsafe extern "system" fn MangroveMetalTexture(
         pixel_format: r.format,
         width: r.desc.Width as u32,
         height: r.desc.Height,
-        usage: textures::usage(&r.desc, r.format),
+        usage: textures::effective_usage(&r.desc, r.format),
     };
     // SAFETY: by the caller.
     unsafe { out.write(texture) };

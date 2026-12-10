@@ -22,6 +22,7 @@ pub(crate) fn texture(
         return Err(E_OUTOFMEMORY.into());
     }
     audit_texture(desc);
+    exact_count(desc);
     if trace_on() {
         eprintln!(
             "mangrove-d3d12 trace: texture {t:#x} id {:#x} {:?} {}x{}",
@@ -89,7 +90,7 @@ pub(crate) fn describe(
             }
         }
     };
-    let (usage, _) = tight_usage(usage_tight(), desc, format.metal);
+    let usage = effective_usage(desc, format.metal);
     let info = TextureInfo {
         pixel_format: format.metal,
         width: w.max(1),
@@ -274,6 +275,199 @@ fn audit_texture(desc: &D3D12_RESOURCE_DESC) {
     }
 }
 
+/// What `MANGROVE_TEXTURE_USAGE_EXACT` says (off by default).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Exact {
+    Off,
+    /// Count what would change and log every view that would break it;
+    /// change nothing.
+    Check,
+    /// `1`: `PIXEL_FORMAT_VIEW` only where D3D12 makes a typed view of
+    /// another format possible (typeless formats, a depth-stencil's stencil
+    /// plane) or a typed unordered access view may be cast (any texture
+    /// with the UAV flag: a title's `R32_UINT` view of an `R11G11B10`
+    /// volume is one).
+    On,
+    /// `2`: as `1`, but a UAV texture of a concrete format is compressible
+    /// too (only for a run that has `check` clean for UAV textures).
+    All,
+}
+
+/// `MANGROVE_TEXTURE_USAGE_EXACT` (off by default). Measured on the M5 Max
+/// (`scratch/compress/probe*.m`): of the usage bits only
+/// `MTLTextureUsagePixelFormatView` keeps a private texture from being
+/// lossless-compressed (its allocation carries compression metadata,
+/// +0.8 %, 128 KiB aligned 2 KiB, exactly when the bit is absent);
+/// `ShaderWrite` and `RenderTarget` do not matter on this GPU, and depth
+/// and block-compressed formats show no difference. Every texture of ours
+/// is private and made whole (no texture is placed in a heap or aliased:
+/// only buffers are placed), so the bit is the whole story. This derives
+/// the usage from D3D12's flags alone ([`exact_needs_pfv`]), and
+/// [`exact_view_check`] sees to it that no view of ours needs a bit a
+/// texture lacks.
+pub(crate) fn usage_exact() -> Exact {
+    static EXACT: OnceLock<Exact> = OnceLock::new();
+    *EXACT.get_or_init(|| {
+        let (mode, word) = match std::env::var("MANGROVE_TEXTURE_USAGE_EXACT").as_deref() {
+            Ok("1") => (Exact::On, "1"),
+            Ok("2") => (Exact::All, "2"),
+            Ok("check") => (Exact::Check, "check"),
+            _ => return Exact::Off,
+        };
+        let line = format!(
+            "mangrove-d3d12: exact texture usage (MANGROVE_TEXTURE_USAGE_EXACT={word}{})",
+            if mode == Exact::Check {
+                ": nothing changes, views that would break it are logged"
+            } else {
+                ""
+            }
+        );
+        eprintln!("{line}");
+        tracing::info!("{line}");
+        mode
+    })
+}
+
+/// Why a texture of `desc` in Metal format `metal` needs
+/// `PIXEL_FORMAT_VIEW` under exact usage level `level` (1 or 2), `None`
+/// where it does not.
+fn exact_needs_pfv(desc: &D3D12_RESOURCE_DESC, metal: u32, level: u8) -> Option<&'static str> {
+    if typed_views_come(desc, metal) {
+        return Some("typeless format or stencil plane: typed views of other formats");
+    }
+    if level == 1 && desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 {
+        return Some("UAV flag: a typed UAV may cast the format");
+    }
+    None
+}
+
+/// The `WMTTextureUsage` a texture of `desc` in Metal format `metal` is
+/// made with: [`usage`], with `PIXEL_FORMAT_VIEW` as the active switch
+/// says (TIGHT or EXACT; EXACT wins).
+pub(crate) fn effective_usage(desc: &D3D12_RESOURCE_DESC, metal: u32) -> u32 {
+    let level = match usage_exact() {
+        Exact::On => 1,
+        Exact::All => 2,
+        _ => return tight_usage(usage_tight(), desc, metal).0,
+    };
+    let usage = usage(desc, metal);
+    if exact_needs_pfv(desc, metal, level).is_some() {
+        usage
+    } else {
+        usage & !texture_usage::PIXEL_FORMAT_VIEW
+    }
+}
+
+/// Texture classes the counters tell apart.
+const CLASSES: [&str; 4] = ["render target", "depth-stencil", "UAV", "sampled"];
+
+/// Counters per class: textures made; with `PIXEL_FORMAT_VIEW` now;
+/// compressible now (no such bit, not block-compressed); compressible under
+/// level 1; compressible under level 2.
+static EXACT_COUNTS: [[std::sync::atomic::AtomicU64; 5]; 4] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 5] }; 4];
+
+/// Views that would need a bit their texture lacks, by level (1, 2).
+static EXACT_VIOLATIONS: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Counts the texture [`texture`] made of `desc` by class (nothing where
+/// the switch is off) and says the totals as the count passes a power of
+/// two and every 4096 textures.
+fn exact_count(desc: &D3D12_RESOURCE_DESC) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if usage_exact() == Exact::Off {
+        return;
+    }
+    let Some(f) = formats::of_resource(desc) else {
+        return;
+    };
+    let flags = desc.Flags.0;
+    let class = if flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0 {
+        1
+    } else if flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 != 0 {
+        0
+    } else if flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 {
+        2
+    } else {
+        3
+    };
+    let flat = f.block <= 1;
+    let now = effective_usage(desc, f.metal) & texture_usage::PIXEL_FORMAT_VIEW != 0;
+    let c = &EXACT_COUNTS[class];
+    let total = c[0].fetch_add(1, Relaxed) + 1;
+    c[1].fetch_add(u64::from(now), Relaxed);
+    c[2].fetch_add(u64::from(!now && flat), Relaxed);
+    c[3].fetch_add(
+        u64::from(flat && exact_needs_pfv(desc, f.metal, 1).is_none()),
+        Relaxed,
+    );
+    c[4].fetch_add(
+        u64::from(flat && exact_needs_pfv(desc, f.metal, 2).is_none()),
+        Relaxed,
+    );
+    if total.is_power_of_two() || total.is_multiple_of(4096) {
+        let mut line = String::from("mangrove-d3d12: exact texture usage census");
+        for (name, c) in CLASSES.iter().zip(&EXACT_COUNTS) {
+            line += &format!(
+                "; {name} {} (PixelFormatView now {}, compressible now {}, at 1 {}, at 2 {})",
+                c[0].load(Relaxed),
+                c[1].load(Relaxed),
+                c[2].load(Relaxed),
+                c[3].load(Relaxed),
+                c[4].load(Relaxed)
+            );
+        }
+        line += &format!(
+            "; views of another format on a texture without the bit: at 1 {}, at 2 {}",
+            EXACT_VIOLATIONS[0].load(Relaxed),
+            EXACT_VIOLATIONS[1].load(Relaxed)
+        );
+        eprintln!("{line}");
+        tracing::info!("{line}");
+    }
+}
+
+/// Every view of ours of another pixel format than its texture ([`view_of`],
+/// reached by `path`: an SRV, a UAV, [`as_format`] for render targets, copies
+/// and resolves, [`plane_texture`]) goes through here: Metal reads such a
+/// view of a texture made without `PIXEL_FORMAT_VIEW` through the compression
+/// of the texture's own format. Under `check` it counts and logs (the first
+/// 64 per level) what the exact usage of level 1 and 2 would break, and
+/// changes nothing; under `1` or `2` it asserts (debug builds) and logs the
+/// view the active level breaks, so a missing bit shows.
+fn exact_view_check(path: &str, r: &Resource, format: DXGI_FORMAT, metal: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mode = usage_exact();
+    if mode == Exact::Off {
+        return;
+    }
+    let broken = |level: u8| exact_needs_pfv(&r.desc, r.format, level).is_none();
+    for (i, level) in [1u8, 2].into_iter().enumerate() {
+        if !broken(level) {
+            continue;
+        }
+        let n = EXACT_VIOLATIONS[i].fetch_add(1, Relaxed) + 1;
+        let active = matches!((mode, level), (Exact::On, 1) | (Exact::All, 2));
+        if n <= 64 || active {
+            eprintln!(
+                "mangrove-d3d12: exact texture usage: level {level}: {path}: a view as {format:?} \
+                 (Metal {metal}) of a {:?} texture (Metal {}, flags {:#x}, {}x{}) that lacks \
+                 PixelFormatView{}",
+                r.desc.Format,
+                r.format,
+                r.desc.Flags.0,
+                r.desc.Width,
+                r.desc.Height,
+                if active { " (ACTIVE: made anyway)" } else { "" }
+            );
+        }
+        debug_assert!(!active, "a view of another format on a texture without PixelFormatView");
+    }
+}
+
 /// Texture views made so far, by (texture, format, type, levels, slices,
 /// swizzle).
 type ViewKey = (Handle, u32, u32, u32, u32, u32, u32, [u8; 4]);
@@ -317,6 +511,7 @@ pub(crate) fn base_of(h: Handle) -> Handle {
 /// where they are all of it, as it is).
 #[allow(clippy::too_many_arguments)]
 fn view(
+    path: &'static str,
     r: &Resource,
     format: DXGI_FORMAT,
     kind: u32,
@@ -326,7 +521,7 @@ fn view(
     count: u32,
     mapping: u32,
 ) -> u64 {
-    view_of(r, format, kind, level, levels, slice, count, mapping).1
+    view_of(path, r, format, kind, level, levels, slice, count, mapping).1
 }
 
 /// D3D12's default component mapping: each channel as it is.
@@ -356,6 +551,7 @@ pub(crate) fn as_format(r: &Resource, format: DXGI_FORMAT) -> Handle {
         return r.texture;
     }
     view_of(
+        "as_format (render target, copy, resolve)",
         r,
         format,
         kind_of(&r.desc),
@@ -385,6 +581,7 @@ fn kind_of(desc: &D3D12_RESOURCE_DESC) -> u32 {
 /// As [`view`], with the view's texture.
 #[allow(clippy::too_many_arguments)]
 fn view_of(
+    path: &'static str,
     r: &Resource,
     format: DXGI_FORMAT,
     kind: u32,
@@ -433,6 +630,9 @@ fn view_of(
         && count == r.slices
     {
         return (r.texture, r.texture_id);
+    }
+    if metal != r.format {
+        exact_view_check(path, r, format, metal);
     }
     let key = (
         r.texture, metal, kind, level, levels, slice, count, swizzle.0,
@@ -592,6 +792,7 @@ pub(crate) fn srv(r: &Resource, d: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> 
         }
     };
     let id = view(
+        "srv",
         r,
         d.Format,
         kind,
@@ -645,7 +846,7 @@ pub(crate) fn uav(r: &Resource, d: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) ->
             }
         }
     };
-    let id = view(r, d.Format, kind, level, 1, slice, count, AS_IT_IS);
+    let id = view("uav", r, d.Format, kind, level, 1, slice, count, AS_IT_IS);
     DescriptorEntry::texture(id, 0.0, 0)
 }
 
@@ -935,6 +1136,7 @@ fn plane_texture(r: &Resource, sub: u32) -> Handle {
         return r.texture;
     }
     view_of(
+        "plane_texture (stencil plane copy)",
         r,
         DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
         kind_of(&r.desc),
@@ -1389,6 +1591,36 @@ mod tests {
             Flags: flags,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn exact_keeps_the_format_view_bit_where_a_view_of_another_format_comes() {
+        let none = D3D12_RESOURCE_FLAGS(0);
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        // A concrete sampled or render-target texture: no bit at either level.
+        for flags in [none, rt] {
+            let d = tex_desc(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, flags);
+            assert!(exact_needs_pfv(&d, 71, 1).is_none());
+            assert!(exact_needs_pfv(&d, 71, 2).is_none());
+        }
+        // A typeless one, or a depth-stencil with a stencil plane: both levels.
+        let typeless = tex_desc(DXGI_FORMAT_R8G8B8A8_TYPELESS, rt);
+        assert!(exact_needs_pfv(&typeless, 70, 1).is_some());
+        assert!(exact_needs_pfv(&typeless, 70, 2).is_some());
+        let ds = tex_desc(
+            DXGI_FORMAT_D24_UNORM_S8_UINT,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        );
+        assert!(exact_needs_pfv(&ds, formats::DEPTH32_STENCIL8, 2).is_some());
+        // A concrete UAV texture (an R11G11B10 volume under an R32_UINT UAV):
+        // level 1 keeps the bit, level 2 lets it go.
+        let v = tex_desc(DXGI_FORMAT_R11G11B10_FLOAT, uav);
+        assert!(exact_needs_pfv(&v, 92, 1).is_some());
+        assert!(exact_needs_pfv(&v, 92, 2).is_none());
+        // The other usage bits are the flags' doing, whatever the level.
+        let both = usage(&v, 92);
+        assert_ne!(both & texture_usage::SHADER_WRITE, 0);
     }
 
     #[test]
