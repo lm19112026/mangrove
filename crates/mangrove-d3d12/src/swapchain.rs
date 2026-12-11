@@ -590,6 +590,9 @@ impl SwapChain {
         // Behind the work submitted before: its encoders wait for the fence
         // that work updates, committed in order (`submit`).
         let locking = std::time::Instant::now();
+        // The present's copy reads the back buffer until it is committed
+        // (`epochs`, `MANGROVE_D3D12_RELEASE_EXACT=1`).
+        let _epoch = epochs::Scope::begin();
         let mut order = Some(submit::lock());
         submit::add_since(submit::S::PresentLockUs, locking);
         let mut holding = Some(submit::Holding::begin(format!(

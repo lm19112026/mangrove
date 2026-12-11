@@ -426,9 +426,9 @@ impl Drop for Fence {
         if event != 0
             && let Some(gpu) = gpu()
         {
+            mangrove_metal::shutdown_signal::forget_event(event);
             // SAFETY: our event, released once; work that waits for it or
             // signals it keeps it (Metal retains what command buffers name).
-            mangrove_metal::shutdown_signal::forget_event(event);
             unsafe { (gpu.wm.NSObject_release)(event) };
         }
     }

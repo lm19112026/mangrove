@@ -444,6 +444,10 @@ pub(crate) struct Batch {
     /// submission's own batch holds them; a part after the first does not.
     _holding: Option<Holding>,
     _lock: Option<MutexGuard<'static, ()>>,
+    /// The record-time epoch it holds open until it is committed and sent
+    /// (`epochs`, `MANGROVE_D3D12_RELEASE_EXACT=1`); none for a part (the
+    /// submission's own batch lives until every part is committed).
+    _epoch: epochs::Scope,
     /// The title queue type of the work being encoded (`queues`): its
     /// command buffers hold work of no other.
     pub tag: u8,
@@ -539,6 +543,9 @@ impl Batch {
 
     /// As [`Batch::new`], into lane `lane`'s Metal queue (`lanes`).
     pub(crate) fn on_lane(gpu: &'static Gpu, queue: usize, lists: usize, lane: usize) -> Batch {
+        // First of all: from here to its commit the submission may reach
+        // objects that are let go meanwhile ([`epochs`]).
+        let epoch = epochs::Scope::begin();
         // While the process ends, a new submission waits here for the end,
         // holding none of our locks.
         let encoding = mangrove_metal::encoding::enter();
@@ -607,6 +614,7 @@ impl Batch {
             part: None,
             _holding: Some(holding),
             _lock: Some(lock),
+            _epoch: epoch,
             tag: 0,
             lane,
             mtl4: None,
@@ -686,6 +694,7 @@ impl Batch {
             part: Some(part),
             _holding: None,
             _lock: None,
+            _epoch: epochs::Scope::none(),
             tag,
             lane,
             mtl4: None,

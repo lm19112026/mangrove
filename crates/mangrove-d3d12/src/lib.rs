@@ -44,6 +44,9 @@ use windows_core::{GUID, HRESULT, IUnknownImpl, Interface, implement};
 
 mod stubs;
 
+#[allow(dead_code)]
+mod epochs;
+
 /// mimalloc in place of the Windows heap (`mangrove-alloc`), unless
 /// `MANGROVE_ALLOC=system`: a mimalloc of this DLL's own, apart from
 /// `mangrove.exe`'s (no Rust allocation crosses between the two).
