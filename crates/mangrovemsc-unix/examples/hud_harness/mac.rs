@@ -1,21 +1,12 @@
-//! A native test window for the HUD: a `CAMetalLayer` view like the one the
-//! swap chain gets under Wine, the overlay attached through the same call
-//! the D3D12 side makes, synthetic figures fed at 4 Hz, and a screenshot of
-//! this window only.
-//!
-//!   cargo run -p mangrovemsc-unix --example hud_harness -- <png> [corner] [full|min] [seconds]
-//!
-//! The screenshot goes where `<png>` says (keep it out of the repository).
+// A native test window for the HUD: a `CAMetalLayer` view like the one the
+// swap chain gets under Wine, the overlay attached through the same call
+// the D3D12 side makes, synthetic figures fed at 4 Hz, and a screenshot of
+// this window only.
+//
+//   cargo run -p mangrovemsc-unix --example hud_harness -- <png> [corner] [full|min] [seconds]
+//
+// The screenshot goes where `<png>` says (keep it out of the repository).
 
-// Off macOS (the gnullvm clippy and build runs) the example is an empty program.
-#![cfg_attr(not(target_os = "macos"), no_main)]
-#![cfg(target_os = "macos")]
-// A throwaway test window: every call is an Objective-C message on live objects.
-#![allow(
-    clippy::undocumented_unsafe_blocks,
-    clippy::deref_addrof,
-    static_mut_refs
-)]
 
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::atomic::{AtomicU32, Ordering};
