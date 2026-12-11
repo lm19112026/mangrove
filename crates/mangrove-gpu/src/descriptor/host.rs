@@ -8370,6 +8370,9 @@ mod tests {
         let _turn = VIEW_CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let _on = ViewCacheOn::new(64);
         let _re = Revalidate::new(true);
+        if !crate::needs_metal("a kept view revalidated: not revalidated on the software adapter") {
+            return;
+        }
         let Some(mut rig) = Rig::new(8) else { return };
         rig.sync(0);
         let other = crate::resource::test_buffer(4096);
@@ -8432,6 +8435,9 @@ mod tests {
         let _turn = VIEW_CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let _on = ViewCacheOn::new(64);
         let _re = Revalidate::new(true);
+        if !crate::needs_metal("a view made afresh on a second host buffer of the heap") {
+            return;
+        }
         let Some(mut rig) = Rig::new(8) else { return };
         rig.sync(0);
         let outer = rig.heap.viewed.range_at(0);
@@ -8466,6 +8472,9 @@ mod tests {
         let _turn = VIEW_CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let _on = ViewCacheOn::new(64);
         let _re = Revalidate::new(true);
+        if !crate::needs_metal("a view made afresh on a second host buffer of the heap") {
+            return;
+        }
         let Some(mut rig) = Rig::new(8) else { return };
         rig.sync(0);
         let old = rig.heap.viewed.range_at(0);

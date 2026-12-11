@@ -906,7 +906,24 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     tracing::error!("{text}");
     match ON_FAILURE.get() {
         Some(report) => report(&text),
-        None => std::process::abort(),
+        None => {
+            // A test run names the thread that hit it (a test's own, as a
+            // rule): the abort takes the process down before the harness
+            // says which test it was.
+            #[cfg(test)]
+            {
+                use std::io::Write;
+                let thread = std::thread::current();
+                // Straight to the stream: `eprintln!` in a test is captured
+                // and lost with the process.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "host GPU failure on thread {:?}: {text}",
+                    thread.name().unwrap_or("unnamed")
+                );
+            }
+            std::process::abort()
+        }
     }
 }
 
