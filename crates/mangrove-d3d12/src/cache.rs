@@ -49,6 +49,13 @@ fn dir() -> Option<&'static Path> {
     .as_deref()
 }
 
+/// `MANGROVE_NO_VOLUME_QUERY=1` (off by default; `mangrove_gpu::no_volume_query`): no file call that
+/// Wine answers through its mount manager (issue #50).
+fn no_volume_query() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MANGROVE_NO_VOLUME_QUERY").is_some_and(|v| v != "0"))
+}
+
 /// A file's size and modification time, as one number (0 if it is not there).
 fn identity(path: &Path) -> u64 {
     std::fs::metadata(path).map_or(0, |m| {
@@ -135,6 +142,22 @@ fn key_with(parts: &[&[u8]], env: &dyn Fn(&str) -> Option<String>) -> u128 {
             eat(value.as_bytes());
         }
     }
+    // The threadgroup-size hint (`MANGROVE_TG_HINT=1`) changes the pipelines
+    // made of a conversion: on and off keep their own entries. Off, and
+    // `check` (which changes nothing), add nothing.
+    // `MANGROVE_REG_BUDGET=1` asks for the same hint (the older switch wins
+    // where both are set), `MANGROVE_REG_BUDGET_SKIP` takes shaders out.
+    let hint_off = env("MANGROVE_TG_HINT").is_some_and(|v| v != "1" && v != "check");
+    if env("MANGROVE_TG_HINT").is_some_and(|v| v == "1")
+        || (!hint_off
+            && env("MANGROVE_TG_HINT").is_none()
+            && env("MANGROVE_REG_BUDGET").is_some_and(|v| v == "1"))
+    {
+        eat(b"MANGROVE_TG_HINT=1");
+        if let Some(skip) = env("MANGROVE_REG_BUDGET_SKIP") {
+            eat(skip.as_bytes());
+        }
+    }
     for p in parts {
         eat(&(p.len() as u64).to_le_bytes());
         eat(p);
@@ -143,7 +166,23 @@ fn key_with(parts: &[&[u8]], env: &dyn Fn(&str) -> Option<String>) -> u128 {
 }
 
 fn read(path: &Path) -> Option<Converted> {
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = if no_volume_query() {
+        // `fs::read` asks the file's metadata for a size hint: a mount manager call under Wine.
+        use std::io::Read;
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut out = Vec::new();
+        let mut chunk = vec![0u8; 1 << 16];
+        loop {
+            match file.read(&mut chunk) {
+                Ok(0) => break out,
+                Ok(n) => out.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+    } else {
+        std::fs::read(path).ok()?
+    };
     let word = |at: usize| -> Option<u32> {
         Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
     };
@@ -218,7 +257,7 @@ fn converted_timed(
         return Ok(c);
     }
     let c = convert()?;
-    submit::add(submit::S::CacheMisses, 1);
+    submit::add_kept(submit::S::CacheMisses, 1);
     write(&path, &c);
     Ok(c)
 }
@@ -264,5 +303,25 @@ mod key_tests {
         assert_ne!(none, a, "a target changes the key");
         assert_ne!(a, b, "another target is another key");
         assert_eq!(none, key_with(&parts, &|_| None), "unset stays as it was");
+    }
+
+    #[test]
+    fn the_threadgroup_hint_is_part_of_the_key_only_when_on() {
+        let parts: [&[u8]; 2] = [b"dxil", b"main"];
+        let off = key_with(&parts, &|_| None);
+        let on = key_with(&parts, &|n| (n == "MANGROVE_TG_HINT").then(|| "1".into()));
+        let check = key_with(&parts, &|n| {
+            (n == "MANGROVE_TG_HINT").then(|| "check".into())
+        });
+        assert_ne!(off, on, "on and off do not share entries");
+        assert_eq!(off, check, "check changes nothing");
+        let budget = key_with(&parts, &|n| {
+            (n == "MANGROVE_REG_BUDGET").then(|| "1".into())
+        });
+        assert_eq!(on, budget, "the register budget switch is the hint");
+        assert_eq!(
+            off,
+            key_with(&parts, &|n| (n == "MANGROVE_TG_HINT").then(|| "0".into()))
+        );
     }
 }

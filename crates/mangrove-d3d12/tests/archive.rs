@@ -10,8 +10,11 @@
 //! six compute pipelines, a graphics pipeline that writes a buffer and one
 //! that draws (and blends, where asked) into a render target, from shaders
 //! seeded by the test so the first run's are new to Metal, and runs each
-//! once. Skipped where winemetal or an archive-keeping mangrovemsc is not
-//! installed. Run with the Metal route's Wine, one test at a time:
+//! once. Another test keys the archive by the shader optimisation mask (a
+//! folder of its own per setting) and checks the check mode (looked up in
+//! and counted, nothing written). Skipped where winemetal or an
+//! archive-keeping mangrovemsc is not installed. Run with the Metal route's
+//! Wine, one test at a time:
 //! `WINE=…/target/wine-cx-metal/bin/wine tools/macos/test-wine.sh -p mangrove-d3d12 --test archive -- --test-threads=1 --nocapture`.
 
 #![cfg(windows)]
@@ -160,6 +163,9 @@ struct Run {
     /// Each pipeline's output, as a digest of its words or texels.
     outputs: Vec<String>,
     folder: String,
+    /// The child's stderr lines about the archive (its open line, its
+    /// writes, its end-of-run summary).
+    child: Vec<String>,
 }
 
 /// The digest the shard names carry (`mangrovemsc-unix`'s `archive::Digest`).
@@ -224,15 +230,20 @@ fn run(env: &[(&str, String)]) -> Run {
         "the child exited with {}\n{stdout}{stderr}",
         out.status
     );
+    let mut child = Vec::new();
     for line in stderr.lines().filter(|l| l.contains("archive")) {
         println!("  child: {line}");
+        child.push(line.to_string());
     }
     let line = stdout
         .lines()
         // The harness's `test archive_child ... ` comes first on the line.
         .find_map(|l| l.split_once("archive-child:").map(|(_, r)| r))
         .unwrap_or_else(|| panic!("no report from the child\n{stdout}{stderr}"));
-    let mut r = Run::default();
+    let mut r = Run {
+        child,
+        ..Default::default()
+    };
     for field in line.split_whitespace() {
         let (k, v) = field.split_once('=').unwrap_or((field, ""));
         let n = || v.parse::<u64>().unwrap_or(0);
@@ -466,6 +477,131 @@ fn a_damaged_archive_is_left_alone() {
     let again = run(&env(Some(&dir), seed, 0, false));
     assert_eq!((again.hits, again.misses, again.removed), (PIPELINES, 0, 0));
     assert_eq!(again.outputs, off.outputs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The name of the archive's subfolder of a child's report (`folder=…`,
+/// a unix path).
+fn folder_name(folder: &str) -> String {
+    Path::new(folder)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| folder.to_string())
+}
+
+/// The names of the archive's subfolders under `dir`, sorted.
+fn folders(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    out.sort();
+    out
+}
+
+/// The shard files of the archive's subfolder `name` under `dir`.
+fn shards_in(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for f in std::fs::read_dir(dir.join(name)).unwrap().flatten() {
+        if f.file_name().to_string_lossy().ends_with(".mtlar") {
+            out.push(f.path());
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The archive's folder keys on the settings that change the pipelines (the
+/// shader optimisation mask here): pipelines of another setting go into a
+/// folder of their own and are found by the next run with the same setting.
+/// With the check switch the archive is looked up in and counted, and
+/// nothing is written.
+#[test]
+fn the_archive_is_keyed_and_checked() {
+    let (dir, seed) = fresh("keyed");
+    // The default setting: one folder without a setting tag, filled.
+    let plain = run(&env(Some(&dir), seed, 0, false));
+    if plain.skipped {
+        eprintln!("no Metal device or no archive-keeping mangrovemsc: skipped");
+        return;
+    }
+    assert_eq!(
+        (plain.hits, plain.misses, plain.written),
+        (0, PIPELINES, PIPELINES),
+        "the first run compiles and keeps every pipeline: {plain:?}"
+    );
+    let plain_folder = folder_name(&plain.folder);
+    assert!(
+        !plain_folder.contains("-opt"),
+        "the default keys nothing: {plain_folder}"
+    );
+    assert_eq!(folders(&dir), vec![plain_folder.clone()]);
+    assert!(
+        plain
+            .child
+            .iter()
+            .any(|l| l.contains("pipeline archive used:")),
+        "the end of the run says what the archive did: {:?}",
+        plain.child
+    );
+
+    // Another shader optimisation: a folder of its own, and nothing found
+    // in it, as the setting's pipelines are new to the archive.
+    let mut opt = env(Some(&dir), seed, 0, false);
+    opt.push(("MANGROVE_SHADER_OPT", "all".to_string()));
+    let optimised = run(&opt);
+    let opt_folder = folder_name(&optimised.folder);
+    assert_ne!(opt_folder, plain_folder, "another setting, another folder");
+    assert!(
+        opt_folder.contains("-opt"),
+        "the mask keys the folder: {opt_folder}"
+    );
+    assert_eq!(
+        (optimised.hits, optimised.misses, optimised.written),
+        (0, PIPELINES, PIPELINES),
+        "the keyed folder starts empty: {optimised:?}"
+    );
+    // Its own pipelines are found by the next run with the same setting,
+    // and the plain folder is untouched meanwhile.
+    let again = run(&opt);
+    assert_eq!(
+        (again.hits, again.misses, again.written),
+        (PIPELINES, 0, 0),
+        "the keyed folder persists: {again:?}"
+    );
+    assert_eq!(
+        shards_in(&dir, &plain_folder).len(),
+        1,
+        "the plain folder is untouched"
+    );
+    assert_eq!(shards_in(&dir, &opt_folder).len(), 1);
+
+    // Check mode: the plain archive is looked up in and counted, and
+    // nothing is written.
+    let mut check = env(Some(&dir), seed, 0, false);
+    check.push(("MANGROVE_D3D12_PIPELINE_ARCHIVE_CHECK", "1".to_string()));
+    let checked = run(&check);
+    assert_eq!(folder_name(&checked.folder), plain_folder);
+    assert_eq!(
+        (checked.hits, checked.misses, checked.written),
+        (PIPELINES, 0, 0),
+        "the check run finds every pipeline: {checked:?}"
+    );
+    assert_eq!(
+        shards_in(&dir, &plain_folder).len(),
+        1,
+        "a check run writes nothing"
+    );
+    assert!(
+        checked
+            .child
+            .iter()
+            .any(|l| l.contains("nothing written (check mode):")),
+        "the log says the run checks: {:?}",
+        checked.child
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

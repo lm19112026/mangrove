@@ -178,6 +178,14 @@ impl Viewed {
         self.hull_generation.load(Acquire)
     }
 
+    /// Slot `index` views the texture of title object `resource` (tests,
+    /// without a live title descriptor record).
+    #[cfg(test)]
+    pub(crate) fn set_texture_slot(&self, index: u32, resource: usize) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.apply_slot(index, Some(Cow::Owned(Seen::Texture(resource))), None);
+    }
+
     /// Sets or clears a buffer slot directly for unit tests without needing a
     /// live title descriptor record.
     #[cfg(test)]
@@ -902,6 +910,7 @@ impl Walk {
             Arc<crate::resource::HostTexture>,
         )>,
         conflicts: &mut impl FnMut(usize, usize) -> bool,
+        mut late: Option<&mut Vec<UploadItem>>,
     ) -> Result<(), ()> {
         let give_ups = crate::resource::GIVE_UPS.load(Acquire);
         if give_ups != self.give_ups {
@@ -930,11 +939,17 @@ impl Walk {
                     && !t.is_given_up()
                 {
                     if t.used_recently() && !t.host_written.load(Relaxed) {
-                        return Err(());
+                        // Queued for the landing (`late`): found below,
+                        // where its staging is at hand.
+                        if late.is_none() {
+                            return Err(());
+                        }
+                    } else {
+                        continue;
                     }
-                    continue;
+                } else {
+                    e.forget_made();
                 }
-                e.forget_made();
             }
             let texture = match e.copy.as_ref().and_then(std::sync::Weak::upgrade) {
                 Some(t) if !t.is_given_up() => t,
@@ -967,7 +982,13 @@ impl Walk {
             if checked.insert(ptr) {
                 let (address, len) = staging.memory_range();
                 if conflicts(address, len) {
-                    return Err(());
+                    let Some(late) = late.as_deref_mut() else {
+                        return Err(());
+                    };
+                    // Staged by the landing of the flight it meets, not now.
+                    staged.insert(ptr);
+                    late.push((staging, texture));
+                    continue;
                 }
             }
             let is_clean = e.clean.as_ref().is_some_and(|(bit, force)| {
@@ -1871,13 +1892,16 @@ pub(crate) type UploadItem = (
 ///
 /// Returns `Err(())` when any active heap texture source overlaps `conflicts`
 /// (the caller must land the in-flight submission and then run the normal
-/// upload walk). Returns `Ok(work)` with the exact verified [`UploadItem`]
+/// upload walk), unless `late` is given: those sources are then collected
+/// into it, not into the work (`MANGROVE_STAGING_BEHIND=1`: the landing of
+/// the flight they meet stages them). Returns `Ok(work)` with the exact verified [`UploadItem`]
 /// pairs to refresh when all heap sources are disjoint from the in-flight
 /// writes.
 pub(crate) fn collect_checked_work(
     heaps: &[Arc<Viewed>],
     textures: &[UploadItem],
     mut conflicts: impl FnMut(usize, usize) -> bool,
+    mut late: Option<&mut Vec<UploadItem>>,
 ) -> Result<Vec<UploadItem>, ()> {
     let mut work: Vec<UploadItem> = Vec::new();
     let mut staged = PtrSet::with_capacity_and_hasher(textures.len(), Default::default());
@@ -1898,7 +1922,13 @@ pub(crate) fn collect_checked_work(
         }
         let mut inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(walk) = inner.walk.as_mut() {
-            walk.collect_checked(&mut checked, &mut staged, &mut work, &mut conflicts)?;
+            walk.collect_checked(
+                &mut checked,
+                &mut staged,
+                &mut work,
+                &mut conflicts,
+                late.as_deref_mut(),
+            )?;
             continue;
         }
         for &r in inner.textures.keys() {
@@ -1918,7 +1948,12 @@ pub(crate) fn collect_checked_work(
             if checked.insert(ptr) {
                 let (address, len) = staging.memory_range();
                 if conflicts(address, len) {
-                    return Err(());
+                    let Some(late) = late.as_deref_mut() else {
+                        return Err(());
+                    };
+                    staged.insert(ptr);
+                    late.push((staging, texture));
+                    continue;
                 }
             }
             if staged.insert(ptr) {

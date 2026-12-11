@@ -187,21 +187,39 @@ static NS: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static PAIRS: AtomicU64 = AtomicU64::new(0);
 
-/// Times `part` until dropped (nothing when off).
-pub(crate) struct Timed(Option<(Instant, Part)>);
+/// Times `part` until dropped (nothing when off). The flags: counted in this
+/// module's parts (inside a copy's refresh), and in
+/// `crate::refresh_cost`'s (inside a texture's refresh,
+/// `MANGROVE_REFRESH_COST`).
+pub(crate) struct Timed(Option<(Instant, Part)>, bool, bool);
 
 impl Drop for Timed {
     fn drop(&mut self) {
         if let Some((at, part)) = self.0 {
-            NS[part as usize].fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            PAIRS.fetch_add(1, Ordering::Relaxed);
+            let ns = at.elapsed().as_nanos() as u64;
+            if self.1 {
+                NS[part as usize].fetch_add(ns, Ordering::Relaxed);
+                PAIRS.fetch_add(1, Ordering::Relaxed);
+            }
+            if self.2 {
+                crate::refresh_cost::add_split(part as usize, ns);
+            }
         }
     }
 }
 
-/// Times `part` only inside a refresh (for code other paths share).
+/// Times `part` only inside a refresh (for code other paths share): of a
+/// host copy (`MANGROVE_REFRESH_SPLIT`) or of a texture
+/// (`MANGROVE_REFRESH_COST`).
 pub(crate) fn time_in_refresh(part: Part) -> Timed {
-    Timed((on() && IN_REFRESH.with(Cell::get)).then(|| (Instant::now(), part)))
+    let copy = on() && IN_REFRESH.with(Cell::get);
+    let texture = crate::refresh_cost::active();
+    Timed((copy || texture).then(|| (Instant::now(), part)), copy, texture)
+}
+
+/// The parts' names, by `Part as usize`.
+pub(crate) fn part_names() -> &'static [&'static str] {
+    &PART_NAMES
 }
 
 /// Adds `n` to `what`.
@@ -215,6 +233,9 @@ pub(crate) fn count(what: Count, n: u64) {
 pub(crate) fn count_in_refresh(what: Count, n: u64) {
     if on() && IN_REFRESH.with(Cell::get) {
         COUNT[what as usize].fetch_add(n, Ordering::Relaxed);
+    }
+    if crate::refresh_cost::active() {
+        crate::refresh_cost::add_split_count(what as usize, n);
     }
 }
 

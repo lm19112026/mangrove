@@ -95,9 +95,11 @@ thread_local! {
 pub(crate) fn seen() {
     // Named by its start address where `MANGROVE_THREAD_NAMES=1`.
     crate::thread_census::seen();
-    let Some(floor) = floor() else {
+    let floor = floor();
+    let qos = crate::thread_qos::enabled();
+    if floor.is_none() && !qos {
         return;
-    };
+    }
     SEEN.with(|seen| {
         if seen.get() {
             return;
@@ -110,10 +112,69 @@ pub(crate) fn seen() {
             Role::Other
         };
         let start = crate::thread_census::current_start();
-        if let Some(target) = roles().target(floor, role, start) {
+        // `MANGROVE_THREAD_QOS` names this thread or its role: its class.
+        if qos && qos_class(role, start) {
+            return;
+        }
+        if let Some(floor) = floor
+            && let Some(target) = roles().target(floor, role, start)
+        {
             raise(target);
         }
     });
+}
+
+/// Sets the class `MANGROVE_THREAD_QOS` names for a thread of `role` that
+/// started at `start`, as the Windows priority Wine maps it to. True where
+/// the value names the thread or its role (`keep` too): the floor does not
+/// then apply to it.
+fn qos_class(role: Role, start: u64) -> bool {
+    let Some(class) = crate::thread_qos::spec().target(role, start) else {
+        return false;
+    };
+    if crate::title_split::ours(std::thread::current().name()) {
+        return true;
+    }
+    if let Some(class) = class {
+        set_priority(class.priority(), class.name(), role, start);
+    }
+    true
+}
+
+/// The calling thread to `priority` whatever the floor and the budget say,
+/// noted as raised (so that [`restore`] can undo it), and logged once.
+fn set_priority(priority: i32, class: &str, role: Role, start: u64) {
+    #[cfg(not(windows))]
+    let _ = (priority, class, role, start);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority,
+        };
+        // SAFETY: the calling thread's own priority and id; the handle is
+        // the calling thread's pseudo-handle.
+        unsafe {
+            let handle = GetCurrentThread();
+            let now = GetThreadPriority(handle);
+            // Background mode is a mode, not a level: left as it is.
+            if now == BACKGROUND || now == priority {
+                return;
+            }
+            if SetThreadPriority(handle, priority) != 0 {
+                let mut raised = RAISED.lock().unwrap_or_else(|e| e.into_inner());
+                // The first priority of this thread is the one to go back to.
+                if !raised.iter().any(|&(t, _, _)| t == GetCurrentThreadId()) {
+                    raised.push((GetCurrentThreadId(), now, priority));
+                }
+                TOTAL.fetch_add(1, Relaxed);
+                THIS_FRAME.fetch_add(1, Relaxed);
+                tracing::info!(
+                    "MANGROVE_THREAD_QOS: title thread {} ({role:?}, start {start:#x}) set to {class} (priority {now} -> {priority})",
+                    crate::thread_census::current_name()
+                );
+            }
+        }
+    }
 }
 
 /// The title thread presents (`title_split::presented`): the first time, the
@@ -122,16 +183,32 @@ pub(crate) fn seen() {
 /// presenting role keeps it.
 #[inline]
 pub(crate) fn presenting() {
-    let Some(floor) = floor() else {
+    let floor = floor();
+    let qos = crate::thread_qos::enabled();
+    if floor.is_none() && !qos {
         return;
-    };
+    }
     PRESENT_SEEN.with(|seen| {
         if seen.get() {
             return;
         }
         seen.set(true);
-        let spec = roles();
         let start = crate::thread_census::current_start();
+        // The presenting role's class, if `MANGROVE_THREAD_QOS` names it
+        // (or this thread): over what it got as another role.
+        if qos
+            && crate::thread_qos::spec()
+                .target(Role::Present, start)
+                .is_some()
+        {
+            restore();
+            qos_class(Role::Present, start);
+            return;
+        }
+        let Some(floor) = floor else {
+            return;
+        };
+        let spec = roles();
         match spec.target(floor, Role::Present, start) {
             Some(target) => raise(target),
             None => restore(),
@@ -320,6 +397,9 @@ pub(crate) fn with_floor<R>(floor: i32, f: impl FnOnce() -> R) -> R {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    /// A floor that is off (`with_floor` takes any value outside -2..=15).
+    const OFF_FLOOR: i32 = 99;
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_NORMAL,
     };
@@ -537,6 +617,76 @@ mod tests {
         with_floor(2, seen);
         assert_eq!(this_priority(), 1, "the role's own priority");
         *TEST_ROLES.lock().unwrap() = None;
+        reset_thread(THREAD_PRIORITY_NORMAL);
+    }
+
+    fn with_qos<R>(text: &str, f: impl FnOnce() -> R) -> R {
+        *crate::thread_qos::TEST_SPEC.lock().unwrap() =
+            Some(crate::thread_qos::Spec::parse(text).0);
+        let r = f();
+        *crate::thread_qos::TEST_SPEC.lock().unwrap() = None;
+        r
+    }
+
+    #[test]
+    fn a_thread_qos_class_sets_the_priority_of_its_role_without_a_floor() {
+        let _lock = locked();
+        // No floor at all: the class alone acts.
+        with_floor(OFF_FLOOR, || {
+            with_qos("other=user-initiated", || {
+                reset_thread(THREAD_PRIORITY_NORMAL);
+                seen();
+                assert_eq!(this_priority(), 2, "user-initiated is HIGHEST");
+            });
+            with_qos("other=utility", || {
+                reset_thread(THREAD_PRIORITY_NORMAL);
+                seen();
+                assert_eq!(this_priority(), -1, "lowered too");
+            });
+            with_qos("other=keep", || {
+                reset_thread(THREAD_PRIORITY_NORMAL);
+                seen();
+                assert_eq!(this_priority(), THREAD_PRIORITY_NORMAL, "kept");
+            });
+            with_qos("main=user-interactive", || {
+                reset_thread(THREAD_PRIORITY_NORMAL);
+                seen();
+                assert_eq!(this_priority(), THREAD_PRIORITY_NORMAL, "another role");
+            });
+        });
+        reset_thread(THREAD_PRIORITY_NORMAL);
+    }
+
+    #[test]
+    fn a_thread_qos_class_beats_the_floor_and_the_budget_and_presenting_overrides_it() {
+        let _lock = locked();
+        with_floor(2, || {
+            with_qos("other=default,present=user-interactive", || {
+                reset_thread(1);
+                seen();
+                assert_eq!(this_priority(), 0, "the class, not the floor");
+                PRESENT_SEEN.with(|p| p.set(false));
+                presenting();
+                assert_eq!(this_priority(), 15, "the presenting role's own class");
+            });
+        });
+        reset_thread(THREAD_PRIORITY_NORMAL);
+    }
+
+    #[test]
+    fn a_thread_of_ours_keeps_its_priority_under_a_thread_qos_class() {
+        let _lock = locked();
+        with_qos("other=background", || {
+            let t = std::thread::Builder::new()
+                .name("mangrove-qos-test".to_owned())
+                .spawn(|| {
+                    reset_thread(THREAD_PRIORITY_NORMAL);
+                    seen();
+                    assert_eq!(this_priority(), THREAD_PRIORITY_NORMAL);
+                })
+                .unwrap();
+            t.join().unwrap();
+        });
         reset_thread(THREAD_PRIORITY_NORMAL);
     }
 

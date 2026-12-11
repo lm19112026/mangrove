@@ -587,6 +587,7 @@ fn build(wide: bool, memory: bool) -> HostShader {
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_exchange: 0,
         native: &native,
         p: &p,
         st: &st,
@@ -606,6 +607,7 @@ fn build(wide: bool, memory: bool) -> HostShader {
         uav_size_level0: false,
         view_marks: false,
         write_marks: Default::default(),
+        bounds_proof: Default::default(),
     })
     .expect("lower");
     let shader = HostShader {

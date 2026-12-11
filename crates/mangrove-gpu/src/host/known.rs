@@ -84,6 +84,23 @@ impl HostList {
         w: &mut flight::Writes,
         spec: bool,
     ) -> Result<(), flight::Unknown> {
+        self.ahead_writes_as(w, spec, super::overlap::on(), false)
+    }
+
+    /// [`Self::ahead_writes`], with bottom-of-pipe writes into memory read in
+    /// place known (`in_place`, `MANGROVE_FLIGHTS_OVERLAP=1`): their bytes
+    /// are a span, the host copies over them that are not read in place are
+    /// held as for any known landing write, and `w` says that a flight
+    /// behind it waits for its landing on the GPU ([`flight::Writes::in_place`]).
+    /// `dry`: nothing is held (`MANGROVE_FLIGHTS_OVERLAP=check` asks what
+    /// would have been known).
+    pub(crate) fn ahead_writes_as(
+        &self,
+        w: &mut flight::Writes,
+        spec: bool,
+        in_place: bool,
+        dry: bool,
+    ) -> Result<(), flight::Unknown> {
         use flight::{Known, NotQuiet as N, Unknown};
         let reasons = self.not_quiet_reasons();
         let marks = self.marks_writes();
@@ -97,7 +114,12 @@ impl HostList {
                 Err(why)
             }
         };
-        if reasons & (1 << N::ReadBack as u8) != 0 {
+        // `MANGROVE_TEXTURE_BACK_KNOWN=1`: a list's texture read-backs, once
+        // it is closed (`back_wanted` empty), write their title ranges at the
+        // landing, bytes known as for a footprint read-back (below).
+        let backs_known = d.back_wanted.is_empty() && flight::texture_back_known();
+        if reasons & (1 << N::ReadBack as u8) != 0 && !backs_known {
+            flight::ledger::note_back_hold(if d.back_wanted.is_empty() { 1 } else { 0 });
             unknown(Unknown::TextureBacks, w)?;
         }
         if reasons & (1 << N::After as u8) != 0 {
@@ -159,23 +181,64 @@ impl HostList {
             }
         }
         let d = &mut *d;
+        // `dry`: nothing is held.
+        let mut holds = (!dry).then_some(&mut d.landing_holds);
+        if backs_known && !d.texture_backs.is_empty() {
+            // `MANGROVE_FLIGHT_LEDGER`: a read-back into memory the GPU reads
+            // in place (direct title memory, the ocean's maps) is a known
+            // landing write the flight behind waits for on the GPU, as a
+            // bottom-of-pipe write there is; else it is unknown, as before.
+            let back_in_place = in_place && flight::ledger::active();
+            let known = d.texture_backs.iter().all(|b| {
+                let (from, to) = b.range();
+                match Self::known_landing_write(holds.as_deref_mut(), from, to, w, back_in_place) {
+                    Ok(None) => true,
+                    Ok(Some(_)) => {
+                        w.in_place();
+                        true
+                    }
+                    Err(why) => {
+                        flight::ledger::note_back_hold(match why {
+                            super::overlap::InPlace::Copy { .. } => 2,
+                            _ => 3,
+                        });
+                        false
+                    }
+                }
+            });
+            if !known {
+                unknown(Unknown::TextureBacks, w)?;
+            }
+        }
         if !d.footprint_backs.is_empty() {
-            let backs = std::mem::take(&mut d.footprint_backs);
-            let known = backs
-                .iter()
-                .all(|&(from, to)| Self::known_landing_write(&mut d.landing_holds, from, to, w));
-            d.footprint_backs = backs;
+            let known = d.footprint_backs.iter().all(|&(from, to)| {
+                Self::known_landing_write(holds.as_deref_mut(), from, to, w, false).is_ok()
+            });
             if !known {
                 unknown(Unknown::ReadBack, w)?;
             }
         }
         let bottom_of_pipe = Known::BottomOfPipe.on();
-        for &(at, _, bytes) in &d.writes {
+        for &(at, what, bytes) in &d.writes {
             let to = at.saturating_add(bytes);
             if bottom_of_pipe {
-                if !Self::known_landing_write(&mut d.landing_holds, at, to, w) {
-                    unknown(Unknown::BottomOfPipe, w)?;
-                    w.span(at, to);
+                match Self::known_landing_write(holds.as_deref_mut(), at, to, w, in_place) {
+                    Ok(None) => {}
+                    Ok(Some(why)) => {
+                        // Read in place, taken as known: the flight behind
+                        // waits for this landing on the GPU.
+                        w.in_place();
+                        if !dry {
+                            super::overlap::note_in_place(at, bytes, what, why);
+                        }
+                    }
+                    Err(why) => {
+                        if !dry {
+                            super::overlap::note_in_place(at, bytes, what, why);
+                        }
+                        unknown(Unknown::BottomOfPipe, w)?;
+                        w.span(at, to);
+                    }
                 }
                 continue;
             }
@@ -224,32 +287,60 @@ impl HostList {
     /// and their pages added whole, so a copy over another address of the
     /// memory is no copy passed by as clean either.
     ///
-    /// False where memory read in place holds any of the bytes: shaders
+    /// Err where memory read in place holds any of the bytes: shaders
     /// launched behind it would read the title's bytes, which only the
-    /// landing changes.
+    /// landing changes. With `in_place` (`MANGROVE_FLIGHTS_OVERLAP=1`) such
+    /// bytes are known too, `Ok(Some(why))`: the flight behind waits for
+    /// the landing on the GPU, so its shaders read what it wrote; the host
+    /// copies over them that are not read in place are held as for any
+    /// other known write, and the copies read in place are not (nothing
+    /// refreshes them).
+    /// `holds` none: nothing is held (a dry run).
     fn known_landing_write(
-        holds: &mut Vec<crate::shadow::LandingHold>,
+        mut holds: Option<&mut Vec<crate::shadow::LandingHold>>,
         from: usize,
         to: usize,
         w: &mut flight::Writes,
-    ) -> bool {
+        in_place: bool,
+    ) -> Result<Option<super::overlap::InPlace>, super::overlap::InPlace> {
+        use super::overlap::InPlace;
         let page = crate::watch::PAGE;
         let aliases = crate::watch::alias_pages(from, to.saturating_sub(from));
+        let (first, written) = (from, to);
         let ranges = std::iter::once((from, to)).chain(aliases.into_iter().map(|p| {
             (
                 p.saturating_mul(page),
                 p.saturating_add(1).saturating_mul(page),
             )
         }));
+        let mut read_in_place = None;
         for (from, to) in ranges {
+            let elsewhere = (from, to) != (first, written);
             if crate::shadow::has_aliased_overlap(from as u64, to as u64) {
-                return false;
+                let why = InPlace::Overlap {
+                    elsewhere,
+                    region: crate::shadow::find_aliased_covering(from as u64, to as u64)
+                        .map(|c| c.range()),
+                };
+                if !in_place {
+                    return Err(why);
+                }
+                read_in_place.get_or_insert(why);
             }
             for copy in crate::shadow::over(from, to) {
                 if copy.is_aliased() {
-                    return false;
+                    let why = InPlace::Copy {
+                        elsewhere,
+                        copy: copy.range(),
+                    };
+                    if !in_place {
+                        return Err(why);
+                    }
+                    read_in_place.get_or_insert(why);
+                    continue;
                 }
-                if !holds.iter().any(|h| h.holds(&copy))
+                if let Some(holds) = holds.as_deref_mut()
+                    && !holds.iter().any(|h| h.holds(&copy))
                     && let Some(hold) = copy.hold_for_landing()
                 {
                     holds.push(hold);
@@ -258,7 +349,7 @@ impl HostList {
             }
             w.span(from, to);
         }
-        true
+        Ok(read_in_place)
     }
 
     /// Whether the list's landing changes nothing a later submission's
@@ -359,6 +450,46 @@ impl HostList {
                     Some(Step::GpuWrite(_, _, _, true, _))
                 )
             })
+    }
+
+    /// The copies a marked shader write this list declares reaches that are
+    /// not memory read in place with no widened views, with how each is
+    /// reached (for `MANGROVE_MARKS_BEHIND`'s report of what keeps flights
+    /// from flying behind each other).
+    pub(crate) fn host_copy_reach(
+        &self,
+        out: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, &'static str)>,
+    ) {
+        let d = self.deferred();
+        for &i in &d.gpu_write_steps {
+            if let Some(Step::GpuWrite(copy, _, _, true, _)) = d.copies.get(i as usize)
+                && !(copy.is_aliased() && !copy.has_widened())
+            {
+                out.push((copy.clone(), "declared by a list"));
+            }
+        }
+    }
+
+    /// The copies the page tables of the list's programs using title memory
+    /// name, that are not memory read in place with no widened views
+    /// (`MANGROVE_MARKS_LAND_TABLES`): what such programs may write.
+    pub(crate) fn table_copy_reach(
+        &self,
+        out: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, &'static str)>,
+    ) {
+        let keys = self.deferred().memory_keys.clone();
+        for key in keys {
+            crate::memory::copies(key, |copy| {
+                if !(copy.is_aliased() && !copy.has_widened()) {
+                    out.push((copy.clone(), "named by a page table"));
+                }
+            });
+        }
+    }
+
+    /// Whether a program of the list writes through a heap's own views.
+    pub(crate) fn writes_through_heap(&self) -> bool {
+        self.deferred().unknown_other
     }
 
     /// `MANGROVE_MARKS_BEHIND`: whether the copies the list's marked writes

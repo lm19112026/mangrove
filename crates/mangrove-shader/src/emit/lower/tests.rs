@@ -71,6 +71,7 @@ fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_exchange: 0,
         native: &native,
         p: &p,
         st: &st,
@@ -90,6 +91,7 @@ fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
         uav_size_level0: false,
         view_marks: false,
         write_marks: Default::default(),
+        bounds_proof: Default::default(),
     })
     .map(|_| ())
 }
@@ -135,6 +137,7 @@ fn lower_wave(
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_exchange: 0,
         native: &native,
         p: &p,
         st: &st,
@@ -154,6 +157,7 @@ fn lower_wave(
         uav_size_level0: false,
         view_marks: false,
         write_marks: Default::default(),
+        bounds_proof: Default::default(),
     })
 }
 
@@ -520,6 +524,7 @@ fn perm_features(selector: u32) -> u64 {
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_exchange: 0,
         native: &native,
         p: &p,
         st: &st,
@@ -539,6 +544,7 @@ fn perm_features(selector: u32) -> u64 {
         uav_size_level0: false,
         view_marks: false,
         write_marks: Default::default(),
+        bounds_proof: Default::default(),
     })
     .unwrap();
 
@@ -1507,6 +1513,7 @@ fn lowered_result(
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_exchange: 0,
         native: &native,
         p: &p,
         st: &st,
@@ -1526,6 +1533,7 @@ fn lowered_result(
         host_wave32: false,
         view_marks: false,
         write_marks: Default::default(),
+        bounds_proof: Default::default(),
     })
 }
 
@@ -1754,6 +1762,7 @@ fn lowered_halves_lds(
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_exchange: 0,
         native: &native,
         p: &p,
         st: &st,
@@ -1773,6 +1782,7 @@ fn lowered_halves_lds(
         host_wave32: true,
         view_marks: false,
         write_marks: Default::default(),
+        bounds_proof: Default::default(),
     })
 }
 
@@ -1808,6 +1818,7 @@ fn lowered_literal(words: &[u32]) -> Result<Lowered, crate::ShaderError> {
             mesh_stride: 0,
             view_marks: false,
             write_marks: Default::default(),
+            bounds_proof: Default::default(),
             atomic_locks: false,
             atomic_lock_rounds: false,
             atomic_umax: false,
@@ -1818,6 +1829,7 @@ fn lowered_literal(words: &[u32]) -> Result<Lowered, crate::ShaderError> {
             halves_first_meet: false,
             halves_reduce_meet: false,
             halves_wide_meet: false,
+            halves_exchange: 0,
             narrow_waves: false,
             uav_size_level0: false,
         },
@@ -2577,6 +2589,7 @@ fn ds_bpermute_wave64_preserves_32_lane_half() {
             halves_first_meet: false,
             halves_reduce_meet: false,
             halves_wide_meet: false,
+            halves_exchange: 0,
             native: &native,
             p: &p,
             st: &st,
@@ -2596,6 +2609,7 @@ fn ds_bpermute_wave64_preserves_32_lane_half() {
             host_wave32: false,
             view_marks: false,
             write_marks: Default::default(),
+            bounds_proof: Default::default(),
         })
         .unwrap();
         assert!(lowered.wave_ops);
@@ -2682,6 +2696,7 @@ fn lower_ps_for_early_z(
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_exchange: 0,
         native: &native,
         p: &p,
         st: &st,
@@ -2701,6 +2716,7 @@ fn lower_ps_for_early_z(
         host_wave32: false,
         view_marks,
         write_marks: Default::default(),
+        bounds_proof: Default::default(),
     })
     .expect("lower")
 }
@@ -3545,6 +3561,7 @@ fn lower_halves_io(
             halves_first_meet: false,
             halves_reduce_meet: false,
             halves_wide_meet: false,
+            halves_exchange: 0,
             native: &native,
             p: &p,
             st: &st,
@@ -3564,6 +3581,7 @@ fn lower_halves_io(
             uav_size_level0: false,
             view_marks: false,
             write_marks: Default::default(),
+            bounds_proof: Default::default(),
         })
     });
     super::NO_PREDICATION.with(|c| c.set(false));
@@ -4980,6 +4998,7 @@ fn mask_meets(words: &[u32], threads: u32, rendezvous: bool) {
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_exchange: 0,
         native: &native,
         p: &p,
         st: &st,
@@ -4999,6 +5018,7 @@ fn mask_meets(words: &[u32], threads: u32, rendezvous: bool) {
         uav_size_level0: false,
         view_marks: false,
         write_marks: Default::default(),
+        bounds_proof: Default::default(),
     });
     match (rendezvous, r) {
         (true, Ok(l)) => assert_eq!(l.wave_size, Some(32)),
@@ -5052,6 +5072,7 @@ fn lower_pixel_quad(ctrl: u16, mask: u32) -> Lowered {
             halves_first_meet: false,
             halves_reduce_meet: false,
             halves_wide_meet: false,
+            halves_exchange: 0,
             native: &native,
             p: &p,
             st: &st,
@@ -5082,6 +5103,7 @@ fn lower_pixel_quad(ctrl: u16, mask: u32) -> Lowered {
             uav_size_level0: false,
             view_marks: false,
             write_marks: Default::default(),
+            bounds_proof: Default::default(),
         })
         .expect("lower")
     })

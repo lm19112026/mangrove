@@ -44,6 +44,9 @@ use windows_core::{GUID, HRESULT, IUnknownImpl, Interface, implement};
 
 mod stubs;
 
+#[allow(dead_code)]
+mod epochs;
+
 /// mimalloc in place of the Windows heap (`mangrove-alloc`), unless
 /// `MANGROVE_ALLOC=system`: a mimalloc of this DLL's own, apart from
 /// `mangrove.exe`'s (no Rust allocation crosses between the two).
@@ -78,13 +81,28 @@ unsafe impl Send for Gpu {}
 // SAFETY: as above.
 unsafe impl Sync for Gpu {}
 
+/// The most command buffers a Metal queue of ours holds uncompleted at once
+/// (`MANGROVE_QUEUE_DEPTH`, 64 by default, 16 to 4096). Metal's
+/// `commandBuffer` blocks the calling thread once that many are committed or
+/// open and not done, so a flight cut into many command buffers cannot reach
+/// the queue while the one before it still runs.
+pub(crate) fn queue_depth() -> u64 {
+    parse_queue_depth(std::env::var("MANGROVE_QUEUE_DEPTH").ok().as_deref())
+}
+
+fn parse_queue_depth(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(64, |n| n.clamp(16, 4096))
+}
+
 pub(crate) fn gpu() -> Option<&'static Gpu> {
     static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
     GPU.get_or_init(|| {
         let wm = Winemetal::get()?;
         let device = wm.default_device()?;
         // SAFETY: a winemetal call on our device.
-        let queue = unsafe { (wm.MTLDevice_newCommandQueue)(device, 64) };
+        let queue = unsafe { (wm.MTLDevice_newCommandQueue)(device, queue_depth()) };
         // How the end of the process lands our flights in the air
         // (`mangrove_metal::encoding::land`, open-bugs H).
         mangrove_metal::encoding::register_landing(submit::land_for_exit);
@@ -528,6 +546,9 @@ pub(crate) enum Cmd {
     /// What follows in the list is the title's work of this queue type
     /// (`queues`, `MANGROVE_QUEUE_TIMES`).
     Queue(u8),
+    /// The title's PIX event (`labels`, `MANGROVE_ENCODER_LABELS=1`): what
+    /// the Metal encoders after it are named under.
+    Event(labels::Event),
 }
 
 /// A command list's recorded commands plus metadata captured during recording.
@@ -564,6 +585,16 @@ pub struct Fence {
     pub(crate) asked: std::sync::atomic::AtomicU64,
     /// Its side on the GPU between lanes (`lanes`).
     pub(crate) gpu: Mutex<lanes::FenceGpu>,
+    /// `value.0` for `GetCompletedValue` without the lock
+    /// (`MANGROVE_FENCE_EARLY=poll`), set once a reach has set its events;
+    /// while `reaching`, the lock is taken instead.
+    pub(crate) completed: std::sync::atomic::AtomicU64,
+    pub(crate) reaching: std::sync::atomic::AtomicBool,
+    /// `MANGROVE_FENCE_LATENCY`: when the last reach that raised it set its
+    /// events (`fencetime::qpc_ns`), and the highest value a
+    /// `GetCompletedValue` has seen since.
+    pub(crate) set_ns: std::sync::atomic::AtomicU64,
+    pub(crate) polled: std::sync::atomic::AtomicU64,
 }
 
 #[implement(ID3D12DescriptorHeap)]
@@ -634,6 +665,8 @@ pub struct Pipeline {
     /// The table of the root signature's static samplers and where the
     /// argument buffer points to it: (byte offset, GPU address, buffer).
     pub(crate) static_samplers: Option<(u64, u64, Handle)>,
+    /// What its root signature lets a dispatch reach (`g2`).
+    pub(crate) access: g2::RootAccess,
     /// Its stages by DXIL digest (`cs 0123…`, `vs … ps …`), for the log.
     pub(crate) name: String,
     /// A graphics pipeline's drawing state (`None` for compute).
@@ -666,15 +699,22 @@ mod exact;
 mod exec;
 mod external;
 mod features;
+pub mod fencetime;
+mod fencewake;
 mod formats;
+mod frametimes;
+mod g2;
 pub mod gpu_views;
 mod graphics;
 pub mod hand;
+mod shader2;
 pub mod heaps;
+pub mod hud;
 mod icb;
 mod indirect;
 mod keeper;
 mod kernels;
+mod labels;
 mod lanes;
 mod memheap;
 mod msvc;
@@ -697,6 +737,7 @@ mod textures;
 mod tiles;
 pub mod timeline;
 mod views;
+mod waitsites;
 
 /// Hands `object` out as the interface `riid` names into `out`.
 pub(crate) fn hand_out<I: Interface>(
@@ -784,6 +825,50 @@ pub unsafe extern "system" fn MangroveRelease(queue: *mut c_void) -> HRESULT {
         S_OK
     } else {
         S_FALSE
+    }
+}
+
+/// `MangroveQueueWaitCpu`: the queue's work submitted from now on waits on
+/// the GPU until `fence` reaches `value`, where the fence is one only the
+/// CPU signals (`ID3D12Fence::Signal`). D3D12's `Wait` does nothing on the
+/// GPU for such a fence on one lane (the queues' work runs in submission
+/// order); this one holds the queue's later work on the GPU, so it can be
+/// encoded and committed before the CPU signals. `S_OK` where the wait holds
+/// on the GPU (or the fence reached the value already); `S_FALSE` where it
+/// cannot (no shared events, work waited for piece by piece): the caller
+/// waits on the CPU before it submits. mangrove-gpu's flights behind a
+/// landing (`MANGROVE_FLIGHTS_OVERLAP=1`) use it.
+///
+/// # Safety
+/// `queue` is a live `ID3D12CommandQueue` of ours and `fence` a live
+/// `ID3D12Fence` of ours.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn MangroveQueueWaitCpu(
+    queue: *mut c_void,
+    fence: *mut c_void,
+    value: u64,
+) -> HRESULT {
+    let Some(gpu) = gpu() else {
+        return E_FAIL;
+    };
+    if queue.is_null() || fence.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: by the caller.
+    let (Some(q), Some(f)) = (
+        unsafe { ID3D12CommandQueue::from_raw_borrowed(&queue) },
+        unsafe { ID3D12Fence::from_raw_borrowed(&fence) },
+    ) else {
+        return E_POINTER;
+    };
+    let Ok(ours) = q.cast_object_ref::<Queue>() else {
+        return E_INVALIDARG;
+    };
+    let at = std::ptr::from_ref(ours) as usize;
+    match lanes::wait_cpu(gpu, ours.lane, at, f, value) {
+        Ok(true) => S_OK,
+        Ok(false) => S_FALSE,
+        Err(e) => e.code(),
     }
 }
 
@@ -959,6 +1044,28 @@ pub fn dispatch_barriers_by_cause() -> [u64; 7] {
     submit::dispatch_barriers_ever()
 }
 
+/// The G2 counters since the start (`MANGROVE_G2_COUNT=1`), for tests, in
+/// the order of `g2::C`; [`G2_INDEX`] names the ones tests read.
+pub fn g2_counts() -> Vec<u64> {
+    g2::snapshot()
+}
+
+/// Indices into [`g2_counts`]: compute encoders ended, dispatches in them,
+/// dispatches after the first of an encoder, barriers called for and not,
+/// none before and called for, none before and not called for, dispatches
+/// that overlap the one before, encoders opened concurrent.
+pub const G2_INDEX: [usize; 9] = [
+    g2::C::Encoders as usize,
+    g2::C::Dispatches as usize,
+    g2::C::Second as usize,
+    g2::C::Needed as usize,
+    g2::C::Unneeded as usize,
+    g2::C::Missing as usize,
+    g2::C::Independent as usize,
+    g2::C::Overlapped as usize,
+    g2::C::ConcurrentEncoders as usize,
+];
+
 /// The render passes' counts so far, for tests: clear-only passes, clears a
 /// pass took as its load action and kept clears made passes that share them
 /// (`MANGROVE_D3D12_CLEARS_AHEAD`), kernel runs for geometry pipelines'
@@ -975,6 +1082,21 @@ pub fn test_pass_counts() -> [u64; 6] {
         ever(S::PassesReopened),
         ever(S::ReopenedAfterCompute),
     ]
+}
+
+/// Tests: clears dropped so far because the lists replace what they clear
+/// before anything reads it (`MANGROVE_PASS_ACTIONS=1`).
+#[doc(hidden)]
+pub fn test_clears_dropped() -> u64 {
+    actions::dropped_ever()
+}
+
+/// Tests: the render passes that ended so far, by cause: other, barrier,
+/// compute, copy, next pass, next clear, clear done, our kernel, submit,
+/// external (`MANGROVE_G3_COUNT=1`).
+#[doc(hidden)]
+pub fn test_pass_ends() -> [u64; 10] {
+    actions::ends_ever()
 }
 
 /// Tests: attachments of passes so far that nothing read before a discard
@@ -1182,5 +1304,19 @@ mod viewed_tests {
         assert!(super::maybe_viewed(a));
         assert!(!super::maybe_viewed(b));
         super::note_viewed(0);
+    }
+}
+
+#[cfg(test)]
+mod queue_depth_tests {
+    use super::parse_queue_depth;
+
+    #[test]
+    fn depth_defaults_to_64_and_is_clamped() {
+        assert_eq!(parse_queue_depth(None), 64);
+        assert_eq!(parse_queue_depth(Some("junk")), 64);
+        assert_eq!(parse_queue_depth(Some("512")), 512);
+        assert_eq!(parse_queue_depth(Some("1")), 16);
+        assert_eq!(parse_queue_depth(Some("99999")), 4096);
     }
 }

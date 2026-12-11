@@ -3333,7 +3333,9 @@ pub(crate) fn hold(this: This) -> Option<Held> {
     }
     // `Resource::drop` removes `this` under `LIVE_TEXTURES` before freeing it.
     let live = LIVE_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    (live.contains(&(this as usize)) && crate::object::try_add_ref(this)).then_some(Held(this))
+    // Lazily: `then_some(Held(this))` built the guard even when the object was
+    // gone, and dropping it released a dead object (crash, run n67-hw2).
+    (live.contains(&(this as usize)) && crate::object::try_add_ref(this)).then(|| Held(this))
 }
 
 /// Title textures with a host copy, by the console memory they start at.

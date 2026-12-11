@@ -52,7 +52,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::{CreateSemaphoreW, GetCurrentProcess, ReleaseSemaphore};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-mod pacing;
+pub(crate) mod pacing;
 use pacing::Pacing;
 
 #[implement(IDXGISwapChain4)]
@@ -104,6 +104,29 @@ struct PendingPresent {
     /// Whether its end is a sample of the GPU's cadence (`pacing`): shown
     /// at once by its interval, its drawable not late.
     sample: bool,
+    /// Whether its drawable came late (shown at once by its interval, past
+    /// the pacing bound): no sample, but kept in the run with a hold.
+    late: bool,
+    /// How long its drawable was asked to wait after the one before, seconds.
+    asked: f64,
+}
+
+/// The free period (microseconds) and share (thousandths) at the last present,
+/// for the line (`MANGROVE_PACING_FREE`).
+pub(crate) static FREE_STATE: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64) = (
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+);
+
+/// Counts one modelled present held `held` seconds by the pacer; `book` is
+/// when its bookkeeping began.
+fn note_held(held: f64, book: std::time::Instant) {
+    submit::add(submit::S::PacerModelled, 1);
+    if held > 0.0005 {
+        submit::add(submit::S::PacerHeldFrames, 1);
+        submit::add(submit::S::PacerHeldUs, (held * 1e6) as u64);
+    }
+    submit::add(submit::S::PacerCpuNs, book.elapsed().as_nanos() as u64);
 }
 
 impl Drop for PendingPresent {
@@ -509,7 +532,7 @@ impl SwapChain {
         let bpp = layer_bytes(layer_format);
         let wm = gpu.wm;
         let headless_target = if self.layer == 0 {
-            offscreen(gpu, &mut s, w, h, layer_format)
+            offscreen(gpu, &mut s, w, h, layer_format, convert.is_some())
         } else {
             0
         };
@@ -518,6 +541,25 @@ impl SwapChain {
         // period of the GPU's completions (`MANGROVE_PRESENT_PACING=gpu`) for
         // a present the interval shows at once; 0 for a plain present.
         let gpu_timed = s.pace <= 0.0 && interval <= 1;
+        let entered = std::time::Instant::now();
+        frametimes::present(entered);
+        let pacer = if s.pace > 0.0 {
+            (1, s.pace * 1000.0)
+        } else if let Some(p) = s.pacing.period() {
+            (1, p * 1000.0)
+        } else if pacing::free_mode() != 0 {
+            (2, 0.0)
+        } else {
+            (0, 0.0)
+        };
+        crate::hud::present(std::ptr::from_ref(self) as usize, self.view, entered, pacer);
+        if gpu_timed
+            && pacing::free_mode() != 0
+            && let Some(cadence) = s.pacing.cadence()
+        {
+            cadence.free_enter(entered);
+            submit::add(submit::S::PacerCpuNs, entered.elapsed().as_nanos() as u64);
+        }
         let min_duration = if s.pace > 0.0 {
             s.pace
         } else if interval > 1 {
@@ -548,6 +590,9 @@ impl SwapChain {
         // Behind the work submitted before: its encoders wait for the fence
         // that work updates, committed in order (`submit`).
         let locking = std::time::Instant::now();
+        // The present's copy reads the back buffer until it is committed
+        // (`epochs`, `MANGROVE_D3D12_RELEASE_EXACT=1`).
+        let _epoch = epochs::Scope::begin();
         let mut order = Some(submit::lock());
         submit::add_since(submit::S::PresentLockUs, locking);
         let mut holding = Some(submit::Holding::begin(format!(
@@ -738,6 +783,36 @@ impl SwapChain {
             submit::add(submit::S::PacedPresents, 1);
             submit::add(submit::S::PacedUs, (min_duration * 1e6) as u64);
         }
+        if gpu_timed && let Pacing::Gpu(cadence) = &mut s.pacing {
+            let book = std::time::Instant::now();
+            if shown_drawable {
+                let late = drawable_wait >= pacing::DRAWABLE_WAIT;
+                if pacing::free_mode() != 0 {
+                    cadence.free_leave(entered, drawable_wait.as_secs_f64(), late);
+                    let (period, share) = cadence.free_state();
+                    FREE_STATE
+                        .0
+                        .store((period * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
+                    FREE_STATE.1.store(
+                        (share * 1000.0) as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+                if cadence.asked_before {
+                    submit::add(
+                        submit::S::DrawableAfterPacedUs,
+                        drawable_wait.as_micros() as u64,
+                    );
+                }
+                cadence.asked_before = min_duration > 0.0;
+            } else {
+                cadence.asked_before = false;
+            }
+            submit::add(submit::S::PacerCpuNs, book.elapsed().as_nanos() as u64);
+        }
+        // The period held across a late present (`MANGROVE_PACING_HOLD`),
+        // read once; the late present's GPU end keeps the cadence's run.
+        let hold = pacing::hold_mode();
         // The present before, not waited for: how it ended, and its sample
         // of the cadence, if it is done. One still running a frame later
         // gives none (nothing waits for it).
@@ -754,10 +829,21 @@ impl SwapChain {
                         )
                     };
                     if let Pacing::Gpu(cadence) = &mut s.pacing
-                        && before.sample
                         && at != 0
                     {
-                        cadence.record(u64::from(before.n), at as f64 / 1e9);
+                        if before.sample || before.late {
+                            let book = std::time::Instant::now();
+                            let held = cadence.model_held(at as f64 / 1e9, before.asked);
+                            note_held(held, book);
+                        }
+                        if before.sample {
+                            cadence.record(u64::from(before.n), at as f64 / 1e9);
+                        } else if before.late && hold != 0 {
+                            submit::add(submit::S::PacingHeld, 1);
+                            if hold == 1 {
+                                cadence.note_missed(u64::from(before.n), at as f64 / 1e9);
+                            }
+                        }
                     }
                 }
                 mangrove_metal::CommandBufferStatus::Error => {
@@ -767,20 +853,33 @@ impl SwapChain {
             }
         }
         // A present the interval shows at once is a sample of the GPU's
-        // cadence, unless its drawable was late (`pacing`).
+        // cadence, unless its drawable was late (`pacing`); a late one is
+        // kept in the run with a hold, its end noted but not sampled.
         let sample = shown_drawable && gpu_timed && drawable_wait < pacing::DRAWABLE_WAIT;
+        let late = shown_drawable && gpu_timed && drawable_wait >= pacing::DRAWABLE_WAIT;
         if unwaited != 0 {
             s.pending = Some(PendingPresent {
                 wm: gpu.wm,
                 cmdbuf: unwaited,
                 n,
                 sample,
+                late,
+                asked: min_duration,
             });
-        } else if let Pacing::Gpu(cadence) = &mut s.pacing
-            && sample
-            && end != 0
-        {
-            cadence.record(u64::from(n), end as f64 / 1e9);
+        } else if let Pacing::Gpu(cadence) = &mut s.pacing {
+            if (sample || late) && end != 0 {
+                let book = std::time::Instant::now();
+                let held = cadence.model_held(end as f64 / 1e9, min_duration);
+                note_held(held, book);
+            }
+            if sample && end != 0 {
+                cadence.record(u64::from(n), end as f64 / 1e9);
+            } else if late && hold != 0 {
+                submit::add(submit::S::PacingHeld, 1);
+                if hold == 1 {
+                    cadence.note_missed(u64::from(n), end as f64 / 1e9);
+                }
+            }
         }
         if shown && copy_out {
             let presents = n;
@@ -881,8 +980,17 @@ impl SwapChain {
 }
 
 /// Headless: the texture of ours copies go to, at `width` x `height` in the
-/// layer format `format`, made again when those change.
-fn offscreen(gpu: &Gpu, s: &mut State, width: u32, height: u32, format: u32) -> Handle {
+/// layer format `format`, made again when those change. A present whose
+/// format converts writes it from a compute kernel (`shader_written`); a
+/// plain one only copies into it.
+fn offscreen(
+    gpu: &Gpu,
+    s: &mut State,
+    width: u32,
+    height: u32,
+    format: u32,
+    shader_written: bool,
+) -> Handle {
     if let Some((t, w, h, f)) = s.offscreen {
         if (w, h, f) == (width, height, format) {
             return t;
@@ -892,18 +1000,28 @@ fn offscreen(gpu: &Gpu, s: &mut State, width: u32, height: u32, format: u32) -> 
         s.offscreen = None;
     }
     use mangrove_metal::{TextureInfo, texture_type, texture_usage};
+    let mut usage = texture_usage::SHADER_READ | texture_usage::RENDER_TARGET;
+    let tight = textures::usage_tight();
+    if shader_written || tight == textures::Tight::Off {
+        usage |= texture_usage::SHADER_WRITE;
+    } else {
+        let verb = if tight == textures::Tight::On {
+            "drops"
+        } else {
+            "would drop"
+        };
+        eprintln!(
+            "mangrove-d3d12: texture usage tight: the swapchain's offscreen: {verb} ShaderWrite \
+             (a plain present only copies into it, no shader writes it)"
+        );
+    }
     let mut info = TextureInfo {
         pixel_format: format,
         width,
         height,
         depth: 1,
         array_length: 1,
-        bits: TextureInfo::bits(
-            texture_type::D2,
-            1,
-            1,
-            texture_usage::SHADER_READ | texture_usage::SHADER_WRITE | texture_usage::RENDER_TARGET,
-        ),
+        bits: TextureInfo::bits(texture_type::D2, 1, 1, usage),
         options: mangrove_metal::STORAGE_PRIVATE | crate::untracked(),
         ..Default::default()
     };
@@ -1016,6 +1134,8 @@ impl Drop for SwapChain {
             // SAFETY: our texture, released once.
             unsafe { (gpu.wm.NSObject_release)(t) };
         }
+        // The native HUD's panel is in this view's window: it goes first.
+        crate::hud::detach(std::ptr::from_ref(self) as usize);
         if let Some(present) = Present::get().filter(|_| self.view != 0) {
             // SAFETY: our view, released once; the layer goes with it.
             unsafe { (present.ReleaseMetalView)(self.view) };

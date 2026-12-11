@@ -577,6 +577,99 @@ impl Kit {
             )]);
         }
     }
+    /// An upload buffer of `SIZE` x `SIZE` texels of one colour.
+    fn upload(&self, color: [f32; 4]) -> ID3D12Resource {
+        let mut r: Option<ID3D12Resource> = None;
+        // SAFETY: plain D3D12 calls.
+        unsafe {
+            self.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_UPLOAD,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 256 * u64::from(SIZE),
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    None,
+                    &mut r,
+                )
+                .expect("an upload buffer");
+            let r = r.expect("an upload buffer");
+            let mut p = std::ptr::null_mut();
+            // SAFETY: a mapped buffer of `SIZE` rows of 256 bytes.
+            r.Map(0, None, Some(&mut p)).expect("mapped");
+            let row = std::slice::from_raw_parts_mut(p.cast::<u32>(), 64 * SIZE as usize);
+            let texel = rgba8(color);
+            for y in 0..SIZE as usize {
+                for x in 0..SIZE as usize {
+                    row[y * 64 + x] = texel;
+                }
+            }
+            r.Unmap(0, None);
+            r
+        }
+    }
+
+    /// A fill of a target from an upload buffer (the copy before a pass),
+    /// behind a transition out of render target and before one back.
+    fn copy_in(&self, l: &ID3D12GraphicsCommandList, target: usize, up: &ID3D12Resource) {
+        let t = &self.targets[target];
+        // SAFETY: an open list; resources that outlive its run.
+        unsafe {
+            l.ResourceBarrier(&[transition(
+                t,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            l.CopyTextureRegion(
+                &D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(t),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: 0,
+                    },
+                },
+                0,
+                0,
+                0,
+                &D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(up),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                Width: SIZE,
+                                Height: SIZE,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                },
+                None,
+            );
+            l.ResourceBarrier(&[transition(
+                t,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+        }
+    }
 }
 
 fn transition(
@@ -615,7 +708,8 @@ fn env_is(name: &str, value: &str) -> bool {
 }
 
 /// Runs `lists` and checks the stores nothing needed in them: some where
-/// `some`, else none (counted with `MANGROVE_D3D12_DISCARD_STORES=1` or
+/// `some`, else none (counted with `MANGROVE_D3D12_DISCARD_STORES=1`,
+/// `MANGROVE_PASS_ACTIONS=1` or
 /// `MANGROVE_FRAME_BUDGET=1`), left out where the switch is on and a pass's
 /// draws are kept for its end (`MANGROVE_D3D12_LEAN=2`, unlabelled work:
 /// `MANGROVE_D3D12_GPU_DEBUG=0`, as the measuring set has it), else none.
@@ -624,7 +718,7 @@ fn run_checked(k: &Kit, lists: &[ID3D12CommandList], some: bool) {
     k.run(lists);
     let after = mangrove_d3d12::test_stores_unneeded();
     let (unneeded, left) = (after.0 - before.0, after.1 - before.1);
-    let on = env_is("MANGROVE_D3D12_DISCARD_STORES", "1");
+    let on = env_is("MANGROVE_D3D12_DISCARD_STORES", "1") || env_is("MANGROVE_PASS_ACTIONS", "1");
     if on || std::env::var_os("MANGROVE_FRAME_BUDGET").is_some_and(|v| v != "0") {
         assert_eq!(unneeded > 0, some, "stores nothing needed: {unneeded}");
     }
@@ -841,5 +935,42 @@ fn a_target_nothing_reads_is_left_unstored_and_the_read_one_keeps_its_draw() {
     {
         assert!(after.0 > before.0, "a candidate: {before:?} -> {after:?}");
         assert!(after.1 > before.1, "left unstored: {before:?} -> {after:?}");
+    }
+}
+
+/// `MANGROVE_D3D12_MEMPROOF=1`: the cheap proof decides as the old one. A
+/// fill before the pass read what an earlier pass wrote and is marked where
+/// the replay meets it; the read-back after the pass reads what this one
+/// wrote and its pass's walk has it ([`actions::Next::Copy`]): the read-back
+/// holds what the pass drew, and nothing in the list is left unstored either
+/// way. Counted where the switches are on as in the play set
+/// (`MANGROVE_D3D12_CLEARS_AHEAD=2`, `MANGROVE_D3D12_LEAN=2`,
+/// `MANGROVE_D3D12_GPU_DEBUG=0`).
+#[test]
+fn the_cheap_proof_keeps_the_read_back() {
+    let Some(k) = kit() else { return };
+    let back = k.back();
+    let up = k.upload(GREEN);
+    let before = mangrove_d3d12::test_memoryless();
+    let list = k.list(|l| {
+        k.clear_all(l);
+        k.copy_in(l, 0, &up);
+        k.paint(l, &[0], RED, SIZE);
+        k.copy_out(l, 0, &back);
+    });
+    k.run(&[list]);
+    let after = mangrove_d3d12::test_memoryless();
+    assert_eq!(k.texels(&back), whole(RED), "the read-back of the target");
+    if env_is("MANGROVE_D3D12_MEMORYLESS", "1")
+        && env_is("MANGROVE_D3D12_MEMPROOF", "1")
+        && env_is("MANGROVE_D3D12_CLEARS_AHEAD", "2")
+        && env_is("MANGROVE_D3D12_LEAN", "2")
+        && env_is("MANGROVE_D3D12_GPU_DEBUG", "0")
+    {
+        // The fill and the read-back name the target: the old proof stores
+        // it and so does the cheap one. The other targets are candidates in
+        // both (nothing reads them), but their passes are clear-only and
+        // store as before: nothing in the list is left unstored.
+        assert_eq!(after.1, before.1, "left unstored: {before:?} -> {after:?}");
     }
 }

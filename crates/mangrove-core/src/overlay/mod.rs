@@ -1,29 +1,29 @@
-//! The in-game overlay: a HUD with frame statistics and a settings menu,
-//! drawn by the present pass at the output's resolution.
+//! The in-game overlay's remains in the frame: the settings menu (F10) and
+//! the log console (F8), drawn by the present pass at the output's
+//! resolution while one of them is open, and the settings registry.
+//!
+//! The HUD is not part of this any more: it is the native macOS panel
+//! (`MANGROVE_HUD=native`, fed by `mangrove-d3d12`'s `hud` and shown by
+//! `mangrovemsc`), and nothing of it is drawn into the game's frame.
 //!
 //! * [`font`]: the embedded bitmap font.
-//! * [`screen`]: what is drawn (a grid of cells and a bar graph), and the
-//!   same drawing on the CPU.
-//! * [`stats`]: the frame statistics.
+//! * [`screen`]: what is drawn (a grid of cells), and the same drawing on the
+//!   CPU.
 //! * [`console`]: the log console: a tracing layer and its ring of lines.
-//! * [`hud`]: the HUD's lines.
 //! * [`registry`]: the settings the menu changes, as atomics read from the
 //!   environment.
 //! * [`menu`]: the menu's state machine and the input that drives it.
 //!
 //! This file holds the one process-wide overlay and the functions the rest of
 //! Mangrove calls. Nothing runs, and nothing is drawn, while [`visible`] is
-//! false.
-//!
-//! Other modules put a line of text in the HUD with [`set_line`].
+//! false (the menu shut and the console hidden), so the present path is the
+//! one it always was then.
 
 pub mod console;
 pub mod font;
-pub mod hud;
 pub mod menu;
 pub mod registry;
 pub mod screen;
-pub mod stats;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -32,48 +32,16 @@ use std::time::Instant;
 pub use menu::Held;
 pub use registry::{Applied, Id, Registry};
 
-use hud::{Detail, FrameGen};
 use menu::{Effect, Event, Menu, Nav};
 use screen::Screen;
-use stats::{Counters, FrameStats, Rates};
-
-/// Seconds the averages and the 1 % low look back.
-pub const WINDOW_SECS: f64 = 10.0;
-
-/// What the HUD asks of the host each rendered frame.
-#[derive(Debug, Clone, Copy)]
-pub struct FrameFacts {
-    /// In-between pictures frame generation has presented so far.
-    pub generated: u64,
-    /// Microseconds the host spent preparing submissions so far.
-    pub prepare_us: u64,
-    /// Microseconds submissions took from their preparing's end to their
-    /// fence so far.
-    pub gpu_us: u64,
-    /// `MVFG`, `MetalFX` or `off`: what generates the extra pictures now.
-    pub fg_mode: &'static str,
-    /// Pictures it generates to each rendered frame.
-    pub fg_per_frame: u32,
-}
 
 struct Inner {
     menu: Menu,
     nav: Nav,
-    stats: FrameStats,
-    /// The counters at the start of the current rate window.
-    window: Option<Counters>,
-    last_frame: Option<f64>,
-    rates: Option<Rates>,
-    rendered: u64,
     upscaler: Option<String>,
     lines: Vec<(String, String)>,
-    switches: Option<Vec<String>>,
-    frame_gen: FrameGen,
-    /// The last screen built.
+    /// The last screen built (the menu's, while it is open).
     screen: Option<Screen>,
-    /// Whether the HUD was drawn on the last frame (its statistics stop
-    /// when it is off, and start clean when it is on again).
-    was_visible: bool,
 }
 
 pub struct Overlay {
@@ -98,20 +66,9 @@ fn overlay() -> &'static Overlay {
         inner: Mutex::new(Inner {
             menu: Menu::default(),
             nav: Nav::default(),
-            stats: FrameStats::new(WINDOW_SECS),
-            window: None,
-            last_frame: None,
-            rates: None,
-            rendered: 0,
             upscaler: None,
             lines: Vec::new(),
-            switches: None,
-            frame_gen: FrameGen {
-                mode: "off",
-                per_frame: 0,
-            },
             screen: None,
-            was_visible: false,
         }),
     })
 }
@@ -125,13 +82,32 @@ pub fn registry() -> &'static Registry {
     &overlay().registry
 }
 
-/// Whether the HUD is on or the menu open: whether the present pass draws
-/// anything. Two atomic loads; everything else in this module waits on it.
+/// Whether the native HUD is the one asked for (`MANGROVE_HUD=native`, the
+/// default; the menu's `off` turns it off): the host then feeds it.
+pub fn native_wanted() -> bool {
+    overlay().registry.get(Id::Hud) == 1
+}
+
+/// What `MANGROVE_HUD` said when it named the removed in-frame HUD
+/// (`compact`, `full`, `1`, `on`, ...), which now means `native`.
+pub fn legacy_hud() -> Option<&'static str> {
+    overlay().registry.legacy_hud()
+}
+
+/// The native panel's corner (0 top left, 1 top right, 2 bottom left, 3
+/// bottom right) and whether it shows the minimal view, as the registry
+/// (the environment and the menu) has them.
+pub fn native_options() -> (u32, bool) {
+    let r = &overlay().registry;
+    (r.get(Id::HudCorner) as u32, r.get(Id::HudDetail) != 0)
+}
+
+/// Whether the menu is open or the log console shown: whether the present
+/// pass draws anything. A few atomic loads. The HUD does not count: it is
+/// the native panel and draws nothing in the frame.
 pub fn visible() -> bool {
     let o = overlay();
-    o.menu_open.load(Ordering::Relaxed)
-        || o.registry.get(Id::Hud) != 0
-        || o.registry.get(Id::ConsoleShow) != 0
+    o.menu_open.load(Ordering::Relaxed) || o.registry.get(Id::ConsoleShow) != 0
 }
 
 /// Whether the menu is open.
@@ -139,20 +115,8 @@ pub fn menu_open() -> bool {
     overlay().menu_open.load(Ordering::Relaxed)
 }
 
-fn detail(o: &Overlay) -> Option<Detail> {
-    match o.registry.get(Id::Hud) {
-        1 => Some(Detail::Compact),
-        2 => Some(Detail::Full),
-        _ => None,
-    }
-}
-
 fn pack((w, h): (u32, u32)) -> u64 {
     u64::from(w) << 32 | u64::from(h)
-}
-
-fn unpack(v: u64) -> Option<(u32, u32)> {
-    (v != 0).then_some(((v >> 32) as u32, v as u32))
 }
 
 /// The size the title renders at and the size it is upscaled to, when an
@@ -169,12 +133,14 @@ pub fn set_upscaler(name: &str) {
     lock(o).upscaler = Some(name.to_owned());
 }
 
-/// Puts a line of text in the HUD (below its own lines, in both detail
-/// levels) until it is replaced or removed.
+/// Keeps a line of text from a module until it is replaced or removed.
+///
+/// The in-frame HUD showed these lines; the native HUD has no place for them
+/// yet, so they are kept (and shown nowhere) for a later step.
 ///
 /// `source` names the module and replaces its earlier line; empty `text`
-/// removes the line. Long lines wrap. At most eight sources show. Safe to
-/// call from any thread, at any rate; nothing is drawn while the HUD is off.
+/// removes the line. At most eight sources are kept. Safe to call from any
+/// thread, at any rate.
 ///
 /// ```
 /// mangrove_core::overlay::set_line("mp", "3 players, 41 ms");
@@ -191,108 +157,13 @@ pub fn set_line(source: &str, text: &str) {
         // A source that never clears must not grow the screen without end.
         s.lines.truncate(8);
     }
-    if visible() {
-        rebuild(o, &mut s);
-    }
-}
-
-/// The Mangrove switches that are set in the environment, as `NAME=value`,
-/// without the prefix and without the ones that are paths.
-fn env_switches() -> Vec<String> {
-    const SKIP: [&str; 7] = [
-        "GAME_DIR",
-        "CACHE_DIR",
-        "DATA_DIR",
-        "FIDELITYFX_DIR",
-        "TEST_TITLES",
-        "CONFIG",
-        "LOG",
-    ];
-    let mut v: Vec<String> = std::env::vars()
-        .filter_map(|(k, val)| {
-            let name = k.strip_prefix("MANGROVE_")?;
-            if SKIP.contains(&name) || val.is_empty() {
-                return None;
-            }
-            let val: String = val.chars().take(24).collect();
-            Some(format!("{name}={val}"))
-        })
-        .collect();
-    v.sort();
-    v
-}
-
-/// A rendered frame was presented: counts it, and rebuilds the HUD. Call
-/// once per frame the title rendered, and only while [`visible`].
-pub fn note_frame(facts: &FrameFacts) {
-    let o = overlay();
-    let now = o.start.elapsed().as_secs_f64();
-    let mut s = lock(o);
-    if !s.was_visible {
-        s.stats.clear();
-        s.window = None;
-        s.last_frame = None;
-        s.rates = None;
-        s.was_visible = true;
-    }
-    s.rendered += 1;
-    if let Some(last) = s.last_frame {
-        let ms = ((now - last) * 1000.0) as f32;
-        s.stats.push(now * 1000.0, ms);
-    }
-    s.last_frame = Some(now);
-    s.frame_gen = FrameGen {
-        mode: facts.fg_mode,
-        per_frame: facts.fg_per_frame,
-    };
-    let counters = Counters {
-        seconds: now,
-        rendered: s.rendered,
-        generated: facts.generated,
-        prepare_us: facts.prepare_us,
-        gpu_us: facts.gpu_us,
-    };
-    match s.window {
-        None => s.window = Some(counters),
-        Some(start) if now - start.seconds >= 0.5 => {
-            if let Some(r) = Rates::between(&start, &counters) {
-                s.rates = Some(r);
-            }
-            s.window = Some(counters);
-        }
-        Some(_) => {}
-    }
-    rebuild(o, &mut s);
 }
 
 fn rebuild(o: &Overlay, s: &mut Inner) {
-    if o.menu_open.load(Ordering::Relaxed) {
-        s.screen = Some(s.menu.screen(&o.registry));
-        return;
-    }
-    let Some(detail) = detail(o) else {
-        s.screen = None;
-        s.was_visible = false;
-        return;
-    };
-    if s.switches.is_none() {
-        s.switches = Some(env_switches());
-    }
-    let graph: Vec<f32> = s.stats.graph().collect();
-    let screen = hud::build(&hud::Input {
-        detail,
-        rates: s.rates,
-        summary: s.stats.summary(),
-        window_secs: WINDOW_SECS,
-        graph: &graph,
-        frame_gen: s.frame_gen.clone(),
-        render: unpack(o.render.load(Ordering::Relaxed)),
-        output: unpack(o.output.load(Ordering::Relaxed)),
-        upscaler: s.upscaler.as_deref(),
-        switches: s.switches.as_deref().unwrap_or(&[]),
-        lines: &s.lines,
-    });
-    s.screen = Some(screen);
+    s.screen = o
+        .menu_open
+        .load(Ordering::Relaxed)
+        .then(|| s.menu.screen(&o.registry));
 }
 
 /// What the present pass draws.
@@ -304,7 +175,7 @@ pub struct Drawing {
 }
 
 /// The current drawing for an output of `width` by `height`, `None` when
-/// nothing is to be drawn. The panel sits at a margin from the top left.
+/// nothing is to be drawn (the menu shut and the console hidden). The panel sits at a margin from the top left.
 pub fn drawing(width: u32, height: u32) -> Option<Drawing> {
     let o = overlay();
     if !visible() {
@@ -316,7 +187,7 @@ pub fn drawing(width: u32, height: u32) -> Option<Drawing> {
     }
     let console_on = o.registry.get(Id::ConsoleShow) != 0;
     let base = s.screen.as_ref();
-    let mut scale = screen::scale_for(height, o.registry.get(Id::HudScale));
+    let mut scale = screen::scale_for(height);
     // Never wider than the output: shrink the scale until it fits.
     while scale > 1 && base.map_or(0, |b| b.panel_size(scale).0) + 8 * scale > width {
         scale -= 1;
@@ -438,31 +309,20 @@ mod tests {
             set_line(&format!("s{i}"), "");
         }
 
-        // With the HUD off and the menu shut, nothing is drawn.
-        overlay().registry.set(Id::Hud, 0);
-        assert!(!visible());
-        assert!(drawing(3840, 2160).is_none());
-
-        // Frames while the HUD is on make a drawing at 4K scale 3.
-        overlay().registry.set(Id::Hud, 2);
-        assert!(visible());
-        for _ in 0..3 {
-            note_frame(&FrameFacts {
-                generated: 0,
-                prepare_us: 0,
-                gpu_us: 0,
-                fg_mode: "off",
-                fg_per_frame: 0,
-            });
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        // The native HUD draws nothing in the frame, on or off: with the menu
+        // shut and the console hidden, nothing is visible or drawn, and so
+        // the present pass has no reason to run.
+        for hud in [0, 1] {
+            overlay().registry.set(Id::Hud, hud);
+            assert_eq!(native_wanted(), hud == 1);
+            assert!(!visible(), "HUD {hud}");
+            assert!(drawing(3840, 2160).is_none(), "HUD {hud}");
         }
-        let d = drawing(3840, 2160).expect("a drawing");
-        assert_eq!(d.words[2], 3);
-        assert_eq!(d.words[0], 24);
-        assert_eq!(d.panel, current_screen().unwrap().panel_size(3));
-        // A narrow output shrinks the scale.
-        let narrow = drawing(400, 2160).unwrap();
-        assert!(narrow.words[2] < 3 && narrow.words[2] >= 1);
+        overlay().registry.set(Id::HudCorner, 3);
+        overlay().registry.set(Id::HudDetail, 1);
+        assert_eq!(native_options(), (3, true));
+        overlay().registry.set(Id::HudCorner, 0);
+        overlay().registry.set(Id::HudDetail, 0);
 
         // The chord opens the menu and hides the pad; B closes it.
         let chord = Held {
@@ -490,6 +350,29 @@ mod tests {
         // B is still down: still hidden; released: shown.
         assert!(input(&back));
         assert!(!input(&Held::default()));
-        overlay().registry.set(Id::Hud, 0);
+
+        // The menu draws at 4K scale 3 and, with it open, the panel is
+        // visible; shut again, nothing is.
+        assert!(input(&chord));
+        assert!(visible());
+        let d = drawing(3840, 2160).expect("the menu's drawing");
+        assert_eq!(d.words[2], 3);
+        assert_eq!(d.words[0], 24);
+        assert_eq!(d.panel, current_screen().unwrap().panel_size(3));
+        // A narrow output shrinks the scale.
+        let narrow = drawing(400, 2160).unwrap();
+        assert!(narrow.words[2] < 3 && narrow.words[2] >= 1);
+        assert!(input(&back));
+        assert!(!visible());
+        assert!(drawing(3840, 2160).is_none());
+        assert!(!input(&Held::default()));
+
+        // The console is the other thing that is drawn, and only while shown.
+        overlay().registry.set(Id::ConsoleShow, 1);
+        assert!(visible());
+        assert!(drawing(3840, 2160).is_some());
+        overlay().registry.set(Id::ConsoleShow, 0);
+        assert!(!visible());
+        overlay().registry.set(Id::Hud, 1);
     }
 }

@@ -2848,6 +2848,36 @@ pub(crate) fn take(value: u64) -> Option<Batch> {
     Some(batch)
 }
 
+/// `MANGROVE_DIRECT_WAIT_GPU=1` (with `MANGROVE_D3D12_WAIT_BOUNDARY=1`): the
+/// wait for the writer of pages shown twice is the queue's event boundary
+/// on the GPU (our D3D12's `Wait`, `tiles::reserved::boundary`), not a CPU
+/// spin on the host fence. The spin held the launching thread until the
+/// flight before it was done (44 ms a call in the boat save).
+fn boundary_replaces_cpu_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let ask = crate::switch::on("MANGROVE_DIRECT_WAIT_GPU");
+        let boundary = std::env::var("MANGROVE_D3D12_WAIT_BOUNDARY").ok();
+        let on = replaces_cpu_wait(ask, boundary.as_deref());
+        if ask && !on {
+            tracing::warn!(
+                "MANGROVE_DIRECT_WAIT_GPU=1 needs MANGROVE_D3D12_WAIT_BOUNDARY=1 (the GPU-side event boundary): the CPU wait stays"
+            );
+        } else if on {
+            tracing::info!(
+                "MANGROVE_DIRECT_WAIT_GPU=1: a submission behind a writer of pages shown twice waits on the GPU (event boundary), not on the CPU"
+            );
+        }
+        on
+    })
+}
+
+/// Whether the event boundary stands in for the CPU wait: asked for, and our
+/// D3D12 puts the boundary at every `Wait` (`=1`).
+fn replaces_cpu_wait(ask: bool, boundary: Option<&str>) -> bool {
+    ask && boundary == Some("1")
+}
+
 /// Maps `batch` on `queue`, in the queue's order before the work handed to
 /// it next: one `UpdateTileMappings` per span buffer and heap, runs over
 /// fresh pages marked as hazard free. Then lets go of what earlier batches
@@ -2865,7 +2895,7 @@ pub(crate) fn apply(queue: &ID3D12CommandQueue, batch: Batch) {
         // `tiles.rs`'s "written through the heap's placed buffer, read
         // through the reserved buffer in the same list: stale"): waited
         // for here.
-        if aliases_on_arena() {
+        if aliases_on_arena() && !boundary_replaces_cpu_wait() {
             let started = std::time::Instant::now();
             // SAFETY: our fence.
             while unsafe { host.submission_fence().GetCompletedValue() } < v
@@ -3006,6 +3036,10 @@ pub(crate) fn apply(queue: &ID3D12CommandQueue, batch: Batch) {
         }
     }
     let took = started.elapsed();
+    crate::slow_frames::add(
+        crate::slow_frames::Counter::MapBatch,
+        took.as_nanos() as u64,
+    );
     if tiles + zeros >= MAP_LOG_TILES || took.as_millis() >= 20 || !first_heaps.is_empty() {
         let heaps: Vec<String> = first_heaps
             .iter()
@@ -3222,6 +3256,14 @@ mod tests {
 
     fn tiles(heap: u32, from: u32, n: u32) -> Vec<Option<Mapped<u32>>> {
         (from..from + n).map(|t| Some((heap, t))).collect()
+    }
+
+    #[test]
+    fn the_gpu_wait_needs_the_boundary() {
+        assert!(!replaces_cpu_wait(false, Some("1")));
+        assert!(!replaces_cpu_wait(true, None));
+        assert!(!replaces_cpu_wait(true, Some("0")));
+        assert!(replaces_cpu_wait(true, Some("1")));
     }
 
     #[test]

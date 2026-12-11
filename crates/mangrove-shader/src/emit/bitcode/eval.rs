@@ -95,8 +95,10 @@ enum Val {
     Int(u64, u32),
     F(f32),
     Agg(Vec<Val>),
-    /// A handle, a pointer, an undefined value.
+    /// A handle, an undefined value.
     Opaque,
+    /// Element `.1` of group-shared array `.0`.
+    Ptr(u32, u32),
 }
 
 impl Val {
@@ -172,7 +174,8 @@ impl Thread<'_> {
             V::Inst(i) => self.vals[i as usize]
                 .clone()
                 .ok_or_else(|| format!("instruction {i} read before it ran")),
-            V::Global(_) | V::Func(_) => Ok(Val::Opaque),
+            V::Global(g) => Ok(Val::Ptr(g, 0)),
+            V::Func(_) => Ok(Val::Opaque),
         }
     }
 
@@ -322,6 +325,10 @@ impl Thread<'_> {
                     int32(0),
                 ])
             }
+            "unary" => match args[0].int()? {
+                6 => Val::F(args[1].f()?.abs()),
+                op => return Err(format!("dx.op.unary opcode {op}")),
+            },
             "binary" => {
                 let op = args[0].int()?;
                 match op {
@@ -437,4 +444,566 @@ fn run(m: &Module, env: &Env) -> Result<Run, String> {
         };
     }
     Err("no return after a million blocks".into())
+}
+
+
+// ---- a whole group ----
+
+/// A group of threads to run together: host waves of `wave` lanes (the
+/// thread with flat id `t` is lane `t % wave` of wave `t / wave`), their
+/// group-shared arrays, and the group barrier.
+#[derive(Clone, Debug)]
+pub(crate) struct Group {
+    /// Threads per dimension (a group of one row: `[n, 1, 1]`).
+    pub threads: [u32; 3],
+    pub wave: u32,
+    /// Picks the order the waves run in between synchronisations.
+    pub seed: u64,
+    /// Group barriers do nothing (a mutation check: the race finder must
+    /// then find what the barriers kept apart).
+    pub skip_barriers: bool,
+}
+
+/// What a group's run left.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GroupRun {
+    /// The dwords raw stores wrote, by byte offset.
+    pub out: std::collections::BTreeMap<u32, u32>,
+    /// Group-shared accesses by different waves between two group barriers
+    /// that conflict (a write against a read or a write of another value,
+    /// atomics against plain accesses), as the run found them.
+    pub races: Vec<String>,
+    /// Group barriers the threads passed (once each, not per thread).
+    #[allow(dead_code)]
+    pub barriers: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum At {
+    Run,
+    /// Waiting at the wave operation `inst`.
+    Wave(u32),
+    Barrier,
+    Done,
+}
+
+struct Lane<'a> {
+    t: Thread<'a>,
+    block: usize,
+    pc: usize,
+    from: usize,
+    at: At,
+    id: u32,
+}
+
+/// Who touched a group-shared dword since the last barrier.
+#[derive(Default)]
+struct Touch {
+    readers: u64,
+    writers: u64,
+    atomics: u64,
+    value: Option<u32>,
+}
+
+struct Shared {
+    arrays: Vec<Vec<u32>>,
+    touched: std::collections::HashMap<(u32, u32), Touch>,
+    out: std::collections::BTreeMap<u32, u32>,
+    races: Vec<String>,
+}
+
+impl Shared {
+    /// Notes an access by wave `w`; `kind` 0 read, 1 write, 2 atomic.
+    fn touch(&mut self, g: u32, i: u32, w: u32, kind: u8, value: u32) {
+        let t = self.touched.entry((g, i)).or_default();
+        let me = 1u64 << w;
+        let others = |m: u64| m & !me != 0;
+        let clash = match kind {
+            0 => others(t.writers) || others(t.atomics),
+            1 => {
+                others(t.readers)
+                    || others(t.atomics)
+                    || (others(t.writers) && t.value != Some(value))
+            }
+            _ => others(t.readers) || others(t.writers),
+        };
+        if clash && self.races.len() < 8 {
+            self.races.push(format!(
+                "wave {w} {} of group-shared array {g} element {i} meets readers {:#x}, writers {:#x}, atomics {:#x}",
+                ["read", "write", "atomic"][kind as usize],
+                t.readers,
+                t.writers,
+                t.atomics
+            ));
+        }
+        match kind {
+            0 => t.readers |= me,
+            1 => {
+                t.writers |= me;
+                t.value = Some(value);
+            }
+            _ => t.atomics |= me,
+        }
+    }
+}
+
+fn splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Runs the module's function on every thread of `group` to the end and
+/// returns the output and what the run found out about the exchanges. A
+/// wave operation runs when every lane of its wave that has not left is
+/// waiting at the same one; a group barrier when every thread that has not
+/// left waits at one. Anything the model lacks ends the run with its name.
+pub(crate) fn run_group(m: &Module, env: &Env, group: &Group) -> Result<GroupRun, String> {
+    let n = group.threads.iter().product::<u32>();
+    let mut lanes: Vec<Lane<'_>> = (0..n)
+        .map(|id| Lane {
+            t: Thread {
+                m,
+                env,
+                vals: vec![None; m.insts.len()],
+                run: Run::default(),
+            },
+            block: 0,
+            pc: 0,
+            from: usize::MAX,
+            at: At::Run,
+            id,
+        })
+        .collect();
+    let mut sh = Shared {
+        arrays: m
+            .globals
+            .iter()
+            .map(|g| match m.types[g.ty.0 as usize] {
+                TypeDef::Array(len, _) => vec![0; len as usize],
+                _ => vec![0; 1],
+            })
+            .collect(),
+        touched: Default::default(),
+        out: Default::default(),
+        races: Vec::new(),
+    };
+    let waves = n.div_ceil(group.wave);
+    let mut rng = group.seed;
+    let mut barriers = 0;
+    for l in &mut lanes {
+        enter(l, m)?;
+    }
+    for round in 0..2_000_000u32 {
+        // Every runnable lane runs to its next synchronisation, the waves
+        // in an order the seed picks.
+        let mut order: Vec<u32> = (0..waves).collect();
+        for i in (1..order.len()).rev() {
+            order.swap(i, (splitmix(&mut rng) % (i as u64 + 1)) as usize);
+        }
+        let mut progressed = false;
+        for &w in &order {
+            for id in w * group.wave..((w + 1) * group.wave).min(n) {
+                let l = &mut lanes[id as usize];
+                if l.at == At::Run {
+                    advance(l, m, group, &mut sh)?;
+                    progressed = true;
+                }
+            }
+        }
+        // Wave operations.
+        for &w in &order {
+            let ids: Vec<usize> = (w * group.wave..((w + 1) * group.wave).min(n))
+                .map(|i| i as usize)
+                .collect();
+            let waiting: Vec<usize> = ids
+                .iter()
+                .copied()
+                .filter(|&i| matches!(lanes[i].at, At::Wave(_)))
+                .collect();
+            if waiting.is_empty() || ids.iter().any(|&i| lanes[i].at == At::Run) {
+                continue;
+            }
+            let At::Wave(first) = lanes[waiting[0]].at else {
+                unreachable!()
+            };
+            if waiting.iter().any(|&i| lanes[i].at != At::Wave(first)) {
+                return Err(format!(
+                    "wave {w}: lanes wait at different wave operations ({:?})",
+                    waiting.iter().map(|&i| lanes[i].at).collect::<Vec<_>>()
+                ));
+            }
+            wave_op(&mut lanes, &waiting, m, first, group.wave)?;
+            for &i in &waiting {
+                lanes[i].at = At::Run;
+                lanes[i].pc += 1;
+            }
+            progressed = true;
+        }
+        if progressed {
+            continue;
+        }
+        if lanes.iter().all(|l| l.at == At::Done) {
+            return Ok(GroupRun {
+                out: sh.out,
+                races: sh.races,
+                barriers,
+            });
+        }
+        let live: Vec<&Lane<'_>> = lanes.iter().filter(|l| l.at != At::Done).collect();
+        if live.iter().all(|l| l.at == At::Barrier) {
+            barriers += 1;
+            sh.touched.clear();
+            for l in &mut lanes {
+                if l.at == At::Barrier {
+                    l.at = At::Run;
+                    l.pc += 1;
+                }
+            }
+            continue;
+        }
+        return Err(format!(
+            "deadlock in round {round}: lanes wait at {:?}",
+            live.iter().map(|l| (l.id, l.at)).take(8).collect::<Vec<_>>()
+        ));
+    }
+    Err("no end after two million rounds".into())
+}
+
+/// Phis of the block a lane has entered, all at once.
+fn enter(l: &mut Lane<'_>, m: &Module) -> Result<(), String> {
+    let b = &m.blocks[l.block];
+    let mut incoming = Vec::new();
+    for &p in &b.phis {
+        let Op::Phi(ins) = &m.insts[p as usize].op else {
+            unreachable!()
+        };
+        let (v, _) = ins
+            .iter()
+            .find(|(_, pred)| *pred == l.from)
+            .ok_or_else(|| format!("phi {p} has no value from block {}", l.from))?;
+        incoming.push((p, l.t.get(*v)?));
+    }
+    for (p, v) in incoming {
+        l.t.vals[p as usize] = Some(v);
+    }
+    l.pc = 0;
+    Ok(())
+}
+
+fn advance(l: &mut Lane<'_>, m: &Module, g: &Group, sh: &mut Shared) -> Result<(), String> {
+    let wave = l.id / g.wave;
+    let int32 = |x: u32| Val::Int(u64::from(x), 32);
+    for _ in 0..10_000_000u32 {
+        let b = &m.blocks[l.block];
+        if l.pc >= b.body.len() {
+            let next = match b.term.ok_or("a block without a terminator")? {
+                Term::Ret => {
+                    l.at = At::Done;
+                    return Ok(());
+                }
+                Term::Br(next) => next,
+                Term::CondBr(c, yes, no) => {
+                    if l.t.get(c)?.int()? & 1 == 1 {
+                        yes
+                    } else {
+                        no
+                    }
+                }
+            };
+            l.from = l.block;
+            l.block = next;
+            enter(l, m)?;
+            continue;
+        }
+        let i = b.body[l.pc];
+        let inst = &m.insts[i as usize];
+        let result = match &inst.op {
+            Op::Call(f, args) => {
+                let name = m.funcs[*f as usize].name.as_str();
+                let args = args
+                    .iter()
+                    .map(|&a| l.t.get(a))
+                    .collect::<Result<Vec<_>, _>>()?;
+                match name.strip_prefix("dx.op.").unwrap_or(name) {
+                    "barrier" => {
+                        if args[1].int()? & 1 == 1 && !g.skip_barriers {
+                            l.at = At::Barrier;
+                            return Ok(());
+                        }
+                        None
+                    }
+                    n if n.starts_with("waveActive")
+                        || n.starts_with("wavePrefix")
+                        || n == "waveReadLaneAt.i32"
+                        || n == "waveReadLaneFirst.i32" =>
+                    {
+                        l.at = At::Wave(i);
+                        return Ok(());
+                    }
+                    "waveGetLaneIndex" => Some(int32(l.id % g.wave)),
+                    "flattenedThreadIdInGroup.i32" => Some(int32(l.id)),
+                    "threadIdInGroup.i32" => {
+                        let [x, y, _] = g.threads;
+                        Some(int32(match args[1].int()? {
+                            0 => l.id % x,
+                            1 => l.id / x % y,
+                            _ => l.id / (x * y),
+                        }))
+                    }
+                    "unaryBits.i32" => {
+                        let x = args[1].u32()?;
+                        Some(int32(match args[0].int()? {
+                            31 => x.count_ones(),
+                            32 => {
+                                if x == 0 {
+                                    u32::MAX
+                                } else {
+                                    x.trailing_zeros()
+                                }
+                            }
+                            33 => {
+                                if x == 0 {
+                                    u32::MAX
+                                } else {
+                                    x.leading_zeros()
+                                }
+                            }
+                            op => return Err(format!("unaryBits opcode {op}")),
+                        }))
+                    }
+                    "tertiary.f32" => {
+                        let (a, b, c) = (args[1].f()?, args[2].f()?, args[3].f()?);
+                        Some(Val::F(match args[0].int()? {
+                            46 => a * b + c,
+                            47 => a.mul_add(b, c),
+                            op => return Err(format!("tertiary.f32 opcode {op}")),
+                        }))
+                    }
+                    "rawBufferStore.i32" => {
+                        let (at, mask) = (args[2].u32()?, args[8].int()? as u8);
+                        for k in 0..4u32 {
+                            if mask >> k & 1 == 1 {
+                                sh.out.insert(at + 4 * k, args[4 + k as usize].u32()?);
+                            }
+                        }
+                        None
+                    }
+                    _ => {
+                        l.t.exec(i)?;
+                        l.pc += 1;
+                        continue;
+                    }
+                }
+            }
+            Op::Gep(_, base, idx) => {
+                let Val::Ptr(arr, _) = l.t.get(*base)? else {
+                    return Err("a getelementptr from something that is not an array".into());
+                };
+                Some(Val::Ptr(arr, idx.last().map_or(Ok(0), |&v| l.t.get(v)?.u32())?))
+            }
+            Op::Load(p) => {
+                let Val::Ptr(arr, at) = l.t.get(*p)? else {
+                    return Err("a load through something that is not an array element".into());
+                };
+                let v = *sh.arrays[arr as usize]
+                    .get(at as usize)
+                    .ok_or(format!("load past the end of array {arr}: {at}"))?;
+                sh.touch(arr, at, wave, 0, v);
+                Some(Val::Int(u64::from(v), 32))
+            }
+            Op::Store(p, v) => {
+                let Val::Ptr(arr, at) = l.t.get(*p)? else {
+                    return Err("a store through something that is not an array element".into());
+                };
+                let v = l.t.get(*v)?.u32()?;
+                *sh.arrays[arr as usize]
+                    .get_mut(at as usize)
+                    .ok_or(format!("store past the end of array {arr}: {at}"))? = v;
+                sh.touch(arr, at, wave, 1, v);
+                None
+            }
+            Op::AtomicRmw(op, p, v) => {
+                let Val::Ptr(arr, at) = l.t.get(*p)? else {
+                    return Err("an atomic through something that is not an array element".into());
+                };
+                let v = l.t.get(*v)?.u32()?;
+                let cell = sh.arrays[arr as usize]
+                    .get_mut(at as usize)
+                    .ok_or("atomic past the end")?;
+                let old = *cell;
+                *cell = match op {
+                    super::Rmw::Xchg => v,
+                    super::Rmw::Add => old.wrapping_add(v),
+                    super::Rmw::And => old & v,
+                    super::Rmw::Or => old | v,
+                    super::Rmw::Xor => old ^ v,
+                    super::Rmw::UMax => old.max(v),
+                    super::Rmw::UMin => old.min(v),
+                    op => return Err(format!("atomic {op:?}")),
+                };
+                sh.touch(arr, at, wave, 2, 0);
+                Some(Val::Int(u64::from(old), 32))
+            }
+            _ => {
+                l.t.exec(i)?;
+                l.pc += 1;
+                continue;
+            }
+        };
+        if let Some(v) = result {
+            l.t.vals[i as usize] = Some(v);
+        }
+        l.pc += 1;
+    }
+    Err("a thread ran ten million instructions without leaving".into())
+}
+
+/// Runs the wave operation `inst` for the `waiting` lanes of one wave (all
+/// the lanes of it that have not left), and gives each its result.
+fn wave_op(
+    lanes: &mut [Lane<'_>],
+    waiting: &[usize],
+    m: &Module,
+    inst: u32,
+    wave: u32,
+) -> Result<(), String> {
+    let Op::Call(f, _) = &m.insts[inst as usize].op else {
+        unreachable!()
+    };
+    let name = m.funcs[*f as usize].name.clone();
+    let name = name.strip_prefix("dx.op.").unwrap_or(&name);
+    let Op::Call(_, arg_vals) = &m.insts[inst as usize].op else {
+        unreachable!()
+    };
+    // Each waiting lane's arguments.
+    let mut args = Vec::new();
+    for &i in waiting {
+        let a = arg_vals
+            .iter()
+            .map(|&a| lanes[i].t.get(a))
+            .collect::<Result<Vec<_>, _>>()?;
+        args.push(a);
+    }
+    let lane_of = |i: usize| (lanes[i].id % wave) as usize;
+    let int32 = |x: u32| Val::Int(u64::from(x), 32);
+    let mut results: Vec<Val> = Vec::new();
+    match name {
+        "waveActiveBallot" => {
+            let mut mask = 0u32;
+            for (k, &i) in waiting.iter().enumerate() {
+                if args[k][1].int()? & 1 == 1 {
+                    mask |= 1 << lane_of(i);
+                }
+            }
+            for _ in waiting {
+                results.push(Val::Agg(vec![int32(mask), int32(0), int32(0), int32(0)]));
+            }
+        }
+        "waveActiveOp.i32" | "waveActiveOp.f32" | "wavePrefixOp.i32" | "wavePrefixOp.f32" => {
+            let float = name.ends_with(".f32");
+            let prefix = name.starts_with("wavePrefix");
+            let op = args[0][2].int()?;
+            let unsigned = args[0].get(3).map_or(Ok(0), Val::int)? == 1;
+            // Lane order.
+            let mut order: Vec<usize> = (0..waiting.len()).collect();
+            order.sort_by_key(|&k| lane_of(waiting[k]));
+            let combine = |a: Val, b: Val| -> Result<Val, String> {
+                Ok(match (a, b) {
+                    (Val::F(a), Val::F(b)) => Val::F(match op {
+                        0 => a + b,
+                        1 => a * b,
+                        2 => a.min(b),
+                        3 => a.max(b),
+                        _ => return Err(format!("float wave op {op}")),
+                    }),
+                    (Val::Int(a, bits), Val::Int(b, _)) => {
+                        let (sa, sb) = (signed(a, bits), signed(b, bits));
+                        Val::Int(
+                            mask(
+                                match op {
+                                    0 => a.wrapping_add(b),
+                                    1 => a.wrapping_mul(b),
+                                    2 => {
+                                        if unsigned {
+                                            a.min(b)
+                                        } else {
+                                            sa.min(sb) as u64
+                                        }
+                                    }
+                                    3 => {
+                                        if unsigned {
+                                            a.max(b)
+                                        } else {
+                                            sa.max(sb) as u64
+                                        }
+                                    }
+                                    4 => a & b,
+                                    5 => a | b,
+                                    6 => a ^ b,
+                                    _ => return Err(format!("wave op {op}")),
+                                },
+                                bits,
+                            ),
+                            bits,
+                        )
+                    }
+                    (a, b) => return Err(format!("wave op of {a:?} and {b:?}")),
+                })
+            };
+            let identity = |op: u64| -> Val {
+                match (float, op) {
+                    (true, 1) => Val::F(1.0),
+                    (true, _) => Val::F(0.0),
+                    (false, 1) => int32(1),
+                    (false, _) => int32(0),
+                }
+            };
+            if prefix {
+                results = vec![identity(op); waiting.len()];
+                let mut acc: Option<Val> = None;
+                for &k in &order {
+                    results[k] = acc.clone().unwrap_or_else(|| identity(op));
+                    let x = args[k][1].clone();
+                    acc = Some(match acc {
+                        Some(a) => combine(a, x)?,
+                        None => x,
+                    });
+                }
+            } else {
+                let mut acc: Option<Val> = None;
+                for &k in &order {
+                    let x = args[k][1].clone();
+                    acc = Some(match acc {
+                        Some(a) => combine(a, x)?,
+                        None => x,
+                    });
+                }
+                results = vec![acc.unwrap_or_else(|| identity(op)); waiting.len()];
+            }
+        }
+        "waveReadLaneFirst.i32" | "waveReadLaneFirst.f32" => {
+            let first = (0..waiting.len())
+                .min_by_key(|&k| lane_of(waiting[k]))
+                .ok_or("no lanes")?;
+            results = vec![args[first][1].clone(); waiting.len()];
+        }
+        "waveReadLaneAt.i32" | "waveReadLaneAt.f32" => {
+            for k in 0..waiting.len() {
+                let want = args[k][2].int()? as usize;
+                let from = (0..waiting.len()).find(|&j| lane_of(waiting[j]) == want);
+                results.push(match from {
+                    Some(j) => args[j][1].clone(),
+                    None => int32(0),
+                });
+            }
+        }
+        _ => return Err(format!("{name} is not modelled")),
+    }
+    for (k, &i) in waiting.iter().enumerate() {
+        lanes[i].t.vals[inst as usize] = Some(results[k].clone());
+    }
+    Ok(())
 }

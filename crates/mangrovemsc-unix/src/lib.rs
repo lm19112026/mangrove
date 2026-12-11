@@ -26,6 +26,7 @@ mod archive;
 mod clock_probe_tests;
 mod debug;
 mod dxbc;
+pub mod hud;
 mod icb;
 #[cfg(test)]
 mod icb_tests;
@@ -36,6 +37,9 @@ mod pipeline;
 mod residency;
 mod sizes;
 mod source;
+mod thread_cpu;
+#[cfg(test)]
+mod thread_cpu_tests;
 mod tiles;
 #[cfg(test)]
 mod tiles_tests;
@@ -454,6 +458,36 @@ unsafe extern "C" fn icb_call(args: *mut c_void) -> u32 {
     }
 }
 
+/// Unix call 15: per-thread CPU times for the thread census
+/// (`thread_cpu`).
+unsafe extern "C" fn thread_cpu_call(args: *mut c_void) -> u32 {
+    // SAFETY: the DLL passes a `ThreadCpuParams` it owns for the call.
+    let p = unsafe { &mut *args.cast::<thread_cpu::ThreadCpuParams>() };
+    // SAFETY: the caller's thread array, live for the call.
+    match unsafe { thread_cpu::run(p) } {
+        Ok(()) => {
+            p.error[0] = 0;
+            OK
+        }
+        Err(why) => fail_with(&mut p.error, &why),
+    }
+}
+
+/// Unix call 16: the native HUD (`hud`): attaches the panel over the swap
+/// chain's window, updates it, takes it down.
+unsafe extern "C" fn hud_call(args: *mut c_void) -> u32 {
+    // SAFETY: the DLL passes a `HudParams` it owns for the call.
+    let p = unsafe { &mut *args.cast::<hud::HudParams>() };
+    // SAFETY: the caller's stats, live for the call.
+    match unsafe { hud::run(p) } {
+        Ok(()) => {
+            p.error[0] = 0;
+            OK
+        }
+        Err(why) => fail_with(&mut p.error, &why),
+    }
+}
+
 /// The pipeline archive's call numbers ([`archive::call`],
 /// [`archive::pipeline`]).
 pub const ARCHIVE_CALLS: [usize; 2] = [9, 10];
@@ -467,9 +501,18 @@ pub const MTL4_CALL: usize = 12;
 /// The indirect command buffer call's number ([`icb_call`]).
 pub const ICB_CALL: usize = 13;
 
+/// The env mirror call's number ([`archive::set_env`]).
+pub const SET_ENV_CALL: usize = 14;
+
+/// The thread CPU call's number ([`thread_cpu_call`]).
+pub const THREAD_CPU_CALL: usize = 15;
+
+/// The native HUD call's number ([`hud_call`]).
+pub const HUD_CALL: usize = 16;
+
 /// Wine's table of this library's calls, by number.
 #[unsafe(no_mangle)]
-pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 14] = [
+pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 17] = [
     convert,
     release,
     render_pipeline,
@@ -484,9 +527,15 @@ pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 14
     tiles,
     mtl4,
     icb_call,
+    archive::set_env,
+    thread_cpu_call,
+    hud_call,
 ];
 
 const _: () = assert!(ARCHIVE_CALLS[1] + 1 == TILES_CALL);
 const _: () = assert!(TILES_CALL + 1 == MTL4_CALL);
 const _: () = assert!(MTL4_CALL + 1 == ICB_CALL);
-const _: () = assert!(ICB_CALL + 1 == __wine_unix_call_funcs.len());
+const _: () = assert!(ICB_CALL + 1 == SET_ENV_CALL);
+const _: () = assert!(SET_ENV_CALL + 1 == THREAD_CPU_CALL);
+const _: () = assert!(THREAD_CPU_CALL + 1 == HUD_CALL);
+const _: () = assert!(HUD_CALL + 1 == __wine_unix_call_funcs.len());

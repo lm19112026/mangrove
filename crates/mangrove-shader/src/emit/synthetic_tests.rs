@@ -145,6 +145,7 @@ fn lowered(native: &NativeProgram) -> Result<lower::Lowered, crate::ShaderError>
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_exchange: 0,
         native,
         p: &p,
         st: &st,
@@ -164,6 +165,7 @@ fn lowered(native: &NativeProgram) -> Result<lower::Lowered, crate::ShaderError>
         uav_size_level0: false,
         view_marks: false,
         write_marks: Default::default(),
+        bounds_proof: Default::default(),
     })
 }
 
@@ -1048,6 +1050,7 @@ fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
             halves_first_meet: false,
             halves_reduce_meet: false,
             halves_wide_meet: false,
+            halves_exchange: 0,
             native,
             p: &p,
             st: &st,
@@ -1067,6 +1070,7 @@ fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
             host_wave32: false,
             view_marks: false,
             write_marks: Default::default(),
+            bounds_proof: Default::default(),
         })
         .expect("lower");
         if let Ok(mut v) =

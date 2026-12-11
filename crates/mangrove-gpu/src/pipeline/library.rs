@@ -326,8 +326,8 @@ impl Mapped {
     /// is empty or cannot be mapped. Opened as the standard library opens a
     /// file to read, so others may still read, rename and delete it.
     fn open(path: &std::path::Path) -> Option<Mapped> {
-        let file = std::fs::File::open(path).ok()?;
-        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        let mut file = std::fs::File::open(path).ok()?;
+        let len = usize::try_from(crate::file_len(&mut file).ok()?).ok()?;
         Mapped::map(file, len, false)
     }
 
@@ -416,7 +416,12 @@ impl Blob {
 /// (before it is mapped, when nothing holds it).
 fn take_next(dir: &std::path::Path) {
     let next = dir.join(NEXT_FILE);
-    if next.exists() && std::fs::rename(&next, dir.join(LIBRARY_FILE)).is_err() {
+    let next_there = if crate::no_volume_query() {
+        std::fs::File::open(&next).is_ok()
+    } else {
+        next.exists()
+    };
+    if next_there && std::fs::rename(&next, dir.join(LIBRARY_FILE)).is_err() {
         tracing::warn!("the host pipeline library saved last could not take the old one's place");
     }
 }
@@ -578,6 +583,7 @@ pub(crate) fn pipeline(
 ) -> windows::core::Result<ID3D12PipelineState> {
     #[cfg(feature = "diagnostics")]
     LAST.set(Some((name.to_owned(), true)));
+    let _frame_piece = crate::slow_frames::timed(crate::slow_frames::Counter::Pipeline);
     let Some(library) = library() else {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();

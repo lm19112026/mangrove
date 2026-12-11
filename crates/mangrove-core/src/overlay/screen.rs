@@ -1,5 +1,5 @@
-//! What the overlay draws: a grid of character cells, an optional bar graph
-//! over a block of cells, and the words the present pass reads.
+//! What the menu and the log console draw: a grid of character cells and the
+//! words the present pass reads.
 //!
 //! The present pass draws the grid at the output's resolution after the
 //! picture is final, scaled by a whole factor. [`Screen::render`] is the same
@@ -7,7 +7,6 @@
 //! against.
 
 use super::font::{self, CELL_H, CELL_W};
-use super::stats::TARGET_MS;
 
 /// Colors: 0 is the panel's own; 1 to 8 are text colors; 9 on is for cell
 /// backgrounds.
@@ -54,19 +53,6 @@ pub const FONT_AT: usize = HEADER_WORDS + 16;
 /// Where the cells start.
 pub const CELLS_AT: usize = FONT_AT + font::COUNT * 2;
 
-/// A block of cells drawn as a frame-time bar graph.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Graph {
-    pub col: u16,
-    pub row: u16,
-    pub cols: u16,
-    pub rows: u16,
-    /// Frame times in tenths of a millisecond, oldest first.
-    pub values: Vec<u16>,
-    /// The time the graph's top stands for, in tenths of a millisecond.
-    pub top: u16,
-}
-
 /// One cell: the character and its colors, packed for the shader.
 pub fn cell(ch: char, fg: u8, bg: u8) -> u32 {
     let code = u8::try_from(ch)
@@ -81,7 +67,6 @@ pub struct Screen {
     pub rows: u16,
     /// Row by row; 0 is an empty cell.
     pub cells: Vec<u32>,
-    pub graph: Option<Graph>,
 }
 
 impl Screen {
@@ -90,7 +75,6 @@ impl Screen {
             cols,
             rows,
             cells: vec![0; usize::from(cols) * usize::from(rows)],
-            graph: None,
         }
     }
 
@@ -130,14 +114,11 @@ impl Screen {
     }
 
     /// The shader's input: [`HEADER_WORDS`] header words, the 16 colors, the
-    /// font ([`font::shader_words`]), the cells, then the graph's values two to
-    /// a word.
+    /// font ([`font::shader_words`]) and the cells.
     ///
     /// Header: 0 and 1 the panel's top left in pixels, 2 the scale, 3 and 4
-    /// columns and rows, 5 to 8 the graph's column, row, columns and rows (0
-    /// columns: no graph), 9 its value count, 10 its top, 11 the target line's
-    /// height in the same unit, 12 the panel's opacity, 13 where the cells
-    /// start in the words and 14 where the graph's values do.
+    /// columns and rows, 5 to 11 unused (0), 12 the panel's opacity and 13
+    /// where the cells start in the words.
     pub fn words(&self, origin: (u32, u32), scale: u32) -> Vec<u32> {
         let mut w = vec![0u32; HEADER_WORDS];
         w[0] = origin.0;
@@ -145,18 +126,8 @@ impl Screen {
         w[2] = scale;
         w[3] = u32::from(self.cols);
         w[4] = u32::from(self.rows);
-        if let Some(g) = &self.graph {
-            w[5] = u32::from(g.col);
-            w[6] = u32::from(g.row);
-            w[7] = u32::from(g.cols);
-            w[8] = u32::from(g.rows);
-            w[9] = g.values.len() as u32;
-            w[10] = u32::from(g.top);
-            w[11] = (TARGET_MS * 10.0).round() as u32;
-        }
         w[12] = PANEL_ALPHA;
         w[13] = CELLS_AT as u32;
-        w[14] = (CELLS_AT + self.cells.len()) as u32;
         w.extend(
             PALETTE
                 .iter()
@@ -164,13 +135,6 @@ impl Screen {
         );
         w.extend(font::shader_words());
         w.extend_from_slice(&self.cells);
-        if let Some(g) = &self.graph {
-            w.extend(
-                g.values
-                    .chunks(2)
-                    .map(|p| u32::from(p[0]) | u32::from(p.get(1).copied().unwrap_or(0)) << 16),
-            );
-        }
         w
     }
 
@@ -208,12 +172,6 @@ impl Screen {
         }
         let (col, row) = (qx / (CELL_W * scale), qy / (CELL_H * scale));
         let (ix, iy) = (qx % (CELL_W * scale) / scale, qy % (CELL_H * scale) / scale);
-        if let Some(g) = &self.graph
-            && (u32::from(g.col)..u32::from(g.col + g.cols)).contains(&col)
-            && (u32::from(g.row)..u32::from(g.row + g.rows)).contains(&row)
-        {
-            return self.graph_pixel(g, (qx, qy), scale, panel);
-        }
         let v = self.cells[(row * u32::from(self.cols) + col) as usize];
         let (code, fg, bg) = (v & 255, (v >> 8 & 15) as usize, (v >> 12 & 15) as usize);
         let mut out = if bg != 0 {
@@ -226,43 +184,7 @@ impl Screen {
         }
         out
     }
-
-    fn graph_pixel(&self, g: &Graph, (qx, qy): (u32, u32), scale: u32, panel: [u8; 3]) -> [u8; 3] {
-        let x0 = u32::from(g.col) * CELL_W * scale;
-        let y0 = u32::from(g.row) * CELL_H * scale;
-        let height = u32::from(g.rows) * CELL_H * scale;
-        let (x, y) = (qx - x0, qy - y0);
-        // The graph is as wide as its values need: one value to `scale`
-        // pixels, newest at the right edge.
-        let width = u32::from(g.cols) * CELL_W * scale;
-        let count = g.values.len() as u32;
-        let from_right = (width - 1 - x) / scale;
-        // The target line, one pixel of the scale thick.
-        let above = height - 1 - y;
-        let line = u32::from(TARGET_MS_X10) * height / u32::from(g.top.max(1));
-        if above / scale == line / scale && line < height {
-            return PALETTE[usize::from(color::CYAN)];
-        }
-        if from_right < count {
-            let ms = u32::from(g.values[(count - 1 - from_right) as usize]);
-            let bar = (ms.min(u32::from(g.top)) * height / u32::from(g.top.max(1))).max(scale);
-            if above < bar {
-                let c = if ms <= u32::from(TARGET_MS_X10) {
-                    color::GREEN
-                } else if ms <= 2 * u32::from(TARGET_MS_X10) {
-                    color::YELLOW
-                } else {
-                    color::RED
-                };
-                return PALETTE[usize::from(c)];
-            }
-        }
-        panel
-    }
 }
-
-/// The target line's height in tenths of a millisecond.
-const TARGET_MS_X10: u16 = 333;
 
 /// The panel's padding around its cells.
 pub fn padding(scale: u32) -> u32 {
@@ -270,12 +192,8 @@ pub fn padding(scale: u32) -> u32 {
 }
 
 /// The whole factor to draw at for an output `height` pixels tall: one at
-/// 720 and below the next step, 3 at 4K. `choice` 0 is automatic; 1 to 4 fix
-/// it.
-pub fn scale_for(height: u32, choice: i64) -> u32 {
-    if (1..=4).contains(&choice) {
-        return choice as u32;
-    }
+/// 720 and below the next step, 3 at 4K.
+pub fn scale_for(height: u32) -> u32 {
     (height / 720).clamp(1, 4)
 }
 
@@ -314,7 +232,7 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
 
 impl Screen {
     /// This screen with `other` below it, as one panel: as wide as the wider,
-    /// the graph (if any) staying where it is.
+    ///
     pub fn stack_below(&self, other: &Screen) -> Screen {
         let cols = self.cols.max(other.cols);
         let mut out = Screen::new(cols, self.rows + other.rows);
@@ -326,7 +244,6 @@ impl Screen {
                     .copy_from_slice(&screen.cells[from..from + usize::from(screen.cols)]);
             }
         }
-        out.graph = self.graph.clone();
         out
     }
 
@@ -391,34 +308,24 @@ mod tests {
 
     #[test]
     fn the_scale_follows_the_output_height() {
-        assert_eq!(scale_for(720, 0), 1);
-        assert_eq!(scale_for(1080, 0), 1);
-        assert_eq!(scale_for(1440, 0), 2);
-        assert_eq!(scale_for(2160, 0), 3);
-        assert_eq!(scale_for(4320, 0), 4);
-        assert_eq!(scale_for(2160, 2), 2);
-        assert_eq!(scale_for(100, 0), 1);
+        assert_eq!(scale_for(720), 1);
+        assert_eq!(scale_for(1080), 1);
+        assert_eq!(scale_for(1440), 2);
+        assert_eq!(scale_for(2160), 3);
+        assert_eq!(scale_for(4320), 4);
+        assert_eq!(scale_for(100), 1);
     }
 
     #[test]
     fn stacking_puts_one_screen_under_the_other_at_the_wider_width() {
         let mut a = Screen::new(3, 1);
         a.put(0, 0, "abc", color::WHITE, 0);
-        a.graph = Some(Graph {
-            col: 0,
-            row: 0,
-            cols: 3,
-            rows: 1,
-            values: vec![1],
-            top: 10,
-        });
         let mut b = Screen::new(5, 2);
         b.put(0, 0, "12345", color::GRAY, 0);
         b.put(0, 1, "xy", color::GRAY, 0);
         let s = a.stack_below(&b);
         assert_eq!((s.cols, s.rows), (5, 3));
         assert_eq!(s.text(), ["abc", "12345", "xy"]);
-        assert_eq!(s.graph, a.graph);
     }
 
     #[test]
@@ -488,61 +395,18 @@ mod tests {
     }
 
     #[test]
-    fn words_lay_out_header_palette_cells_and_graph() {
+    fn words_lay_out_header_palette_and_cells() {
         let mut s = Screen::new(3, 2);
         s.put(0, 0, "hi", color::GREEN, 0);
-        s.graph = Some(Graph {
-            col: 0,
-            row: 1,
-            cols: 3,
-            rows: 1,
-            values: vec![100, 200, 300],
-            top: 500,
-        });
         let w = s.words((16, 24), 3);
         assert_eq!(&w[..5], [16, 24, 3, 3, 2]);
-        assert_eq!(&w[5..10], [0, 1, 3, 1, 3]);
-        assert_eq!(w[10], 500);
-        assert_eq!(w[11], 333);
+        assert_eq!(&w[5..12], [0; 7], "the graph's words are gone");
+        assert_eq!(w[12], PANEL_ALPHA);
         let cells = CELLS_AT;
-        assert_eq!((w[13] as usize, w[14] as usize), (cells, cells + 6));
+        assert_eq!(w[13] as usize, cells);
         assert_eq!(w[cells], cell('h', color::GREEN, 0));
-        assert_eq!(w.len(), cells + 6 + 2);
-        assert_eq!(w[cells + 6], 100 | 200 << 16);
-        assert_eq!(w[cells + 7], 300);
+        assert_eq!(w.len(), cells + 6);
         assert_eq!(&w[FONT_AT..CELLS_AT], font::shader_words());
         assert_eq!(w[HEADER_WORDS + 3], u32::from_le_bytes([96, 214, 120, 0]));
-    }
-
-    #[test]
-    fn the_graph_draws_bars_in_the_frame_time_colors_and_a_target_line() {
-        // 4 cells wide at scale 1: 24 px for 3 values: the right three px
-        // pairs? one px per value, newest at the right edge.
-        let mut s = Screen::new(4, 2);
-        let values = vec![100, 333, 500, 900];
-        s.graph = Some(Graph {
-            col: 0,
-            row: 0,
-            cols: 4,
-            rows: 2,
-            values,
-            top: 1000,
-        });
-        let pad = padding(1);
-        let (w, h) = (24u32, 18u32);
-        let px = |x: u32, y: u32| s.shade((pad + x, pad + y), 1, [0, 0, 0]);
-        // Newest (900 ms-tenths: 90 ms) is the rightmost pixel column: red,
-        // 90% of the height.
-        assert_eq!(px(w - 1, h - 1), PALETTE[5]);
-        assert_eq!(px(w - 1, 0), blend_panel([0; 3]), "above the bar");
-        // Third from the right (333, at the target): green.
-        assert_eq!(px(w - 3, h - 1), PALETTE[3]);
-        // The oldest of four: 10 ms, green and short.
-        assert_eq!(px(w - 4, h - 1), PALETTE[3]);
-        assert_eq!(px(w - 4, h - 12), blend_panel([0; 3]));
-        // Beyond the values (older than the oldest): empty.
-        assert_eq!(px(0, h - 1), blend_panel([0; 3]));
-        // The target line: 33.3 of 100 ms: 6 of 18 px above the floor.
-        assert_eq!(px(0, h - 1 - 5), PALETTE[6]);
     }
 }

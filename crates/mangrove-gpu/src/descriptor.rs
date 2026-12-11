@@ -17,7 +17,9 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 pub(crate) mod gpu;
 #[cfg(windows)]
 pub(crate) mod gpu_views;
-#[cfg(windows)]
+// The check's pure parts (the switch, the sample, the field compare) run
+// everywhere; the heap-reading parts are Windows-only (gated inside).
+#[cfg(any(windows, test))]
 pub(crate) mod head_check;
 #[cfg(windows)]
 pub(crate) mod host;
@@ -537,7 +539,7 @@ pub(crate) fn log_sync(frames: f64) {
     gpu_views::log_stats(frames);
     #[cfg(windows)]
     gpu_views::log_head_stats(frames);
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     if let Some(line) = head_check::line(frames) {
         tracing::info!("{line}");
     }
@@ -547,6 +549,10 @@ pub(crate) fn log_sync(frames: f64) {
         crate::records::line(frames);
     }
     // The view cache's line (`MANGROVE_VIEW_CACHE`).
+    #[cfg(windows)]
+    if let Some(line) = host::loop_split_line(frames) {
+        tracing::info!("{line}");
+    }
     #[cfg(windows)]
     if let Some(line) = host::view_cache_line(frames) {
         tracing::info!("{line}");
@@ -660,6 +666,7 @@ pub(crate) fn sync_heaps() {
 pub(crate) fn sync_heaps_held() {
     static HANG: crate::hang::Label = crate::hang::Label("a heap sync (descriptor::sync_heaps)");
     let _sync = crate::hang::within(&HANG);
+    let _frame_piece = crate::slow_frames::timed(crate::slow_frames::Counter::HeapSync);
     if gpu::enabled() {
         crate::host::wait_until_head_drained();
     }
@@ -1479,6 +1486,18 @@ pub(crate) fn with_host<R>(heap: usize, f: impl FnOnce(&host::HostHeap) -> R) ->
     // for the lock we hold).
     let host = unsafe { &*(heap as *const Heap) }.host.get()?.as_ref()?;
     Some(f(host))
+}
+
+/// Takes a COM reference to a registered shader-visible heap, or `None` if it
+/// is not registered (or is being destroyed: `Heap::drop` unregisters it under
+/// the write lock this holds for reading, and a count that reached zero is
+/// never revived).
+#[cfg(windows)]
+pub(crate) fn try_hold(heap: &Heap) -> Option<This> {
+    let at = std::ptr::from_ref::<Heap>(heap) as usize;
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let this: This = at as This;
+    (heaps.iter().any(|&(_, _, h)| h == at) && crate::object::try_add_ref(this)).then_some(this)
 }
 
 #[cfg(windows)]

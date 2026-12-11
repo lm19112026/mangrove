@@ -16,10 +16,13 @@ mod flight;
 pub(crate) mod gpu_copies;
 mod held;
 mod known;
+mod launchwaits;
+mod overlap;
 mod pipelines;
 #[cfg(test)]
 mod present_probe;
 pub(crate) mod same_copy;
+pub(crate) use flight::cpu_reads::Touch;
 #[cfg(test)]
 mod title_copy_tests;
 #[cfg(test)]
@@ -413,12 +416,19 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
-/// Like [`SUBMISSION_US`] but never reset, kept only while the in-game overlay
-/// is visible: what the HUD's host preparing and GPU figures are taken from.
-static HUD_SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-];
+/// Whether a present runs the compositor pass (an extra compute pass, a write
+/// and a copy of the output): never for a test pattern or a picture it cannot
+/// sample; else when the picture needs it (`needed`: a second plane, another
+/// output size, a grade) or the menu or the log console is drawn into it
+/// (`overlay_open`). The HUD is the native panel and never makes it run.
+fn present_uses_pass(
+    test_pattern: bool,
+    can_sample: bool,
+    needed: bool,
+    overlay_open: bool,
+) -> bool {
+    !test_pattern && can_sample && (needed || overlay_open)
+}
 
 /// What generates pictures between the title's own, for the HUD: its name and
 /// how many it makes to each frame.
@@ -909,6 +919,10 @@ pub(crate) fn host() -> Option<&'static Host> {
             Some(host)
         }
         Err(e) => {
+            // Tests have no log subscriber: without this a run on a Wine
+            // without winemetal skips every host test in silence.
+            #[cfg(test)]
+            eprintln!("no host D3D12 device ({e}): host tests skip");
             tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
             None
         }
@@ -987,6 +1001,10 @@ fn create() -> windows::core::Result<Host> {
         // The frame recorder (`MANGROVE_RECORD`, docs/replay.md), before
         // anything is made with the device: it sees what the device makes.
         crate::replay::record::from_env(&device);
+        // The GPU capture (`MANGROVE_GPU_CAPTURE`), like the recorder: the
+        // folder and the frame count are read before anything is captured.
+        #[cfg(windows)]
+        crate::gpu_capture::from_env();
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
         let depth_bounds_supported = device
             .CheckFeatureSupport(
@@ -2479,8 +2497,9 @@ enum Step {
     /// their views read, which it names through its argument (host copy,
     /// address, bytes), brought up to date.
     Table(Remake),
-    /// Work that writes host memory only.
-    Host(Box<dyn Fn() + Send>),
+    /// Work that writes host memory only, with what it touches
+    /// (`MANGROVE_CPU_READS_BEHIND`).
+    Host(Box<dyn Fn() + Send>, Touch),
     /// Shaders write a range (address, bytes) of a buffer's host copy;
     /// whether they mark the pages they write (no snapshot then), and
     /// whether their program uses title memory (then the range is withheld
@@ -3322,7 +3341,7 @@ impl Host {
         // heaps' views are brought up to date below.
         // `MANGROVE_SPEC_PREP=1`: views a landing makes from here on are
         // synced again at a settle.
-        if flight::spec_prep_enabled() {
+        if flight::settle_enabled() {
             flight::take_made_read();
         }
         #[cfg(feature = "diagnostics")]
@@ -3431,8 +3450,14 @@ impl Host {
         // submission staged) age on each one (`uploads`), and so do the
         // idle spare lists. The last submission has run.
         crate::list::trim_idle();
-        let (landed_for_uploads, checked_uploads) =
-            flight::before_texture_uploads(&heaps, &textures);
+        let flight::TextureUploads {
+            landed: landed_for_uploads,
+            checked: checked_uploads,
+            now: staged_now,
+        } = flight::before_texture_uploads(&heaps, &textures);
+        // `MANGROVE_STAGING_BEHIND=1`: the textures left for the landing of
+        // the flight in the air are staged by it, not here.
+        let textures = staged_now.unwrap_or(textures);
         if landed_for_uploads {
             clock.lap(Phase::LandingEarly);
         }
@@ -3636,11 +3661,7 @@ impl Host {
     ) {
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
-        if mangrove_core::overlay::visible() {
-            HUD_SUBMISSION_US[0]
-                .fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
-            HUD_SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
-        }
+        crate::slow_frames::add(crate::slow_frames::Counter::GpuRun, gpu.as_nanos() as u64);
         // The host resets a device whose submission runs for about 2 s.
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines = pipeline_names(runs.iter().map(|l| {
@@ -5585,9 +5606,12 @@ impl HostList {
         copy_mapped(to as *mut u8, src as *const u8, len, false);
         crate::gpu_access::note_filled_at_close(len);
         if mode == crate::gpu_access::Fill::Check {
-            self.deferred().copies.push(Step::Host(Box::new(move || {
-                crate::gpu_access::check_filled(to, src, len);
-            })));
+            self.deferred().copies.push(Step::Host(
+                Box::new(move || {
+                    crate::gpu_access::check_filled(to, src, len);
+                }),
+                Touch::Reads(src, len),
+            ));
             return false;
         }
         true
@@ -6183,7 +6207,7 @@ impl HostList {
                 // `Slot` does: neither holds title memory as it was.
                 Step::Refresh(..)
                 | Step::Slot(..)
-                | Step::Host(_)
+                | Step::Host(..)
                 | Step::Heap(_)
                 | Step::Memory(_)
                 | Step::Constant(..)
@@ -6394,11 +6418,19 @@ impl HostList {
             deferred.budget_zeroed = true;
             let at = data;
             // SAFETY: the list's own mapped word, written before it runs.
-            deferred.copies.push(Step::Host(Box::new(move || unsafe {
-                (at as *mut u32).write_volatile(0)
-            })));
+            deferred.copies.push(Step::Host(
+                Box::new(move || unsafe { (at as *mut u32).write_volatile(0) }),
+                Touch::Budget(at),
+            ));
         }
         Some(gpu)
+    }
+
+    /// The address of the list's indirect-work budget word, if it has one
+    /// (`MANGROVE_CPU_READS_BEHIND`: a flight in the air holding the list
+    /// uses it).
+    pub(crate) fn budget_word(&self) -> Option<usize> {
+        self.budget.get()?.as_ref().map(Budget::data)
     }
 
     /// The indirect-work budget word consumed by the list's last execution.
@@ -6584,8 +6616,17 @@ impl HostList {
     }
 
     /// Runs `work` on host memory at submission, in order with the copies.
+    /// It may touch anything: a flight in the air lands before it runs.
     pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Host(Box::new(work)));
+        self.defer_host_touching(Touch::Unknown, work);
+    }
+
+    /// [`Self::defer_host`] for work that touches only what `touch` says
+    /// (`MANGROVE_CPU_READS_BEHIND`).
+    pub(crate) fn defer_host_touching(&self, touch: Touch, work: impl Fn() + Send + 'static) {
+        self.deferred()
+            .copies
+            .push(Step::Host(Box::new(work), touch));
     }
 
     /// Brings a texture's staging buffer and host texture `copy` up to date
@@ -6757,7 +6798,7 @@ impl HostList {
                 Step::Copy(..) | Step::Move(..) | Step::Fill(..) | Step::Snapshot(..) => 0,
                 Step::Refresh(..) | Step::Constant(..) => 1,
                 Step::Slot(..) => 2,
-                Step::Host(_) => 3,
+                Step::Host(..) => 3,
                 Step::GpuWrite(..) => 4,
                 Step::Texture(..) => 5,
                 Step::Heap(_) => 6,
@@ -6777,7 +6818,7 @@ impl HostList {
                         Step::Copy(..) | Step::Move(..) | Step::Fill(..) | Step::Snapshot(..) => {
                             C::StepCopyUs
                         }
-                        Step::Host(_) => C::StepWorkUs,
+                        Step::Host(..) => C::StepWorkUs,
                         Step::GpuWrite(..) => C::StepGpuWriteUs,
                         Step::Texture(..) => C::StepTextureUs,
                         Step::Heap(_) => C::StepHeapUs,
@@ -6833,9 +6874,22 @@ impl HostList {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
                     }
-                    flight::before_cpu_read(Some((src, len)));
+                    let (kind, label) = if matches!(step, Step::Snapshot(..)) {
+                        (flight::cpu_reads::Kind::Snapshot, "snapshot of constants")
+                    } else {
+                        (flight::cpu_reads::Kind::Fill, "fill of upload memory")
+                    };
+                    // `MANGROVE_CPU_READS_BEHIND=1`: behind a flight that
+                    // writes the source, the copy waits for its landing
+                    // (run by it) instead of landing it first.
+                    let queued = flight::defer_cpu_read(kind, dst, src, len, label);
+                    if !queued {
+                        flight::before_cpu_read(kind, Some((src, len)), label);
+                    }
                     has_ahead = !overlap && flight::has_ahead_footprint();
-                    copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    if !queued {
+                        copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    }
                     if matches!(step, Step::Snapshot(..)) {
                         crate::rewritten::read(&mut batch.constants, src, len, true);
                     }
@@ -6901,8 +6955,8 @@ impl HostList {
                     remake(&mut |s, a, l| batch.add(s, a, l));
                     continue;
                 }
-                Step::Host(work) => {
-                    flight::before_cpu_read(None);
+                Step::Host(work, touch) => {
+                    flight::before_host_step(*touch);
                     has_ahead = !overlap && flight::has_ahead_footprint();
                     batch.finish_gpu_writes();
                     work();
@@ -7060,7 +7114,7 @@ fn step_group_kind(step: &Step, overlap: bool) -> crate::slot_group::Kind {
         Step::Refresh(..) => Kind::Refresh,
         Step::Slot(..) => Kind::Slot,
         Step::Table(_) => Kind::Table,
-        Step::Host(_) => Kind::Host,
+        Step::Host(..) => Kind::Host,
         Step::GpuWrite(shadow, _, _, marked, _) => {
             if *marked || (overlap && shadow.is_aliased()) {
                 Kind::GpuWriteMarked
@@ -7711,8 +7765,15 @@ impl Batch {
     /// Lands any conflicting in-flight submission, flushes any remaining
     /// refreshes, and runs deferred `Step::GpuWrite` snapshots.
     fn finish_gpu_writes(&mut self) {
-        let writes = std::mem::take(&mut self.deferred_gpu_writes);
+        let mut writes = std::mem::take(&mut self.deferred_gpu_writes);
         if writes.is_empty() {
+            return;
+        }
+        // `MANGROVE_FLIGHT_LEDGER`: the writes are made by the landing of the
+        // flight in the air, after its copy-back; refreshes that meet what it
+        // writes land it as ever (`flush_work`).
+        if flight::defer_declared_writes(&mut writes) {
+            self.flush();
             return;
         }
         flight::land_ahead(flight::Early::Overlap);
@@ -7774,10 +7835,40 @@ impl Batch {
         }
         let mut total = self.flush_work_now(safe);
         if !conflicting.is_empty() {
-            flight::land_ahead(flight::Early::Overlap);
-            total += self.flush_work_now(conflicting);
+            // `MANGROVE_REFRESH_BEHIND=1`: copied by the landing of the flight
+            // in the air, after its copy-back; here they only count as done.
+            if flight::defer_refreshes(&conflicting) {
+                for (shadow, ranges) in &conflicting {
+                    self.note_flushed(shadow, ranges);
+                }
+            } else {
+                flight::land_ahead(flight::Early::Overlap);
+                total += self.flush_work_now(conflicting);
+            }
         }
         total
+    }
+
+    /// Records that `ranges` of `shadow` are up to date as of the flush (the
+    /// bookkeeping of [`Self::flush_work_now`] for a copy made later).
+    fn note_flushed(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, ranges: &crate::ranges::Ranges) {
+        if ranges.as_slice().is_empty() {
+            return;
+        }
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let (start, len) = shadow.range();
+        let (_, have) = match self.current.entry(key) {
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                self.extents
+                    .flushed(key, start as usize, (start + len) as usize);
+                vacant.insert((shadow.clone(), Default::default()))
+            }
+            std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
+        };
+        for &(from, to) in ranges.as_slice() {
+            let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
+            have.insert(from, to, 0);
+        }
     }
 
     /// Runs `work` refreshes, recording their covered ranges into `current`
@@ -9775,16 +9866,11 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "mangrove_gpu::frame", token = crate::frame::current(), "present");
         self.frames += 1;
-        // The in-game overlay's statistics: one frame the title rendered.
-        if mangrove_core::overlay::visible() {
+        // The native HUD's facts (a macOS panel over the window; nothing of
+        // the HUD is drawn into the frame).
+        {
             let (fg_mode, fg_per_frame) = hud_frame_generation();
-            mangrove_core::overlay::note_frame(&mangrove_core::overlay::FrameFacts {
-                generated: crate::external::framegen_generated(),
-                prepare_us: HUD_SUBMISSION_US[0].load(Ordering::Relaxed),
-                gpu_us: HUD_SUBMISSION_US[1].load(Ordering::Relaxed),
-                fg_mode,
-                fg_per_frame,
-            });
+            crate::hud_native::frame(crate::external::framegen_generated(), fg_mode, fg_per_frame);
         }
         crate::caption::presented(hwnd);
         crate::memory::log_frame();
@@ -9910,6 +9996,7 @@ impl Meter {
                 crate::twin::COPIES.swap(0, Ordering::Relaxed) as f64 / report_frames,
             );
             crate::texture::log_bytes(report_frames);
+            crate::refresh_cost::log(report_frames);
             crate::twin::log(report_frames);
             crate::census::log(report_frames);
             crate::draw::table_memo_line(report_frames);
@@ -9937,6 +10024,7 @@ impl Meter {
             // submit worker did instead, and how long the host GPU waited.
             flight::log_frame(report_frames);
             crate::queue::log_drains(report_frames);
+            crate::churn::log(report_frames);
             crate::queue::log_title_lock(report_frames);
             if let Some(line) = crate::descriptor::mirror_defer_line(report_frames) {
                 tracing::info!("{line}");
@@ -10301,12 +10389,17 @@ impl Host {
         // The grade works on what a UNORM view reads (`swap_format`).
         let grade =
             crate::composite::grade().filter(|_| crate::composite::gradable(picture_format));
-        // The in-game overlay (HUD or menu) draws in the pass, over the
-        // final picture; with it off nothing here runs.
+        // The menu (F10) or the log console (F8) draws in the pass, over the
+        // final picture, and only while one of them is open; with both shut
+        // nothing here runs. The HUD is the native panel: it never makes the
+        // pass run.
         let hud_on = !test_pattern && can_sample && mangrove_core::overlay::visible();
-        let use_pass = !test_pattern
-            && can_sample
-            && (overlay.is_some() || size != native || grade.is_some() || hud_on);
+        let use_pass = present_uses_pass(
+            test_pattern,
+            can_sample,
+            overlay.is_some() || size != native || grade.is_some(),
+            hud_on,
+        );
         let (width, height) = if use_pass { size } else { native };
         let format = if use_pass {
             crate::composite::result_format(picture_format)
@@ -12432,3 +12525,46 @@ mod waiting_on_tests {
 /// memory is read in place (`crate::tiled`).
 #[cfg(test)]
 mod tiled_tests;
+
+/// The HUD is the native panel: with it on and the menu and the console shut,
+/// a present takes the compositor pass for the same reasons it does with the
+/// HUD off, and for no other.
+#[cfg(test)]
+mod hud_pass_tests {
+    use super::present_uses_pass;
+    use mangrove_core::overlay::{self, Id};
+
+    // The process-wide overlay is shared, so one test walks through it.
+    #[test]
+    fn the_native_hud_never_makes_a_present_take_the_compositor_pass() {
+        let registry = overlay::registry();
+        let pass = |needed: bool| {
+            let hud_on = overlay::visible();
+            present_uses_pass(false, true, needed, hud_on)
+        };
+        let mut seen = Vec::new();
+        for hud in [0, 1] {
+            registry.set(Id::Hud, hud);
+            assert!(!overlay::visible(), "HUD {hud}, menu and console shut");
+            seen.push((pass(false), pass(true)));
+        }
+        assert_eq!(
+            seen[0], seen[1],
+            "HUD native takes the pass as HUD off does"
+        );
+        assert_eq!(
+            seen[1],
+            (false, true),
+            "no pass unless the picture needs it"
+        );
+        // The console, while it is shown, does force it, and only then.
+        registry.set(Id::ConsoleShow, 1);
+        assert!(pass(false));
+        registry.set(Id::ConsoleShow, 0);
+        assert!(!pass(false));
+        // Never for a test pattern or a picture the pass cannot sample.
+        assert!(!present_uses_pass(true, true, true, true));
+        assert!(!present_uses_pass(false, false, true, true));
+        registry.set(Id::Hud, 1);
+    }
+}

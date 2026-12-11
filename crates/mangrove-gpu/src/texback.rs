@@ -830,6 +830,58 @@ fn counts() -> [u64; 4] {
     [&COPIED, &STALE, &PARTIAL, &UNTILED].map(|n| n.load(Ordering::Relaxed))
 }
 
+/// Tests of other modules: a closed list that reads one 64x64 R32_FLOAT
+/// texture back into title memory (the ocean's kind), with the kind wanted
+/// while it lives.
+#[cfg(all(test, windows))]
+pub(crate) struct TestOcean {
+    pub(crate) list: Arc<crate::host::HostList>,
+    pub(crate) backing: Vec<u8>,
+    res: This,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_ocean(host: &crate::host::Host) -> TestOcean {
+    let lock = TEST_SPEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let spec: &'static Spec = Box::leak(Box::new(Spec {
+        kinds: vec![(64, 64, 41)],
+        photo: false,
+    }));
+    *TEST_SPEC.lock().unwrap_or_else(|e| e.into_inner()) = Some(spec);
+    let mut backing = vec![0xCCu8; 64 * 1024];
+    let mut res: This = std::ptr::null();
+    let hr = crate::resource::create_placed_2d_for_test(
+        backing.as_mut_ptr(),
+        64,
+        64,
+        41,
+        0x4,
+        0,
+        &mut res,
+    );
+    assert_eq!(hr, crate::object::S_OK, "a placed 2D texture");
+    let list = Arc::new(crate::backend::HostGpu::new_list(host).expect("host list"));
+    list.texture_written(res);
+    list.close();
+    assert!(list.has_texture_backs(), "the list reads the texture back");
+    TestOcean {
+        list,
+        backing,
+        res,
+        _lock: lock,
+    }
+}
+
+#[cfg(all(test, windows))]
+impl Drop for TestOcean {
+    fn drop(&mut self) {
+        *TEST_SPEC.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        type Release = extern "system" fn(This) -> u32;
+        crate::object::slot::<Release>(self.res, 0x10)(self.res);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

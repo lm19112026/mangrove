@@ -92,6 +92,7 @@ fn lower_marked(
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_exchange: 0,
         native: &native,
         p: &p,
         st: &st,
@@ -111,6 +112,7 @@ fn lower_marked(
         host_wave32: false,
         view_marks,
         write_marks,
+        bounds_proof: Default::default(),
     })
     .expect("lower")
 }

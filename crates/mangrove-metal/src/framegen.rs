@@ -48,6 +48,7 @@ pub mod format {
     pub const R32_FLOAT: u32 = 55;
     pub const RG16_FLOAT: u32 = 65;
     pub const RGBA8_UNORM: u32 = 70;
+    pub const RGBA8_UNORM_SRGB: u32 = 71;
     pub const RGBA16_FLOAT: u32 = 115;
     pub const RGBA32_FLOAT: u32 = 125;
     pub const DEPTH16_UNORM: u32 = 250;

@@ -39,6 +39,7 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
+#[cfg_attr(test, derive(Clone))]
 struct Global {
     name: String,
     ty: Ty,
@@ -199,6 +200,7 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct Func {
     name: String,
     ty: Ty,
@@ -210,6 +212,7 @@ struct Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
 
+#[cfg_attr(test, derive(Clone))]
 enum MdDef {
     Str(String),
     Value(Ty, V),
@@ -217,6 +220,7 @@ enum MdDef {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
     type_ids: Map<TypeDef, u32>,
@@ -407,6 +411,11 @@ impl Module {
             self.globals[n as usize].init = Some(i);
         }
         g
+    }
+
+    /// How many blocks the function has so far.
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
     }
 
     pub fn new_block(&mut self) -> usize {
@@ -764,6 +773,163 @@ impl Module {
         live
     }
 
+    /// The calls [`Module::write`] writes, in block order.
+    pub(crate) fn live_calls(&self) -> Vec<V> {
+        let plan = self.plan();
+        let mut calls = Vec::new();
+        for &b in &plan.layout {
+            for &i in &self.blocks[b].body {
+                if plan.live[i as usize] && matches!(self.insts[i as usize].op, Op::Call(..)) {
+                    calls.push(V::Inst(i));
+                }
+            }
+        }
+        calls
+    }
+
+    /// The function's name and the arguments (the `dx.op` opcode first) of
+    /// call `v`; `None` for anything else.
+    pub(crate) fn call_parts(&self, v: V) -> Option<(&str, &[V])> {
+        let V::Inst(i) = v else { return None };
+        match &self.insts[i as usize].op {
+            Op::Call(f, args) => Some((&self.funcs[*f as usize].name, args)),
+            _ => None,
+        }
+    }
+
+    /// The value of `v` when it is a sum of integer constants (lowering adds
+    /// offsets up unfolded), else `None`.
+    pub(crate) fn int_sum(&self, v: V) -> Option<i64> {
+        match v {
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Bin(Bin::Add, a, b) => Some(i64::from(
+                    (self.int_sum(a)? as i32).wrapping_add(self.int_sum(b)? as i32),
+                )),
+                _ => None,
+            },
+            v => self.int_value(v),
+        }
+    }
+
+    /// The integer fields of the constant aggregate `v`.
+    pub(crate) fn aggregate_ints(&self, v: V) -> Option<Vec<i64>> {
+        let V::Const(i) = v else { return None };
+        match &self.consts[i as usize].1 {
+            Const::Aggregate(ids) => ids
+                .iter()
+                .map(|&f| match self.consts[f as usize].1 {
+                    Const::Int(x) => Some(x),
+                    _ => None,
+                })
+                .collect(),
+            _ => None,
+        }
+    }
+
+    /// A copy of the computation of `v` in `block`, where it stands in a
+    /// block that runs first: constants, arithmetic, selects and the calls
+    /// `call_ok` names are copied (with their operands, once each, in
+    /// `memo`); a phi, a memory access or any other call has no copy, and
+    /// the whole computation is refused (`None`).
+    pub(crate) fn copy_computation(
+        &mut self,
+        v: V,
+        block: usize,
+        memo: &mut Map<V, V>,
+        call_ok: &dyn Fn(&str, &[V]) -> bool,
+    ) -> Option<V> {
+        let V::Inst(i) = v else { return Some(v) };
+        if let Some(&done) = memo.get(&v) {
+            return Some(done);
+        }
+        let Inst { ty, op } = self.insts[i as usize].clone();
+        let mut ops = Vec::new();
+        let mut args_ok = true;
+        for_each_operand(&op, |x| ops.push(x));
+        let mut copies = Vec::with_capacity(ops.len());
+        for x in ops {
+            match self.copy_computation(x, block, memo, call_ok) {
+                Some(c) => copies.push(c),
+                None => {
+                    args_ok = false;
+                    break;
+                }
+            }
+        }
+        if !args_ok {
+            return None;
+        }
+        let mut next = copies.into_iter();
+        let mut take = || next.next().expect("an operand");
+        let made = match op {
+            Op::Bin(o, ..) => {
+                let (a, b) = (take(), take());
+                self.push(block, ty, Op::Bin(o, a, b))
+            }
+            Op::Cmp(p, ..) => {
+                let (a, b) = (take(), take());
+                self.push(block, ty, Op::Cmp(p, a, b))
+            }
+            Op::Cast(c, _) => {
+                let a = take();
+                self.push(block, ty, Op::Cast(c, a))
+            }
+            Op::Select(..) => {
+                let (c, a, b) = (take(), take(), take());
+                self.push(block, ty, Op::Select(c, a, b))
+            }
+            Op::Extract(_, k) => {
+                let a = take();
+                self.push(block, ty, Op::Extract(a, k))
+            }
+            Op::Call(f, args) => {
+                if !call_ok(&self.funcs[f as usize].name, &args) {
+                    return None;
+                }
+                let copies: Vec<V> = (0..args.len()).map(|_| take()).collect();
+                self.push(block, ty, Op::Call(f, copies))
+            }
+            Op::Phi(_) | Op::Gep(..) | Op::Load(_) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {
+                return None;
+            }
+        };
+        memo.insert(v, made);
+        Some(made)
+    }
+
+    /// Moves the entry block's content to a new block, which this returns,
+    /// and leaves the entry block empty, ready for code that runs first
+    /// (the caller ends it with a branch to the new block); branches and
+    /// phi entries that named the entry block name the new one.
+    pub(crate) fn move_entry_down(&mut self) -> usize {
+        let n = self.blocks.len();
+        let old = std::mem::take(&mut self.blocks[0]);
+        self.blocks.push(old);
+        let to = |b: &mut usize| {
+            if *b == 0 {
+                *b = n;
+            }
+        };
+        for blk in &mut self.blocks {
+            match &mut blk.term {
+                Some(Term::Br(b)) => to(b),
+                Some(Term::CondBr(_, t, f)) => {
+                    to(t);
+                    to(f);
+                }
+                Some(Term::Ret) | None => {}
+            }
+        }
+        for inst in &mut self.insts {
+            if let Op::Phi(incoming) = &mut inst.op {
+                for (_, b) in incoming {
+                    to(b);
+                }
+            }
+        }
+        n
+    }
+
     /// Block `b`'s terminator, a branch on a constant taking its one edge
     /// (lowering leaves many: lane conditions structurisation knows, edges
     /// no lane takes).
@@ -811,6 +977,22 @@ impl Module {
             }
         }
         blocks
+    }
+
+    /// The names of the functions [`Module::write`]'s calls call, counted.
+    #[cfg(test)]
+    pub fn written_op_names(&self) -> std::collections::BTreeMap<String, usize> {
+        let plan = self.plan();
+        let mut names = std::collections::BTreeMap::new();
+        for &b in &plan.layout {
+            for &i in &self.blocks[b].body {
+                if let (true, Op::Call(f, _)) = (plan.live[i as usize], &self.insts[i as usize].op)
+                {
+                    *names.entry(self.funcs[*f as usize].name.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        names
     }
 
     /// Calls of functions named `name` that [`Module::write`] writes.

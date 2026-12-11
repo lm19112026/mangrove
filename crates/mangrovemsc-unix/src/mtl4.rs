@@ -127,6 +127,15 @@ pub const WAIT_TILES: u32 = 10;
 /// to reach `value`, before the mapping asked for next: a mapping applies
 /// behind the run before it, which signals `event` at its end.
 pub const TILES_WAIT: u32 = 11;
+/// The run's MTL4 queue (`mtl4`) waits for the shared event `event` to reach
+/// `value`, before the next [`COMMIT`]: the run's work starts behind a
+/// signal of another Metal queue (a D3D12 fence wait between lanes).
+pub const WAIT_EVENT: u32 = 12;
+/// The GPU times of a commit made with `space` 1 ([`COMMIT`]): `encoded`
+/// is the cell [`COMMIT`] gave back; waits up to `timeout_ms` for Metal's
+/// commit feedback, then gives the start in `value` and the end in
+/// `skipped` (nanoseconds, 0 where it did not come).
+pub const TIMES: u32 = 13;
 
 /// `WMTCommandType` of the compute commands (`mangrove_metal::compute`).
 pub mod compute {
@@ -341,6 +350,13 @@ const _: () = {
 /// `MTLStages` of the encoder's own work (`MTLCommandEncoder.h`): every
 /// stage an `MTL4ComputeCommandEncoder` can encode, before every one of
 /// them, which is what D6 starts every barrier with.
+/// `MTLStageDispatch`: a barrier from dispatches to dispatches.
+const STAGE_DISPATCH: u64 = 1 << 27;
+
+/// `CmdMemoryBarrier::scope` bit (`mangrove-d3d12`'s `g2::DISPATCH_ONLY`):
+/// only dispatches before it and after it.
+const DISPATCH_ONLY: u8 = 0x10;
+
 const ENCODER_STAGES: u64 = (1 << 27) | (1 << 28) | (1 << 29); // Dispatch, Blit, AccelerationStructure
 
 /// `MTL4VisibilityOptionDevice`: the barrier's caches flush to the GPU's
@@ -394,6 +410,8 @@ pub unsafe fn run(p: &mut Mtl4Params) -> Result<(), String> {
             WAIT => wait(p),
             WAIT_TILES => wait_tiles(p),
             TILES_WAIT => tiles_wait(p),
+            WAIT_EVENT => wait_event(p),
+            TIMES => times(p),
             op => Err(format!("an unknown Metal 4 op {op}")),
         };
         objc_autoreleasePoolPop(pool);
@@ -452,6 +470,27 @@ unsafe fn wait_tiles(p: &mut Mtl4Params) -> Result<(), String> {
             p.mtl4 as Id,
             c"waitForEvent:value:",
             event as Id => Id,
+            p.value => u64;
+            -> ()
+        );
+    }
+    Ok(())
+}
+
+/// [`WAIT_EVENT`].
+///
+/// # Safety
+/// `p.mtl4` is a live Metal 4 queue and `p.event` a live shared event.
+unsafe fn wait_event(p: &mut Mtl4Params) -> Result<(), String> {
+    if p.mtl4 == 0 || p.event == 0 {
+        return Err("no Metal 4 queue or no event".into());
+    }
+    // SAFETY: by the caller; the queue's method with its signature.
+    unsafe {
+        send!(
+            p.mtl4 as Id,
+            c"waitForEvent:value:",
+            p.event as Id => Id,
             p.value => u64;
             -> ()
         );
@@ -713,11 +752,17 @@ unsafe fn encode(p: &mut Mtl4Params) -> Result<(), String> {
                 (false, compute::MEMORY_BARRIER) => {
                     let c = &*cmds.cast::<CmdMemoryBarrier>();
                     if c.scope & (scope::BUFFERS | scope::TEXTURES) != 0 {
+                        // `MANGROVE_BARRIER_PRECISE`: between two dispatches only.
+                        let stages = if c.scope & DISPATCH_ONLY != 0 {
+                            STAGE_DISPATCH
+                        } else {
+                            ENCODER_STAGES
+                        };
                         send!(
                             encoder,
                             c"barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:",
-                            ENCODER_STAGES => u64,
-                            ENCODER_STAGES => u64,
+                            stages => u64,
+                            stages => u64,
                             VISIBILITY_DEVICE => u64;
                             -> ()
                         );
@@ -901,13 +946,150 @@ unsafe fn commit(p: &mut Mtl4Params) -> Result<(), String> {
             );
         }
         let buffers = [cmdbuf];
-        send!(
-            p.mtl4 as Id,
-            c"commit:count:",
-            buffers.as_ptr() => *const Id,
-            1u64 => u64;
-            -> ()
-        );
+        // `space` 1: Metal's commit feedback tells the GPU times (the cell
+        // comes back in `encoded`, [`TIMES`] reads it).
+        let options = if p.space == 1 {
+            feedback_options(p)
+        } else {
+            std::ptr::null_mut()
+        };
+        if options.is_null() {
+            send!(
+                p.mtl4 as Id,
+                c"commit:count:",
+                buffers.as_ptr() => *const Id,
+                1u64 => u64;
+                -> ()
+            );
+        } else {
+            send!(
+                p.mtl4 as Id,
+                c"commit:count:options:",
+                buffers.as_ptr() => *const Id,
+                1u64 => u64,
+                options => Id;
+                -> ()
+            );
+            send!(options, c"release"; -> ());
+        }
+    }
+    Ok(())
+}
+
+/// What a commit's feedback handler fills in.
+struct Times {
+    done: std::sync::atomic::AtomicBool,
+    start: std::sync::atomic::AtomicU64,
+    end: std::sync::atomic::AtomicU64,
+}
+
+/// A global-style Objective-C block of the signature
+/// `void (^)(id<MTL4CommitFeedback>)` that carries the cell its handler
+/// fills in.
+#[repr(C)]
+struct FeedbackBlock {
+    isa: *const c_void,
+    flags: i32,
+    reserved: i32,
+    invoke: extern "C" fn(*mut FeedbackBlock, Id),
+    descriptor: *const FeedbackDescriptor,
+    times: *const Times,
+}
+
+#[repr(C)]
+struct FeedbackDescriptor {
+    reserved: usize,
+    size: usize,
+}
+
+static FEEDBACK_DESCRIPTOR: FeedbackDescriptor = FeedbackDescriptor {
+    reserved: 0,
+    size: size_of::<FeedbackBlock>(),
+};
+
+unsafe extern "C" {
+    static _NSConcreteGlobalBlock: [*const c_void; 32];
+}
+
+/// `BLOCK_IS_GLOBAL`: Metal copies the block without copying what it
+/// holds (the cell is kept by the leak until [`times`] takes it).
+const BLOCK_IS_GLOBAL: i32 = 1 << 28;
+
+extern "C" fn feedback(block: *mut FeedbackBlock, info: Id) {
+    // SAFETY: the block is ours and its cell is leaked until read; the
+    // feedback object answers its two time properties.
+    unsafe {
+        let t = &*(*block).times;
+        let start = send!(info, c"GPUStartTime"; -> f64);
+        let end = send!(info, c"GPUEndTime"; -> f64);
+        t.start
+            .store((start * 1e9) as u64, std::sync::atomic::Ordering::Relaxed);
+        t.end
+            .store((end * 1e9) as u64, std::sync::atomic::Ordering::Relaxed);
+        t.done.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Commit options with a feedback handler that fills a new cell, given back
+/// in `p.encoded`; null where this Metal has no such options.
+///
+/// # Safety
+/// Called under [`run`]'s pool.
+unsafe fn feedback_options(p: &mut Mtl4Params) -> Id {
+    // SAFETY: Objective-C messages with their methods' signatures.
+    unsafe {
+        let class = crate::objc::objc_getClass(c"MTL4CommitOptions".as_ptr());
+        if class.is_null() {
+            return std::ptr::null_mut();
+        }
+        let options = send!(send!(class, c"alloc"; -> Id), c"init"; -> Id);
+        if options.is_null() {
+            return options;
+        }
+        let times = Box::leak(Box::new(Times {
+            done: false.into(),
+            start: 0.into(),
+            end: 0.into(),
+        }));
+        let block = Box::leak(Box::new(FeedbackBlock {
+            isa: (&raw const _NSConcreteGlobalBlock).cast(),
+            flags: BLOCK_IS_GLOBAL,
+            reserved: 0,
+            invoke: feedback,
+            descriptor: &raw const FEEDBACK_DESCRIPTOR,
+            times,
+        }));
+        send!(options, c"addFeedbackHandler:", std::ptr::from_mut(block) => *mut FeedbackBlock; -> ());
+        p.encoded = std::ptr::from_ref(times) as u64;
+        options
+    }
+}
+
+/// [`TIMES`].
+///
+/// # Safety
+/// `p.encoded` is a cell [`COMMIT`] gave back, not asked for before.
+unsafe fn times(p: &mut Mtl4Params) -> Result<(), String> {
+    if p.encoded == 0 {
+        return Err("no commit feedback cell".into());
+    }
+    // SAFETY: by the caller; the cell stays until read.
+    let t = unsafe { &*(p.encoded as *const Times) };
+    let started = std::time::Instant::now();
+    while !t.done.load(std::sync::atomic::Ordering::Acquire)
+        && started.elapsed().as_millis() < u128::from(p.timeout_ms)
+    {
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    if t.done.load(std::sync::atomic::Ordering::Acquire) {
+        p.value = t.start.load(std::sync::atomic::Ordering::Relaxed);
+        p.skipped = t.end.load(std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the handler is done with the cell; the leaked block holds
+        // only its address and is not called again.
+        drop(unsafe { Box::from_raw(p.encoded as *mut Times) });
+    } else {
+        p.value = 0;
+        p.skipped = 0;
     }
     Ok(())
 }

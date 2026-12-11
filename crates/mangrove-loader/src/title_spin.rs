@@ -259,7 +259,7 @@ pub fn verdict(
 }
 
 #[cfg(windows)]
-pub use capture::{arm, report};
+pub use capture::{arm, report, sample_threads, thread_name};
 
 #[cfg(windows)]
 mod capture {
@@ -444,6 +444,17 @@ mod capture {
             }
         }
         out
+    }
+
+    /// Every other thread's id and instruction pointer, each thread
+    /// stopped just long enough to read it (`MANGROVE_WAIT_SITES=spin`).
+    pub fn sample_threads() -> Vec<(u32, u64)> {
+        threads().into_iter().map(|r| (r.tid, r.rip)).collect()
+    }
+
+    /// The description of thread `tid`, empty where it has none.
+    pub fn thread_name(tid: u32) -> String {
+        name_of(tid)
     }
 
     fn name_of(tid: u32) -> String {

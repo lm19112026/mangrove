@@ -103,6 +103,7 @@ pub(super) fn lowered(words: &[u32]) -> lower::Lowered {
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_exchange: 0,
         native: &native,
         p: &p,
         st: &st,
@@ -122,6 +123,7 @@ pub(super) fn lowered(words: &[u32]) -> lower::Lowered {
         uav_size_level0: false,
         view_marks: false,
         write_marks: Default::default(),
+        bounds_proof: Default::default(),
     })
     .expect("lower")
 }
