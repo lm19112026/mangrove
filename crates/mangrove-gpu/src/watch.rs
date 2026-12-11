@@ -3521,8 +3521,10 @@ pub(crate) mod tests {
     }
 
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualAlloc2,
+        VirtualFree,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     pub(crate) const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
     #[test]
@@ -3549,19 +3551,53 @@ pub(crate) mod tests {
         assert_eq!(stores_need_patching(), fault_tracking() && rosetta());
     }
 
+    /// Address requirements for memory below 2^40.
+    pub(crate) fn below_2_40() -> windows_sys::Win32::System::Memory::MEM_ADDRESS_REQUIREMENTS {
+        windows_sys::Win32::System::Memory::MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: std::ptr::null_mut(),
+            HighestEndingAddress: ((1usize << 40) - 1) as *mut _,
+            Alignment: 0,
+        }
+    }
+
+    /// The extended parameter that carries `requirements`.
+    pub(crate) fn address_parameter(
+        requirements: &mut windows_sys::Win32::System::Memory::MEM_ADDRESS_REQUIREMENTS,
+    ) -> windows_sys::Win32::System::Memory::MEM_EXTENDED_PARAMETER {
+        use windows_sys::Win32::System::Memory::{
+            MEM_EXTENDED_PARAMETER, MemExtendedParameterAddressRequirements,
+        };
+        let mut parameter = MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        parameter.Anonymous2.Pointer = std::ptr::from_mut(requirements).cast();
+        parameter
+    }
+
     /// A write-watched allocation of `pages` pages (as the runtime's pools),
-    /// on a 64 KiB boundary (the allocation granularity).
+    /// on a 64 KiB boundary (the allocation granularity), below 2^40.
     pub(crate) fn pool(pages: usize) -> usize {
-        // SAFETY: a fresh allocation, freed by the test.
+        // Below 2^40, where the runtime places title memory and where the
+        // page table reaches. A plain `VirtualAlloc(null, ..)` lands above
+        // that on a Windows with high-entropy address space layout
+        // randomization (a CI runner), and a copy there reads as missing to
+        // a shader; Wine happens to hand out low addresses.
+        let mut requirements = below_2_40();
+        let mut parameter = address_parameter(&mut requirements);
+        // SAFETY: a fresh allocation, freed by the test; the parameter
+        // points at `requirements`, which outlives the call.
         let p = unsafe {
-            VirtualAlloc(
+            VirtualAlloc2(
+                GetCurrentProcess(),
                 std::ptr::null(),
                 pages * PAGE,
                 MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
                 PAGE_READWRITE,
+                &mut parameter,
+                1,
             )
         } as usize;
         assert!(p != 0 && p.is_multiple_of(PAGE));
+        assert!(p + pages * PAGE <= 1 << 40, "memory below 2^40");
         // An earlier test's copies over this reused address are not ours.
         crate::shadow::drop_copies_over_for_test(p, p + pages * PAGE);
         super::forget_stale_pages_for_test(p / PAGE, (p + pages * PAGE).div_ceil(PAGE));
@@ -4320,9 +4356,8 @@ pub(crate) mod tests {
     /// title's pool view and tiled heap show the same physical pages),
     /// reported as the runtime does when it maps them.
     pub(crate) fn twin_views(pages: usize) -> (usize, usize) {
-        use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile,
-        };
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile3};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
         let len = pages * PAGE;
         // SAFETY: a pagefile section mapped read-write twice; the test
         // keeps both views.
@@ -4336,10 +4371,24 @@ pub(crate) mod tests {
                 std::ptr::null(),
             );
             assert!(!section.is_null());
-            (
-                MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize,
-                MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize,
-            )
+            // Both below 2^40 (see `pool`).
+            let map = || {
+                let mut requirements = below_2_40();
+                let mut parameter = address_parameter(&mut requirements);
+                MapViewOfFile3(
+                    section,
+                    GetCurrentProcess(),
+                    std::ptr::null(),
+                    0,
+                    len,
+                    0,
+                    PAGE_READWRITE,
+                    &mut parameter,
+                    1,
+                )
+                .Value as usize
+            };
+            (map(), map())
         };
         assert!(a != 0 && b != 0);
         for k in (0..len).step_by(PAGE) {

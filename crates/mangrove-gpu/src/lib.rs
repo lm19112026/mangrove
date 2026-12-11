@@ -388,6 +388,26 @@ pub(crate) fn skipped_gpu_test(why: &str) {
     }
 }
 
+/// Tests: whether this host is D3D12 on Metal (Wine with D3DMetal), the host
+/// the runtime is built for. A test of what only that host does (its queue
+/// and tile behaviour, state transitions its driver does not check, work a
+/// software adapter refuses with `DXGI_ERROR_INVALID_CALL`) asks first and
+/// returns where it is not there, such as a CI runner with the software
+/// adapter (WARP). It says `skipped: no Metal device`, counted as
+/// [`skipped_gpu_test`] does (and failing with `MANGROVE_TEST_NO_SKIP=1`).
+/// `MANGROVE_TEST_ANY_ADAPTER=1` runs such a test on any adapter, to see
+/// what it does there.
+#[cfg(test)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn needs_metal(what: &str) -> bool {
+    #[cfg(windows)]
+    if under_wine() || std::env::var("MANGROVE_TEST_ANY_ADAPTER").is_ok_and(|v| v == "1") {
+        return true;
+    }
+    skipped_gpu_test(&format!("skipped: no Metal device ({what})"));
+    false
+}
+
 #[cfg(test)]
 mod read_file_tests {
     #[test]
