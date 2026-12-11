@@ -18,9 +18,10 @@ mangrove-pe = { path = "crates/mangrove-pe" }
 mangrove-loader = { path = "crates/mangrove-loader" }
 mangrove-hle = { path = "crates/mangrove-hle" }
 mangrove-gpu = { path = "crates/mangrove-gpu" }
-# The C-ABI table the multiplayer client (mm_client.dll) is built against;
-# lives in the mangrove-multiplayer repository.
-mangrove-mp-api = { path = "../mangrove-multiplayer/crates/mangrove-mp-api" }
+# The C-ABI table the multiplayer client (mm_client.dll) is built against.
+# The host owns the contract; the multiplayer repository keeps a byte-identical
+# copy (see tools/check-mp-api-sync.sh).
+mangrove-mp-api = { path = "crates/mangrove-mp-api" }
 mangrove-shader = { path = "crates/mangrove-shader" }
 mangrove-formats = { path = "crates/mangrove-formats" }
 mangrove-pipeline = { path = "crates/mangrove-pipeline" }
