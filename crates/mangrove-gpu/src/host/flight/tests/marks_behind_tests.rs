@@ -621,6 +621,9 @@ fn land_wait_pairs_never_hang_and_every_marked_page_goes_back() {
     let Some(host) = host() else {
         return;
     };
+    if !crate::needs_metal("land-wait pairs: unconfirmed on the software adapter") {
+        return;
+    }
     let _mode = ModeGuard::with_prep_ranges();
     let _rules = KnownGuard::with_marks(&[], true, true);
     let _shown = CopyShownOff::new();

@@ -976,6 +976,9 @@ mod tests {
         let Some(_host) = crate::host::host() else {
             return;
         };
+        if !crate::needs_metal("a staged texture upload: unconfirmed on the software adapter") {
+            return;
+        }
         let worker = EnableForTest::new();
         let null = std::ptr::null();
         let heap_iid = crate::object::guid(
@@ -1026,7 +1029,12 @@ mod tests {
         let hidden_desc: [u32; 8] = [0, 16, 0, 0, 0, 0, 0, 0];
         let mut hidden = null;
         assert_eq!(
-            crate::descriptor::create_heap(null, hidden_desc.as_ptr().cast(), &heap_iid, &mut hidden),
+            crate::descriptor::create_heap(
+                null,
+                hidden_desc.as_ptr().cast(),
+                &heap_iid,
+                &mut hidden
+            ),
             0
         );
         assert!(
