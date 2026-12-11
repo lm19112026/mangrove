@@ -3075,6 +3075,31 @@ pub(crate) fn apply(queue: &ID3D12CommandQueue, batch: Batch) {
     note(2, tiles);
     note(3, zeros);
     let done = crate::host::submissions_done();
+    // `MANGROVE_DIRECT_RETIRE_EXACT=1`: what this batch lets go (heaps taken
+    // out of mappings, heaps of released allocations, buffers of spans let
+    // go) goes through the host's retire path, not the "submission `value`
+    // is done" rule below. Work prepared against the arena as it was before
+    // the change, but launched after this batch's submission, names those
+    // buffers by GPU address; the rule frees them once submission `value`
+    // is done, behind that work. The retire path waits for every
+    // submission being prepared (`MANGROVE_GPU_RELEASE_EXACT=1`'s spans).
+    let mut batch = batch;
+    if retire_exact()
+        && (!batch.gone.is_empty() || !batch.let_go.is_empty() || !batch.let_go_buffers.is_empty())
+    {
+        RETIRE_EXACT_BATCHES.fetch_add(1, Ordering::Relaxed);
+        RETIRE_EXACT_BUFFERS.fetch_add(batch.let_go_buffers.len() as u64, Ordering::Relaxed);
+        RETIRE_EXACT_HEAPS.fetch_add(
+            (batch.gone.len() + batch.let_go.len()) as u64,
+            Ordering::Relaxed,
+        );
+        crate::host::retire_any((
+            std::mem::take(&mut batch.gone),
+            std::mem::take(&mut batch.let_go),
+            std::mem::take(&mut batch.let_go_buffers),
+        ));
+        log_retire_exact();
+    }
     let gone = with_state(|s| {
         if !batch.gone.is_empty() || !batch.let_go.is_empty() || !batch.let_go_buffers.is_empty() {
             s.retired
@@ -3088,6 +3113,44 @@ pub(crate) fn apply(queue: &ID3D12CommandQueue, batch: Batch) {
     });
     // The heaps and buffers go outside the lock.
     drop(gone);
+}
+
+/// `MANGROVE_DIRECT_RETIRE_EXACT=1` (off by default): see [`apply`]. Use it
+/// with `MANGROVE_GPU_RELEASE_EXACT=1`, whose spans it waits for.
+fn retire_exact() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MANGROVE_DIRECT_RETIRE_EXACT");
+        if on {
+            tracing::info!(
+                spans = crate::release_exact::enabled(),
+                "MANGROVE_DIRECT_RETIRE_EXACT=1: what direct memory lets go waits like the other retired objects (every submission prepared meanwhile)"
+            );
+        }
+        on
+    })
+}
+
+static RETIRE_EXACT_BATCHES: AtomicU64 = AtomicU64::new(0);
+static RETIRE_EXACT_BUFFERS: AtomicU64 = AtomicU64::new(0);
+static RETIRE_EXACT_HEAPS: AtomicU64 = AtomicU64::new(0);
+
+/// One line every 5 s of what [`apply`] handed to the retire path.
+fn log_retire_exact() {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if last.is_some_and(|t| now.duration_since(t).as_secs() < 5) {
+        return;
+    }
+    *last = Some(now);
+    drop(last);
+    tracing::info!(
+        batches = RETIRE_EXACT_BATCHES.load(Ordering::Relaxed),
+        buffers = RETIRE_EXACT_BUFFERS.load(Ordering::Relaxed),
+        heaps = RETIRE_EXACT_HEAPS.load(Ordering::Relaxed),
+        "direct memory retire exact: batches, span buffers and heaps handed to the retire path so far"
+    );
 }
 
 #[cfg(test)]

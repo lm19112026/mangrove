@@ -3438,6 +3438,7 @@ fn finish(gpu: &Gpu, done: Done, report: bool) -> Option<(CommandBufferStatus, S
         })
         .flatten();
     if let Some((status, why)) = &failure {
+        mangrove_metal::va_ledger::mark("a command buffer ended with an error");
         add(S::Errors, 1);
         if report {
             if debug::victim(why) {

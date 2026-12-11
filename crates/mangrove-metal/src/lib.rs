@@ -34,6 +34,7 @@ pub mod render;
 pub mod quit_drain;
 pub mod shutdown_signal;
 pub mod tghint;
+pub mod va_ledger;
 
 /// A Metal object as `winemetal` names it (`obj_handle_t`; 0 is none).
 pub type Handle = u64;
@@ -520,6 +521,29 @@ pub struct Events {
 }
 
 #[cfg(windows)]
+static REAL_RELEASE: std::sync::OnceLock<unsafe extern "C" fn(Handle)> = std::sync::OnceLock::new();
+#[cfg(windows)]
+static REAL_RETAIN: std::sync::OnceLock<unsafe extern "C" fn(Handle)> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+unsafe extern "C" fn ledger_release(h: Handle) {
+    va_ledger::released(h);
+    if let Some(f) = REAL_RELEASE.get() {
+        // SAFETY: winemetal's own export, called as the caller would.
+        unsafe { f(h) };
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "C" fn ledger_retain(h: Handle) {
+    va_ledger::retained(h);
+    if let Some(f) = REAL_RETAIN.get() {
+        // SAFETY: winemetal's own export, called as the caller would.
+        unsafe { f(h) };
+    }
+}
+
+#[cfg(windows)]
 impl Winemetal {
     /// `winemetal.dll`'s exports, or `None` where it is not installed (on
     /// Windows, or a Wine without it): the Metal host is then unavailable.
@@ -560,7 +584,7 @@ impl Winemetal {
                 MTLCommandBuffer_encodeWaitForEvent: export!(MTLCommandBuffer_encodeWaitForEvent),
             })
         })();
-        Some(Winemetal {
+        let mut loaded = Winemetal {
             events,
             WMTCopyAllDevices: export!(WMTCopyAllDevices),
             NSArray_object: export!(NSArray_object),
@@ -599,7 +623,16 @@ impl Winemetal {
             MTLCaptureManager_sharedCaptureManager: export!(MTLCaptureManager_sharedCaptureManager),
             MTLCaptureManager_startCapture: export!(MTLCaptureManager_startCapture),
             MTLCaptureManager_stopCapture: export!(MTLCaptureManager_stopCapture),
-        })
+        };
+        if va_ledger::enabled() {
+            // `MANGROVE_VA_LEDGER`: count our retains and releases of the
+            // objects it knows, to log when they go.
+            let _ = REAL_RELEASE.set(loaded.NSObject_release);
+            let _ = REAL_RETAIN.set(loaded.NSObject_retain);
+            loaded.NSObject_release = ledger_release;
+            loaded.NSObject_retain = ledger_retain;
+        }
+        Some(loaded)
     }
 
     /// The first Metal device (an Apple Silicon Mac has one), retained.
@@ -649,6 +682,9 @@ impl Winemetal {
         };
         // SAFETY: a winemetal call; `info` outlives it.
         let buffer = unsafe { (self.MTLDevice_newBuffer)(device, &mut info) };
+        if buffer != 0 {
+            va_ledger::created("buffer", buffer, info.gpu_address, len);
+        }
         (buffer != 0).then_some((buffer, info.gpu_address, info.memory.ptr.cast()))
     }
 
@@ -687,6 +723,9 @@ impl Winemetal {
         };
         // SAFETY: by the caller; `info` outlives the call.
         let buffer = unsafe { (self.MTLDevice_newBuffer)(device, &mut info) };
+        if buffer != 0 {
+            va_ledger::created("over", buffer, info.gpu_address, len);
+        }
         (buffer != 0 && info.memory.ptr == ptr).then_some((buffer, info.gpu_address))
     }
 
@@ -2627,6 +2666,7 @@ impl Msc {
         p.page = u32::try_from(page).map_err(|_| format!("a sparse page of {page} bytes"))?;
         // SAFETY: by the caller.
         unsafe { self.tiles(&mut p) }?;
+        va_ledger::created("heap-buffer", p.buffer, p.gpu, p.size);
         Ok(TilesHeap {
             heap: p.heap,
             buffer: p.buffer,
@@ -2651,6 +2691,7 @@ impl Msc {
         let mut p = TilesParams::new(tiles_op::HEAP_RELEASE);
         p.heap = heap.heap;
         p.buffer = heap.buffer;
+        va_ledger::released(heap.buffer);
         // SAFETY: by the caller.
         let _ = unsafe { self.tiles(&mut p) };
     }
@@ -2672,6 +2713,7 @@ impl Msc {
         p.page = u32::try_from(page).map_err(|_| format!("a sparse page of {page} bytes"))?;
         // SAFETY: by the caller.
         unsafe { self.tiles(&mut p) }?;
+        va_ledger::created("sparse", p.buffer, p.gpu, p.size);
         Ok(TilesBuffer {
             buffer: p.buffer,
             gpu: p.gpu,
@@ -2693,8 +2735,21 @@ impl Msc {
     pub unsafe fn tiles_buffer_release(&self, buffer: &TilesBuffer) {
         let mut p = TilesParams::new(tiles_op::BUFFER_RELEASE);
         p.buffer = buffer.buffer;
+        va_ledger::released(buffer.buffer);
         // SAFETY: by the caller.
         let _ = unsafe { self.tiles(&mut p) };
+    }
+
+    fn ledger_map(buffer: Handle, ops: &[TileOp], unmap: &[TileUnmap]) {
+        if !va_ledger::enabled() {
+            return;
+        }
+        let o: Vec<(u64, u64, u64)> = ops
+            .iter()
+            .map(|o| (o.buffer_page, o.heap, o.count))
+            .collect();
+        let u: Vec<(u64, u64)> = unmap.iter().map(|u| (u.buffer_page, u.count)).collect();
+        va_ledger::mapping(buffer, &o, &u);
     }
 
     fn map_params(
@@ -2735,6 +2790,7 @@ impl Msc {
         ops: &[TileOp],
         unmap: &[TileUnmap],
     ) -> Result<u64, String> {
+        Self::ledger_map(buffer, ops, unmap);
         let mut p = Self::map_params(tiles_op::MAP, queue, buffer, ops, unmap);
         // SAFETY: by the caller; the arrays outlive the call.
         unsafe { self.tiles(&mut p) }?;
@@ -2763,6 +2819,7 @@ impl Msc {
         after: u64,
         signal: u64,
     ) -> Result<(), String> {
+        Self::ledger_map(buffer, ops, unmap);
         let mut p = Self::map_params(tiles_op::MAP_ORDERED, queue, buffer, ops, unmap);
         p.after = after;
         p.value = signal;
