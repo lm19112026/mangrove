@@ -2684,6 +2684,38 @@ pub(crate) fn mark_written_for_test(copy: &Shadow, address: u64) -> bool {
     true
 }
 
+/// Records into `list` the GPU store that marks the page of title address
+/// `address` of `copy` written, as a shader's store through a view of the
+/// copy does (tests: the mark is set when the list runs, not before). The
+/// dword it stores holds this bit only, so no other bit of its word may be
+/// set when it runs. False where writes through the copy are not marked.
+#[cfg(test)]
+pub(crate) fn mark_written_on_gpu_for_test(
+    host: &crate::host::Host,
+    list: &HostList,
+    copy: &Shadow,
+    address: u64,
+) -> bool {
+    let (Some((bit, _)), Some(b)) = (copy.mark_entry(address), bitmap(false)) else {
+        return false;
+    };
+    let Some((src, ptr)) = host.upload_buffer(64) else {
+        return false;
+    };
+    // SAFETY: a mapped 64-byte upload buffer.
+    unsafe { ptr.cast::<u32>().write_volatile(1 << (bit % 32)) };
+    crate::backend::HostCommands::copy_buffer(
+        list,
+        &b._buffer,
+        u64::from(bit / 32) * 4,
+        &src,
+        0,
+        4,
+    );
+    list.keep(&src);
+    true
+}
+
 /// The owners of the mark bits `ns`, each with its first bit and the bits
 /// of `ns` it owns (a run per owner as `ns` comes): weak references taken
 /// under the marks' lock, upgraded after it is let go. Whatever the caller
@@ -4666,6 +4698,49 @@ pub(crate) fn over(from: usize, to: usize) -> Vec<Arc<Shadow>> {
             }
         }
     }
+    found
+}
+
+/// Every host copy holding any byte of the sorted, merged `spans`, each with
+/// the first span it meets, in one pass over the copies under each lock
+/// once ([`over`] per span takes the locks and walks a map for every one:
+/// too much for thousands of spans).
+pub(crate) fn over_spans(spans: &[(usize, usize)]) -> Vec<(Arc<Shadow>, usize, usize)> {
+    let mut found: Vec<(Arc<Shadow>, usize, usize)> = Vec::new();
+    let meet = |start: u64, end: u64| -> Option<(usize, usize)> {
+        let (start, end) = (start as usize, end as usize);
+        let i = spans.partition_point(|&(_, e)| e <= start);
+        spans.get(i).copied().filter(|&(s, _)| s < end)
+    };
+    {
+        let map = buffers_read();
+        for (&(start, _), entry) in map.iter() {
+            if let Some(shadow) = &entry.shadow
+                && let Some((a, b)) = meet(start, entry.end)
+            {
+                found.push((shadow.clone(), a, b));
+            }
+        }
+    }
+    {
+        let map = loose_read();
+        for (&(start, slen), shadow) in map.iter() {
+            if let Some((a, b)) = meet(start, start.saturating_add(slen)) {
+                found.push((shadow.clone(), a, b));
+            }
+        }
+    }
+    {
+        let guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        for (&(start, slen, _), weak) in guard.1.iter() {
+            if let Some((a, b)) = meet(start, start.saturating_add(slen))
+                && let Some(shadow) = weak.upgrade()
+            {
+                found.push((shadow, a, b));
+            }
+        }
+    }
+    found.sort_by_key(|f| f.1);
     found
 }
 

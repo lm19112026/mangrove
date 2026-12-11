@@ -31,6 +31,11 @@ struct State {
     /// Writable aliases of title memory (`alias`) let go: address, bytes,
     /// and the work they wait for, freed after the buffers over them.
     aliases: Vec<(usize, usize, u64)>,
+    /// `MANGROVE_D3D12_RELEASE_EXACT=1`: objects let go while a submission
+    /// was being recorded or encoded (`epochs`): whether each is in the set,
+    /// waiting for the epoch to end before it takes a ticket.
+    limbo: epochs::Limbo<(Handle, bool)>,
+    limbo_aliases: epochs::Limbo<(usize, usize)>,
     /// The second lane's (`lanes`): mangrovemsc adds a set to the queue it
     /// is made for only, so the lane has a set of its own holding what this
     /// one holds. What this set holds (kept with `MANGROVE_ASYNC_QUEUE=1`,
@@ -49,6 +54,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     failed: false,
     retired: Vec::new(),
     aliases: Vec::new(),
+    limbo: epochs::Limbo::new(),
+    limbo_aliases: epochs::Limbo::new(),
     members: None,
     lane_set: 0,
     lane_pending: Vec::new(),
@@ -120,6 +127,8 @@ static TILES: Mutex<State> = Mutex::new(State {
     failed: false,
     retired: Vec::new(),
     aliases: Vec::new(),
+    limbo: epochs::Limbo::new(),
+    limbo_aliases: epochs::Limbo::new(),
     members: None,
     lane_set: 0,
     lane_pending: Vec::new(),
@@ -171,6 +180,17 @@ pub(crate) fn leave_tiles(gpu: &Gpu, h: Handle) {
                 None => false,
             };
             let in_set = t.set != 0 && !was_pending;
+            let gate = epochs::mark();
+            if gate != 0 {
+                // A submission is being recorded that may reach it: it takes
+                // its ticket once that is committed ([`promote`]).
+                // SAFETY: our live object; [`flush_tiles`] drops this
+                // reference.
+                unsafe { (gpu.wm.NSObject_retain)(h) };
+                t.limbo.push((h, in_set), gate);
+                epochs::IN_LIMBO.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             match submit::ticket() {
                 // Still pending: no work reached it (every mapping and
                 // submission adds what is pending first).
@@ -194,11 +214,14 @@ pub(crate) fn leave_tiles(gpu: &Gpu, h: Handle) {
 
 /// Adds what is pending to the tiles' set ([`TILES`]), and takes out and
 /// lets go of what no work still uses (the work up to `done`).
-fn flush_tiles(gpu: &Gpu, done: u64) {
+fn flush_tiles(gpu: &Gpu, done: u64, promoting: Option<Promotion>) {
     if !own_set() {
         return;
     }
     let mut t = tiles();
+    if let Some(p) = promoting {
+        promote(&mut t, p);
+    }
     if t.failed || (t.pending.is_empty() && !t.retired.iter().any(|r| r.2 <= done)) {
         return;
     }
@@ -248,6 +271,7 @@ pub(crate) fn release(gpu: &Gpu, h: Handle) {
     if h == 0 {
         return;
     }
+    let gate = epochs::mark();
     let ticket = submit::ticket();
     let mut s = state();
     let active = s.set != 0 && !s.failed;
@@ -259,6 +283,13 @@ pub(crate) fn release(gpu: &Gpu, h: Handle) {
         None => false,
     };
     let in_set = active && !was_pending;
+    if gate != 0 {
+        // A submission recorded before is not committed yet and may reach
+        // `h`: it takes its ticket once that is done ([`promote`]).
+        s.limbo.push((h, in_set), gate);
+        epochs::IN_LIMBO.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     match ticket {
         Some(t) if !(was_pending && active) => s.retired.push((h, in_set, t)),
         _ => {
@@ -289,6 +320,12 @@ pub(crate) fn leave(gpu: &Gpu, h: Handle) {
 /// The writable alias `[at, at + len)` (`alias`) is freed once the work
 /// sent before is done, after the buffer over it (let go before it).
 pub(crate) fn release_alias(at: usize, len: usize) {
+    let gate = epochs::mark();
+    if gate != 0 {
+        state().limbo_aliases.push((at, len), gate);
+        epochs::IN_LIMBO.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     match submit::ticket() {
         Some(t) => state().aliases.push((at, len, t)),
         None => alias::free(at, len),
@@ -310,10 +347,52 @@ pub(crate) fn drain(gpu: &Gpu) {
     flush_inner(gpu, true);
 }
 
+/// What [`promote`] needs, read before any lock is taken: the epochs ended
+/// by now, then the ticket of everything sent by now (so of all the work of
+/// those epochs). `None` where nothing waits in limbo.
+#[derive(Clone, Copy)]
+struct Promotion {
+    closed: u64,
+    /// The ticket of the work in flight (`submit::ticket`); 0 where none.
+    ticket: u64,
+}
+
+fn promotion() -> Option<Promotion> {
+    if epochs::IN_LIMBO.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    // In this order: whatever ended before `closed` was read has been sent,
+    // so `ticket` covers it.
+    let closed = epochs::EPOCHS.closed();
+    let ticket = submit::ticket().unwrap_or(0);
+    Some(Promotion { closed, ticket })
+}
+
+/// Objects in limbo whose epochs ended take the ordinary way out: a ticket
+/// of the work sent by now (none: nothing is in flight, ready at once).
+fn promote(s: &mut State, p: Promotion) {
+    let mut n = 0u64;
+    for (h, in_set) in s.limbo.take_ready(p.closed) {
+        s.retired.push((h, in_set, p.ticket));
+        n += 1;
+    }
+    for (at, len) in s.limbo_aliases.take_ready(p.closed) {
+        s.aliases.push((at, len, p.ticket));
+        n += 1;
+    }
+    if n > 0 {
+        epochs::IN_LIMBO.fetch_sub(n, Ordering::Relaxed);
+    }
+}
+
 fn flush_inner(gpu: &Gpu, force_remove: bool) {
+    let promoting = promotion();
     let done = submit::done_ticket();
-    flush_tiles(gpu, done);
+    flush_tiles(gpu, done, promoting);
     let mut s = state();
+    if let Some(p) = promoting {
+        promote(&mut s, p);
+    }
     let needs_add = !s.failed && (s.set == 0 || !s.pending.is_empty());
     let mut ready_in_set = 0usize;
     let mut ready_other = 0usize;

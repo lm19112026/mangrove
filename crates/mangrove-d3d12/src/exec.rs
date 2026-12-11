@@ -376,7 +376,7 @@ fn run_blit(gpu: &Gpu, c: &CmdBase) {
 /// holds and waits until the GPU did everything committed.
 fn trace_finish(batch: &mut Batch) {
     // Clears kept for the next pass first (`MANGROVE_D3D12_CLEARS_AHEAD`).
-    batch.settle_clears();
+    batch.settle_clears(actions::EndWhy::Submit);
     batch.commit();
     submit::wait_idle();
 }
@@ -411,7 +411,9 @@ fn part(cmd: &Cmd) -> prof::P {
         Cmd::ClearColor { .. } | Cmd::ClearDepth { .. } => P::Clear,
         Cmd::ClearUav { .. } => P::ClearUav,
         Cmd::Barrier { .. } => P::Barrier,
-        Cmd::Translate(_) | Cmd::Metal(_) | Cmd::Queue(_) | Cmd::Discard { .. } => P::Other,
+        Cmd::Translate(_) | Cmd::Metal(_) | Cmd::Queue(_) | Cmd::Event(_) | Cmd::Discard { .. } => {
+            P::Other
+        }
     }
 }
 
@@ -443,9 +445,17 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
     // (`dispatches_ahead`), by command.
     let mut hoisted: Vec<usize> = Vec::new();
     let counting = actions::counting();
+    // Where the cheap proof runs, a copy of a texture takes it out of the
+    // memoryless set as the replay meets it (`actions::note_copy`), instead
+    // of a walk of the submission's lists at its start.
+    let mark_copies =
+        counting && actions::memoryless() && actions::memproof() != actions::Memproof::Off;
     for (at, cmd) in cmds.iter().enumerate() {
         if counting {
             batch.cursor.at = at;
+        }
+        if mark_copies {
+            actions::note_copy(cmd);
         }
         let draw_like = matches!(
             cmd,
@@ -778,10 +788,12 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                 // work before and after it, barrier or not.
                 let apart = order::mode() == order::Mode::D3d12;
                 if apart {
+                    batch.end_why = Some(actions::EndWhy::Ours);
                     batch.full_barrier();
                 }
                 clear_uav(batch, resource, *va, *len, *words, *float);
                 if apart {
+                    batch.end_why = Some(actions::EndWhy::Ours);
                     batch.full_barrier();
                     s.barrier = true;
                     s.barrier_why |= why::CLEAR;
@@ -911,6 +923,11 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                     s.barrier = true;
                     s.barrier_why |= why::BARRIER;
                 }
+                // `MANGROVE_COMPUTE_CONCURRENT`: memory two resources share is
+                // not told apart by their handles.
+                if *aliasing {
+                    batch.g2.poison();
+                }
                 // `MANGROVE_D3D12_ENCODER_ORDER=exact`: transitions taken by
                 // their states.
                 if transitions.is_empty() || !order::exact() {
@@ -925,6 +942,7 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
             }
             Cmd::Metal(work) => external::run(batch, work),
             Cmd::Queue(kind) => batch.title_queue(*kind),
+            Cmd::Event(event) => batch.names.event(event),
             Cmd::Discard { texture } => batch.discard(*texture),
         }
         // `MANGROVE_EXACT_BARRIERS=1`: every other command of the list
@@ -953,6 +971,7 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                     | Cmd::StencilRef(_)
                     | Cmd::Barrier { .. }
                     | Cmd::Queue(_)
+                    | Cmd::Event(_)
             )
         {
             s.exact.note_other_work();
@@ -964,6 +983,7 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
     if counting {
         batch.cursor.at = cmds.len();
     }
+    batch.list_end();
     // The next list's queue is its own.
     if timed {
         batch.title_queue(0);
@@ -1055,6 +1075,7 @@ fn indirect_on_gpu(
         // or not: where encoders overlap, the dispatches go behind all of
         // it (in the open compute encoder behind a memory barrier, where
         // nothing runs beside it; else in an encoder of their own).
+        batch.end_why = Some(actions::EndWhy::Ours);
         batch.behind_all(submit::indirect_own_encoder());
         s.barrier = true;
         s.barrier_why |= why::INDIRECT;
@@ -1062,6 +1083,7 @@ fn indirect_on_gpu(
         // The records were likely written by the dispatch before: an
         // encoder of their own puts the fence between.
         if matches!(batch.open, Open::Compute { dispatches, .. } if dispatches > 0) {
+            batch.end_why = Some(actions::EndWhy::Ours);
             batch.full_barrier();
         }
     } else if sig.op == indirect::Op::Dispatch {
@@ -1276,6 +1298,7 @@ pub(crate) fn dispatches_ahead_level() -> u8 {
             Ok("1") => 1,
             Ok("2") => 2,
             Ok("3") => 3,
+            _ if actions::pass_merge() == actions::PassActions::On => 3,
             _ => 0,
         },
     )
@@ -1519,7 +1542,10 @@ fn hoist_dispatches(
 /// a load of every attachment.
 pub(crate) fn groups_ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MANGROVE_D3D12_GROUPS_AHEAD").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        std::env::var("MANGROVE_D3D12_GROUPS_AHEAD").is_ok_and(|v| v == "1")
+            || actions::pass_merge() == actions::PassActions::On
+    })
 }
 
 /// Whether the look ahead goes on past a barrier of `buffers` (`aliasing`,
@@ -1721,6 +1747,7 @@ fn geometry_groups(
     };
     // Where encoders overlap, behind what wrote the records.
     if order::mode() == order::Mode::D3d12 {
+        batch.end_why = Some(actions::EndWhy::Ours);
         batch.full_barrier();
     }
     submit::add_kept(submit::S::GeometryGroupRuns, 1);
@@ -1796,6 +1823,7 @@ fn geometry_groups(
     }
     batch.kernel_of_ours = false;
     // The draws read the groups behind the fence.
+    batch.end_why = Some(actions::EndWhy::Ours);
     batch.full_barrier();
     end
 }
@@ -1819,6 +1847,7 @@ fn count_records(
     // Where encoders overlap, behind what wrote the records and the count
     // (D3D12 has a barrier there; the title may not).
     if order::mode() == order::Mode::D3d12 {
+        batch.end_why = Some(actions::EndWhy::Ours);
         batch.full_barrier();
     }
     let (out, out_at, _) = batch.arena.take(gpu, n * words * 4)?;
@@ -1870,12 +1899,54 @@ fn count_records(
     // A dispatch after it in the encoder reads the records it wrote.
     batch.helper_wrote = true;
     if end {
+        batch.end_why = Some(actions::EndWhy::Ours);
         batch.full_barrier();
     } else if submit::profile() {
         batch.end();
     }
     submit::add(submit::S::IndirectCounted, 1);
     Some((out, out_at))
+}
+
+/// Whether a dispatch with the roots and heaps of `s` reaches none of the
+/// textures with a clear kept for the next render pass
+/// (`MANGROVE_D3D12_CLEARS_RUNS=1`; `check` counts and says no). Every
+/// slot of every bound heap counts as reached, whether a table names it or
+/// not, and a root view that is no buffer of ours may reach anything.
+fn dispatch_beside_clears(batch: &Batch, s: &State) -> bool {
+    use submit::ClearsRuns;
+    let mode = submit::clears_runs();
+    if mode == ClearsRuns::Off || batch.pending_clears.is_empty() || batch.kernel_of_ours {
+        return false;
+    }
+    let mut cleared: Vec<Handle> = Vec::new();
+    for (t, _) in &batch.pending_clears {
+        cleared.push(t.texture);
+        cleared.push(textures::base_of(t.texture));
+    }
+    let mut beside = true;
+    s.roots.for_each(|_, r| {
+        if let RootRef::Va(va) = r {
+            match buffer_span(va) {
+                Some((handle, _)) => beside &= !cleared.contains(&handle),
+                None => beside = false,
+            }
+        }
+    });
+    if beside {
+        for &(_, _, slots) in &s.heaps {
+            for r in slots.resources.all() {
+                if r != 0 && (cleared.contains(&r) || cleared.contains(&textures::base_of(r))) {
+                    beside = false;
+                    break;
+                }
+            }
+        }
+    }
+    if beside {
+        submit::add_kept(submit::S::ClearsKeptByDispatch, 1);
+    }
+    beside && mode == ClearsRuns::On
 }
 
 /// Encodes a dispatch of the list's compute pipeline into the batch's
@@ -1911,6 +1982,9 @@ fn dispatch_with(
         stub("Dispatch without a compute pipeline");
         return;
     };
+    // `MANGROVE_D3D12_CLEARS_RUNS`: with clears kept for the next render pass
+    // the dispatch cannot reach, they stay kept.
+    batch.clears_kept_ok = dispatch_beside_clears(batch, s);
     let encoder = batch.compute_for_dispatch();
     let before = batch.dispatch_in_encoder();
     // `MANGROVE_D3D12_NAMED_BARRIERS=1`: behind a memory barrier where it
@@ -2007,10 +2081,13 @@ fn dispatch_with(
     };
     // Where lean, the commands go into the batch's buffers (kept for the
     // encoder's next dispatches where batched), else a chain of their own.
+    // `MANGROVE_ENCODER_LABELS=1`: the encoder is named by the shader.
+    batch.name_work(encoder, || p.name.clone());
     let batching = lean && submit::batched() && debug::msc(gpu).is_none();
     if lean && !batching {
         batch.compute_scratch.clear();
     }
+    let on_mtl4 = batch.mtl4_is(encoder);
     let mut chain = if !lean {
         Out::Chain(Chain::default())
     } else if batching {
@@ -2019,7 +2096,16 @@ fn dispatch_with(
         Out::Cmds(&mut batch.compute_scratch)
     };
     let helper = std::mem::take(&mut batch.helper_wrote);
-    if before > 0 && (barrier || helper || submit::barrier_every_dispatch()) {
+    // `MANGROVE_G2_COUNT` / `MANGROVE_COMPUTE_CONCURRENT`: what this dispatch
+    // reaches decides whether a memory barrier stands before it (`g2`); our
+    // own work and the barriers a UAV clear or indirect records need stay.
+    let mut barrier_stands = before > 0 && (barrier || helper || submit::barrier_every_dispatch());
+    if crate::g2::tracking() {
+        let reach = crate::g2::access(p, &s.roots, &s.heaps, indirect.map(|i| i.0), icb.is_some());
+        let forced = helper || barrier_why & (why::CLEAR | why::INDIRECT) != 0;
+        barrier_stands = batch.g2.decide(&reach, before, barrier_stands, forced) && before > 0;
+    }
+    if barrier_stands {
         // By cause, the first that holds.
         submit::dispatch_barrier(if helper {
             submit::Cause::Ours
@@ -2043,9 +2129,17 @@ fn dispatch_with(
         if named {
             batch.named.clear();
         }
+        // `MANGROVE_BARRIER_PRECISE`: on a Metal 4 run, dispatch to dispatch.
+        let mut barrier_scope = scope::BUFFERS | scope::TEXTURES;
+        if crate::g2::precise() != crate::g2::Mode::Off && on_mtl4 {
+            crate::g2::narrowed();
+            if crate::g2::precise() == crate::g2::Mode::On {
+                barrier_scope |= crate::g2::DISPATCH_ONLY;
+            }
+        }
         chain.push(CmdMemoryBarrier {
             base: CmdBase::new(compute::MEMORY_BARRIER),
-            scope: scope::BUFFERS | scope::TEXTURES,
+            scope: barrier_scope,
         });
     }
     chain.push(CmdSetPso {
@@ -2689,19 +2783,44 @@ impl List {
 
 impl Fence {
     /// The fence has reached `value`: events waiting for it or less fire.
+    ///
+    /// The events are set under the fence's lock, so a title that sees the
+    /// value (`GetCompletedValue`) and closes an event it gave never has it
+    /// set after (by another object of the handle's number). The value for
+    /// `GetCompletedValue` without the lock (`fencetime`'s `poll`) follows
+    /// once they are set; meanwhile `reaching` sends it to the lock.
     pub(crate) fn reach(&self, value: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
         let mut v = self.value.lock().unwrap_or_else(|e| e.into_inner());
+        self.reaching.store(true, SeqCst);
+        let raised = value > v.0;
         v.0 = v.0.max(value);
         let now = v.0;
+        // `MANGROVE_FENCE_LATENCY`: the title's side is timed from here.
+        let set_ns = if raised && fencetime::latency() {
+            let t = fencetime::qpc_ns();
+            self.set_ns.store(t, SeqCst);
+            t
+        } else {
+            0
+        };
         v.1.retain(|&(want, event)| {
             if want <= now {
                 // SAFETY: the event the caller gave SetEventOnCompletion.
                 let _ = unsafe { windows::Win32::System::Threading::SetEvent(event) };
+                if set_ns != 0 {
+                    fencetime::event_set(event.0 as isize, set_ns);
+                }
                 false
             } else {
                 true
             }
         });
+        self.completed.fetch_max(now, SeqCst);
+        self.reaching.store(false, SeqCst);
+        if raised {
+            crate::fencewake::moved();
+        }
     }
 }
 

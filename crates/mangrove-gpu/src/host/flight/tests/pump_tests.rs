@@ -35,6 +35,11 @@ impl Drop for MapBehind {
     }
 }
 
+/// Why these tests do not run where the host queue holds no flight in the
+/// air: they need a flight held on the GPU.
+const NO_HOLD: &str =
+    "the host queue holds no work behind a Wait here: run with MANGROVE_ASYNC_QUEUE=1 on our D3D12";
+
 const GREATER_EQUAL: u32 = 7;
 const UNMAPPED: u32 = 2;
 
@@ -130,6 +135,10 @@ fn lean_pump_honours_chained_waits_across_queues_in_order() {
 /// first) and maps while b's is still in the air; without, it waits for b's
 /// to land too. `watch_a` says whose fence the mapper records.
 fn mapping_once(host: &Host, behind: bool, watch_a: bool) {
+    if !Gate::holds_here() {
+        crate::skipped_gpu_test(NO_HOLD);
+        return;
+    }
     crate::resource::use_page_mapper(recording_mapper);
     crate::resource::evict_unused();
     let _map = MapBehind::set(behind);
@@ -164,7 +173,7 @@ fn mapping_once(host: &Host, behind: bool, watch_a: bool) {
     };
     assert!(launched(1), "a's list was not launched");
     // b's flight runs on the GPU only once the gate opens.
-    let mut gate = Gate::hold(host);
+    let mut gate = Gate::hold_in_the_air(host);
     let (_alloc_b, lb) = make_title_list();
     crate::list::host_list(lb).expect("host list").defer_write(
         std::ptr::from_ref(&words[1]).cast_mut().cast(),
@@ -260,6 +269,10 @@ fn map_behind_sets_a_mapping_aside_while_other_queues_work_is_taken() {
     let Some(host) = host() else {
         return;
     };
+    if !Gate::holds_here() {
+        crate::skipped_gpu_test(NO_HOLD);
+        return;
+    }
     let _mode = ModeGuard::with_prep_ranges_async();
     crate::resource::use_page_mapper(recording_mapper);
     crate::resource::evict_unused();
@@ -281,7 +294,7 @@ fn map_behind_sets_a_mapping_aside_while_other_queues_work_is_taken() {
     };
 
     // a's flight cannot run until the gate opens.
-    let mut gate = Gate::hold(host);
+    let mut gate = Gate::hold_in_the_air(host);
     let (_alloc_a, la) = make_title_list();
     crate::list::host_list(la).expect("host list").defer_write(
         std::ptr::from_ref(&words[0]).cast_mut().cast(),

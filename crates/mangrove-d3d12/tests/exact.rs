@@ -1063,6 +1063,153 @@ fn clears_of_several_textures_made_one_pass_keep_their_colours() {
     }
 }
 
+/// A buffer copy between a texture's clear and the copy of the texture out
+/// (`MANGROVE_D3D12_CLEARS_RUNS=1` leaves the clear kept across the buffer
+/// copy, which touches neither): the texture holds its colour and the
+/// buffers their words, with the switch off, on and in `check`.
+#[test]
+fn a_buffer_copy_between_a_clear_and_its_readback_leaves_both_exact() {
+    let Some(k) = kit() else { return };
+    let want = 0xff00_00ffu32;
+    for round in 0..3 {
+        let t = k.texture(D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let from = k.buffer(
+            64,
+            0x1234_5678,
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        let to = k.buffer(
+            64,
+            0,
+            D3D12_HEAP_TYPE_READBACK,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let back = k.buffer(
+            64 * SIZE,
+            0,
+            D3D12_HEAP_TYPE_READBACK,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let list = k.list(|l| {
+            // SAFETY: an open list; resources that outlive its run.
+            unsafe {
+                l.ClearRenderTargetView(t.rtv, &[1.0, 0.0, 0.0, 1.0], None);
+                l.CopyBufferRegion(&to, 0, &from, 0, 256);
+            }
+            barrier(
+                l,
+                &[transition(
+                    &t.texture,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )],
+            );
+            k.copy_out(l, &t, &back);
+        });
+        k.run(&[list]);
+        assert!(
+            k.words(&to, 64).iter().all(|&w| w == 0x1234_5678),
+            "round {round}: the buffer copy"
+        );
+        let px = texels(&k, &back);
+        assert!(
+            px.iter().all(|&p| p == want),
+            "round {round}: the texture holds {:#x}, not {want:#x}",
+            px[0]
+        );
+    }
+}
+
+/// A dispatch between a texture's clear and its readback, which writes a
+/// buffer of its own through a root view and reaches no texture
+/// (`MANGROVE_D3D12_CLEARS_RUNS=1` leaves the clear kept across it): the
+/// texture holds its colour and the buffer what the dispatch wrote.
+#[test]
+fn a_dispatch_beside_a_kept_clear_leaves_both_exact() {
+    let Some(k) = kit() else { return };
+    let n = TEXELS * 16;
+    for round in 0..3 {
+        let t = k.texture(D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let got = k.buffer(n, 0, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+        let back = k.buffer(
+            64 * SIZE,
+            0,
+            D3D12_HEAP_TYPE_READBACK,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let list = k.list(|l| {
+            // SAFETY: an open list; the texture's view.
+            unsafe { l.ClearRenderTargetView(t.rtv, &[1.0, 0.0, 0.0, 1.0], None) };
+            k.slow(l, &got);
+            barrier(
+                l,
+                &[transition(
+                    &t.texture,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )],
+            );
+            k.copy_out(l, &t, &back);
+        });
+        k.run(&[list]);
+        let px = texels(&k, &back);
+        assert!(
+            px.iter().all(|&p| p == 0xff00_00ff),
+            "round {round}: the texture holds {:#x}",
+            px[0]
+        );
+        let w = k.words(&got, n);
+        let wrong = w
+            .iter()
+            .enumerate()
+            .filter(|&(i, &v)| v != 1 + i as u32)
+            .count();
+        assert_eq!(
+            wrong, 0,
+            "round {round}: {wrong} words of the dispatch differ"
+        );
+    }
+}
+
+/// A dispatch that reads the texture through a descriptor table sees the
+/// clear made before it, with the switch on as off: the clear is not left
+/// kept across a dispatch that reaches it.
+#[test]
+fn a_dispatch_that_reads_a_kept_clear_sees_it() {
+    let Some(k) = kit() else { return };
+    for round in 0..3 {
+        let t = k.texture(D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let got = k.buffer(
+            TEXELS,
+            0,
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let list = k.list(|l| {
+            // SAFETY: an open list; the texture's view.
+            unsafe { l.ClearRenderTargetView(t.rtv, &BLUE, None) };
+            barrier(
+                l,
+                &[transition(
+                    &t.texture,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )],
+            );
+            k.read(l, &t, &got, 0);
+        });
+        k.run(&[list]);
+        let read = k.words(&got, TEXELS);
+        let wrong = read.iter().filter(|&&p| p != 0xffff_0000).count();
+        assert_eq!(
+            wrong, 0,
+            "round {round}: {wrong} of {TEXELS} texels read not the clear (first {:#x})",
+            read[0]
+        );
+    }
+}
+
 /// An unordered-access barrier of `r`.
 fn uav_barrier(r: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {

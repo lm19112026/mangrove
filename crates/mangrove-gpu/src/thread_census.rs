@@ -20,9 +20,11 @@
 //!   and the total, the busiest title thread, and the top threads by name.
 //!   The step's decision ("one title thread near 27 ms must be on a
 //!   performance core, the total is the wall") reads off it. The CPU times
-//!   are `GetThreadTimes`: whether this Wine gives them per thread is part
-//!   of what the first run with the switch checks (a column of zeros says
-//!   it does not, and `ps -M` stays the source).
+//!   would be `GetThreadTimes`, but this Wine answers with zeroes for every
+//!   real thread handle (its `get_thread_times` has no macOS branch), so
+//!   they come from mangrovemsc's Mach thread times instead
+//!   ([`os::fill_cpu_from_msc`]: joined by name, a Win32 description being
+//!   its pthread name), and `ps -M` stays the cross-check.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -237,7 +239,7 @@ mod os {
     ///
     /// # Safety
     /// `handle` is a thread handle with limited query access.
-    unsafe fn description(handle: *mut core::ffi::c_void) -> String {
+    pub(super) unsafe fn description(handle: *mut core::ffi::c_void) -> String {
         let mut text: *mut u16 = std::ptr::null_mut();
         // SAFETY: by the caller; the system's string is freed with LocalFree.
         unsafe {
@@ -342,12 +344,99 @@ mod os {
             }
             CloseHandle(snapshot);
         }
+        // This Wine gives `GetThreadTimes` zeroes for every real handle:
+        // fill them from mangrovemsc's Mach thread times.
+        if out.iter().any(|s| s.cpu_ns == 0) {
+            fill_cpu_from_msc(&mut out);
+        }
         out
+    }
+
+    /// The most threads the fill asks mangrovemsc for: the bench runs a few
+    /// dozen, and the array is heap, so the cap costs nothing.
+    const MSC_THREADS: usize = 1024;
+
+    /// An entry's name up to its NUL.
+    fn entry_name(e: &mangrove_metal::ThreadCpu) -> &[u8] {
+        &e.name[..e.name.iter().position(|&b| b == 0).unwrap_or(e.name.len())]
+    }
+
+    /// Fills the samples' zero CPU times from mangrovemsc's Mach thread
+    /// times: a named thread joins by name (a Win32 description is its
+    /// pthread name, where Wine set one, truncated to 63 characters and
+    /// then matched as a prefix), unnamed ones pair by order.
+    /// Threads `GetThreadTimes` gave times for keep them.
+    fn fill_cpu_from_msc(out: &mut [Sample]) {
+        use mangrove_metal::{Msc, ThreadCpu, ThreadCpuParams};
+        let Some(msc) = Msc::get() else {
+            return;
+        };
+        let mut buf: Vec<ThreadCpu> = vec![ThreadCpu::default(); MSC_THREADS];
+        let mut p = ThreadCpuParams {
+            op: 0,
+            reserved: 0,
+            count: MSC_THREADS as u64,
+            threads: buf.as_mut_ptr(),
+            error: [0; 256],
+        };
+        // SAFETY: the buffer is live for the call.
+        if unsafe { msc.thread_cpu(&mut p) }.is_err() {
+            return;
+        }
+        let entries = &buf[..p.count as usize];
+        let mut taken = vec![false; entries.len()];
+        for s in out.iter_mut() {
+            if s.cpu_ns != 0 {
+                continue;
+            }
+            let found = entries.iter().enumerate().find(|(k, e)| {
+                !taken[*k] && {
+                    let en = entry_name(e);
+                    if s.name.is_empty() {
+                        en.is_empty()
+                    } else if en.is_empty() {
+                        false
+                    } else {
+                        // Wine truncates a description to 63 characters for
+                        // the pthread name, so a longer name matches its
+                        // entry as a prefix (either way round).
+                        let sn = s.name.as_bytes();
+                        en == sn || sn.starts_with(en) || en.starts_with(sn)
+                    }
+                }
+            });
+            if let Some((k, e)) = found {
+                taken[k] = true;
+                s.cpu_ns = e.cpu_ns;
+            }
+        }
     }
 }
 
 #[cfg(windows)]
 use os::{name_current, snapshot};
+
+/// The calling thread's name for reports: the one it was started or
+/// described with, else `title-<start address>` (the census's role name),
+/// else empty.
+pub fn current_name() -> String {
+    if let Some(name) = std::thread::current().name().filter(|n| !n.is_empty()) {
+        return name.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        // SAFETY: the calling thread's pseudo-handle.
+        let described =
+            unsafe { os::description(windows_sys::Win32::System::Threading::GetCurrentThread()) };
+        if !described.is_empty() {
+            return described;
+        }
+    }
+    match current_start() {
+        0 => String::new(),
+        start => role_name(start),
+    }
+}
 
 /// The calling thread's Win32 start address (0: unknown).
 pub(crate) fn current_start() -> u64 {
@@ -446,5 +535,11 @@ mod tests {
             .find(|s| s.tid == me)
             .expect("this thread in the snapshot");
         assert_ne!(mine.start, 0, "a start address");
+        // `GetThreadTimes` gives zeroes under this Wine; the fill brings
+        // this thread's time where mangrovemsc has the call.
+        assert!(
+            mine.cpu_ns > 0 || !mangrove_metal::Msc::get().is_some_and(|m| m.has_thread_cpu()),
+            "this thread's CPU time"
+        );
     }
 }

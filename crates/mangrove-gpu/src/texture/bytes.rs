@@ -36,6 +36,53 @@ enum C {
 
 const N: usize = C::MadeInPlace as usize + 1;
 
+/// The parts of a texture refresh's upload work that [`time`] splits
+/// (`MANGROVE_TEXTURE_BYTES=1`; no diagnostics feature needed).
+#[derive(Clone, Copy)]
+pub(super) enum Part {
+    /// Reading the changed title pages (taking them, copying them).
+    Read,
+    /// Hashing spans to see whether they changed.
+    Hash,
+    /// Taking staging space (`staging_space`, a chunk's lock, new chunks).
+    Space,
+    /// The CPU detile into staging.
+    Detile,
+    /// Recording the copies of the staged bytes into the host texture.
+    Copies,
+}
+
+const PARTS: usize = Part::Copies as usize + 1;
+const PART_NAMES: [&str; PARTS] = [
+    "reading changed pages",
+    "hashing",
+    "taking staging space",
+    "detiling",
+    "recording copies",
+];
+
+/// Nanoseconds and calls of each part since the last frame report. The
+/// refreshes run on several threads (the texture workers, the submit
+/// worker), so the sums are thread time, not elapsed time.
+static PART_NS: [[AtomicU64; 2]; PARTS] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; PARTS];
+
+/// Times a part until dropped; nothing with the counts off.
+pub(super) struct Timer(Option<(Part, std::time::Instant)>);
+
+pub(super) fn time(part: Part) -> Timer {
+    Timer(on().then(|| (part, std::time::Instant::now())))
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        if let Some((part, started)) = self.0.take() {
+            let p = &PART_NS[part as usize];
+            p[0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+            p[1].fetch_add(1, Relaxed);
+        }
+    }
+}
+
 /// Since the last frame report.
 static COUNTS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -104,6 +151,22 @@ pub(crate) fn log(frames: f64) {
         return;
     }
     let c = COUNTS.each_ref().map(|a| a.swap(0, Relaxed));
+    let parts: Vec<String> = PART_NS
+        .iter()
+        .zip(PART_NAMES)
+        .map(|(p, name)| {
+            let (ns, calls) = (p[0].swap(0, Relaxed), p[1].swap(0, Relaxed));
+            format!(
+                "{name} {:.2} ms ({:.1} calls)",
+                ns as f64 / 1e6 / frames,
+                calls as f64 / frames
+            )
+        })
+        .collect();
+    tracing::info!(
+        "texture upload work per frame, thread time summed over the workers (MANGROVE_TEXTURE_BYTES=1): {}",
+        parts.join(", ")
+    );
     let n = |k: C| c[k as usize] as f64 / frames;
     let mb = |k: C| c[k as usize] as f64 / 1e6 / frames;
     tracing::info!(

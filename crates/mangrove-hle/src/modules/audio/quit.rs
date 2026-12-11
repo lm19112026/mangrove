@@ -424,6 +424,10 @@ fn raw_line(text: &str) {
 /// the file, which then ends the title gently. Returns once the clients are
 /// tracked, before the title runs.
 pub fn start() {
+    if mangrove_metal::shutdown_signal::enabled() {
+        // SAFETY: registers a handler of the right type.
+        unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(ctrl), 1) };
+    }
     let Some(value) = std::env::var_os(VARIABLE).filter(|v| !v.is_empty()) else {
         return;
     };
@@ -465,6 +469,15 @@ pub fn start() {
             "audio setup took over 10 s; the quit file is watched once it is done"
         ),
     }
+}
+
+/// Console control events (Wine maps SIGINT to Ctrl-C; a close or logoff too):
+/// the shared events are raised so no GPU work stays blocked, then the default
+/// handling ends the process. A plain SIGTERM that Wine turns straight into a
+/// process kill reaches no handler: the harness sends the quit file first.
+unsafe extern "system" fn ctrl(_event: u32) -> i32 {
+    mangrove_metal::shutdown_signal::signal_all_now();
+    0
 }
 
 /// Ends every thread of this process but those in `keep`, until none is left.
@@ -518,8 +531,22 @@ fn end_other_threads(keep: &[u32]) -> usize {
 /// submits Metal work). Before the log and the heap are held, which a
 /// thread finishing its encoding may need.
 fn settle_metal() -> (u32, Option<u32>) {
+    // MANGROVE_SHUTDOWN_SIGNAL_ALL: no flight stays blocked on a shared event
+    // value that the threads about to stop would have signalled. Before the
+    // gate (encoders in progress may wait for it) and again after it (waits
+    // encoded meanwhile), then the flights land.
+    let early = mangrove_metal::shutdown_signal::signal_all_now();
     let encoding = mangrove_metal::encoding::close(ENCODING_LIMIT);
-    let flights = mangrove_metal::encoding::land(LANDING_LIMIT);
+    let late = mangrove_metal::shutdown_signal::signal_all_now();
+    if early + late != 0 {
+        tracing::info!(early, late, "quit: shared events raised to their largest pending wait");
+    }
+    // MANGROVE_QUIT_DRAIN lands the flights with its own, longer total limit.
+    let flights = mangrove_metal::encoding::land(if mangrove_metal::quit_drain::enabled() {
+        mangrove_metal::quit_drain::TOTAL_LIMIT
+    } else {
+        LANDING_LIMIT
+    });
     if encoding != 0 {
         tracing::warn!(
             encoding,

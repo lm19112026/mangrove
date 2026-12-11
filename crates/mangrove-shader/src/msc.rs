@@ -182,6 +182,22 @@ fn bounds_check(dxil: &[u8]) -> bool {
     )
 }
 
+/// The private-data part (`PRIV`) of a container whose program proves its
+/// reads of buffer views in bounds itself (`emit::BoundsProof`,
+/// `lower::bounds`): it runs without the converter's checks.
+pub(crate) use crate::emit::BOUNDS_PROVEN;
+
+/// Whether `dxil` is a container with the [`BOUNDS_PROVEN`] part.
+fn proven_in_bounds(dxil: &[u8]) -> bool {
+    crate::dxbc::Container::parse(dxil)
+        .ok()
+        .and_then(|c| {
+            c.part(crate::dxbc::FourCC(*b"PRIV"))
+                .map(|p| p.data == BOUNDS_PROVEN)
+        })
+        .unwrap_or(false)
+}
+
 /// The first 8 bytes of a DXIL container's digest, in hex: the name the
 /// profile lines and the dumps give a program (`cs 6ac953aa2863ac89`).
 fn digest(dxil: &[u8]) -> String {
@@ -198,7 +214,7 @@ fn digest(dxil: &[u8]) -> String {
 /// commas or spaces, `cs ` and `0x` prefixes allowed, case ignored); a
 /// shader is left without the check only if its digest is in the list.
 fn bounds_check_from(dxil: &[u8], all: Option<&str>, listed: Option<&str>) -> bool {
-    if all == Some("0") {
+    if all == Some("0") || proven_in_bounds(dxil) {
         return false;
     }
     let Some(listed) = listed else {

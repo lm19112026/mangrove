@@ -374,6 +374,15 @@ pub(crate) mod stand_in {
     }
 }
 
+/// The tests that submit work on our queues, one at a time: they count
+/// the process's command buffers (`submit::committed_seq`) or the heaps
+/// released, and another test's work in between would move those counts.
+#[cfg(test)]
+pub(crate) fn one_queue_test() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Heaps released so far, by Metal heap.
 #[cfg(test)]
 pub(crate) static RELEASED: Mutex<Vec<Handle>> = Mutex::new(Vec::new());

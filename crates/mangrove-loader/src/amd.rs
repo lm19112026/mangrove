@@ -361,6 +361,35 @@ fn wake_wait(line: *const u64, target: u64) {
     WAITED[2].fetch_add(woken, Relaxed);
 }
 
+/// Sleeps until a fence value was written or `ms` have passed, whichever is
+/// first (`title_patches`' `sleep-to-event`): on `word`, an epoch another
+/// module of the process bumps and wakes (our D3D12's), else on this
+/// module's own, which mangrove-gpu's fences bump through [`fence_moved`]
+/// (that hook must be set: `mangrove_gpu::fence::on_moved`). Spurious wake-ups
+/// are fine: the title's poll tests its condition again.
+#[cfg(windows)]
+pub fn sleep_until_fence_moves(word: Option<*const u32>, ms: u32) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let Some((wait_on, _)) = ntdll_waits() else {
+        // SAFETY: a plain sleep.
+        unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
+        return;
+    };
+    let ours = word.is_none();
+    let word = word.unwrap_or(FENCE_EPOCH.as_ptr());
+    if ours {
+        FENCE_WAITERS.fetch_add(1, SeqCst);
+    }
+    // SAFETY: a word of the process that stays mapped.
+    let seen = unsafe { word.read_volatile() };
+    let timeout = -10_000 * i64::from(ms.max(1));
+    // SAFETY: as above, and a relative timeout of ours.
+    unsafe { wait_on(word, &seen, 4, &timeout) };
+    if ours {
+        FENCE_WAITERS.fetch_sub(1, SeqCst);
+    }
+}
+
 /// `insertq dst, src, length, index` (`f2 [rex] 0f 78 /r ib ib`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Insert {

@@ -32,6 +32,8 @@ mod mem_census;
 mod memline;
 #[cfg(windows)]
 mod memtel;
+mod filter_local;
+mod refresh_cost;
 mod refresh_split;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
@@ -50,6 +52,10 @@ mod slot_set;
 // Plain std, so its tests run everywhere.
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+#[cfg(windows)]
+pub mod frame_note;
+#[cfg(windows)]
+pub mod hud_native;
 #[cfg(any(windows, test))]
 mod slot_table;
 #[cfg(windows)]
@@ -59,12 +65,19 @@ mod stall;
 mod caption;
 #[cfg(any(all(windows, feature = "diagnostics"), test))]
 mod capture_after;
+// Metal's GPU capture of presented frames, off without the switch. Public:
+// the end-to-end test (`tests/gpu_capture.rs`) asks its own proof of it.
+pub mod gpu_capture;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod census_fast;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod census_maps;
+// The page-mapping copies' churn counters (MANGROVE_MAP_POOL); plain std,
+// and the queues' non-Windows path maps pages too. The xmem side
+// (mangrove-hle) pushes through it.
+pub mod churn;
 #[cfg(windows)]
 mod composite;
 #[cfg(windows)]
@@ -166,11 +179,12 @@ pub mod root;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+pub mod shader2;
 #[cfg(windows)]
 mod shadow;
 #[cfg(any(windows, test))]
 mod slow_frames;
-// The software page table of streamed memory (`MANGROVE_SOFT_PAGES`, off by
+// The software page table of streamed memory (`MANGROVE_SOFT_PAGES`, on by
 // default): the queue's page-mapping copies go into a table of ours, pages
 // mapped when touched (ReVIctory, victory-hle xmem soft).
 #[cfg(windows)]
@@ -204,10 +218,14 @@ mod title_split;
 // `#![allow(dead_code)]` covers the Mac too (a second one here repeated
 // it, and a repeated attribute is an error).
 mod title_priority;
+// The title's threads' classes by role (MANGROVE_THREAD_QOS, D5 / P-A3);
+// applied where title_priority looks at a thread.
+mod thread_qos;
 // Per-thread CPU a frame and names for the title's threads
 // (MANGROVE_THREAD_CENSUS=1, MANGROVE_THREAD_NAMES=1; D5 step 1).
 #[cfg_attr(not(windows), allow(dead_code))]
 mod thread_census;
+pub use thread_census::current_name as current_thread_name;
 // Which kinds of core our busy threads run on, from the Mac's kernel, and
 // the submit worker raised onto the fastest (`MANGROVE_CORES`).
 pub mod cores;
@@ -298,6 +316,35 @@ pub(crate) fn under_wine() -> bool {
     *WINE.get_or_init(shader_cache::under_wine)
 }
 
+/// `MANGROVE_NO_VOLUME_QUERY=1` (off by default): the pipeline workers'
+/// file calls that Wine answers through its mount manager
+/// (`File::metadata`, `fs::metadata`, `Path::is_file`, `fs::read`'s size
+/// hint, `canonicalize`) are replaced by ones that are not (a seek for the
+/// length, an open, no size hint). Such a call's completion runs as a system
+/// APC inside Wine's virtual memory lock; under Rosetta a thread was paused
+/// there by SIGUSR1 with the lock held, and every other thread then waited
+/// on it for good (#50; seen again in n128-spikes-s3-a: `mangrove-pipelines-0`
+/// in `NtQueryVolumeInformationFile`, nine threads on `virtual_mutex`).
+pub fn no_volume_query() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MANGROVE_NO_VOLUME_QUERY").is_some_and(|v| v != "0"))
+}
+
+/// `file`'s length: its metadata, or with [`no_volume_query`] a seek to the
+/// end and back (the file's position is kept).
+pub fn file_len(file: &mut std::fs::File) -> std::io::Result<u64> {
+    use std::io::{Seek, SeekFrom};
+    if !no_volume_query() {
+        return file.metadata().map(|m| m.len());
+    }
+    let here = file.stream_position()?;
+    let end = file.seek(SeekFrom::End(0))?;
+    if end != here {
+        file.seek(SeekFrom::Start(here))?;
+    }
+    Ok(end)
+}
+
 /// A whole file, read without asking for its size or other metadata.
 /// `std::fs::read` and `read_to_end` call `File::metadata()`, which Wine
 /// answers with `NtQueryVolumeInformationFile`: an ioctl to its mount
@@ -350,5 +397,23 @@ mod read_file_tests {
             assert_eq!(super::read_file(&path).unwrap(), data, "{len} bytes");
         }
         assert!(super::read_file(&dir.path().join("missing")).is_err());
+    }
+
+    /// `file_len` by seeking keeps the position and reports the length (the
+    /// switch is read once per process, so the seek path is run directly).
+    #[test]
+    fn a_seek_length_keeps_the_position() {
+        use std::io::{Read, Seek, SeekFrom};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        file.seek(SeekFrom::Start(3)).unwrap();
+        let end = file.seek(SeekFrom::End(0)).unwrap();
+        file.seek(SeekFrom::Start(3)).unwrap();
+        assert_eq!(end, super::file_len(&mut file).unwrap());
+        let mut rest = String::new();
+        file.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "3456789");
     }
 }

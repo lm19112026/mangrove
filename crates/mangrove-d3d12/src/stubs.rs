@@ -625,6 +625,10 @@ impl ID3D12Device_Impl for Device_Impl {
             value: Mutex::new((initialvalue, Vec::new())),
             asked: std::sync::atomic::AtomicU64::new(initialvalue),
             gpu: Mutex::new(lanes::FenceGpu::default()),
+            completed: std::sync::atomic::AtomicU64::new(initialvalue),
+            reaching: std::sync::atomic::AtomicBool::new(false),
+            set_ns: std::sync::atomic::AtomicU64::new(0),
+            polled: std::sync::atomic::AtomicU64::new(initialvalue),
         }
         .into();
         hand_out(f, riid, ppfence)
@@ -906,6 +910,7 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         numcommandlists: u32,
         ppcommandlists: *const Option<ID3D12CommandList>,
     ) {
+        fencetime::touch();
         // SAFETY: the caller's array of this many lists.
         let lists = unsafe { std::slice::from_raw_parts(ppcommandlists, numcommandlists as usize) };
         let _one = debug::serial();
@@ -935,7 +940,15 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         // Where passes' attachments are counted (`actions`), the lists'
         // commands are taken first: what follows a pass's last draw in the
         // submission decides its store actions.
-        if actions::counting() {
+        // `MANGROVE_ENCODE_PARALLEL=<n>`: `MANGROVE_FRAME_BUDGET=1`'s counting
+        // alone does not need the walk in order (each part looks ahead in all
+        // the lists, `parallel::encode`); `check` keeps the walk.
+        let ordered = if parallel::config().relaxed && !parallel::config().check {
+            actions::counting_in_order()
+        } else {
+            actions::counting()
+        };
+        if ordered {
             let all: Vec<std::sync::Arc<Recorded>> = lists
                 .iter()
                 .flatten()
@@ -950,6 +963,10 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
                 })
                 .collect();
             batch.cursor.lists(&all);
+            // `check`: the plan of a walk that only counts.
+            let planned = (parallel::config().check && !actions::counting_in_order())
+                .then(|| parallel::plan(&all, &batch));
+            let began = std::time::Instant::now();
             for (i, recorded) in all.iter().enumerate() {
                 repeat::executed(&recorded.cmds);
                 let _t = prof::time(prof::P::Run);
@@ -957,12 +974,15 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
                 exec::run(recorded, &mut exec_state, &mut batch);
                 submit::add(submit::S::Lists, 1);
             }
+            if let Some(planned) = planned {
+                planned.observe(began.elapsed());
+            }
         }
         // Taken first, then encoded: in parts on several threads where the
         // submission is large enough (`parallel`, `MANGROVE_D3D12_ENCODE_THREADS`),
         // else one list after another as before.
         let mut all: Vec<std::sync::Arc<Recorded>> = Vec::with_capacity(lists.len());
-        for list in lists.iter().flatten().filter(|_| !actions::counting()) {
+        for list in lists.iter().flatten().filter(|_| !ordered) {
             if let Ok(list) = list.cast_object_ref::<List>() {
                 // A closed list may be executed again, so it keeps its
                 // commands: shared with this encoding where lean, else
@@ -982,14 +1002,21 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
             }
         }
         submit::add(submit::S::Lists, all.len() as u64);
-        if let Some(cuts) = parallel::plan(&all, &batch) {
+        let planned = parallel::plan(&all, &batch);
+        if let Some(cuts) = &planned.cuts {
             let _t = prof::time(prof::P::Run);
-            parallel::encode(&mut batch, all, &cuts);
+            parallel::encode(&mut batch, all, cuts);
         } else {
-            for recorded in &all {
+            let began = std::time::Instant::now();
+            // Counting without the walk above (`MANGROVE_ENCODE_PARALLEL`):
+            // the look ahead has the lists all the same.
+            batch.cursor.lists(&all);
+            for (i, recorded) in all.iter().enumerate() {
                 let _t = prof::time(prof::P::Run);
+                batch.cursor.list = i;
                 exec::run(recorded, &mut exec_state, &mut batch);
             }
+            planned.observe(began.elapsed());
         }
         // Commits what is left.
         let last = prof::time(prof::P::Last);
@@ -1012,6 +1039,7 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         pfence: windows_core::Ref<ID3D12Fence>,
         value: u64,
     ) -> windows_core::Result<()> {
+        fencetime::touch();
         let queue = std::ptr::from_ref(self) as usize;
         // With a second lane, the fence's event too (`lanes`).
         if lanes::active()
@@ -1023,6 +1051,7 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         submit::signal(queue, pfence.ok()?, value)
     }
     fn Wait(&self, pfence: windows_core::Ref<ID3D12Fence>, value: u64) -> windows_core::Result<()> {
+        fencetime::touch();
         let queue = std::ptr::from_ref(self) as usize;
         // With a second lane, a wait for another lane's (or the CPU's)
         // signal holds this lane on the GPU (`lanes`).
@@ -1108,6 +1137,7 @@ impl ID3D12Pageable_Impl for Allocator_Impl {}
 
 impl ID3D12CommandAllocator_Impl for Allocator_Impl {
     fn Reset(&self) -> windows_core::Result<()> {
+        fencetime::touch();
         Ok(())
     }
 }
@@ -1837,12 +1867,28 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
             }
             return;
         }
+        if labels::on() {
+            if let Some(name) = pix_name(metadata, pdata, size) {
+                self.push(Cmd::Event(labels::Event::Marker(name.into())));
+            }
+            return;
+        }
         stub("ID3D12GraphicsCommandList::SetMarker");
     }
     fn BeginEvent(&self, metadata: u32, pdata: *const core::ffi::c_void, size: u32) {
+        // `MANGROVE_ENCODER_LABELS=1`: kept to name the encoders after it.
+        if labels::on() {
+            let name = pix_name(metadata, pdata, size).unwrap_or_else(|| "event".into());
+            self.push(Cmd::Event(labels::Event::Begin(name.into())));
+            return;
+        }
         stub("ID3D12GraphicsCommandList::BeginEvent");
     }
     fn EndEvent(&self) {
+        if labels::on() {
+            self.push(Cmd::Event(labels::Event::End));
+            return;
+        }
         stub("ID3D12GraphicsCommandList::EndEvent");
     }
     fn ExecuteIndirect(
@@ -2075,7 +2121,25 @@ impl ID3D12Pageable_Impl for Fence_Impl {}
 
 impl ID3D12Fence_Impl for Fence_Impl {
     fn GetCompletedValue(&self) -> u64 {
-        self.value.lock().unwrap_or_else(|e| e.into_inner()).0
+        use std::sync::atomic::Ordering::SeqCst;
+        // `MANGROVE_FENCE_EARLY=poll`: without the lock, unless a reach is
+        // setting events now (one woken by it then sees the value too).
+        let v = if fencetime::early().poll && !self.reaching.load(SeqCst) {
+            self.completed.load(SeqCst)
+        } else {
+            self.value.lock().unwrap_or_else(|e| e.into_inner()).0
+        };
+        if fencetime::latency() {
+            fencetime::touch();
+            if self.polled.fetch_max(v, SeqCst) < v {
+                fencetime::sample(
+                    fencetime::Stage::SetPoll,
+                    self.set_ns.load(SeqCst),
+                    fencetime::qpc_ns(),
+                );
+            }
+        }
+        v
     }
     fn SetEventOnCompletion(
         &self,
@@ -2085,6 +2149,8 @@ impl ID3D12Fence_Impl for Fence_Impl {
         use windows::Win32::System::Threading::{
             CreateEventW, INFINITE, SetEvent, WaitForSingleObject,
         };
+        fencetime::touch();
+        crate::waitsites::note(hevent.0 as isize);
         let mut v = self.value.lock().unwrap_or_else(|e| e.into_inner());
         if v.0 >= value {
             if !hevent.is_invalid() {
@@ -2100,16 +2166,26 @@ impl ID3D12Fence_Impl for Fence_Impl {
                 drop(v);
                 submit::waiting(self.to_interface(), value, true);
                 WaitForSingleObject(event, INFINITE);
+                if fencetime::latency() {
+                    fencetime::sample(
+                        fencetime::Stage::SetWake,
+                        self.set_ns.load(std::sync::atomic::Ordering::SeqCst),
+                        fencetime::qpc_ns(),
+                    );
+                }
                 let _ = CloseHandle(event);
             }
         } else {
             v.1.push((value, hevent));
+            // Under the fence's lock, before a reach can set it.
+            fencetime::event_given(hevent.0 as isize);
             drop(v);
             submit::waiting(self.to_interface(), value, false);
         }
         Ok(())
     }
     fn Signal(&self, value: u64) -> windows_core::Result<()> {
+        fencetime::touch();
         // As a queue's signal asks for it (the stall report).
         self.asked
             .fetch_max(value, std::sync::atomic::Ordering::Relaxed);
@@ -2381,4 +2457,14 @@ fn exact_transitions(barriers: &[D3D12_RESOURCE_BARRIER]) -> Vec<order::Transiti
         });
     }
     out
+}
+
+/// The name in a PIX event's data (`labels::decode_event`).
+fn pix_name(metadata: u32, pdata: *const core::ffi::c_void, size: u32) -> Option<String> {
+    if pdata.is_null() || size == 0 || size > 4096 {
+        return None;
+    }
+    // SAFETY: by the caller of the D3D12 method: `size` bytes at `pdata`.
+    let data = unsafe { std::slice::from_raw_parts(pdata.cast::<u8>(), size as usize) };
+    labels::decode_event(metadata, data)
 }

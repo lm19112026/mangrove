@@ -193,9 +193,17 @@ pub(crate) fn pipeline(
     };
     let entry = format!("{}\0", hand.entry);
     let name = std::ffi::CStr::from_bytes_with_nul(entry.as_bytes()).ok()?;
-    let pso = gpu
-        .wm
-        .compute_pipeline_in(gpu.device, library, name)
+    let hint =
+        mangrove_metal::tghint::plan_run(&format!("hand {}", hand.entry), Some(hand.threads));
+    let made = match (hint, gpu.msc) {
+        // SAFETY: our live device and library.
+        (Some(h), Some(msc)) => unsafe { msc.compute_hinted(gpu.wm, gpu.device, library, name, h) },
+        _ => gpu
+            .wm
+            .compute_pipeline_in(gpu.device, library, name)
+            .map_err(str::to_string),
+    };
+    let pso = made
         .inspect(|_| made_at(at, true))
         .inspect_err(|why| {
             made_at(at, false);
@@ -220,6 +228,7 @@ pub(crate) fn pipeline(
         args,
         args_len,
         static_samplers: pipeline::static_samplers(root),
+        access: crate::g2::root_access(root),
         icb_pso: 0,
         name: format!("hand {digest}"),
         graphics: None,

@@ -1098,6 +1098,8 @@ impl Program {
         d.close();
         host.execute(&[d]);
         crate::replay::record::present(number, Some((&self.target, common.0 as u32)), drawn);
+        // The GPU capture's frames, as the queue's pump tells it (`queue`).
+        crate::gpu_capture::present(number);
     }
 
     fn made(&self) -> Made {

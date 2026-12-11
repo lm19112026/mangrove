@@ -656,6 +656,55 @@ struct StatusArray {
 
 type Array = *mut Instance<StatusArray>;
 
+/// The title's wait for a read, as the per-frame line's reason for a long
+/// frame (`MangroveFrameNote`): from its first poll of a pending status
+/// entry to the next poll that finds one done, when the polls follow each
+/// other the way a `Sleep(1)` loop's do (a poll long after the last pending
+/// one starts nothing). One relaxed load per poll, none when nothing waits.
+mod stream_wait {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    /// Nanoseconds since the first call: the first pending poll of a wait
+    /// (0: none) and the last one.
+    static FROM: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    /// A poll later than this after the last pending one ends no wait.
+    const GAP_NS: u64 = 20_000_000;
+
+    fn now() -> u64 {
+        static BASE: OnceLock<Instant> = OnceLock::new();
+        // Plus one second so that no time is 0.
+        BASE.get_or_init(Instant::now).elapsed().as_nanos() as u64 + 1_000_000_000
+    }
+
+    /// A poll found its entry pending.
+    pub(super) fn pending() {
+        let t = now();
+        if t.saturating_sub(LAST.load(Relaxed)) > GAP_NS {
+            FROM.store(t, Relaxed);
+        }
+        LAST.store(t, Relaxed);
+    }
+
+    /// A poll found its entry done.
+    pub(super) fn done() {
+        if FROM.load(Relaxed) == 0 {
+            return;
+        }
+        let t = now();
+        let from = FROM.swap(0, Relaxed);
+        if from != 0 && t.saturating_sub(LAST.load(Relaxed)) <= GAP_NS {
+            #[cfg(windows)]
+            mangrove_gpu::frame_note::note(
+                mangrove_gpu::frame_note::Kind::Streaming,
+                std::time::Duration::from_nanos(t - from),
+            );
+        }
+    }
+}
+
 /// The result of the requests before entry `index`: pending, the first
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
@@ -664,6 +713,11 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     let result = entries
         .get(index as usize)
         .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire));
+    if result == E_PENDING {
+        stream_wait::pending();
+    } else {
+        stream_wait::done();
+    }
     if result == E_PENDING
         && let Some(scheduler) = scheduler()
     {
@@ -1479,6 +1533,11 @@ fn staging_bytes(request: &Request) -> u64 {
 /// is between priorities, by bytes: kept). On by default with the soft
 /// pages ([`MANGROVE_SOFT_PAGES`]); `MANGROVE_DSTORAGE_ORDER` overrides.
 fn order_oldest() -> bool {
+    // Each test of the scheduler names its order ([`tests::with_order`]).
+    #[cfg(test)]
+    if let Some(oldest) = tests::ORDER.with(std::cell::Cell::get) {
+        return oldest;
+    }
     static OLDEST: OnceLock<bool> = OnceLock::new();
     *OLDEST.get_or_init(|| {
         match std::env::var("MANGROVE_DSTORAGE_ORDER")
@@ -2966,8 +3025,29 @@ mod tests {
         lane.unsubmitted.push(Command::Read(r));
     }
 
+    thread_local! {
+        /// The order this test's thread schedules with (`None`: the
+        /// environment's and the soft pages' choice).
+        pub(super) static ORDER: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Runs `f` once with the fair order and once with the oldest-first
+    /// order (`true`).
+    fn with_order(f: impl Fn(bool)) {
+        for oldest in [false, true] {
+            ORDER.with(|o| o.set(Some(oldest)));
+            f(oldest);
+        }
+        ORDER.with(|o| o.set(None));
+    }
+
     #[test]
     fn priorities_share_by_bytes_about_tenfold() {
+        with_order(priorities_share_in);
+    }
+
+    fn priorities_share_in(oldest: bool) {
         let mut l = lanes(STAGING);
         l.lanes.insert(0, Lane::new(0, 4096));
         l.lanes.insert(1, Lane::new(1, 4096));
@@ -2987,22 +3067,41 @@ mod tests {
         // Normal gets about a tenth of what high and real-time get together.
         assert_eq!(started[1] + started[2], 300, "{started:?}");
         assert_eq!(started[0], 30, "{started:?}");
-        assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
+        if !oldest {
+            // Fair: the two lanes of the class take turns. Oldest first
+            // starts the older lane's batch before the other's.
+            assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
+        }
     }
 
     #[test]
     fn staging_bounds_compressed_bytes_in_flight() {
+        with_order(staging_bounds);
+    }
+
+    fn staging_bounds(oldest: bool) {
         let mut l = lanes(100);
         l.lanes.insert(0, Lane::new(0, 64));
         read(&mut l, 0, ZLIB, 60);
         read(&mut l, 0, ZLIB, 60);
         read(&mut l, 0, 0, 1000); // raw: straight to its destination
         l.submit(0);
-        let first = l.start().unwrap();
-        assert!(l.start().is_none(), "60 + 60 > 100");
-        l.finish(&first, Ok(()));
-        let second = l.start().unwrap();
-        let raw = l.start().unwrap();
+        // Oldest first starts a batch's costliest read first: the raw one
+        // (1000 bytes read) before the small zlib ones.
+        let (first, second, raw);
+        if oldest {
+            raw = l.start().unwrap();
+            first = l.start().unwrap();
+            assert!(l.start().is_none(), "60 + 60 > 100");
+            l.finish(&first, Ok(()));
+            second = l.start().unwrap();
+        } else {
+            first = l.start().unwrap();
+            assert!(l.start().is_none(), "60 + 60 > 100");
+            l.finish(&first, Ok(()));
+            second = l.start().unwrap();
+            raw = l.start().unwrap();
+        }
         assert_eq!((second.staging, raw.staging), (60, 0));
         // Alone, a request larger than the buffer still runs.
         read(&mut l, 0, ZLIB, 500);

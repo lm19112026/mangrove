@@ -16,6 +16,9 @@ pub(crate) fn compute(
     if let Some(hand) = hand::pipeline(gpu, dxil, root, device.clone()) {
         return Ok(hand);
     }
+    // A variant translation (`MANGROVE_SHADER2`, chosen at translation by
+    // `mangrove-gpu`'s `shader2`) is logged here; the pipeline is made as any.
+    shader2::note(dxil);
     let msc = gpu.msc.ok_or_else(|| {
         stub("CreateComputePipelineState (no mangrovemsc)");
         windows_core::Error::from(E_FAIL)
@@ -47,12 +50,19 @@ pub(crate) fn compute(
     // The Metal function has the entry point's name: the first of the
     // candidates the library has (`main` for our translations).
     let archived = archive::on(gpu);
+    let digest = debug::digest(dxil);
+    // `MANGROVE_TG_HINT`: the shader's threadgroup size for Metal's
+    // register budget (`check` only says what it would set).
+    let hint = mangrove_metal::tghint::plan_run(&format!("cs {digest}"), converted.threads());
     let mut made: Result<Handle, String> = Err("no entry point".to_string());
     let mut made_as = None;
     for name in entry::candidates(dxil) {
-        made = match archived {
-            Some(msc) => archive::compute(msc, gpu, &converted.metallib, &name),
-            None => gpu
+        made = match (archived, gpu.msc.filter(|_| hint.is_some())) {
+            (Some(msc), _) => archive::compute(msc, gpu, &converted.metallib, &name, hint),
+            // A hint without the archive: still made by mangrovemsc, whose
+            // descriptor can carry it.
+            (None, Some(msc)) => archive::compute(msc, gpu, &converted.metallib, &name, hint),
+            (None, None) => gpu
                 .wm
                 .compute_pipeline(gpu.device, &converted.metallib, &name)
                 .map_err(str::to_string),
@@ -69,15 +79,15 @@ pub(crate) fn compute(
             windows_core::Error::from(E_INVALIDARG)
         })?;
     let (args, args_len) = layout(root, &[(dxil, &converted)]);
-    let name = format!("cs {}", debug::digest(dxil));
+    let name = format!("cs {digest}");
     if debug::on() {
         eprintln!("mangrove-d3d12: pipeline {name}");
     }
     // `MANGROVE_D3D12_ICB=1`: the twin an indirect command buffer's commands
     // may run.
-    let icb_pso = made_as
-        .filter(|_| icb::enabled(gpu))
-        .map_or(0, |name| icb::pipeline(gpu, &converted.metallib, &name));
+    let icb_pso = made_as.filter(|_| icb::enabled(gpu)).map_or(0, |name| {
+        icb::pipeline(gpu, &converted.metallib, &name, hint)
+    });
     Ok(Pipeline {
         device,
         pso,
@@ -86,6 +96,7 @@ pub(crate) fn compute(
         args,
         args_len,
         static_samplers: static_samplers(root),
+        access: crate::g2::root_access(root),
         name,
         graphics: None,
     })

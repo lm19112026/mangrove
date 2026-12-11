@@ -49,6 +49,7 @@ pub(super) mod records;
 mod retry;
 mod root_views;
 mod round_mode;
+mod bounds;
 mod thread_limits;
 mod typed_raw;
 mod wave_shape;
@@ -130,6 +131,22 @@ pub(crate) struct Shape {
     pub barriers: usize,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// A mutation for the exchange tests: every epoch exchange uses the
+    /// first copy of the words.
+    pub(crate) static BREAK_EPOCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the program last lowered on this thread holds: barriers written
+    /// and exchange sites with words of their own, for the offline census.
+    /// Test-only: the IR block of every exchange the last lowering made.
+    pub(crate) static EXCHANGE_LOG: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Test-only: for every exchange the last lowering made, its IR block and
+    /// instruction and the first instruction of the batch it could join (an
+    /// earlier exchange of the block whose position all its operands precede).
+    pub(crate) static EXCHANGE_SITES: std::cell::RefCell<Vec<(usize, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static LAST_LOWERED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
     /// Bit n: immediate sampler n is a comparison sampler.
@@ -186,6 +203,13 @@ pub(crate) struct Lowered {
     /// the exchanges between 32-lane halves.
     #[cfg(test)]
     pub barriers: usize,
+    /// The module as lowered, for the reference interpreter.
+    #[cfg(test)]
+    pub module: Module,
+    /// The function names of the calls written, with their counts.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub module_ops: std::collections::BTreeMap<String, usize>,
     /// `dx.op.waveReadLaneAt.i32` calls written.
     #[cfg(all(test, windows))]
     pub wave_read_lanes: usize,
@@ -281,11 +305,16 @@ pub(crate) struct Parts<'a> {
     /// With [`Lower::halves_rendezvous`]: sites downstream of a region's
     /// cycles meet too ([`Options::halves_wide_meet`](super::Options)).
     pub halves_wide_meet: bool,
+    /// [`Options::halves_exchange`](super::Options).
+    pub halves_exchange: u8,
     /// See [`Options::narrow_waves`](super::Options).
     pub narrow_waves: bool,
     /// A size query on a writable image asks for level 0, not an undefined
     /// level ([`Options::uav_size_level0`](super::Options)).
     pub uav_size_level0: bool,
+    /// The program of a pair sharing the work by a bounds proof
+    /// ([`super::BoundsProof`], `lower::bounds`).
+    pub bounds_proof: super::BoundsProof,
 }
 
 enum Stop {
@@ -409,6 +438,9 @@ struct Lower<'a> {
     root_views: Map<u32, V>,
     /// Each raw root SRV's farthest read, or unknown if it has a dynamic offset.
     root_srv_reads: BTreeMap<u8, Option<u32>>,
+    /// Raw loads through heap views that make their own robust form
+    /// (`lower::bounds`).
+    bounds_safe: Vec<V>,
     samplers: Vec<[u32; 4]>,
     descriptors: Map<(Site, bool), &'a Source>,
     scalar: Map<Site, Address>,
@@ -425,6 +457,8 @@ struct Lower<'a> {
     /// term), by base value, byte offset, dword, offset register, sampler
     /// heap and properties ([`Lower::entry_address`]).
     entry_handles: Map<(EntryAddress, u8, bool, (u32, u32)), V>,
+    /// `HalvesExchange::REMAT_HANDLES`: the same handles made once a block.
+    remat_handles: Map<(usize, EntryAddress, u8, bool, (u32, u32)), V>,
     /// Handles of descriptors chosen by control flow, made in their join
     /// block, by the choice (its `Debug` text), sampler heap and properties.
     join_handles: Map<(String, bool, (u32, u32)), V>,
@@ -509,6 +543,23 @@ struct Lower<'a> {
     half_ballots: Option<V>,
     /// The convergent f16 reduction exchange's third dword per half.
     half_lanes: Option<V>,
+    /// `HalvesExchange::SITE_SLOTS`: per IR block, whether each lane runs it
+    /// exactly once ([`barriers::once_per_lane`]), so an exchange in it can
+    /// use group-shared words of its own and need one barrier, not two.
+    /// Empty where the variant is off.
+    once_block: Vec<bool>,
+    /// The IR block each lowering block was made for, by lowering block
+    /// number ([`Lower::ir_of`]); empty where the variant is off.
+    block_ir: Vec<usize>,
+    /// `HalvesExchange::EPOCH`: whether the exchanges alternate between two
+    /// copies of their words (decided with the first, [`Lower::epoch_on`]),
+    /// and the per-host-wave count of exchanges that picks the copy.
+    epoch_mode: Option<bool>,
+    half_epoch: Option<V>,
+    /// Group-shared dwords the exchange sites of their own hold so far, and
+    /// how many there are ([`Lower::site_words`]).
+    site_dwords: u32,
+    sites: u32,
     /// In halves, a group of more than one host wave: the divergent
     /// regions where the halves can meet (`lower::meet`).
     meet: Option<meet::Meet>,
@@ -572,6 +623,9 @@ struct Lower<'a> {
     def_index: Map<Value, usize>,
     /// IR block being lowered.
     cur_ir: usize,
+    /// Test-only: index of the instruction being lowered in `cur_ir`.
+    #[cfg(test)]
+    cur_inst: usize,
     /// Whole-wave sections by block and start index.
     sections: HashMap<usize, HashMap<usize, super::wave::Section>>,
     /// Values written in a section that code outside it reads.
@@ -1101,6 +1155,7 @@ impl<'a> Lower<'a> {
             halves_only: BTreeSet::new(),
             root_views: Map::default(),
             root_srv_reads: BTreeMap::new(),
+            bounds_safe: Vec::new(),
             samplers: Vec::new(),
             descriptors: x
                 .res
@@ -1116,6 +1171,7 @@ impl<'a> Lower<'a> {
             waterfall_loads: x.res.waterfall.loads.iter().copied().collect(),
             handles: Map::default(),
             entry_handles: Map::default(),
+            remat_handles: Map::default(),
             join_handles: Map::default(),
             choosing_fixed: false,
             edges: Map::default(),
@@ -1156,6 +1212,16 @@ impl<'a> Lower<'a> {
             half_words: None,
             half_ballots: None,
             half_lanes: None,
+            once_block: if halves && x.halves_exchange & super::halves_exchange::SITE_SLOTS != 0 {
+                barriers::once_per_lane(p)
+            } else {
+                Vec::new()
+            },
+            block_ir: Vec::new(),
+            epoch_mode: None,
+            half_epoch: None,
+            site_dwords: 0,
+            sites: 0,
             meet,
             meet_plan,
             meet_found,
@@ -1212,6 +1278,8 @@ impl<'a> Lower<'a> {
                 at
             },
             cur_ir: 0,
+            #[cfg(test)]
+            cur_inst: 0,
             sections: HashMap::new(),
             section_out: Set::default(),
             code_table: None,
@@ -1752,8 +1820,19 @@ impl<'a> Lower<'a> {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
         }
+        if !self.once_block.is_empty() {
+            for (b, blk) in self.block.iter().enumerate() {
+                if let Some(blk) = *blk {
+                    if self.block_ir.len() <= blk {
+                        self.block_ir.resize(blk + 1, usize::MAX);
+                    }
+                    self.block_ir[blk] = b;
+                }
+            }
+        }
         for &b in &order {
             let Some(blk) = self.block[b] else { continue };
+            self.sync_block_ir();
             self.cur = blk;
             self.cur_ir = b;
             let preds: Vec<usize> = p.blocks[b]
@@ -1812,11 +1891,19 @@ impl<'a> Lower<'a> {
                 }
                 self.meet_masks(b, Some(i));
                 self.level = self.cur;
+                #[cfg(test)]
+                {
+                    self.cur_inst = i;
+                }
                 self.inst(b, i)?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
                         self.level = self.cur;
+                        #[cfg(test)]
+                        {
+                            self.cur_inst = j;
+                        }
                         self.section_inst(b, j, i);
                         self.mode16 = round16_after(&p.blocks[b].insts[j], self.mode16);
                     }
@@ -1840,6 +1927,8 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        // A program of a bounds-proof pair tests its reads first.
+        self.bounds_guard().map_err(|why| unsupported(0, why))?;
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -1945,6 +2034,11 @@ impl<'a> Lower<'a> {
             split_barriers: self.split_barriers.len(),
             #[cfg(test)]
             barriers: self.s.m.written_calls("dx.op.barrier"),
+            #[cfg(test)]
+            module_ops: {
+                LAST_LOWERED.with(|c| c.set((self.s.m.written_calls("dx.op.barrier"), self.sites as usize)));
+                self.s.m.written_op_names()
+            },
             #[cfg(all(test, windows))]
             wave_read_lanes: self.s.m.written_calls("dx.op.waveReadLaneAt.i32"),
             #[cfg(test)]
@@ -1999,6 +2093,8 @@ impl<'a> Lower<'a> {
             cbuffer_rows: self.s.m.written_calls("dx.op.cbufferLoadLegacy.i32"),
             #[cfg(test)]
             unary_f32: self.s.m.written_unary_f32_flushes(),
+            #[cfg(test)]
+            module: self.s.m.clone(),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -3255,6 +3351,17 @@ impl<'a> Lower<'a> {
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let exp = self.s.m.i32(0x7F80_0000);
         let izero = self.s.m.i32(0);
+        if self.x.halves_exchange & super::halves_exchange::LEGACY_COMPARE != 0 {
+            let smallest = self.s.m.f32(f32::MIN_POSITIVE.to_bits());
+            let tiny = |l: &mut Self, v: V| {
+                let magnitude = l.unary(6, v);
+                l.s.m.cmp(c, pred::OLT, magnitude, smallest)
+            };
+            let (az, bz) = (tiny(self, a), tiny(self, b));
+            let z = self.s.m.bin(c, Bin::Or, az, bz);
+            let zero = self.s.m.f32(0);
+            return self.s.m.select(c, z, zero, m);
+        }
         let is_zero = |l: &mut Self, v: V| {
             let bits = l.as_int(v);
             let e = l.s.m.bin(c, Bin::And, bits, exp);
@@ -6042,6 +6149,23 @@ impl<'a> Lower<'a> {
                 // (ActivateRays: 2,399 loads of one), and one handle made in
                 // the entry block serves them all.
                 let key = (address, *first, sampler, props);
+                if self.x.halves_exchange & super::halves_exchange::REMAT_HANDLES != 0 {
+                    let key = (self.cur, address, *first, sampler, props);
+                    if let Some(&h) = self.remat_handles.get(&key) {
+                        return Ok(h);
+                    }
+                    let h = match (!sampler).then(|| self.fixed_table(src)).flatten() {
+                        Some(place) => self.user_view_handle(place, props),
+                        None => {
+                            let at = self.cur;
+                            let index = self.entry_heap_index_at(at, address, *first, sampler);
+                            let index = self.buffer_guard(src, index, sampler, props);
+                            self.view_handle(src, index, sampler, false, props)
+                        }
+                    }?;
+                    self.remat_handles.insert(key, h);
+                    return Ok(h);
+                }
                 if let Some(&h) = self.entry_handles.get(&key) {
                     return Ok(h);
                 }
@@ -6294,8 +6418,19 @@ impl<'a> Lower<'a> {
 
     /// [`Lower::heap_index`] of a descriptor at a fixed address
     /// ([`Lower::entry_address`]), in the entry block.
-    fn entry_heap_index(&mut self, (param, offset): EntryAddress, first: u8, sampler: bool) -> V {
+    fn entry_heap_index(&mut self, address: EntryAddress, first: u8, sampler: bool) -> V {
         let entry = self.s.entry;
+        self.entry_heap_index_at(entry, address, first, sampler)
+    }
+
+    /// [`Self::entry_heap_index`] computed in block `entry`.
+    fn entry_heap_index_at(
+        &mut self,
+        entry: usize,
+        (param, offset): EntryAddress,
+        first: u8,
+        sampler: bool,
+    ) -> V {
         let base = match self.x.native.layout[param].root {
             RootType::Table => self.user_dword(param, 0),
             _ => self.s.m.i32(0),

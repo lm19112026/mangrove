@@ -79,7 +79,25 @@ type Mapped = Vec<(u64, u64)>;
 fn mapping_in_the_air(host: &Host, destination: u64) -> (Mapped, Mapped) {
     let word: &'static std::sync::atomic::AtomicU64 =
         Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0)));
-    mapping_in_the_air_writing(host, destination, word)
+    mapping_in_the_air_writing(host, destination, word, EARLY_NOT_EXPECTED)
+}
+
+/// How long a mapping that must wait for the landing is given to show up
+/// early (it never does; the window only has to be long enough to catch one
+/// that wrongly maps at once).
+const EARLY_NOT_EXPECTED: Duration = Duration::from_millis(500);
+
+/// How long a mapping that must run at once is given: it returns as soon as
+/// it has. (500 ms was too short for a submit worker another test's slow
+/// submission kept busy: 1 failure in 75 stage-6 runs at 4 threads.)
+const EARLY_EXPECTED: Duration = Duration::from_secs(10);
+
+/// [`mapping_in_the_air`] for a mapping over direct memory that must be made
+/// at once.
+fn mapping_in_the_air_at_once(host: &Host, destination: u64) -> (Mapped, Mapped) {
+    let word: &'static std::sync::atomic::AtomicU64 =
+        Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0)));
+    mapping_in_the_air_writing(host, destination, word, EARLY_EXPECTED)
 }
 
 /// [`mapping_in_the_air`], the flight's bottom-of-pipe write going into
@@ -88,6 +106,7 @@ fn mapping_in_the_air_writing(
     host: &Host,
     destination: u64,
     word: &std::sync::atomic::AtomicU64,
+    early_window: Duration,
 ) -> (Mapped, Mapped) {
     const UNMAPPED: u32 = 2;
     crate::resource::use_page_mapper(recording_mapper);
@@ -121,7 +140,7 @@ fn mapping_in_the_air_writing(
         S_OK
     );
     let start = Instant::now();
-    while MAPPED.lock().unwrap().is_empty() && start.elapsed() < Duration::from_millis(500) {
+    while MAPPED.lock().unwrap().is_empty() && start.elapsed() < early_window {
         std::thread::sleep(Duration::from_millis(1));
     }
     let early = MAPPED.lock().unwrap().clone();
@@ -163,7 +182,7 @@ fn a_mapping_over_direct_memory_does_not_land_the_flight_in_the_air() {
         crate::queue::direct_only_for_test(destination, 1),
         "direct only: (refused, shown twice, tracked, copies over it, widened) {why:?}"
     );
-    let (early, mapped) = mapping_in_the_air(host, destination);
+    let (early, mapped) = mapping_in_the_air_at_once(host, destination);
     assert_eq!(
         early,
         [(destination, 0)],
@@ -238,7 +257,7 @@ fn a_mapping_over_direct_memory_a_flight_writes_at_landing_lands_it_first() {
     assert!(crate::queue::direct_only_for_test(destination, 1));
     // SAFETY: an aligned word inside the span's committed memory.
     let word = unsafe { &*((destination + 0x100) as *const std::sync::atomic::AtomicU64) };
-    let (early, mapped) = mapping_in_the_air_writing(host, destination, word);
+    let (early, mapped) = mapping_in_the_air_writing(host, destination, word, EARLY_NOT_EXPECTED);
     // The gate holds a's work on the GPU only where the queue's Wait waits
     // on the GPU (D3DMetal); on our D3D12 a's work runs at once and the
     // mapping lands its flight itself before it maps. Either way, no mapping
@@ -303,7 +322,7 @@ fn a_texture_tracker_over_the_pages_lands_the_flight_first_only_without_the_swit
     }
     {
         let _over = OverTextures::set(true);
-        let (early, mapped) = mapping_in_the_air(host, destination);
+        let (early, mapped) = mapping_in_the_air_at_once(host, destination);
         assert_eq!(
             early,
             [(destination, 0)],

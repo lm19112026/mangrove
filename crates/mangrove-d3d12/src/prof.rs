@@ -15,7 +15,12 @@ use std::time::Instant;
 /// Whether the parts are timed.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MANGROVE_D3D12_ENCODE_PROFILE").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        // `MANGROVE_LAUNCH_WAITS=1` (mangrove-gpu's launch-path wait stats)
+        // turns the parts on too: its waits are parts of this line.
+        std::env::var("MANGROVE_D3D12_ENCODE_PROFILE").is_ok_and(|v| v == "1")
+            || std::env::var("MANGROVE_LAUNCH_WAITS").is_ok_and(|v| !v.is_empty() && v != "0")
+    })
 }
 
 /// A part of `ExecuteCommandLists`.
@@ -54,9 +59,14 @@ pub(crate) enum P {
     DrawMetal,
     DispatchMetal,
     NewChunk,
+    // Waits for the GPU or for another part.
+    DrainWait,
+    TurnWait,
+    ReleaseWait,
+    RunsWait,
 }
 
-const PARTS: usize = P::NewChunk as usize + 1;
+const PARTS: usize = P::RunsWait as usize + 1;
 
 const NAMES: [&str; PARTS] = [
     "residency set",
@@ -89,6 +99,10 @@ const NAMES: [&str; PARTS] = [
     "Metal calls of draws",
     "Metal calls of dispatches",
     "new arena chunks",
+    "WAIT: lane idle for a drain (CPU read of records, clear, geometry)",
+    "WAIT: the part before to commit (parallel encode turn)",
+    "WAIT: a hold's release",
+    "WAIT: Metal 4 runs before a command buffer",
 ];
 
 static NS: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];

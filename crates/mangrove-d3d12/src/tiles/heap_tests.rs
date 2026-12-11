@@ -26,9 +26,10 @@ fn skip(test: &str, why: &str) {
 
 /// Tests that make heaps go one at a time: a heap released frees its GPU
 /// addresses for the next one made, which [`BUFFERS`] then shows again.
+/// The same lock holds off the reserved-buffer tests that count command
+/// buffers: the work these tests submit would land in their counts.
 fn one() -> std::sync::MutexGuard<'static, ()> {
-    static ONE: Mutex<()> = Mutex::new(());
-    ONE.lock().unwrap_or_else(|e| e.into_inner())
+    super::one_queue_test()
 }
 
 /// Our device, with tiles on or off on this thread; `None` (skipped) where

@@ -430,7 +430,34 @@ static OPENING_CV: Condvar = Condvar::new();
 /// `virtual_mutex` while write-fault handlers remain completely independent of
 /// it. Never acquired while holding [`GUARDS`], and [`GUARDS`] is never
 /// acquired while holding this lock.
+///
+/// Why it exists (checked against the code and notes, 9 Dec 2026): purely a
+/// throttle. Wine's `virtual_mutex` already serializes every `VirtualProtect`,
+/// `VirtualQuery` and `GetWriteWatch` of the process, so this lock adds no
+/// exclusion any state depends on: the pages of a batch are marked in
+/// `Guards::guarding` (a different, authoritative record) before the lock is
+/// taken, and the filter only reads. The old scope covered the filter
+/// (`GetWriteWatch` / `VirtualQuery` probes) and every `VirtualProtect` of a
+/// take. With `MANGROVE_PROTECT_FILTER_FREE=1` the filter runs before the lock;
+/// with `MANGROVE_PROTECT_LOCK_PER_CALL=1` the lock covers one
+/// `VirtualProtect` call at a time (and no filter). `MANGROVE_REFRESH_COST=1`
+/// itemizes the holders ([`crate::refresh_cost::ProtectSite`]).
 static PROTECT_SYSCALL: Mutex<()> = Mutex::new(());
+
+/// `MANGROVE_PROTECT_FILTER_FREE=1` (off by default): a take's runtime-page
+/// filter runs before taking [`PROTECT_SYSCALL`], not under it.
+fn protect_filter_free() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MANGROVE_PROTECT_FILTER_FREE"))
+}
+
+/// `MANGROVE_PROTECT_LOCK_PER_CALL=1` (off by default): [`PROTECT_SYSCALL`]
+/// is held around each single `VirtualProtect` call only, so other takes
+/// interleave between runs and the filter never runs under it.
+fn protect_lock_per_call() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MANGROVE_PROTECT_LOCK_PER_CALL"))
+}
 
 /// Number of virtual pages currently recorded in [`ALIAS_MIRROR`] so unaliased
 /// reads can skip locking entirely.
@@ -446,9 +473,61 @@ const ALIAS_CHUNK_SHIFT: u32 = 8;
 struct AliasMirror {
     map: BTreeMap<usize, Vec<usize>>,
     chunks: BTreeMap<usize, u32>,
+    /// `map` as runs, kept up to date page by page: `first -> (last, deltas)`
+    /// where every page `p` in `[first, last)` shows the same memory as the
+    /// pages `p + delta` for each delta (sorted). A mapping of a long range
+    /// at another address is one run however many pages it has, and the
+    /// flights' footprints walk runs, not pages (35 ms a frame in the 4K
+    /// boat save when they walked pages, and when the run held one delta
+    /// each, because the pages shown at several addresses had to be walked).
+    runs: BTreeMap<usize, (usize, Arc<[isize]>)>,
 }
 
+/// Page refreshes of the run view, and the microseconds they took.
+pub(crate) static ALIAS_RUNS_BUILT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 impl AliasMirror {
+    /// Makes the run view say what `map` says of `page`.
+    fn refresh_runs(&mut self, page: usize) {
+        let started = std::time::Instant::now();
+        if let Some((&first, (last, deltas))) = self.runs.range(..=page).next_back()
+            && *last > page
+        {
+            let (last, deltas) = (*last, deltas.clone());
+            self.runs.remove(&first);
+            if first < page {
+                self.runs.insert(first, (page, deltas.clone()));
+            }
+            if page + 1 < last {
+                self.runs.insert(page + 1, (last, deltas));
+            }
+        }
+        if let Some(links) = self.map.get(&page).filter(|l| !l.is_empty()) {
+            let mut deltas: Vec<isize> =
+                links.iter().map(|&o| o as isize - page as isize).collect();
+            deltas.sort_unstable();
+            let (mut first, mut last) = (page, page + 1);
+            let mut shared: Arc<[isize]> = deltas.into();
+            if let Some((&pf, (pl, pd))) = self.runs.range(..page).next_back()
+                && *pl == page
+                && **pd == *shared
+            {
+                shared = pd.clone();
+                first = pf;
+                self.runs.remove(&pf);
+            }
+            if let Some((nl, nd)) = self.runs.get(&(page + 1))
+                && **nd == *shared
+            {
+                last = *nl;
+                self.runs.remove(&(page + 1));
+            }
+            self.runs.insert(first, (last, shared));
+        }
+        ALIAS_RUNS_BUILT[0].fetch_add(1, Ordering::Relaxed);
+        ALIAS_RUNS_BUILT[1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
     fn insert_link(&mut self, x: usize, y: usize) {
         let links = self.map.entry(x).or_default();
         if links.is_empty() {
@@ -457,6 +536,7 @@ impl AliasMirror {
         if !links.contains(&y) {
             links.push(y);
         }
+        self.refresh_runs(x);
     }
 
     fn dec_chunk(&mut self, page: usize) {
@@ -474,6 +554,7 @@ impl AliasMirror {
             return;
         };
         self.dec_chunk(page);
+        self.refresh_runs(page);
         for other in others {
             let empty = if let Some(links) = self.map.get_mut(&other) {
                 links.retain(|&p| p != page);
@@ -485,6 +566,7 @@ impl AliasMirror {
                 self.map.remove(&other);
                 self.dec_chunk(other);
             }
+            self.refresh_runs(other);
         }
     }
 
@@ -505,6 +587,7 @@ impl AliasMirror {
 static ALIAS_MIRROR: RwLock<AliasMirror> = RwLock::new(AliasMirror {
     map: BTreeMap::new(),
     chunks: BTreeMap::new(),
+    runs: BTreeMap::new(),
 });
 
 thread_local! {
@@ -926,6 +1009,37 @@ fn guards_in_place(first: usize, n: usize) -> bool {
         && !crate::direct::reserved_over(at, len)
 }
 
+/// `MANGROVE_FILTER_LOCAL_FIRST=1` (off by default): the runtime-page filter
+/// and `runtime_pages` ask what this process knows before they ask Wine.
+/// Each `GetWriteWatch` / `VirtualQuery` takes Wine's `virtual_mutex`, which
+/// the title's mapping calls and the faults that chain to Wine take too; in
+/// the heavy scene ~380 + ~250 of them a frame cost ~125 ms of thread time
+/// (n143), and they answered pages the runtime already knows: title memory
+/// read in place ([`guards_in_place`], whose `GetWriteWatch` always fails,
+/// that memory not being write-watched) and pages the table shows (no view
+/// there, so `VirtualQuery` only said "free or reserved", which counts as the
+/// runtime's).
+fn filter_local_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| fault_tracking() && crate::switch::on("MANGROVE_FILTER_LOCAL_FIRST"))
+}
+
+/// [`runtime_run`] with the real answers.
+fn runtime_run_now(first: usize, n: usize) -> bool {
+    let local_first = filter_local_first();
+    crate::filter_local::runtime_run(
+        first,
+        n,
+        local_first,
+        guards_in_place,
+        |first, n| crate::soft::all(first * PAGE, first.saturating_add(n).saturating_mul(PAGE)),
+        |first, n| {
+            crate::refresh_cost::protect_filter_call(false);
+            write_watched_range(first * PAGE, n * PAGE)
+        },
+    )
+}
+
 fn track_as(
     start: usize,
     len: usize,
@@ -1040,9 +1154,14 @@ fn runtime_pages(start: usize, end: usize, views: bool, in_place: bool) -> Vec<u
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // One pool holds it all (the common case; asking `VirtualQuery` costs
     // milliseconds in the runtime's big pools).
-    if write_watched_range(start & !(4096 - 1), end - (start & !(4096 - 1)))
-        || in_place && guards_in_place(first, last - first)
-    {
+    let in_place_pool = || in_place && guards_in_place(first, last - first);
+    let watched_pool = || write_watched_range(start & !(4096 - 1), end - (start & !(4096 - 1)));
+    // In-process answer first when asked to; the `||` makes the value the
+    // same either way.
+    let local_first = filter_local_first();
+    let pool =
+        (local_first && in_place_pool()) || watched_pool() || (!local_first && in_place_pool());
+    if pool {
         return (first..last).collect();
     }
     let (mut runtime, mut other) = (
@@ -1342,17 +1461,25 @@ impl Tracked {
         // A sorted list, not a set: one allocation instead of a node a page
         // (VIne 665f4ead5c).
         committed.reserve(whole.len());
-        protect_with_aliases(&mut g, &whole, &[], true, Some(&mut unmapped), |pages| {
-            let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Commit);
-            let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
-            for &page in pages {
-                changed.remove(&page);
-                committed.push(page);
-            }
-            set_dirty(self.changed.2, !changed.is_empty());
-            drop(changed);
-            self.changed.taken_many(pages);
-        });
+        protect_with_aliases(
+            &mut g,
+            &whole,
+            &[],
+            true,
+            Some(&mut unmapped),
+            crate::refresh_cost::ProtectSite::TakeMany,
+            |pages| {
+                let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Commit);
+                let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+                for &page in pages {
+                    changed.remove(&page);
+                    committed.push(page);
+                }
+                set_dirty(self.changed.2, !changed.is_empty());
+                drop(changed);
+                self.changed.taken_many(pages);
+            },
+        );
         {
             let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Unlock);
             drop(g);
@@ -1452,16 +1579,25 @@ impl Tracked {
             drop(waited);
             // This is the only call under this guard. The protection
             // routine already checks its current aliases before unlocking.
-            protect_with_aliases(&mut g, whole, &[], true, Some(&mut unmapped), |taken| {
-                let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Commit);
-                let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
-                for &page in taken {
-                    changed.remove(&page);
-                }
-                set_dirty(self.changed.2, !changed.is_empty());
-                drop(changed);
-                self.changed.taken_many(taken);
-            });
+            protect_with_aliases(
+                &mut g,
+                whole,
+                &[],
+                true,
+                Some(&mut unmapped),
+                crate::refresh_cost::ProtectSite::Take,
+                |taken| {
+                    let _t =
+                        crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Commit);
+                    let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+                    for &page in taken {
+                        changed.remove(&page);
+                    }
+                    set_dirty(self.changed.2, !changed.is_empty());
+                    drop(changed);
+                    self.changed.taken_many(taken);
+                },
+            );
             let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Unlock);
             drop(g);
         }
@@ -1575,16 +1711,24 @@ impl Tracked {
         }
         let mut g = guards();
         let others = aliases(&g, &tracked_pages);
-        protect_with_aliases(&mut g, &tracked_pages, &others, true, None, |taken| {
-            {
-                let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
-                for &page in taken {
-                    changed.remove(&page);
+        protect_with_aliases(
+            &mut g,
+            &tracked_pages,
+            &others,
+            true,
+            None,
+            crate::refresh_cost::ProtectSite::Taken,
+            |taken| {
+                {
+                    let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+                    for &page in taken {
+                        changed.remove(&page);
+                    }
+                    set_dirty(self.changed.2, !changed.is_empty());
                 }
-                set_dirty(self.changed.2, !changed.is_empty());
-            }
-            self.changed.taken_many(taken);
-        });
+                self.changed.taken_many(taken);
+            },
+        );
     }
 
     /// Whether any byte of page `page` (a page number) lies in the tracker's
@@ -1690,7 +1834,15 @@ impl Tracked {
 /// mapped (taken either way); a page that is mapped but cannot be guarded or
 /// was concurrently opened/cancelled is left out (it stays changed).
 fn protect(g: &mut Held, pages: &[usize]) -> Vec<usize> {
-    protect_with_aliases(g, pages, &[], false, None, |_| {})
+    protect_with_aliases(
+        g,
+        pages,
+        &[],
+        false,
+        None,
+        crate::refresh_cost::ProtectSite::Remap,
+        |_| {},
+    )
 }
 
 /// Guards `primary` (and, when `check_aliases` is true, every alias mapping of
@@ -1704,6 +1856,7 @@ fn protect_with_aliases(
     alias_pairs: &[(usize, usize)],
     check_aliases: bool,
     mut unmapped_pages: Option<&mut Vec<usize>>,
+    site: crate::refresh_cost::ProtectSite,
     mut on_commit: impl FnMut(&[usize]),
 ) -> Vec<usize> {
     use windows_sys::Win32::System::Memory::{
@@ -1828,11 +1981,15 @@ fn protect_with_aliases(
     // contiguous `GetWriteWatch` batching (#510) and uncommitted-region skips
     // (#523).
     drop(partition_t);
-    let (succeeded, unmapped_found) = g.unlock_for(|| {
-        let _syscall = {
+    let (succeeded, unmapped_found, soft_found) = g.unlock_for(|| {
+        let (filter_free, per_call) = (protect_filter_free(), protect_lock_per_call());
+        let lock_syscall = || {
             let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::ProtectLock);
-            PROTECT_SYSCALL.lock().unwrap_or_else(|e| e.into_inner())
+            crate::refresh_cost::lock_protect(&PROTECT_SYSCALL, site)
         };
+        // Default: the lock covers filter and protect loop. FILTER_FREE: the
+        // loop only. PER_CALL: one `VirtualProtect` at a time.
+        let _syscall_all = (!filter_free && !per_call).then(lock_syscall);
         #[cfg(feature = "diagnostics")]
         let _timed = Timed(std::time::Instant::now(), crate::copystat::C::ProtectUs);
         debug_assert!(
@@ -1853,6 +2010,7 @@ fn protect_with_aliases(
                 crate::refresh_split::Count::ProtectPages,
                 (to - from) as u64,
             );
+            let _call_lock = per_call.then(lock_syscall);
             let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Protect);
             // SAFETY: title memory; only its protection changes.
             let ok = unsafe {
@@ -1889,20 +2047,38 @@ fn protect_with_aliases(
         // (`MANGROVE_DIRECT_TEXTURES_TRACKED`) is guarded as a watched
         // pool's: plain committed memory to `query_runtime_region`, which
         // refusing it left those trackers never clean.
-        let (filtered, ends) = filter_runtime_pages(
-            &candidates,
-            &empty,
-            |first, count| {
-                write_watched_range(first * PAGE, count * PAGE) || guards_in_place(first, count)
-            },
-            query_runtime_region,
-        );
+        let (filtered, ends) = filter_runtime_pages(&candidates, &empty, runtime_run_now, |page| {
+            crate::refresh_cost::protect_filter_call(true);
+            query_runtime_region(page)
+        });
         drop(filter_t);
+        let _syscall_loop = (filter_free && !per_call).then(lock_syscall);
 
         let _loop_t = time_in_refresh(Part::ProtectLoop);
         let mut ok = BTreeSet::new();
         let mut unmapped_out = Vec::new();
         let mut run_taken = Vec::with_capacity(filtered.len());
+        // A page the runtime's table shows (`crate::soft`,
+        // MANGROVE_SOFT_PAGES) has no view at its address: nothing there
+        // to protect, and not unmapped either (it holds bytes, read
+        // through the table). Taken as it is; the table's changes, a fault
+        // that maps it and the writes the runtime tells of mark it changed.
+        let mut soft_out = Vec::new();
+        let (filtered, ends): (Vec<usize>, Vec<usize>) = if crate::soft::soft_any() {
+            filtered
+                .into_iter()
+                .zip(ends)
+                .filter(|&(page, _)| {
+                    let soft = crate::soft::any(page * PAGE, (page + 1) * PAGE);
+                    if soft {
+                        soft_out.push(page);
+                    }
+                    !soft
+                })
+                .unzip()
+        } else {
+            (filtered, ends)
+        };
         let mut i = 0;
         while i < filtered.len() {
             let first = i;
@@ -1923,7 +2099,7 @@ fn protect_with_aliases(
                 unmapped_region,
             );
         }
-        (ok, unmapped_out)
+        (ok, unmapped_out, soft_out)
     });
 
     let reconcile_t = time_in_refresh(Part::Reconcile);
@@ -1963,6 +2139,11 @@ fn protect_with_aliases(
         .filter(|p| !skip_commit_set.contains(p))
         .collect();
 
+    let soft_ok: BTreeSet<usize> = soft_found
+        .into_iter()
+        .filter(|p| !skip_commit_set.contains(p))
+        .collect();
+
     let mut newly_taken = Vec::with_capacity(pending_prim.len());
     for &p in &pending_prim {
         if skip_commit_set.contains(&p)
@@ -1973,7 +2154,7 @@ fn protect_with_aliases(
             continue;
         }
         let p_unmapped = unmapped_ok.contains(&p);
-        if !g.protected.contains(&p) && !p_unmapped {
+        if !g.protected.contains(&p) && !p_unmapped && !soft_ok.contains(&p) {
             continue;
         }
         if check_aliases
@@ -1983,7 +2164,9 @@ fn protect_with_aliases(
                     || is_busy(g, *a)
                     || is_opening(g, *a)
                     || g.guarding.contains_key(a)
-                    || (!g.protected.contains(a) && !unmapped_ok.contains(a))
+                    || (!g.protected.contains(a)
+                        && !unmapped_ok.contains(a)
+                        && !soft_ok.contains(a))
             })
         {
             continue;
@@ -2921,6 +3104,103 @@ pub(crate) fn alias_pages(at: usize, len: usize) -> Vec<usize> {
         .range(first..last)
         .flat_map(|(_, o)| o.iter().copied())
         .collect()
+}
+
+/// [`alias_pages`] as sorted, joined byte ranges `[from, to)`: a big aliased
+/// write is a few ranges (runs of pages that alias runs of pages), not one
+/// entry per page.
+#[cfg(test)]
+pub(crate) fn alias_spans(at: usize, len: usize) -> Vec<(usize, usize)> {
+    alias_spans_of(&[(at, at.saturating_add(len))])
+}
+
+/// [`alias_spans`] of many byte ranges `[from, to)` at once (one lock, one
+/// view, one sort): the footprints of flights have thousands of them.
+pub(crate) fn alias_spans_of(spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    if spans.is_empty() || ALIAS_COUNT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    let mirror = ALIAS_MIRROR.read().unwrap_or_else(|e| e.into_inner());
+    let (out, met) = alias_spans_in(&mirror, spans);
+    drop(mirror);
+    ALIAS_RUNS_BUILT[2].fetch_add(met, Ordering::Relaxed);
+    out
+}
+
+/// [`alias_spans_of`] on `mirror`, with the number of runs (times shifts)
+/// it met. Every shifted range goes into one list that is sorted once: a
+/// footprint meets 100k runs a call with as many distinct shifts, so
+/// anything per shift (lists, a merge by shifts) is quadratic or worse
+/// (n70: 745 ms a frame for a merge of per-shift lists).
+fn alias_spans_in(mirror: &AliasMirror, spans: &[(usize, usize)]) -> (Vec<(usize, usize)>, u64) {
+    let mut pages: Vec<(usize, usize)> = Vec::new();
+    for &(at, to) in spans {
+        if to <= at {
+            continue;
+        }
+        let (first, last) = (at / PAGE, to.div_ceil(PAGE));
+        let before = mirror.runs.range(..first).next_back().filter(|(_, r)| r.0 > first);
+        for (&from, (to, deltas)) in before.into_iter().chain(mirror.runs.range(first..last)) {
+            let (from, to) = (from.max(first), (*to).min(last));
+            for &delta in deltas.iter() {
+                pages.push(((from as isize + delta) as usize, (to as isize + delta) as usize));
+            }
+        }
+    }
+    let met = pages.len() as u64;
+    pages.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(pages.len().min(1 << 12));
+    for (from, to) in pages {
+        let (from, to) = (from.saturating_mul(PAGE), to.saturating_mul(PAGE));
+        match out.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    (out, met)
+}
+
+/// The index of the first of `queries` (byte ranges `[from, to)`) whose alias
+/// ranges (what [`alias_spans_of`] would give for it) share a byte with
+/// `target`, sorted, merged, page-aligned byte ranges. Exact as expanding
+/// and testing, but nothing is built: a footprint with ~100k alias runs is
+/// asked "does this range alias a write" per query, with one lock for all.
+pub(crate) fn alias_first_meeting(queries: &[(usize, usize)], target: &[(usize, usize)]) -> Option<usize> {
+    if queries.is_empty() || target.is_empty() || ALIAS_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let mirror = ALIAS_MIRROR.read().unwrap_or_else(|e| e.into_inner());
+    alias_first_meeting_in(&mirror, queries, target)
+}
+
+/// [`alias_first_meeting`] on `mirror`; no allocation.
+fn alias_first_meeting_in(mirror: &AliasMirror, queries: &[(usize, usize)], target: &[(usize, usize)]) -> Option<usize> {
+    let (low, high) = (target.first()?.0, target.last()?.1);
+    queries.iter().position(|&(at, to)| {
+        if to <= at {
+            return false;
+        }
+        let (first, last) = (at / PAGE, to.div_ceil(PAGE));
+        if !mirror.overlaps_chunks(first, last) {
+            return false;
+        }
+        let before = mirror.runs.range(..first).next_back().filter(|(_, r)| r.0 > first);
+        before
+            .into_iter()
+            .chain(mirror.runs.range(first..last))
+            .any(|(&from, (to, deltas))| {
+                let (from, to) = (from.max(first), (*to).min(last));
+                deltas.iter().any(|&delta| {
+                    let x = ((from as isize + delta).max(0) as usize).saturating_mul(PAGE);
+                    let y = ((to as isize + delta).max(0) as usize).saturating_mul(PAGE);
+                    // Cheap bounds before the search.
+                    x < high && y > low && {
+                        let i = target.partition_point(|&(_, end)| end <= x);
+                        target.get(i).is_some_and(|&(start, _)| start < y && x < y)
+                    }
+                })
+            })
+    })
 }
 
 /// Alias links `(page, linked_pages)` for pages in `[at, at + len)` under
@@ -4929,11 +5209,268 @@ pub(crate) mod tests {
         title_memory_remapped(b, 2 * PAGE);
     }
 
+    /// The run view says, page by page, what the map says, whatever the
+    /// order of changes, and neighbouring pages with the same shifts are one
+    /// run.
+    #[test]
+    fn alias_mirror_runs_follow_random_links_and_removals() {
+        fn empty() -> AliasMirror {
+            AliasMirror {
+                map: BTreeMap::new(),
+                chunks: BTreeMap::new(),
+                runs: BTreeMap::new(),
+            }
+        }
+        fn check(m: &AliasMirror) {
+            let mut from_runs: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            let mut prev: Option<(usize, &Arc<[isize]>)> = None;
+            for (&first, (last, deltas)) in &m.runs {
+                assert!(first < *last && !deltas.is_empty());
+                if let Some((end, d)) = prev {
+                    assert!(first >= end, "runs overlap");
+                    assert!(!(first == end && **d == **deltas), "runs not joined");
+                }
+                prev = Some((*last, deltas));
+                for p in first..*last {
+                    let mut links: Vec<usize> = deltas.iter().map(|d| (p as isize + d) as usize).collect();
+                    links.sort_unstable();
+                    from_runs.insert(p, links);
+                }
+            }
+            let mut sorted = m.map.clone();
+            for l in sorted.values_mut() {
+                l.sort_unstable();
+            }
+            assert_eq!(from_runs, sorted);
+        }
+        let mut m = empty();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for step in 0..4000 {
+            let x = 1000 + next(60);
+            if next(4) == 0 {
+                m.remove_page(x);
+            } else {
+                // Mostly a constant shift (runs), sometimes another address.
+                let y = if next(5) == 0 { 2000 + next(60) } else { x + 5000 };
+                let z = x + 9000;
+                m.insert_link(x, y);
+                m.insert_link(y, x);
+                if next(3) == 0 {
+                    m.insert_link(x, z);
+                    m.insert_link(z, x);
+                }
+            }
+            if step % 7 == 0 {
+                check(&m);
+            }
+        }
+        check(&m);
+        for p in 1000..1060 {
+            m.remove_page(p);
+            check(&m);
+        }
+    }
+
+    /// The merge of sorted shift lists gives what sorting every range does,
+    /// on random maps and footprints (sorted or not).
+    #[test]
+    fn alias_spans_merge_equals_the_sort_of_every_range() {
+        let mut m = AliasMirror {
+            map: BTreeMap::new(),
+            chunks: BTreeMap::new(),
+            runs: BTreeMap::new(),
+        };
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..300 {
+            let x = 100 + next(400);
+            let shift = [7000usize, 9000, 13000][next(3)];
+            for z in [x + shift, x + shift * 2].into_iter().take(1 + next(2)) {
+                m.insert_link(x, z);
+                m.insert_link(z, x);
+            }
+        }
+        let reference = |spans: &[(usize, usize)]| {
+            let mut pages: Vec<(usize, usize)> = Vec::new();
+            for &(at, to) in spans {
+                let (first, last) = (at / PAGE, to.div_ceil(PAGE));
+                for p in first..last {
+                    pages.extend(m.map.get(&p).into_iter().flatten().map(|&o| (o, o + 1)));
+                }
+            }
+            pages.sort_unstable();
+            let mut out: Vec<(usize, usize)> = Vec::new();
+            for (f, t) in pages {
+                let (f, t) = (f * PAGE, t * PAGE);
+                match out.last_mut() {
+                    Some(l) if f <= l.1 => l.1 = l.1.max(t),
+                    _ => out.push((f, t)),
+                }
+            }
+            out
+        };
+        for round in 0..400 {
+            let mut spans: Vec<(usize, usize)> = (0..1 + next(6))
+                .map(|_| {
+                    let at = (50 + next(500)) * PAGE + next(PAGE);
+                    (at, at + 1 + next(40 * PAGE))
+                })
+                .collect();
+            if round % 2 == 0 {
+                spans.sort_unstable();
+                let mut joined: Vec<(usize, usize)> = Vec::new();
+                for s in spans {
+                    match joined.last_mut() {
+                        Some(l) if s.0 < l.1 => l.1 = l.1.max(s.1),
+                        _ => joined.push(s),
+                    }
+                }
+                spans = joined;
+            }
+            assert_eq!(alias_spans_in(&m, &spans).0, reference(&spans), "{spans:?}");
+        }
+    }
+
+    /// `alias_first_meeting_in` answers as expanding the aliases and testing
+    /// the ranges does, on random maps (symmetric links) and queries.
+    #[test]
+    fn alias_first_meeting_matches_the_expanded_aliases() {
+        let mut m = AliasMirror {
+            map: BTreeMap::new(),
+            chunks: BTreeMap::new(),
+            runs: BTreeMap::new(),
+        };
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..250 {
+            let x = 100 + next(400);
+            let shift = [7000usize, 9000, 13000][next(3)];
+            let len = 1 + next(6);
+            for i in 0..len {
+                for z in [x + i + shift, x + i + shift * 2].into_iter().take(1 + next(2)) {
+                    m.insert_link(x + i, z);
+                    m.insert_link(z, x + i);
+                }
+            }
+        }
+        let mut hits = 0;
+        for _ in 0..3000 {
+            let query = |next: &mut dyn FnMut(usize) -> usize| {
+                let pool = if next(2) == 0 { 50 + next(550) } else { 6900 + next(14000) };
+                let at = pool * PAGE + next(PAGE);
+                (at, at + 1 + next(8 * PAGE))
+            };
+            let queries: Vec<(usize, usize)> = (0..1 + next(4)).map(|_| query(&mut next)).collect();
+            let mut target: Vec<(usize, usize)> = (0..1 + next(5))
+                .map(|_| {
+                    let shift = [0usize, 7000, 9000, 13000, 14000, 18000, 26000][next(7)];
+                    let at = (50 + next(550) + shift) * PAGE;
+                    (at, at + (1 + next(60)) * PAGE)
+                })
+                .collect();
+            target.sort_unstable();
+            let mut joined: Vec<(usize, usize)> = Vec::new();
+            for t in target {
+                match joined.last_mut() {
+                    Some(l) if t.0 <= l.1 => l.1 = l.1.max(t.1),
+                    _ => joined.push(t),
+                }
+            }
+            let expected = queries.iter().position(|q| {
+                let a = alias_spans_in(&m, &[*q]).0;
+                a.iter().any(|&(f, t)| {
+                    let i = joined.partition_point(|&(_, e)| e <= f);
+                    joined.get(i).is_some_and(|&(s, _)| s < t)
+                })
+            });
+            hits += expected.is_some() as usize;
+            assert_eq!(alias_first_meeting_in(&m, &queries, &joined), expected, "{queries:?} {joined:?}");
+        }
+        assert!(hits > 100 && hits < 2900, "the test must see both answers: {hits}");
+    }
+
+    /// Questions to a game-sized mirror (100k runs) cost far less than the
+    /// expansion: a batch of small queries and one over every run.
+    #[test]
+    fn alias_first_meeting_is_fast_with_100k_runs() {
+        let mut m = AliasMirror {
+            map: BTreeMap::new(),
+            chunks: BTreeMap::new(),
+            runs: BTreeMap::new(),
+        };
+        let runs = 100_000usize;
+        for i in 0..runs {
+            let first = 1000 + i * 4;
+            let delta = 10_000_000 + (i * 7919) as isize;
+            m.runs.insert(first, (first + 2, Arc::from(vec![delta])));
+            *m.chunks.entry(first >> ALIAS_CHUNK_SHIFT).or_insert(0) += 1;
+        }
+        // 100k target ranges that none of the shifted runs meet.
+        let target: Vec<(usize, usize)> = (0..runs).map(|i| ((i * 2 + 1) * PAGE, (i * 2 + 2) * PAGE)).collect();
+        let small: Vec<(usize, usize)> = (0..1000).map(|i| ((1000 + i * 400) * PAGE, (1002 + i * 400) * PAGE)).collect();
+        let started = std::time::Instant::now();
+        for q in &small {
+            assert!(alias_first_meeting_in(&m, std::slice::from_ref(q), &target).is_none());
+        }
+        let small_took = started.elapsed();
+        let started = std::time::Instant::now();
+        let all = [(1000 * PAGE, (1000 + runs * 4) * PAGE)];
+        assert!(alias_first_meeting_in(&m, &all, &target).is_none());
+        let all_took = started.elapsed();
+        assert!(small_took < std::time::Duration::from_millis(20), "1000 small queries: {small_took:?}");
+        assert!(all_took < std::time::Duration::from_millis(100), "one query over 100k runs: {all_took:?}");
+    }
+
+    /// A footprint meeting 100k runs, each with a shift of its own, is made
+    /// in well under a second (a merge by shifts took 745 ms a frame).
+    #[test]
+    fn alias_spans_of_many_runs_with_distinct_shifts_is_fast() {
+        let mut m = AliasMirror {
+            map: BTreeMap::new(),
+            chunks: BTreeMap::new(),
+            runs: BTreeMap::new(),
+        };
+        let runs = 100_000usize;
+        for i in 0..runs {
+            // Runs of 2 pages with a gap, each shifted by its own amount.
+            let first = 1000 + i * 4;
+            let delta = 10_000_000 + (i * 7919) as isize;
+            m.runs.insert(first, (first + 2, Arc::from(vec![delta])));
+        }
+        let spans = [(1000 * PAGE, (1000 + runs * 4) * PAGE)];
+        let started = std::time::Instant::now();
+        let (out, met) = alias_spans_in(&m, &spans);
+        assert_eq!(met, runs as u64);
+        assert!(!out.is_empty());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{} ms for {runs} runs",
+            started.elapsed().as_millis()
+        );
+    }
+
     #[test]
     fn alias_mirror_chunks_track_insert_gap_and_remap() {
         let mut m = AliasMirror {
             map: BTreeMap::new(),
             chunks: BTreeMap::new(),
+            runs: BTreeMap::new(),
         };
         let c0_p0 = 1usize << ALIAS_CHUNK_SHIFT;
         let c0_p2 = c0_p0 + 2;
@@ -4969,6 +5506,35 @@ pub(crate) mod tests {
         assert_eq!(alias_pages(a, PAGE), vec![b / PAGE]);
         assert_eq!(alias_pages(b + 2 * PAGE, PAGE), vec![(a + 2 * PAGE) / PAGE]);
         assert_eq!(alias_links(a, 3 * PAGE).len(), 2);
+        // The same pages as byte ranges, consecutive ones joined.
+        // Many consecutive pages aliasing consecutive pages are one range
+        // (the run view), a page with several links is on its own.
+        let (c, d) = (pool(40), pool(40));
+        for i in 0..40 {
+            title_memory_aliased(c + i * PAGE, &[d + i * PAGE]);
+        }
+        assert_eq!(alias_spans(c, 40 * PAGE), vec![(d, d + 40 * PAGE)]);
+        assert_eq!(alias_spans(c + 5 * PAGE, 3 * PAGE), vec![(d + 5 * PAGE, d + 8 * PAGE)]);
+        assert_eq!(alias_spans(c + 5 * PAGE + 8, 4), vec![(d + 5 * PAGE, d + 6 * PAGE)]);
+        // The span is what `alias_pages` says, page by page.
+        let pages: Vec<usize> = alias_pages(c, 40 * PAGE);
+        let mut by_page: Vec<(usize, usize)> = pages.iter().map(|p| (p * PAGE, (p + 1) * PAGE)).collect();
+        by_page.sort_unstable();
+        assert_eq!(by_page.first().copied().map(|f| f.0), Some(d));
+        assert_eq!(by_page.len(), 40);
+        // A change is seen by the cached view.
+        title_memory_remapped(c, 10 * PAGE);
+        assert_eq!(alias_spans(c, 40 * PAGE), vec![(d + 10 * PAGE, d + 40 * PAGE)]);
+        title_memory_remapped(c, 40 * PAGE);
+        title_memory_remapped(d, 40 * PAGE);
+        assert!(alias_spans(c, 40 * PAGE).is_empty());
+        free(c);
+        free(d);
+        assert_eq!(alias_spans(a, PAGE), vec![(b, b + PAGE)]);
+        assert_eq!(
+            alias_spans(a, 3 * PAGE),
+            vec![(b, b + PAGE), (b + 2 * PAGE, b + 3 * PAGE)]
+        );
 
         title_memory_remapped(a, PAGE);
         assert!(!aliased(a, PAGE));

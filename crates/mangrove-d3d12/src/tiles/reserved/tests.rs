@@ -458,8 +458,11 @@ fn committed(device: &ID3D12Device, len: u64) -> ID3D12Resource {
     r.unwrap()
 }
 
-/// The tests that count our queue's command buffers, one at a time.
-static GPU_TESTS: Mutex<()> = Mutex::new(());
+/// The tests that count our queue's command buffers, one at a time and
+/// apart from every other test that submits work.
+fn gpu_tests() -> std::sync::MutexGuard<'static, ()> {
+    super::super::one_queue_test()
+}
 
 /// A list that copies `len` bytes between two buffers, executed on `queue`.
 fn execute_copy(
@@ -485,7 +488,7 @@ fn execute_copy(
 
 #[test]
 fn a_mapping_is_a_submission_of_its_own_where_it_was_made() {
-    let _one = GPU_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = gpu_tests();
     let stub = Stub::new();
     let Some(device) = device(stub) else { return };
     // SAFETY: plain D3D12 calls.
@@ -783,7 +786,7 @@ fn a_mapping_is_a_submission_of_its_own_where_it_was_made() {
 
 #[test]
 fn values_grow_in_the_order_mappings_are_submitted_from_many_threads() {
-    let _one = GPU_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = gpu_tests();
     let stub = Stub::new();
     let Some(device) = device(stub) else { return };
     // SAFETY: plain D3D12 calls.

@@ -5,11 +5,18 @@
 //! uploaded in it (ms and MB), and the host copies of title memory made again
 //! after they were given up under memory pressure. Frames under the threshold
 //! log nothing. Unset (or `0`), nothing is taken.
+//!
+//! `MANGROVE_SLOW_FRAME_MS=<ms>` (counting only): one log line for each
+//! presented frame whose wall time (from the present before to this one) is
+//! longer than `<ms>`: the wall, and the time and count of each named host
+//! piece taken in that frame (see [`Counter`]), the preparing phases and the
+//! uploads. Pieces overlap across threads, so they do not sum to the wall.
+//! Off (the default), each hook costs one load of a `OnceLock`.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// The phases [`crate::host`] times its preparing by, in its order.
 pub(crate) const PHASES: usize = 8;
@@ -25,7 +32,13 @@ static REMADE: AtomicU64 = AtomicU64::new(0);
 /// The threshold in microseconds, from a value in milliseconds: `None` when
 /// unset, `0` or not a number.
 pub(crate) fn parse_threshold_us(value: Option<&str>) -> Option<u64> {
-    let ms: f64 = value?.trim().parse().ok()?;
+    // The leading number only: a value with stray text after it (a queue line
+    // copied with its markdown fence, `100```) still switches the record on.
+    let value = value?.trim();
+    let end = value
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(value.len());
+    let ms: f64 = value[..end].parse().ok()?;
     (ms > 0.0 && ms.is_finite()).then_some((ms * 1000.0) as u64)
 }
 
@@ -44,8 +57,134 @@ pub(crate) fn threshold_us() -> Option<u64> {
     })
 }
 
+/// The wall-time threshold of `MANGROVE_SLOW_FRAME_MS` in microseconds, if
+/// it is on (logged once).
+pub(crate) fn wall_threshold_us() -> Option<u64> {
+    static ON: OnceLock<Option<u64>> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let us = parse_threshold_us(std::env::var("MANGROVE_SLOW_FRAME_MS").ok().as_deref());
+        if let Some(us) = us {
+            tracing::info!(
+                threshold_ms = us as f64 / 1000.0,
+                "frames whose wall time is longer than this are logged one by one with their host pieces (MANGROVE_SLOW_FRAME_MS)"
+            );
+        }
+        us
+    })
+}
+
 fn on() -> bool {
-    threshold_us().is_some()
+    threshold_us().is_some() || wall_threshold_us().is_some()
+}
+
+/// The named host pieces of a frame that `MANGROVE_SLOW_FRAME_MS` times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Counter {
+    /// A tile mapping batch before a submission (`direct`).
+    MapBatch,
+    /// A shader-visible heap sync (`descriptor::sync_heaps_held`).
+    HeapSync,
+    /// A host pipeline loaded from the library or made (`pipeline::library`).
+    Pipeline,
+    /// A flight asked to launch until the flight before it landed.
+    FlightWait,
+    /// A flight's preparing.
+    FlightPrepare,
+    /// A flight's host `ExecuteCommandLists` and `Signal`.
+    FlightLaunch,
+    /// The GPU run time of a host submission, committed until done.
+    GpuRun,
+    /// A present's drain of the submit worker and last flight.
+    PresentDrain,
+}
+
+/// How many counters there are.
+pub(crate) const COUNTERS: usize = 8;
+
+/// The counters' names in the log line, in [`Counter`]'s order.
+const COUNTER_NAMES: [&str; COUNTERS] = [
+    "mapping batches",
+    "heap syncs",
+    "pipelines",
+    "flight waits",
+    "flight preparing",
+    "flight launching",
+    "host GPU runs",
+    "present drain",
+];
+
+/// Calls and nanoseconds of each [`Counter`] since the last present.
+static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
+static NS: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
+/// When the last frame was presented.
+static LAST_PRESENT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// One `c` piece took `ns` nanoseconds (when `MANGROVE_SLOW_FRAME_MS` is on).
+pub(crate) fn add(c: Counter, ns: u64) {
+    if wall_threshold_us().is_some() {
+        COUNT[c as usize].fetch_add(1, Ordering::Relaxed);
+        NS[c as usize].fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
+/// Times the piece until dropped; `None` (nothing taken) when the switch is off.
+pub(crate) struct Timed(Counter, std::time::Instant);
+
+pub(crate) fn timed(c: Counter) -> Option<Timed> {
+    wall_threshold_us().map(|_| Timed(c, std::time::Instant::now()))
+}
+
+impl Drop for Timed {
+    fn drop(&mut self) {
+        add(self.0, self.1.elapsed().as_nanos() as u64);
+    }
+}
+
+/// One frame's wall time and counters, as taken at its present.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Wall {
+    pub(crate) wall_us: u64,
+    pub(crate) count: [u64; COUNTERS],
+    pub(crate) ns: [u64; COUNTERS],
+}
+
+/// The log line for a frame over `threshold_us` of wall time.
+pub(crate) fn wall_line(
+    n: u64,
+    w: &Wall,
+    frame: &Frame,
+    threshold_us: u64,
+    names: &[&str; PHASES],
+) -> Option<String> {
+    if w.wall_us <= threshold_us {
+        return None;
+    }
+    let pieces: Vec<String> = COUNTER_NAMES
+        .iter()
+        .zip(w.count.iter().zip(w.ns))
+        .filter(|&(_, (&c, _))| c > 0)
+        .map(|(name, (&c, ns))| format!("{name} {c}x {:.1} ms", ns as f64 / 1e6))
+        .collect();
+    let phases: Vec<String> = names
+        .iter()
+        .zip(frame.phase_ns)
+        .filter(|&(_, ns)| ns >= 100_000)
+        .map(|(name, ns)| format!("{name} {:.1}", ns as f64 / 1e6))
+        .collect();
+    Some(format!(
+        "slow frame {n}: wall {:.1} ms; {}; preparing phases ({}); copies {:.1} ms {:.1} MB, textures {:.1} ms {:.1} MB",
+        w.wall_us as f64 / 1e3,
+        if pieces.is_empty() {
+            "no timed piece".to_owned()
+        } else {
+            pieces.join(", ")
+        },
+        phases.join(", "),
+        frame.preparing[0] as f64 / 1e3,
+        frame.preparing[1] as f64 / 1e6,
+        frame.preparing[2] as f64 / 1e3,
+        frame.preparing[3] as f64 / 1e6,
+    ))
 }
 
 /// A phase of the preparing took `ns` nanoseconds.
@@ -126,18 +265,37 @@ pub(crate) fn line(
 }
 
 /// Frame `n` was presented: takes what its preparing took and logs it if
-/// that was over the threshold.
+/// that was over the threshold, and logs its wall time and host pieces if
+/// that was over `MANGROVE_SLOW_FRAME_MS`.
 pub(crate) fn presented(n: u64, names: &[&str; PHASES]) {
-    let Some(threshold) = threshold_us() else {
+    let (threshold, wall_threshold) = (threshold_us(), wall_threshold_us());
+    if threshold.is_none() && wall_threshold.is_none() {
         return;
-    };
+    }
     let frame = Frame {
         phase_ns: PHASE_NS.each_ref().map(|c| c.swap(0, Ordering::Relaxed)),
         preparing: PREPARING.each_ref().map(|c| c.swap(0, Ordering::Relaxed)),
         remade: REMADE.swap(0, Ordering::Relaxed),
     };
-    if let Some(line) = line(n, &frame, threshold, names) {
+    if let Some(threshold) = threshold
+        && let Some(line) = line(n, &frame, threshold, names)
+    {
         tracing::info!("{line} (MANGROVE_SLOW_FRAMES)");
+    }
+    if let Some(threshold) = wall_threshold {
+        let now = std::time::Instant::now();
+        let before = LAST_PRESENT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(now);
+        let w = Wall {
+            wall_us: before.map_or(0, |b| (now - b).as_micros() as u64),
+            count: COUNT.each_ref().map(|c| c.swap(0, Ordering::Relaxed)),
+            ns: NS.each_ref().map(|c| c.swap(0, Ordering::Relaxed)),
+        };
+        if let Some(line) = wall_line(n, &w, &frame, threshold, names) {
+            tracing::info!("{line} (MANGROVE_SLOW_FRAME_MS)");
+        }
     }
 }
 
@@ -163,6 +321,13 @@ mod tests {
         assert_eq!(parse_threshold_us(Some("abc")), None);
         assert_eq!(parse_threshold_us(Some("300")), Some(300_000));
         assert_eq!(parse_threshold_us(Some(" 12.5 ")), Some(12_500));
+        assert_eq!(
+            parse_threshold_us(Some("100```")),
+            Some(100_000),
+            "stray text after the number"
+        );
+        assert_eq!(parse_threshold_us(Some("-5")), None);
+        assert_eq!(parse_threshold_us(Some("")), None);
     }
 
     #[test]
@@ -192,5 +357,46 @@ mod tests {
         f.preparing = [20_000, 0, 30_000, 0];
         assert!((f.upload_share() - 0.5).abs() < 1e-9);
         assert_eq!(Frame::default().upload_share(), 0.0);
+    }
+
+    #[test]
+    fn a_frame_over_the_wall_threshold_logs_its_pieces_and_a_short_one_nothing() {
+        let mut w = Wall {
+            wall_us: 250_000,
+            ..Wall::default()
+        };
+        w.count[Counter::MapBatch as usize] = 2;
+        w.ns[Counter::MapBatch as usize] = 48_000_000;
+        w.count[Counter::FlightPrepare as usize] = 5;
+        w.ns[Counter::FlightPrepare as usize] = 180_000_000;
+        let mut f = Frame::default();
+        f.phase_ns[2] = 120_000_000;
+        assert_eq!(
+            wall_line(9, &w, &f, 250_000, &NAMES),
+            None,
+            "250 ms is not over 250"
+        );
+        let l = wall_line(9, &w, &f, 100_000, &NAMES).expect("over 100 ms");
+        assert!(l.starts_with("slow frame 9: wall 250.0 ms; mapping batches 2x 48.0 ms, flight preparing 5x 180.0 ms;"), "{l}");
+        assert!(l.contains("preparing phases (uploads 120.0)"), "{l}");
+        assert!(!l.contains("heap syncs"), "{l}");
+        let none = wall_line(
+            9,
+            &Wall {
+                wall_us: 300_000,
+                ..Wall::default()
+            },
+            &Frame::default(),
+            100_000,
+            &NAMES,
+        )
+        .unwrap();
+        assert!(none.contains("no timed piece"), "{none}");
+    }
+
+    #[test]
+    fn the_counter_names_are_one_per_counter() {
+        assert_eq!(COUNTER_NAMES.len(), COUNTERS);
+        assert_eq!(Counter::PresentDrain as usize, COUNTERS - 1);
     }
 }

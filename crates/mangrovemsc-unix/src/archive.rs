@@ -11,7 +11,12 @@
 //! functions' code and the whole descriptor, so a changed shader or state
 //! misses (it compiles, as without the archive). Archives live in a folder
 //! per GPU and OS build (`<dir>/<GPU>-<build>-v<FORMAT>`), as the compiled
-//! code is the GPU's; an OS update starts a new folder.
+//! code is the GPU's; an OS update starts a new folder. The folder's name
+//! also carries the converter target's tag and, when they are on, the
+//! threadgroup-hint (`MANGROVE_TG_HINT`) and shader-optimisation
+//! (`MANGROVE_SHADER_OPT`) tags: pipelines made under those settings are not
+//! the ones made without, as the conversion keys on both (the folder is
+//! made in `open`).
 //!
 //! The folder holds shards, each written once and never changed:
 //! `s<secs>-<pid>-<n>-<digest>.mtlar`. The digest (of the whole file) is
@@ -95,7 +100,8 @@ const _: () = assert!(size_of::<ArchiveParams>() == 912);
 /// (`mangrove_metal::ArchivedParams`): unix call 10.
 #[repr(C)]
 pub struct ArchivedParams {
-    /// In: 0 a compute pipeline of `function`, 1 the render pipeline
+    /// In: 0 a compute pipeline of `function`, 2 the same with the
+    /// threadgroup size `max_threads` (`threadgroup_hint`), 1 the render pipeline
     /// `render` describes (`pipeline::PipelineParams`, whose `pso` and
     /// `error` are set as call 2 sets them).
     pub kind: u32,
@@ -106,11 +112,14 @@ pub struct ArchivedParams {
     pub render: *mut crate::pipeline::PipelineParams,
     /// Out (kind 0): `id<MTLComputePipelineState>`, owned by the caller.
     pub pso: u64,
-    /// Out (kind 0): why it failed, NUL-terminated.
+    /// Out (kind 0, 2): why it failed, NUL-terminated.
     pub error: [u8; 256],
+    /// In (kind 2): `maxTotalThreadsPerThreadgroup` of the compute pipeline.
+    pub max_threads: u32,
+    pub reserved: u32,
 }
 
-const _: () = assert!(size_of::<ArchivedParams>() == 296);
+const _: () = assert!(size_of::<ArchivedParams>() == 304);
 
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
@@ -387,10 +396,14 @@ unsafe fn open(device: u64, dir: &Path, budget: u64) -> Result<Archive, String> 
     // SAFETY: by the caller.
     let name = unsafe { device_name(device as Id) };
     // A converter target (`MANGROVE_MSC_TARGET`) makes other libraries: a folder of its own.
+    // So do the threadgroup hint and the shader optimisation, as they change
+    // what a pipeline is (the conversion keys on both).
     let folder = dir.join(format!(
-        "{name}-{}-v{FORMAT}{}",
+        "{name}-{}-v{FORMAT}{}{}{}",
         os_build(),
-        mangrove_shader::msc::target_tag()
+        mangrove_shader::msc::target_tag(),
+        hint_tag(),
+        opt_tag()
     ));
     std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let mut shards: Vec<(String, u64)> = Vec::new();
@@ -791,12 +804,110 @@ pub(crate) unsafe extern "C" fn call(args: *mut c_void) -> u32 {
     }
 }
 
+/// Whether a threadgroup of `max_threads` threads is a whole number of SIMD
+/// groups (`threadGroupSizeIsMultipleOfThreadExecutionWidth`).
+pub(crate) fn whole_simd_groups(max_threads: u32) -> bool {
+    max_threads != 0 && max_threads.is_multiple_of(32)
+}
+
+/// Sets the threadgroup size on the compute pipeline descriptor `desc`:
+/// `maxTotalThreadsPerThreadgroup` and, for a whole number of SIMD groups,
+/// the multiple-of-width flag. Nothing for 0.
+///
+/// # Safety
+/// `desc` is a live `MTLComputePipelineDescriptor`.
+pub(crate) unsafe fn threadgroup_hint(desc: Id, max_threads: u32) {
+    if max_threads == 0 {
+        return;
+    }
+    // SAFETY: Objective-C messages with their methods' signatures.
+    unsafe {
+        send!(desc, c"setMaxTotalThreadsPerThreadgroup:", u64::from(max_threads) => u64; -> ());
+        send!(
+            desc,
+            c"setThreadGroupSizeIsMultipleOfThreadExecutionWidth:",
+            whole_simd_groups(max_threads) => bool;
+            -> ()
+        );
+    }
+}
+
+/// The folder suffix of the threadgroup-size hint (`MANGROVE_TG_HINT=1`):
+/// pipelines made with it are not the ones made without. Empty when off.
+pub(crate) fn hint_tag() -> &'static str {
+    // `MANGROVE_REG_BUDGET=1` is the same hint where the older switch is unset.
+    let hint = std::env::var("MANGROVE_TG_HINT").ok();
+    let budget = std::env::var("MANGROVE_REG_BUDGET").ok();
+    hint_tag_of(hint.as_deref().or(budget.as_deref()))
+}
+
+fn hint_tag_of(value: Option<&str>) -> &'static str {
+    if value == Some("1") { "-tghint" } else { "" }
+}
+
+/// The folder suffix of the shader optimisation mask
+/// (`MANGROVE_SHADER_OPT`): the mask changes the translation, so pipelines
+/// compiled under one mask are not the ones compiled under another. Empty
+/// with the mask 0, the default. The mask is the one the conversion keys on.
+fn opt_tag() -> String {
+    opt_tag_of(mangrove_shader::emit::shader_opt::shader_opt())
+}
+
+/// One env entry the PE side mirrors into this process's C environ (call
+/// 14): `name` and `value`, NUL-terminated, the caller's and live for the
+/// call.
+#[repr(C)]
+pub(crate) struct SetEnvParams {
+    pub name: *const c_char,
+    pub value: *const c_char,
+}
+
+/// Unix call 14: mirrors one env entry into this process's C environ. Wine
+/// hands a process's env block to its PEB, and an env a parent set
+/// programmatically (a launcher, a test) is in the PEB and not in the C
+/// environ — which [`hint_tag`], [`opt_tag`] and the conversion read (the
+/// C environ is what this library's `std::env` reads). The PE side
+/// (`mangrove-d3d12`'s `mirror_env`) copies its PEB env in before the
+/// archive opens.
+pub(crate) unsafe extern "C" fn set_env(args: *mut c_void) -> u32 {
+    // SAFETY: the DLL passes a `SetEnvParams` it owns for the call.
+    let p = unsafe { &*args.cast::<SetEnvParams>() };
+    // SAFETY: the caller's NUL-terminated strings, live for the call.
+    let name = unsafe { CStr::from_ptr(p.name) };
+    // SAFETY: by the caller.
+    let value = unsafe { CStr::from_ptr(p.value) };
+    if name.to_bytes().is_empty() {
+        return crate::FAILED;
+    }
+    // SAFETY: on this platform a C string's bytes are an OsStr's, and
+    // `setenv` (what `set_var` is) replaces the entry; the strings are the
+    // caller's, live for the call.
+    unsafe {
+        std::env::set_var(
+            std::ffi::OsStr::from_encoded_bytes_unchecked(name.to_bytes()),
+            std::ffi::OsStr::from_encoded_bytes_unchecked(value.to_bytes()),
+        );
+    }
+    crate::OK
+}
+
+fn opt_tag_of(mask: u32) -> String {
+    if mask == 0 {
+        String::new()
+    } else {
+        format!("-opt{mask:x}")
+    }
+}
+
 /// A compute pipeline of `function` on `device`, looked up in the archive
 /// and else compiled (and added); whether it was found.
 ///
+/// With `max_threads` not 0 the descriptor carries the threadgroup size
+/// (`threadgroup_hint`).
+///
 /// # Safety
 /// `device` and `function` are live Metal objects.
-unsafe fn compute(device: Id, function: Id) -> Result<(Id, bool), String> {
+unsafe fn compute(device: Id, function: Id, max_threads: u32) -> Result<(Id, bool), String> {
     // SAFETY: Objective-C messages with their methods' signatures; the
     // descriptor is made and released here, the rest goes with the pool.
     unsafe {
@@ -805,6 +916,7 @@ unsafe fn compute(device: Id, function: Id) -> Result<(Id, bool), String> {
         let desc = send!(send!(class, c"alloc"; -> Id), c"init"; -> Id);
         // As winemetal's `MTLDevice_newComputePipelineState` describes it.
         send!(desc, c"setComputeFunction:", function => Id; -> ());
+        threadgroup_hint(desc, max_threads);
         let archive = get().filter(|a| a.device != 0);
         let make = |options: u64, error: &mut Id| {
             send!(
@@ -874,13 +986,14 @@ pub(crate) unsafe extern "C" fn pipeline(args: *mut c_void) -> u32 {
 /// `p`'s Metal objects are live for the call.
 unsafe fn make(p: &mut ArchivedParams) -> u32 {
     match p.kind {
-        0 => {
+        0 | 2 => {
             if p.device == 0 || p.function == 0 {
                 write_error(&mut p.error, "no device or no function");
                 return crate::FAILED;
             }
+            let max_threads = if p.kind == 2 { p.max_threads } else { 0 };
             // SAFETY: the caller's live device and function.
-            match unsafe { compute(p.device as Id, p.function as Id) } {
+            match unsafe { compute(p.device as Id, p.function as Id, max_threads) } {
                 Ok((pso, hit)) => {
                     p.pso = pso as u64;
                     p.hit = u32::from(hit);
@@ -915,6 +1028,16 @@ unsafe fn make(p: &mut ArchivedParams) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hint_has_its_own_archive_folder_and_a_whole_simd_flag() {
+        assert_eq!(hint_tag_of(None), "");
+        assert_eq!(hint_tag_of(Some("check")), "");
+        assert_eq!(hint_tag_of(Some("0")), "");
+        assert_ne!(hint_tag_of(Some("1")), "");
+        assert!(whole_simd_groups(64) && whole_simd_groups(1024));
+        assert!(!whole_simd_groups(0) && !whole_simd_groups(48) && !whole_simd_groups(1));
+    }
 
     /// The digest is the same however the bytes are fed, and sees one
     /// changed bit or one byte more.
@@ -974,5 +1097,23 @@ mod tests {
         );
         assert_eq!(shard_digest("s01764590000-0012345-00001.part"), None);
         assert_eq!(shard_digest("s1-2-3-xyz.mtlar"), None);
+    }
+
+    /// The folder's setting suffixes: the threadgroup hint and the shader
+    /// optimisation mask each name a folder of their own when on, so
+    /// pipelines of different settings never share shards; the default (no
+    /// hint, mask 0) adds nothing, as it did before they keyed.
+    #[test]
+    fn folder_tags_key_the_settings() {
+        assert_eq!(hint_tag_of(Some("1")), "-tghint");
+        assert_eq!(hint_tag_of(Some("check")), "");
+        assert_eq!(hint_tag_of(Some("0")), "");
+        assert_eq!(hint_tag_of(Some("")), "");
+        assert_eq!(hint_tag_of(None), "");
+        assert_eq!(opt_tag_of(0), "");
+        assert_eq!(opt_tag_of(1), "-opt1");
+        assert_eq!(opt_tag_of(3), "-opt3");
+        assert_eq!(opt_tag_of(1 << 16), "-opt10000");
+        assert_eq!(opt_tag_of(u32::MAX), "-optffffffff");
     }
 }

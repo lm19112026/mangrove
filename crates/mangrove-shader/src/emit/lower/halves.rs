@@ -112,8 +112,19 @@ impl Lower<'_> {
             // ticket: `MANGROVE_THREAD_TICKET` changes the thread ids.
             super::super::features::note(super::super::Features::TICKET);
         }
+        // `HalvesExchange::NO_TICKET`: where every host wave provably holds
+        // a run of consecutive flat ids (a group of one row, or rows of a
+        // whole number of waves), rounding the first flat id down is the
+        // identity relabelling, and the ticket's barrier and atomic go.
+        let rows_of_waves = self
+            .s
+            .threads
+            .is_some_and(|t| t[0] % wave == 0 || (t[1] == 1 && t[2] == 1));
+        let ticket_needed = self.x.halves_exchange & super::super::halves_exchange::NO_TICKET == 0
+            || !rows_of_waves;
         let use_ticket = group > wave
             && super::super::thread_ticket()
+            && ticket_needed
             && self.s.lds_dwords + half_dwords < GROUP_SHARED_DWORDS;
         let f = if use_ticket {
             let arr = self.s.m.array(1, i32t);
@@ -295,18 +306,33 @@ impl Lower<'_> {
         let f = self.relabelled_flat();
         let five = self.s.m.i32(5);
         let slot = self.s.m.bin(at, Bin::LShr, f, five);
-        self.group_sync(at);
+        let epoch = !borrowed && self.epoch_mode == Some(true);
+        let turn = epoch.then(|| self.epoch_begin(slot, dwords, at));
+        if !epoch {
+            self.group_sync(at);
+        }
         let saved = borrowed.then(|| self.borrow(f, at));
-        let mine = self.s.m.element(at, words, slot);
+        let at_slot = match turn {
+            Some((_, base)) => self.s.m.bin(at, Bin::Add, base, slot),
+            None => slot,
+        };
+        let mine = self.s.m.element(at, words, at_slot);
         self.s.m.store(at, mine, own);
         self.group_sync(at);
         let host_waves = group.div_ceil(HALF);
         let mut acc = zero;
         for w in 0..host_waves {
             let idx = self.s.m.i32(w);
+            let idx = match turn {
+                Some((_, base)) => self.s.m.bin(at, Bin::Add, base, idx),
+                None => idx,
+            };
             let ptr = self.s.m.element(at, words, idx);
             let val = self.s.m.load(at, ptr);
             acc = self.s.m.bin(at, Bin::Or, acc, val);
+        }
+        if let Some((count, _)) = turn {
+            self.epoch_end(slot, count, at);
         }
         if let Some(saved) = saved {
             self.give_back(f, saved, at);
@@ -332,6 +358,33 @@ impl Lower<'_> {
         Ok((lo, hi))
     }
 
+    /// Test-only census of the exchanges a batch could hold: the first
+    /// instruction of the batch this one joins. An exchange joins the batch
+    /// of the one before it in the IR block if nothing it reads is written
+    /// from that batch's first exchange up to it (so its payload could be
+    /// made where the batch's exchange is).
+    #[cfg(test)]
+    fn log_exchange_site(&mut self) {
+        let (b, i) = (self.cur_ir, self.cur_inst);
+        let blk = &self.x.p.blocks[b];
+        let start = super::EXCHANGE_SITES.with(|l| {
+            let l = l.borrow();
+            match l.last() {
+                Some(&(pb, pi, ps)) if pb == b && pi < i => {
+                    let first = ps;
+                    let mut written = std::collections::HashSet::new();
+                    for inst in &blk.insts[first..i] {
+                        written.extend(inst.writes.iter().map(|w| w.1));
+                    }
+                    let independent = !blk.insts[i].reads.iter().any(|r| written.contains(&r.1));
+                    if independent { first } else { i }
+                }
+                _ => i,
+            }
+        });
+        super::EXCHANGE_SITES.with(|l| l.borrow_mut().push((b, i, start)));
+    }
+
     /// Every half publishes all of its payload between the same two group
     /// barriers. None of these slots may be reused before all halves read
     /// them, even across consecutive exchanges.
@@ -343,7 +396,20 @@ impl Lower<'_> {
         borrowed: bool,
         at: usize,
     ) -> [[V; N]; 2] {
+        #[cfg(test)]
+        {
+            super::EXCHANGE_LOG.with(|l| l.borrow_mut().push(self.cur_ir));
+            self.log_exchange_site();
+        }
         let group: u32 = self.s.threads.map_or(0, |t| t.iter().product());
+        // `HalvesExchange::SITE_SLOTS`: an exchange every lane runs once has
+        // words of its own, so nothing of an earlier exchange can be
+        // overwritten and the barrier before the store goes.
+        let site = if borrowed { None } else { self.site_words::<N>(group, at) };
+        let arrays = site.unwrap_or(arrays);
+        // `HalvesExchange::EPOCH`: the other exchanges alternate between two
+        // copies of their words, which is what lets one barrier do.
+        let epoch = !borrowed && site.is_none() && self.epoch_mode == Some(true);
         let f = self.relabelled_flat();
         // Host wave `2w + h` (its flat ids `32 (2w + h)` on) holds console
         // wave `w`'s half `h`.
@@ -360,7 +426,20 @@ impl Lower<'_> {
         });
         // Even before substituting the fallback, only read a published slot.
         let high = high_present.map_or(high, |present| self.s.m.select(at, present, high, low));
-        self.group_sync(at);
+        let dwords = group.div_ceil(2 * HALF) * 2;
+        let wave_slot = slot;
+        let turn = epoch.then(|| self.epoch_begin(wave_slot, dwords, at));
+        let (slot, low, high) = match turn {
+            Some((_, base)) => (
+                self.s.m.bin(at, Bin::Add, base, slot),
+                self.s.m.bin(at, Bin::Add, base, low),
+                self.s.m.bin(at, Bin::Add, base, high),
+            ),
+            None => (slot, low, high),
+        };
+        if site.is_none() && !epoch {
+            self.group_sync(at);
+        }
         let saved = borrowed.then(|| self.borrow(f, at));
         for (words, value) in arrays.into_iter().zip(own) {
             let mine = self.s.m.element(at, words, slot);
@@ -373,6 +452,9 @@ impl Lower<'_> {
                 self.s.m.load(at, ptr)
             })
         });
+        if let Some((count, _)) = turn {
+            self.epoch_end(wave_slot, count, at);
+        }
         if let Some(saved) = saved {
             self.give_back(f, saved, at);
         }
@@ -382,6 +464,156 @@ impl Lower<'_> {
             }
         }
         [lo, hi]
+    }
+
+    /// Whether the exchanges alternate between two copies of their words
+    /// (`HalvesExchange::EPOCH`): asked for, a group of more than one host
+    /// wave, and room for two copies of the three exchange arrays, the
+    /// rendezvous words, the counters and the ticket. Decided once, with
+    /// the first array made, so that every array is made the same way.
+    fn epoch_on(&mut self) -> bool {
+        if self.x.halves_exchange & super::super::halves_exchange::EPOCH == 0 {
+            return false;
+        }
+        if let Some(mode) = self.epoch_mode {
+            return mode;
+        }
+        let group: u32 = self.s.threads.map_or(0, |t| t.iter().product());
+        let dwords = group.div_ceil(2 * HALF) * 2;
+        let waves = group.div_ceil(HALF);
+        let need = dwords
+            .checked_mul(6 + self.meet_layout.stride)
+            .and_then(|n| n.checked_add(waves + 2));
+        let mode = group > HALF
+            && need
+                .and_then(|n| n.checked_add(self.s.lds_dwords))
+                .is_some_and(|used| used <= GROUP_SHARED_DWORDS);
+        if mode {
+            super::super::features::note(super::super::Features::WAVE64);
+        }
+        self.epoch_mode = Some(mode);
+        mode
+    }
+
+    /// How many copies of the exchange words there are: 2 with
+    /// [`Lower::epoch_on`], else 1.
+    fn copies(&mut self) -> u32 {
+        1 + u32::from(self.epoch_on())
+    }
+
+    /// The start of an epoch exchange: this host wave's count of exchanges
+    /// so far (`count`, the same in every lane of the wave and, as every
+    /// lane of the group runs each exchange, in every wave), and the offset
+    /// of the copy of the words this one uses (`count` odd: the second).
+    /// Consecutive exchanges use different copies, so a store of one cannot
+    /// reach what a slow wave still reads of the one before: every wave
+    /// passed that one's barrier before it stores, and so had read the one
+    /// before that.
+    fn epoch_begin(&mut self, wave_slot: V, dwords: u32, at: usize) -> (V, V) {
+        let group: u32 = self.s.threads.map_or(0, |t| t.iter().product());
+        let counters = match self.half_epoch {
+            Some(c) => c,
+            None => {
+                let arr = self.s.m.array(group.div_ceil(HALF), self.s.t.i32);
+                let c = self.s.m.global("half_epoch", arr, 3);
+                self.half_epoch = Some(c);
+                c
+            }
+        };
+        let cell = self.s.m.element(at, counters, wave_slot);
+        let count = self.s.m.load(at, cell);
+        let one = self.s.m.i32(1);
+        let parity = self.s.m.bin(at, Bin::And, count, one);
+        let size = self.s.m.i32(dwords);
+        #[cfg(test)]
+        let parity = if super::BREAK_EPOCH.with(std::cell::Cell::get) {
+            self.s.m.i32(0)
+        } else {
+            parity
+        };
+        let base = self.s.m.bin(at, Bin::Mul, parity, size);
+        (count, base)
+    }
+
+    /// The end of an epoch exchange: the count goes up, after the barrier
+    /// every lane of the group passed having read it. (Every lane of the
+    /// wave stores the same value.)
+    fn epoch_end(&mut self, wave_slot: V, count: V, at: usize) {
+        let counters = self.half_epoch.expect("made by epoch_begin");
+        let cell = self.s.m.element(at, counters, wave_slot);
+        let one = self.s.m.i32(1);
+        let next = self.s.m.bin(at, Bin::Add, count, one);
+        self.s.m.store(at, cell, next);
+    }
+
+    /// Makes the lowering blocks made since the last call known as the IR
+    /// block being lowered's ([`Lower::block_ir`]); only with
+    /// `HalvesExchange::SITE_SLOTS`.
+    pub(super) fn sync_block_ir(&mut self) {
+        if self.once_block.is_empty() {
+            return;
+        }
+        let n = self.s.m.block_count();
+        if self.block_ir.len() < n {
+            self.block_ir.resize(n, usize::MAX);
+        }
+        let cur = self.cur_ir;
+        for e in &mut self.block_ir {
+            if *e == usize::MAX {
+                *e = cur;
+            }
+        }
+    }
+
+    /// Whether the lowering block `at` runs once in every lane: it was made
+    /// for an IR block no cycle passes through and every path to an end
+    /// passes ([`barriers::once_per_lane`]).
+    fn runs_once(&mut self, at: usize) -> bool {
+        self.sync_block_ir();
+        self.block_ir
+            .get(at)
+            .and_then(|&b| self.once_block.get(b))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// `N` group-shared arrays of their own for the exchange being lowered at
+    /// `at`, where `HalvesExchange::SITE_SLOTS` is on, `at` runs once in
+    /// every lane, and they fit beside what the other exchanges, the
+    /// rendezvous words and the ticket may still need.
+    fn site_words<const N: usize>(&mut self, group: u32, at: usize) -> Option<[V; N]> {
+        if self.once_block.is_empty() || !self.runs_once(at) {
+            return None;
+        }
+        let dwords = group.div_ceil(2 * HALF) * 2;
+        let want = dwords.checked_mul(N as u32)?;
+        // Left alone for the shared arrays (words, ballots, lanes), the
+        // rendezvous and the ticket.
+        let copies = if self.x.halves_exchange & super::super::halves_exchange::EPOCH != 0 {
+            2
+        } else {
+            1
+        };
+        let reserve = dwords
+            .checked_mul(3 * copies + self.meet_layout.stride)?
+            .checked_add(group.div_ceil(HALF) + 2)?;
+        let used = self
+            .s
+            .lds_dwords
+            .checked_add(self.site_dwords)?
+            .checked_add(want)?
+            .checked_add(reserve)?;
+        if used > GROUP_SHARED_DWORDS {
+            return None;
+        }
+        self.site_dwords += want;
+        let mut made = Vec::with_capacity(N);
+        for j in 0..N {
+            let arr = self.s.m.array(dwords, self.s.t.i32);
+            made.push(self.s.m.global(&format!("half_site{}_{j}", self.sites), arr, 3));
+        }
+        self.sites += 1;
+        made.try_into().ok()
     }
 
     /// Whether `arrays` dedicated exchange arrays of `dwords` each fit within
@@ -415,10 +647,11 @@ impl Lower<'_> {
             return Some(words);
         }
         let arrays = 2 + u32::from(self.half_lanes.is_some());
-        if !self.half_scratch_fits(group, dwords, arrays) {
+        let copies = self.copies();
+        if !self.half_scratch_fits(group, dwords, arrays * copies) {
             return None;
         }
-        let arr = self.s.m.array(dwords, self.s.t.i32);
+        let arr = self.s.m.array(dwords * copies, self.s.t.i32);
         let words = self.s.m.global("half_ballots", arr, 3);
         self.half_ballots = Some(words);
         Some(words)
@@ -431,13 +664,14 @@ impl Lower<'_> {
         if let (Some(ballots), Some(lanes)) = (self.half_ballots, self.half_lanes) {
             return Some((ballots, lanes));
         }
-        if !self.half_scratch_fits(group, dwords, 3) {
+        let copies = self.copies();
+        if !self.half_scratch_fits(group, dwords, 3 * copies) {
             return None;
         }
         let ballots = match self.half_ballots {
             Some(words) => words,
             None => {
-                let arr = self.s.m.array(dwords, self.s.t.i32);
+                let arr = self.s.m.array(dwords * copies, self.s.t.i32);
                 let words = self.s.m.global("half_ballots", arr, 3);
                 self.half_ballots = Some(words);
                 words
@@ -446,7 +680,7 @@ impl Lower<'_> {
         let lanes = match self.half_lanes {
             Some(words) => words,
             None => {
-                let arr = self.s.m.array(dwords, self.s.t.i32);
+                let arr = self.s.m.array(dwords * copies, self.s.t.i32);
                 let words = self.s.m.global("half_lanes", arr, 3);
                 self.half_lanes = Some(words);
                 words
@@ -473,11 +707,12 @@ impl Lower<'_> {
     /// together, between group barriers, so no access of the program's own
     /// falls between: the program finds its LDS as it left it.
     fn exchange_words(&mut self, dwords: u32) -> Result<(V, bool), Why> {
-        if self.s.lds_dwords + dwords <= GROUP_SHARED_DWORDS {
+        let copies = self.copies();
+        if self.s.lds_dwords + dwords * copies <= GROUP_SHARED_DWORDS {
             let words = match self.half_words {
                 Some(g) => g,
                 None => {
-                    let arr = self.s.m.array(dwords, self.s.t.i32);
+                    let arr = self.s.m.array(dwords * copies, self.s.t.i32);
                     let g = self.s.m.global("half_words", arr, 3);
                     self.half_words = Some(g);
                     g

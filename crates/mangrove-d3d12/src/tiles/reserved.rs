@@ -181,6 +181,7 @@ impl Api for Metal {
         unsafe { self.0.tiles_cmdbuf_signal(cmdbuf, value) }
     }
     fn wait(&self, cmdbuf: Handle, value: u64) -> Result<(), String> {
+        mangrove_metal::quit_drain::note_tiles_wait(value);
         // SAFETY: as above.
         unsafe { self.0.tiles_cmdbuf_wait(cmdbuf, value) }
     }
@@ -193,6 +194,7 @@ impl Api for Metal {
         after: u64,
         signal: u64,
     ) -> Result<(), String> {
+        mangrove_metal::quit_drain::note_tiles_wait(after);
         // SAFETY: our queue, a live sparse buffer of `buffer_create` and
         // live heaps (held by the tiles that show them).
         unsafe {
@@ -234,6 +236,38 @@ impl Api for Metal {
         // SAFETY: our live queue.
         unsafe { self.0.tiles_wait(queue, value, timeout_ms) }
     }
+}
+
+/// `MANGROVE_QUIT_DRAIN`: raises the tiles event of each Metal queue to the
+/// largest value any wait on it named, so no command buffer stays blocked on
+/// a mapping that will not come (those waits are encoded inside
+/// mangrovemsc, which the other shutdown signal cannot see). How many events
+/// were raised.
+pub(crate) fn signal_for_exit(gpu: &Gpu) -> usize {
+    let max = mangrove_metal::quit_drain::tiles_wait_max();
+    let (Some(msc), Some(events)) = (gpu.msc, gpu.wm.events.as_ref()) else {
+        return 0;
+    };
+    if max == 0 || !msc.has_tiles() {
+        return 0;
+    }
+    let mut queues = vec![gpu.queue];
+    if let Some(l) = crate::lanes::second() {
+        queues.push(l.queue);
+    }
+    let mut n = 0;
+    for q in queues {
+        // SAFETY: our live queue; the event is its tiles event.
+        let Ok((event, value)) = (unsafe { msc.tiles_event(q) }) else {
+            continue;
+        };
+        if let (true, Some(to)) = (event != 0, mangrove_metal::quit_drain::raise_to(value, max)) {
+            // SAFETY: a winemetal call on the queue's live event.
+            unsafe { (events.MTLSharedEvent_signalValue)(event, to) };
+            n += 1;
+        }
+    }
+    n
 }
 
 /// How long a mapping waited for on the CPU may take before it is late and
@@ -1080,7 +1114,7 @@ fn mapped(
                         // SAFETY: a winemetal call on our open command
                         // buffer, no encoder open; the lane's live event.
                         unsafe {
-                            (events.MTLCommandBuffer_encodeWaitForEvent)(cmdbuf, m.event, m.value)
+                            events.encode_wait(cmdbuf, m.event, m.value)
                         };
                     }
                 }

@@ -36,7 +36,8 @@ const CLOSE: usize = DEFS.len() + 2;
 
 const IDS: [Id; DEFS.len()] = [
     Id::Hud,
-    Id::HudScale,
+    Id::HudCorner,
+    Id::HudDetail,
     Id::Mvfg,
     Id::MvfgFrames,
     Id::Framegen,
@@ -345,7 +346,7 @@ mod tests {
 
     #[test]
     fn a_closed_menu_ignores_presses() {
-        let r = registry(&[]);
+        let r = registry(&[("MANGROVE_HUD", "off")]);
         let mut m = Menu::default();
         assert_eq!(m.press(&r, Key::Accept), Effect::Nothing);
         assert_eq!(r.get(Id::Hud), 0);
@@ -368,7 +369,7 @@ mod tests {
 
     #[test]
     fn left_right_and_accept_change_the_selected_setting() {
-        let r = registry(&[]);
+        let r = registry(&[("MANGROVE_HUD", "off")]);
         let mut m = Menu::default();
         m.open();
         assert_eq!(
@@ -377,12 +378,20 @@ mod tests {
         );
         assert_eq!(r.get(Id::Hud), 1);
         m.press(&r, Key::Accept);
-        assert_eq!(r.get(Id::Hud), 2);
+        assert_eq!(r.get(Id::Hud), 0, "native and off go round");
         m.press(&r, Key::Left);
         assert_eq!(r.get(Id::Hud), 1);
         m.press(&r, Key::Down);
+        assert_eq!(
+            m.press(&r, Key::Right),
+            Effect::Changed(Id::HudCorner, Applied::Live)
+        );
+        assert_eq!(r.get(Id::HudCorner), 1);
         m.press(&r, Key::Down);
-        // The third entry is MVFG, off at the start: on needs a restart.
+        m.press(&r, Key::Accept);
+        assert_eq!(r.get(Id::HudDetail), 1);
+        m.press(&r, Key::Down);
+        // The fourth entry is MVFG, off at the start: on needs a restart.
         assert_eq!(
             m.press(&r, Key::Accept),
             Effect::Changed(Id::Mvfg, Applied::Restart)
@@ -416,18 +425,18 @@ mod tests {
         let mut m = Menu::default();
         m.open();
         r.set(Id::Mvfg, 1);
-        r.set(Id::Hud, 2);
+        r.set(Id::Hud, 0);
         let s = m.screen(&r);
         let text = s.text();
         assert_eq!(text[0], "MANGROVE MENU");
         assert!(
-            text[3].starts_with("> HUD") && text[3].ends_with("full"),
+            text[3].starts_with("> HUD") && text[3].ends_with("off"),
             "{}",
             text[3]
         );
         assert!(
-            text[5].contains("Frame generation (MVFG)")
-                && text[5].ends_with("off -> on after restart")
+            text[6].contains("Frame generation (MVFG)")
+                && text[6].ends_with("off -> on after restart")
         );
         assert!(text.iter().any(|l| l.contains("Close menu")));
         assert!(

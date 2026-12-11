@@ -90,7 +90,12 @@ fn kernel(gpu: &Gpu) -> Option<Handle> {
 
 /// The twin of the compute function `name` of `metallib` that an ICB's
 /// commands may run, or 0 (and why).
-pub(crate) fn pipeline(gpu: &Gpu, metallib: &[u8], name: &std::ffi::CStr) -> Handle {
+pub(crate) fn pipeline(
+    gpu: &Gpu,
+    metallib: &[u8],
+    name: &std::ffi::CStr,
+    hint: Option<mangrove_metal::tghint::Hint>,
+) -> Handle {
     let made = (|| {
         let library = gpu
             .wm
@@ -106,7 +111,21 @@ pub(crate) fn pipeline(gpu: &Gpu, metallib: &[u8], name: &std::ffi::CStr) -> Han
         let mut p = IcbParams::new(icb_op::ICB_PIPELINE);
         p.device = gpu.device;
         p.function = function;
-        let made = call(gpu, &mut p);
+        // With a threadgroup-size hint the sized request first; a
+        // mangrovemsc without it refuses and the plain one follows.
+        let sized = hint.is_some_and(|h| {
+            let mut q = IcbParams::new(icb_op::ICB_PIPELINE_SIZED);
+            q.device = gpu.device;
+            q.function = function;
+            q.count = h.max_threads;
+            if call(gpu, &mut q).is_ok() {
+                p.function = q.function;
+                true
+            } else {
+                false
+            }
+        });
+        let made = if sized { Ok(()) } else { call(gpu, &mut p) };
         // SAFETY: the function made above, released once.
         unsafe { (gpu.wm.NSObject_release)(function) };
         made.map(|()| p.function)
@@ -240,6 +259,7 @@ pub(crate) fn encode(
     p.count = n as u32;
     let encoded = call(gpu, &mut p);
     batch.compute_bound = [None; 3];
+    batch.end_why = Some(actions::EndWhy::Ours);
     batch.end();
     if let Err(why) = encoded {
         eprintln!("mangrove-d3d12: the ICB encode kernel did not run: {why}");

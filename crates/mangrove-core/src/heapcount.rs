@@ -94,12 +94,23 @@ pub fn sample() -> u64 {
 mod tests {
     use super::*;
 
+    /// The counting switch and the stripes are the process's: the tests that
+    /// turn it on or off or compare sums run one at a time (one turning it
+    /// off made another's growth vanish, `nothing_counts_while_it_is_off`
+    /// saw a megabyte another test grew meanwhile).
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn one() -> std::sync::MutexGuard<'static, ()> {
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Bytes made on one thread and freed on others sum to what is live;
     /// nothing is lost. (The counters are the process's: other tests'
     /// allocations are not counted, as counting is on only through the
     /// `grow` and `shrink` called here.)
     #[test]
     fn stripes_sum_to_the_live_bytes() {
+        let _one = one();
         enable(true);
         let before = LIVE.iter().map(|s| s.0.load(Relaxed)).sum::<i64>();
         let threads: Vec<_> = (0..8)
@@ -137,6 +148,7 @@ mod tests {
     /// A sample notes the live bytes and the peak; the peak never falls.
     #[test]
     fn sample_notes_the_live_bytes_and_the_peak() {
+        let _one = one();
         enable(true);
         grow(1 << 20);
         let live = sample();
@@ -153,6 +165,7 @@ mod tests {
     /// With the counting off nothing is counted, whatever is grown.
     #[test]
     fn nothing_counts_while_it_is_off() {
+        let _one = one();
         enable(false);
         let before = LIVE.iter().map(|s| s.0.load(Relaxed)).sum::<i64>();
         grow(1 << 20);

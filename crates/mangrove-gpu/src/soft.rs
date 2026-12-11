@@ -45,16 +45,16 @@ pub struct SoftHooks {
     pub fault: fn(usize, bool, usize) -> bool,
 }
 
-/// `MANGROVE_SOFT_PAGES`: 0 off (the default), 1 the page-mapping copies go
-/// into the table, 2 also the title's own maps into its page pool (level 2
-/// is not ported yet: it reads as 1).
+/// `MANGROVE_SOFT_PAGES`: 0 off, 1 (the default) the page-mapping copies go
+/// into the table, 2 also the title's own maps into its page pool
+/// (`XMemMapPhysicalPages`, `…Scatter`).
 pub fn soft_pages_level() -> u8 {
     static LEVEL: OnceLock<u8> = OnceLock::new();
     *LEVEL.get_or_init(|| {
         let level = match std::env::var("MANGROVE_SOFT_PAGES").as_deref() {
-            Ok("1") => 1,
-            Ok("2") => 1,
-            _ => 0,
+            Ok("0") => 0,
+            Ok("2") => 2,
+            _ => 1,
         };
         if level > 0 {
             tracing::info!(
@@ -133,6 +133,22 @@ impl Bits {
             .map_or(0, |p| p[word % WORDS].load(Ordering::Acquire))
     }
 
+    /// Whether every page of `[first, last)` is set (false for none).
+    fn all_in(&self, first: usize, last: usize) -> bool {
+        if first >= last || last > PIECES * WORDS * 64 {
+            return false;
+        }
+        let (mut word, end) = (first / 64, (last - 1) / 64);
+        while word <= end {
+            let want = of_word(word, first, last);
+            if self.word(word) & want != want {
+                return false;
+            }
+            word += 1;
+        }
+        true
+    }
+
     /// Whether a page of `[first, last)` is set.
     fn any_in(&self, first: usize, last: usize) -> bool {
         let last = last.min(PIECES * WORDS * 64);
@@ -190,6 +206,18 @@ pub fn soft_counts() -> [u64; 7] {
 /// Whether `[at, at + len)` holds any page the table shows.
 pub fn any(at: usize, end: usize) -> bool {
     ANY.load(Ordering::Acquire) && SOFT.any_in(at / PAGE, end.div_ceil(PAGE))
+}
+
+/// Whether every page of `[at, end)` is one the table shows (no view at
+/// any address there, so nothing for the host to say about it).
+pub(crate) fn all(at: usize, end: usize) -> bool {
+    ANY.load(Ordering::Acquire) && SOFT.all_in(at / PAGE, end.div_ceil(PAGE))
+}
+
+/// Whether the table ever showed a page (the guards' way out of asking
+/// page by page).
+pub(crate) fn soft_any() -> bool {
+    ANY.load(Ordering::Acquire)
 }
 
 /// Copies between title memory `[at, at + len)` and host memory at `host`

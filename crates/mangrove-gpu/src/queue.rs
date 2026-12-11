@@ -919,6 +919,10 @@ fn pump_ready_under_drain(why: Why) -> bool {
                     && mapping
                 {
                     MAPPING_REFUSALS[why as usize].fetch_add(1, Ordering::Relaxed);
+                    if matches!(why, Refusal::ShownTwice) {
+                        SHOWN_TWICE[host.flights_shared_footprint() as usize]
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 let run = if !map_behind() {
                     if refusal.is_some() {
@@ -2841,6 +2845,7 @@ extern "system" fn present(
     #[cfg(windows)]
     if crate::host::async_submit_enabled() || crate::host::flight1_enabled() {
         note_drain(Drain::Present);
+        let _frame_piece = crate::slow_frames::timed(crate::slow_frames::Counter::PresentDrain);
         drain_submit(Why::Present);
     } else {
         pump_held(Why::Present);
@@ -3048,6 +3053,10 @@ fn show(
     } else {
         crate::replay::record::present(frame, None, drawn);
     }
+    // The GPU capture's frames (`MANGROVE_GPU_CAPTURE`): a presented frame
+    // counts, shown or not, as the recorder's own presents do.
+    #[cfg(windows)]
+    crate::gpu_capture::present(frame);
     crate::bench::on_present(drawn, black_frame);
 }
 /// Diagnostics: logs a presented frame that is black after one that was
@@ -3301,6 +3310,12 @@ const REFUSAL_NAMES: [&str; 9] = [
 static MAPPING_REFUSALS: [AtomicU64; REFUSAL_NAMES.len()] =
     [const { AtomicU64::new(0) }; REFUSAL_NAMES.len()];
 
+/// Of the mappings refused for a page shown twice, by what the flights in
+/// the air may write ([`Host::flights_shared_footprint`]): none in the air,
+/// some but none writing shared pages (a skip candidate), some that may.
+#[cfg(windows)]
+static SHOWN_TWICE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// [`MAPPING_REFUSALS`] per frame over `frames`, the reasons that had any,
 /// cleared: "none" if no mapping landed the flights.
 #[cfg(windows)]
@@ -3315,10 +3330,22 @@ pub(crate) fn take_mapping_refusals(frames: f64) -> String {
         .filter(|&(_, n)| n > 0)
         .map(|(why, n)| format!("{why} {:.1}", n as f64 / frames))
         .collect();
+    let shown = SHOWN_TWICE.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+    let twice = if shown.iter().sum::<u64>() > 0 {
+        format!(
+            "; of the pages shown twice: no flight in the air {:.1}, flights none of which may write shared pages {:.1}, \
+             some that may {:.1}",
+            shown[0] as f64 / frames,
+            shown[1] as f64 / frames,
+            shown[2] as f64 / frames
+        )
+    } else {
+        String::new()
+    };
     if parts.is_empty() {
         "none".into()
     } else {
-        parts.join(", ")
+        format!("{}{twice}", parts.join(", "))
     }
 }
 
@@ -3500,13 +3527,17 @@ fn mapping_refusal(action: &Action) -> Option<Refusal> {
     direct_refusal(&batches)
 }
 
-/// Maps `batches` of `pool` (`pool_pages` pages) with `map`.
+/// Maps `batches` of `pool` (`pool_pages` pages) with `map`. One run is one
+/// landing: with `MANGROVE_MAP_POOL` set, its churn per landing is the
+/// deltas of the copies' counters over it ([`crate::churn::note_landing`]).
 fn map_pages(
     map: crate::resource::PageMapper,
     batches: &[(u64, Vec<PageRange>)],
     pool: u64,
     pool_pages: u32,
 ) {
+    let noting = crate::churn::churn_noting();
+    let before = noting.then(crate::churn::churn_counts);
     let mut ok = true;
     for (destination, ranges) in batches {
         let mut at = *destination;
@@ -3529,6 +3560,11 @@ fn map_pages(
         ONCE.call_once(|| {
             tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed")
         });
+    }
+    if let (Some(before), Some(after)) = (before, noting.then(crate::churn::churn_counts)) {
+        let delta: [u64; crate::churn::KINDS] =
+            std::array::from_fn(|i| after[i].saturating_sub(before[i]));
+        crate::churn::note_landing(delta);
     }
 }
 

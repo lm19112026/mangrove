@@ -1,0 +1,20 @@
+[package]
+name = "mangrove-wait-sites"
+description = "Names the title functions behind the sites a MANGROVE_WAIT_SITES log lists, from the title's .pdata."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "wait-sites"
+path = "src/main.rs"
+
+[dependencies]
+mangrove-pe.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

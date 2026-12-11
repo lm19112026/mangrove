@@ -287,6 +287,7 @@ fn lower_program(words: &[u32]) -> Result<HostShader, String> {
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_exchange: 0,
         native: &native,
         p: &p,
         st: &st,
@@ -306,6 +307,7 @@ fn lower_program(words: &[u32]) -> Result<HostShader, String> {
         uav_size_level0: false,
         view_marks: false,
         write_marks: Default::default(),
+        bounds_proof: Default::default(),
     })
     .map_err(e)?;
     Ok(HostShader {

@@ -27,6 +27,8 @@ use mangrove_mp_api::{API_VERSION, MangroveMpApi, MpPad};
 use std::sync::Mutex;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(windows)]
+use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS;
 
 /// The parsed `MANGROVE_MP` value: the DLL path and the args text.
 #[derive(Clone, Debug, PartialEq)]
@@ -508,9 +510,7 @@ extern "C" fn read(addr: u64, out: *mut u8, len: usize) -> bool {
     if !range_ok(addr, len, readable) {
         return false;
     }
-    // SAFETY: `range_ok` proved `[addr, addr + len)` committed and
-    // readable; `out` is the client's buffer of at least `len` bytes.
-    unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, out, len) };
+    copy_between(addr, out, len, false);
     true
 }
 
@@ -523,10 +523,151 @@ extern "C" fn write(addr: u64, data: *const u8, len: usize) -> bool {
     if !range_ok(addr, len, writable) {
         return false;
     }
-    // SAFETY: `range_ok` proved `[addr, addr + len)` committed and
-    // read/write-copyable (never execute); `data` has at least `len` bytes.
-    unsafe { std::ptr::copy_nonoverlapping(data, addr as *mut u8, len) };
+    copy_between(addr, data as *mut u8, len, true);
     true
+}
+
+/// Copies `len` bytes between `addr` and `out` with the decommit repair
+/// armed. The title's streaming thread releases pages while a snapshot
+/// copies them — `range_ok` saw them committed, the copy found them
+/// reserved (the R5 crash) — so an access violation here re-commits the
+/// faulting region and the access is made again. Faults while no copy is
+/// armed keep their old path (the crash reporter).
+#[cfg(windows)]
+fn copy_between(addr: u64, out: *mut u8, len: usize, write: bool) {
+    install_repair();
+    REPAIR.with(|r| r.set(true));
+    if write {
+        // SAFETY: `range_ok` proved `[addr, addr + len)` committed and
+        // read/write-copyable (never execute); `out` has at least `len`
+        // bytes. A page the title releases mid-copy is re-committed by
+        // `repair_fault`, so the copy cannot fault the thread away.
+        unsafe { std::ptr::copy_nonoverlapping(out, addr as *mut u8, len) };
+    } else {
+        // SAFETY: as above for the read direction; `out` is the client's
+        // buffer of at least `len` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, out, len) };
+    }
+    REPAIR.with(|r| r.set(false));
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// Whether a client copy runs on this thread: `repair_fault` only
+    /// takes faults while it is set.
+    static REPAIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Installs the repair handler once, ahead of the crash reporter's (the
+/// gpu crates install theirs the same way).
+#[cfg(windows)]
+fn install_repair() {
+    use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        // SAFETY: `repair_fault` is a valid handler; priority 1 puts it
+        // first in the chain.
+        unsafe { AddVectoredExceptionHandler(1, Some(repair_fault)) };
+    });
+}
+
+/// The repair handler: while a copy is armed, an access violation is
+/// answered by making the faulting page accessible again — a released or
+/// reserved range is committed whole (fresh pages read as zero, what the
+/// title had streamed out), a committed but blocked page is made
+/// readable — and the access is made again. Everything else — an unarmed
+/// fault, a page no step can open, a non-violation — passes on to the
+/// next handler. The decisions go to the `mm` log: a run whose handler
+/// passed its fault showed the whole-region commit alone can miss.
+#[cfg(windows)]
+unsafe extern "system" fn repair_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
+    };
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualAlloc,
+        VirtualProtect, VirtualQuery,
+    };
+    // x64 page granularity: `VirtualQuery`'s region sizes are multiples
+    // of it, and the faulting address rounds down to its page.
+    const PAGE: usize = 4096;
+    // SAFETY: the system passes the exception being dispatched.
+    let rec = unsafe { &*(*info).ExceptionRecord };
+    if rec.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || !REPAIR.with(|r| r.get()) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let addr = rec.ExceptionInformation[1];
+    // SAFETY: zeroing a `MEMORY_BASIC_INFORMATION` is plain; the query
+    // below fills it.
+    let mut query: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `addr` is the faulting title address; the query fills
+    // `query` with its region.
+    let got = unsafe {
+        VirtualQuery(
+            addr as *const std::ffi::c_void,
+            &mut query,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if got == 0 {
+        tracing::info!(target: "mm", "repair: no region at {addr:#x}: pass on");
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // A range still reserved (decommitted) is committed with MEM_COMMIT
+    // alone: MEM_RESERVE over an existing reservation is refused. A free
+    // range (released by the title) needs both.
+    let kind = if query.State == MEM_RESERVE {
+        MEM_COMMIT
+    } else {
+        MEM_COMMIT | MEM_RESERVE
+    };
+    let commit = |base: *const std::ffi::c_void, size: usize| {
+        // SAFETY: `base`/`size` name a range of the title's address space
+        // (the query's region or the faulting page); a commit that cannot
+        // be satisfied returns null and the handler passes the fault on.
+        unsafe { !VirtualAlloc(base, size, kind, PAGE_READWRITE).is_null() }
+    };
+    let page = (addr & !(PAGE - 1)) as *const std::ffi::c_void;
+    if query.State != MEM_COMMIT {
+        // A released or reserved range: commit it whole (one fault fixes
+        // every page of it), else the faulting page alone (a whole-region
+        // commit can fail inside a bigger reservation).
+        if commit(query.BaseAddress, query.RegionSize) {
+            tracing::info!(
+                target: "mm",
+                "repair: committed region {:#x}+{:#x} at {addr:#x}",
+                query.BaseAddress as u64,
+                query.RegionSize,
+            );
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        if commit(page, PAGE) {
+            tracing::info!(target: "mm", "repair: committed page at {addr:#x}");
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        tracing::info!(
+            target: "mm",
+            "repair: region {:#x}+{:#x} stayed free at {addr:#x}: pass on",
+            query.BaseAddress as u64,
+            query.RegionSize,
+        );
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let mut old: u32 = 0;
+    // SAFETY: `query`'s region is committed; making the faulting page
+    // readable/writable opens a blocked (no-access) one for the copy.
+    let opened = unsafe { VirtualProtect(page, PAGE, PAGE_READWRITE, &mut old) } != 0;
+    if opened {
+        tracing::info!(
+            target: "mm",
+            "repair: protect {:#x} -> READWRITE at {addr:#x}",
+            old,
+        );
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    tracing::info!(target: "mm", "repair: protect failed at {addr:#x}: pass on");
+    EXCEPTION_CONTINUE_SEARCH
 }
 
 /// The page protect bits a read accepts.
@@ -785,5 +926,48 @@ mod tests {
         assert_eq!(wrapped.pad(0).map(|p| p.buttons), Some(7));
         assert!(wrapped.keys().is_empty());
         wrapped.rumble(0, 1, 2);
+    }
+
+    /// The decommit repair: a page the title releases while a copy runs
+    /// is re-committed (zeros) and the copy completes, instead of the
+    /// fault killing the thread (the R5 snapshot crash).
+    #[cfg(windows)]
+    #[test]
+    fn copy_between_recommits_a_released_page() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        // SAFETY: the test owns the allocation; two pages, the second
+        // decommitted below, like the title's streaming thread does.
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!base.is_null());
+        let mut src = [0u8; 2 * PAGE];
+        for (i, byte) in src.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        // SAFETY: the allocation is `2 * PAGE` readable/writable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), base as *mut u8, 2 * PAGE) };
+        let second = (base as usize + PAGE) as *mut std::ffi::c_void;
+        // SAFETY: decommitting the second page (the fault the repair takes).
+        let decommitted = unsafe { VirtualFree(second, PAGE, MEM_DECOMMIT) };
+        assert_ne!(decommitted, 0);
+        let mut got = [0u8; 2 * PAGE];
+        // SAFETY: reading across both pages; the handler re-commits the
+        // released one, so the copy runs to its end.
+        copy_between(base as u64, got.as_mut_ptr(), 2 * PAGE, false);
+        assert_eq!(&got[..PAGE], &src[..PAGE]);
+        assert!(got[PAGE..].iter().all(|&b| b == 0));
+        // SAFETY: releasing the allocation (the repair re-committed page two).
+        let released = unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+        assert_ne!(released, 0);
     }
 }

@@ -230,3 +230,37 @@ pub unsafe extern "system" fn mangrove_msc_mtl4(params: *mut c_void) -> i32 {
 pub unsafe extern "system" fn mangrove_msc_icb(params: *mut c_void) -> i32 {
     call(13, params)
 }
+
+/// Mirrors one env entry into the C environ the unix library reads, unix
+/// call 14: `params` is a `SetEnvParams` (`crates/mangrovemsc-unix`'s
+/// `archive`). 0 on success.
+///
+/// # Safety
+/// `params` points to a `SetEnvParams` whose strings are live for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn mangrove_msc_set_env(params: *mut c_void) -> i32 {
+    call(14, params)
+}
+
+/// Per-thread CPU times for the thread census, unix call 15: `params` is a
+/// `ThreadCpuParams` (`crates/mangrovemsc-unix`'s `thread_cpu`). 0 on
+/// success.
+///
+/// # Safety
+/// `params` points to a `ThreadCpuParams` whose thread array is live.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn mangrove_msc_thread_cpu(params: *mut c_void) -> i32 {
+    call(15, params)
+}
+
+/// The native HUD, unix call 16: `params` is a `HudParams`
+/// (`crates/mangrovemsc-unix`'s `hud`), whose `op` says what to do (attach
+/// the panel over a Metal view's window, update its figures, take it down).
+/// 0 on success.
+///
+/// # Safety
+/// `params` points to a `HudParams` whose stats pointer, if any, is live.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn mangrove_msc_hud(params: *mut c_void) -> i32 {
+    call(16, params)
+}

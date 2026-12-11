@@ -54,17 +54,47 @@ pub const DEFS: &[Def] = &[
         env: "MANGROVE_HUD",
         label: "HUD",
         kind: Kind::Choice {
-            names: &["off", "compact", "full"],
-            aliases: &[("0", 0), ("1", 2), ("2", 2), ("on", 2), ("true", 2)],
+            names: &["off", "native"],
+            // The in-frame HUD (`compact`, `full`) is gone; its names still
+            // read, as the native one (see [`legacy_hud_value`]).
+            aliases: &[
+                ("0", 0),
+                ("false", 0),
+                ("1", 1),
+                ("2", 1),
+                ("on", 1),
+                ("true", 1),
+                ("compact", 1),
+                ("full", 1),
+            ],
+            default: 1,
+        },
+        scope: Scope::Live,
+    },
+    Def {
+        env: "MANGROVE_HUD_CORNER",
+        label: "HUD corner",
+        kind: Kind::Choice {
+            names: &["tl", "tr", "bl", "br"],
+            aliases: &[
+                ("top-left", 0),
+                ("0", 0),
+                ("top-right", 1),
+                ("1", 1),
+                ("bottom-left", 2),
+                ("2", 2),
+                ("bottom-right", 3),
+                ("3", 3),
+            ],
             default: 0,
         },
         scope: Scope::Live,
     },
     Def {
-        env: "MANGROVE_HUD_SCALE",
-        label: "HUD size",
+        env: "MANGROVE_HUD_DETAIL",
+        label: "HUD detail",
         kind: Kind::Choice {
-            names: &["auto", "1", "2", "3", "4"],
+            names: &["full", "min"],
             aliases: &[],
             default: 0,
         },
@@ -149,7 +179,8 @@ pub const DEFS: &[Def] = &[
 #[repr(usize)]
 pub enum Id {
     Hud,
-    HudScale,
+    HudCorner,
+    HudDetail,
     Mvfg,
     MvfgFrames,
     Framegen,
@@ -174,10 +205,23 @@ pub enum Applied {
 const NONE: i64 = i64::MIN;
 
 pub struct Registry {
+    /// `MANGROVE_HUD`'s text when it named the removed in-frame HUD.
+    legacy_hud: Option<String>,
     current: [AtomicI64; DEFS.len()],
     start: [i64; DEFS.len()],
     pending: [AtomicI64; DEFS.len()],
     touched: [AtomicBool; DEFS.len()],
+}
+
+/// What `MANGROVE_HUD` held when it is one of the removed in-frame HUD's
+/// values (`compact`, `full`, `1`, `on`, ...): the text, for the host to log
+/// once. `native`, `off` and unset give `None`.
+pub fn legacy_hud_value(text: Option<&str>) -> Option<String> {
+    let t = text?.trim();
+    ["compact", "full", "1", "2", "on", "true"]
+        .iter()
+        .any(|v| v.eq_ignore_ascii_case(t))
+        .then(|| t.to_owned())
 }
 
 /// The value a variable's text means for `def`.
@@ -242,6 +286,7 @@ impl Registry {
         let start: [i64; DEFS.len()] =
             std::array::from_fn(|i| parse(&DEFS[i], lookup(DEFS[i].env).as_deref()));
         Self {
+            legacy_hud: legacy_hud_value(lookup("MANGROVE_HUD").as_deref()),
             current: start.map(AtomicI64::new),
             start,
             pending: [const { AtomicI64::new(NONE) }; DEFS.len()],
@@ -252,6 +297,12 @@ impl Registry {
     /// From the process environment.
     pub fn from_env() -> Self {
         Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// `MANGROVE_HUD`'s text when it was one of the removed in-frame HUD's
+    /// values, which now mean `native`.
+    pub fn legacy_hud(&self) -> Option<&str> {
+        self.legacy_hud.as_deref()
     }
 
     pub fn get(&self, id: Id) -> i64 {
@@ -382,7 +433,10 @@ mod tests {
     #[test]
     fn unset_variables_give_the_defaults() {
         let r = with(&[]);
-        assert_eq!(r.get(Id::Hud), 0);
+        assert_eq!(r.get(Id::Hud), 1, "the native HUD is on by default");
+        assert_eq!(r.get(Id::HudCorner), 0);
+        assert_eq!(r.get(Id::HudDetail), 0);
+        assert_eq!(r.legacy_hud(), None);
         assert!(!r.get_bool(Id::Mvfg));
         assert_eq!(r.get(Id::MvfgFrames), 1);
         assert!(r.get_bool(Id::TitleFgFps));
@@ -416,30 +470,67 @@ mod tests {
                 "{value}"
             );
         }
-        // HUD: names and 1 for the full one.
+        // HUD: native and off; the removed in-frame HUD's values read as
+        // native; junk is the default (native).
         for (value, n) in [
-            ("1", 2),
-            ("full", 2),
+            ("1", 1),
+            ("full", 1),
             ("Compact", 1),
+            ("on", 1),
+            ("Native", 1),
             ("off", 0),
             ("0", 0),
-            ("what", 0),
+            ("what", 1),
         ] {
             assert_eq!(with(&[("MANGROVE_HUD", value)]).get(Id::Hud), n, "{value}");
         }
+        // Only the removed values are remembered, to be logged once.
+        for (value, legacy) in [
+            ("full", true),
+            ("Compact", true),
+            ("1", true),
+            ("on", true),
+            ("native", false),
+            ("off", false),
+            ("0", false),
+            ("what", false),
+        ] {
+            assert_eq!(
+                with(&[("MANGROVE_HUD", value)]).legacy_hud().is_some(),
+                legacy,
+                "{value}"
+            );
+        }
+        // The native panel's corner and detail.
+        for (value, n) in [("tl", 0), ("TR", 1), ("bottom-left", 2), ("3", 3), ("x", 0)] {
+            assert_eq!(
+                with(&[("MANGROVE_HUD_CORNER", value)]).get(Id::HudCorner),
+                n,
+                "{value}"
+            );
+        }
+        assert_eq!(
+            with(&[("MANGROVE_HUD_DETAIL", "min")]).get(Id::HudDetail),
+            1
+        );
+        assert_eq!(with(&[("MANGROVE_HUD_DETAIL", "x")]).get(Id::HudDetail), 0);
     }
 
     #[test]
     fn a_live_setting_changes_at_once() {
         let r = with(&[]);
-        assert_eq!(r.set(Id::Hud, 1), Applied::Live);
-        assert_eq!(r.get(Id::Hud), 1);
+        assert_eq!(r.set(Id::Hud, 0), Applied::Live);
+        assert_eq!(r.get(Id::Hud), 0);
         assert_eq!(r.step(Id::Hud, 1), Applied::Live);
-        assert_eq!(r.get(Id::Hud), 2);
+        assert_eq!(r.get(Id::Hud), 1);
         r.step(Id::Hud, 1);
         assert_eq!(r.get(Id::Hud), 0, "a choice goes round");
         r.step(Id::Hud, -1);
-        assert_eq!(r.get(Id::Hud), 2);
+        assert_eq!(r.get(Id::Hud), 1);
+        assert_eq!(r.step(Id::HudCorner, 1), Applied::Live);
+        assert_eq!(r.get(Id::HudCorner), 1);
+        assert_eq!(r.step(Id::HudDetail, 1), Applied::Live);
+        assert_eq!(r.get(Id::HudDetail), 1);
         assert!(!r.any_pending());
     }
 
@@ -492,14 +583,14 @@ mod tests {
     #[test]
     fn changes_are_what_the_config_file_keeps() {
         let r = with(&[]);
-        r.set(Id::Hud, 1);
+        r.set(Id::Hud, 0);
         r.set(Id::Mvfg, 1);
         r.set(Id::PresentComposite, 0);
         r.set(Id::MvfgFrames, 1);
         assert_eq!(
             r.changes(),
             [
-                ("MANGROVE_HUD", "compact".to_owned()),
+                ("MANGROVE_HUD", "off".to_owned()),
                 ("MANGROVE_MVFG", "1".to_owned()),
                 ("MANGROVE_MVFG_FRAMES", "1".to_owned()),
                 ("MANGROVE_PRESENT_COMPOSITE", "0".to_owned()),
@@ -523,7 +614,7 @@ mod tests {
     fn out_of_range_values_are_clamped() {
         let r = with(&[]);
         r.set(Id::Hud, 99);
-        assert_eq!(r.get(Id::Hud), 2);
+        assert_eq!(r.get(Id::Hud), 1);
         r.set(Id::Hud, -5);
         assert_eq!(r.get(Id::Hud), 0);
         r.set(Id::TitleFgFps, 7);

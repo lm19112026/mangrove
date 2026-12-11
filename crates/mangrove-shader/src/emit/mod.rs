@@ -305,6 +305,8 @@ pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
 pub use records_abi::*;
 pub use rect::{rectangle_gs, right_angle};
+#[cfg(test)]
+mod bounds_tests;
 #[cfg(all(test, windows))]
 mod memory_tests;
 #[cfg(all(test, target_os = "macos"))]
@@ -314,7 +316,13 @@ mod records_tests;
 mod sampler;
 #[cfg(all(test, windows))]
 mod semantics_tests;
+#[cfg(test)]
+mod real_programs;
+#[cfg(test)]
+mod shc_tests;
 mod shader;
+#[cfg(target_os = "macos")]
+pub(crate) use shader::BOUNDS_PROVEN;
 pub mod shader_opt;
 #[cfg(all(test, windows))]
 mod stride_tests;
@@ -800,6 +808,77 @@ pub enum WriteMarks {
     None,
 }
 
+/// Whether a compute program's reads of buffer views are proven in bounds
+/// by the program itself, so that the converter's per-read bounds check can
+/// stay out of one of two pipelines (`MANGROVE_BOUNDS_PROOF`, `lower::bounds`).
+/// Both forms start with the same test (every constant-offset read of a heap
+/// buffer view lies inside the view, the view's size read from its descriptor)
+/// and differ in what they do with its result: the unchecked form runs the
+/// program where the test holds and leaves where it does not, the checked
+/// one the other way round, so a dispatch of the pair does the program's work
+/// exactly once, and the unchecked form's reads are all in bounds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum BoundsProof {
+    /// As the title's program is: no test.
+    #[default]
+    Off,
+    /// The program for the converter without bounds checks.
+    Unchecked,
+    /// The program for the converter with bounds checks, run where the
+    /// unchecked one leaves.
+    Checked,
+}
+
+/// The bits of [`Options::halves_exchange`]: variants of how the two 32-lane
+/// halves of a console wave64 pass values (`lower::halves`), for programs a
+/// `MANGROVE_SHADER2` allow-list names. 0 is the established protocol.
+pub mod halves_exchange {
+    /// An exchange every lane runs once (no cycle passes through its block)
+    /// has group-shared words of its own and needs one group barrier, not
+    /// two: nothing of an earlier exchange can be overwritten. Exchanges in
+    /// loops, and the ones that borrow the program's LDS, keep the two.
+    pub const SITE_SLOTS: u8 = 1;
+    /// No wave ticket (a group barrier and a shared atomic at the entry)
+    /// where every host wave provably holds consecutive flat ids: the group
+    /// is one row, or its rows are whole waves.
+    pub const NO_TICKET: u8 = 2;
+    /// The exchanges alternate between two copies of their group-shared
+    /// words, by a per-wave count of exchanges, and so need one group
+    /// barrier, not two (in loops too): the barrier before the store, which
+    /// kept it from overwriting what the other half had not read of the
+    /// exchange before, is what two copies make unnecessary.
+    pub const EPOCH: u8 = 4;
+    /// Every bit of the halves protocol.
+    pub const ALL: u8 = SITE_SLOTS | NO_TICKET | EPOCH;
+    /// Not about halves: the zero-factor test of `v_mul_legacy_f32` is a
+    /// float compare of the operand's magnitude with the smallest normal
+    /// (`|x| < 2^-126`, true exactly where the exponent bits are 0, a zero or
+    /// a denormal, whatever the host's denormal mode) instead of a mask and
+    /// an integer compare: one operation less for each operand.
+    pub const LEGACY_COMPARE: u8 = 8;
+    /// Descriptor handles a program reloads before every use (the console
+    /// compiler does) are made where they are used, once a block, not once in
+    /// the entry block: the entry-made handles (a pointer, a size, a texture
+    /// or sampler handle each) stay live from the entry to their last use.
+    pub const REMAT_HANDLES: u8 = 16;
+    /// Every bit.
+    pub const EVERY: u8 = ALL | LEGACY_COMPARE | REMAT_HANDLES;
+
+    /// The bits an allow-list names: `exchange`, `ticket`, `epoch`, `halves2` (all three), `legacy`,
+    /// or a number.
+    pub fn parse(name: &str) -> Option<u8> {
+        match name {
+            "exchange" => Some(SITE_SLOTS),
+            "ticket" => Some(NO_TICKET),
+            "epoch" => Some(EPOCH),
+            "halves2" => Some(ALL),
+            "legacy" => Some(LEGACY_COMPARE),
+            "remat" => Some(REMAT_HANDLES),
+            n => n.parse::<u8>().ok().filter(|b| *b != 0 && *b & !EVERY == 0),
+        }
+    }
+}
+
 /// How a translation is made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
@@ -894,6 +973,11 @@ pub struct Options {
     /// or not at all. The translation differs, so the shader cache keys on
     /// it.
     pub halves_wide_meet: bool,
+    /// Variant of the halves exchange (`halves_exchange` bits, 0: the
+    /// established protocol). Chosen per program by `MANGROVE_SHADER2`'s
+    /// allow-list (`mangrove-gpu`'s `shader2`); the translation differs, so
+    /// the shader cache keys on it.
+    pub halves_exchange: u8,
     /// A compute program of one dimension reads
     /// [`USER_DISPATCH_THREADS_X`]: the console never starts the lanes past
     /// a dispatch's count of threads. They leave at once where no lane
@@ -902,6 +986,9 @@ pub struct Options {
     /// The host asks for it only for programs a dispatch counted in threads
     /// ends in a part of a group of (`mangrove_gpu::pipeline::thread_limited`).
     pub thread_limits: bool,
+    /// Compute programs only: the program of a pair that shares the work by
+    /// a bounds proof ([`BoundsProof`]); the shader cache keys on it.
+    pub bounds_proof: BoundsProof,
 }
 
 /// Metal's limit on a mesh shader's outputs per thread group, in bytes
@@ -1432,6 +1519,8 @@ fn emit_pruned(
         halves_first_meet: options.halves_first_meet,
         halves_reduce_meet: options.halves_reduce_meet,
         halves_wide_meet: options.halves_wide_meet,
+        bounds_proof: options.bounds_proof,
+        halves_exchange: options.halves_exchange,
     };
     let (literal, limits) = (!options.disable_literal_halves, options.thread_limits);
     let (l, heap_index_sources) = match lower::lower_limited(

@@ -67,7 +67,11 @@ pub(super) fn level() -> u8 {
         if test != u8::MAX {
             return test;
         }
+        // The other tests of the module count the Wine views of the copies:
+        // the table is off for them unless a test turns it on.
+        0
     }
+    #[cfg(not(test))]
     mangrove_gpu::soft_pages_level()
 }
 
@@ -242,6 +246,34 @@ fn hooks() {
     ONCE.call_once(|| {
         mangrove_gpu::use_soft_pages(mangrove_gpu::SoftHooks { read_write, fault });
     });
+}
+
+/// The title's own map of `slices` (one page each, in order) at `base`
+/// (`MANGROVE_SOFT_PAGES=2`): noted in the table, no view, mapped when
+/// touched. False (nothing done, the caller maps as before) with the level
+/// below 2, or if the range is not inside one of the title's placeholder
+/// reservations (a touched page could not be mapped there).
+pub(super) fn maps(physical: &mut Physical, base: usize, slices: &[Slice]) -> bool {
+    if level() < 2 || slices.is_empty() || !base.is_multiple_of(PAGE) {
+        return false;
+    }
+    let len = slices.len() * PAGE;
+    match reservation(base) {
+        Some((at, size)) if base + len <= at + size => {}
+        _ => return false,
+    }
+    count(2, 1);
+    let wanted: Vec<(usize, Option<Slice>)> = slices
+        .iter()
+        .enumerate()
+        // A view of the same page there already stays as it is.
+        .filter(|(k, s)| !super::shows(physical, base + k * PAGE, s))
+        .map(|(k, s)| (base + k * PAGE, Some(s.clone())))
+        .collect();
+    if !wanted.is_empty() {
+        apply(physical, wanted);
+    }
+    true
 }
 
 /// One page-mapping copy `(to, from, len)` in the table, in the call;
@@ -1179,9 +1211,13 @@ mod tests {
 
     impl Soft {
         fn new() -> Soft {
+            Soft::level(1)
+        }
+
+        fn level(level: u8) -> Soft {
             static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
-            TEST_LEVEL.store(1, Ordering::Relaxed);
+            TEST_LEVEL.store(level, Ordering::Relaxed);
             Soft { _alone: alone }
         }
     }
@@ -1438,5 +1474,76 @@ mod tests {
         let mut out = [0u8; PAGE];
         assert!(read_write(dest as usize, out.as_mut_ptr(), PAGE, false));
         assert_eq!(out[0], 1);
+    }
+
+    /// Level 2: the title's own maps are noted in the table, no view; a
+    /// touch maps the page, a remap shows the new page's bytes, and an
+    /// unmap takes the page out.
+    #[test]
+    fn the_titles_own_maps_go_into_the_table_at_level_2() {
+        let _soft = Soft::level(2);
+        let (pages, pool, dest) = setup();
+        let (pool_at, dest_at) = (pool as usize, dest as usize);
+        // `setup` mapped the pool at level 2: no view, in the table.
+        assert!(slice_at(pool_at).is_some());
+        assert_eq!(query(pool_at).State, MEM_RESERVE);
+        // The bytes are there through the table, and a touch maps them.
+        let byte = |k: u8| [k; 16];
+        let mut one = byte(7);
+        assert!(read_write(pool_at, one.as_mut_ptr(), 16, true));
+        let mut out = [0u8; 16];
+        assert!(read_write(pool_at, out.as_mut_ptr(), 16, false));
+        assert_eq!(out, byte(7));
+        assert!(fault(pool_at, false, 0));
+        assert_eq!(query(pool_at).State, MEM_COMMIT);
+        // SAFETY: the fault mapped a read-write view of the page.
+        assert_eq!(unsafe { pool.cast::<u8>().read() }, 7);
+        // The same map again keeps the mapped page.
+        assert_eq!(XMemMapPhysicalPages(pool, 1, pages.as_ptr()), pool);
+        assert_eq!(query(pool_at).State, MEM_COMMIT);
+        // Another page there: the view goes, the new page's bytes are seen
+        // through the same address after a touch.
+        let mut other = byte(9);
+        assert!(read_write(pool_at + PAGE, other.as_mut_ptr(), 16, true));
+        assert_eq!(XMemMapPhysicalPages(pool, 1, pages[1..].as_ptr()), pool);
+        assert_eq!(query(pool_at).State, MEM_RESERVE);
+        assert!(read_write(pool_at, out.as_mut_ptr(), 16, false));
+        assert_eq!(out, byte(9), "read through the table: the new page");
+        assert!(fault(pool_at, false, 0));
+        // SAFETY: as above.
+        assert_eq!(unsafe { pool.cast::<u8>().read() }, 9);
+        // A copy from the pool pages (the title's flow) sees the table's
+        // pages as its sources.
+        assert_eq!(copies(dest_at, pool_at, 3 * PAGE), Some(true));
+        assert!(read_write(dest_at, out.as_mut_ptr(), 16, false));
+        assert_eq!(out, byte(9));
+        // Scatter goes the same way.
+        let addresses = [
+            pool.wrapping_byte_add(PAGE),
+            pool.wrapping_byte_add(2 * PAGE),
+        ];
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(addresses.as_ptr(), 2, pages.as_ptr()),
+            1
+        );
+        assert_eq!(query(pool_at + PAGE).State, MEM_RESERVE);
+        assert!(slice_at(pool_at + 2 * PAGE).is_some());
+        // An unmap takes the pages out of the table.
+        assert_eq!(XMemMapPhysicalPages(pool, 3, std::ptr::null()), pool);
+        assert!(slice_at(pool_at).is_none());
+        assert!(slice_at(pool_at + PAGE).is_none());
+        // Outside the reservations of ours: not the table's (the old path).
+        let mut physical = physical();
+        let slices: Vec<Slice> = vec![page_table().pages[&pages[0]].clone()];
+        assert!(!maps(&mut physical, 0x7d00_0000_0000, &slices));
+    }
+
+    /// Below level 2 the title's own maps map views as before.
+    #[test]
+    fn the_titles_own_maps_map_views_at_level_1() {
+        let _soft = Soft::new();
+        let (_pages, pool, _dest) = setup();
+        assert!(slice_at(pool as usize).is_none());
+        assert_eq!(query(pool as usize).State, MEM_COMMIT);
     }
 }
