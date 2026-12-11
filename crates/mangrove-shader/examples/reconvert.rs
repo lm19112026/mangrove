@@ -6,9 +6,17 @@
 //! For offline A/B of what a converter option does to a pipeline (register
 //! spills, `tools/perf`-style): x86-64 only, like the converter
 //! (`MANGROVE_MSC_DYLIB` or the Wine's D3DMetal copy).
+#[cfg(target_os = "macos")]
 use mangrove_shader::msc::Converter;
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("reconvert needs the macOS converter");
+}
+
+#[cfg(target_os = "macos")]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (dump, out) = (PathBuf::from(&args[1]), PathBuf::from(&args[2]));

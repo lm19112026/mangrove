@@ -28,6 +28,9 @@ mod back_split;
 mod backend;
 pub mod bench;
 mod mem_census;
+// Plain std (with Windows exports for our D3D12's epochs), so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod release_exact;
 #[cfg(windows)]
 mod memline;
 #[cfg(windows)]

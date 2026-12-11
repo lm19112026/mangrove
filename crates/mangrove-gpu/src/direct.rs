@@ -3026,7 +3026,7 @@ pub(crate) fn apply(queue: &ID3D12CommandQueue, batch: Batch) {
                     Some(flags.as_ptr()),
                     Some(offsets.as_ptr()),
                     Some(counts.as_ptr()),
-                    if *fresh {
+                    if *fresh && !crate::release_exact::enabled() {
                         D3D12_TILE_MAPPING_FLAG_NO_HAZARD
                     } else {
                         D3D12_TILE_MAPPING_FLAG_NONE

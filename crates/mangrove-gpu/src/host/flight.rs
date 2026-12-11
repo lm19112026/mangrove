@@ -3936,6 +3936,9 @@ struct InFlight {
     /// both): its landing runs them after its own writes
     /// ([`ledger::activate`]).
     ledger: ledger::Ledger,
+    /// The span of its preparing, launch and flight, ended when it has
+    /// landed (`MANGROVE_GPU_RELEASE_EXACT=1`, `release_exact`).
+    _span: Option<crate::release_exact::Span>,
 }
 
 impl HostList {
@@ -4777,6 +4780,7 @@ impl Host {
             reads_heaps,
             would_overlap,
             ledger: ledger::Ledger::default(),
+            _span: prep.span,
         };
         if holding {
             HELD_IN_AIR.fetch_add(1, Ordering::AcqRel);

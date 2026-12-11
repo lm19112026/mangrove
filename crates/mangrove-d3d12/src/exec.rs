@@ -2770,7 +2770,29 @@ impl List {
         });
     }
 
+    /// Holds an epoch open from the first command recorded until the list is
+    /// executed, reset or dropped (`MANGROVE_GPU_RELEASE_EXACT=1`).
+    #[inline]
+    fn hold_epoch(&self) {
+        if !epochs::lists_enabled() || self.kind == D3D12_COMMAND_LIST_TYPE_BUNDLE {
+            return;
+        }
+        let mut e = self.epoch.lock().unwrap_or_else(|e| e.into_inner());
+        if !e.is_open() {
+            *e = epochs::Scope::begin_list();
+        }
+    }
+
+    /// Lets go of the epoch of the recorded commands (the list is executed
+    /// and committed, reset or dropped).
+    pub(crate) fn release_epoch(&self) {
+        if epochs::lists_enabled() {
+            *self.epoch.lock().unwrap_or_else(|e| e.into_inner()) = epochs::Scope::none();
+        }
+    }
+
     pub(crate) fn push(&self, cmd: Cmd) {
+        self.hold_epoch();
         let has_geo = matches!(&cmd, Cmd::Pipeline(p) if draw::geometry_of(Some(p)).is_some());
         let mut rec = self.cmds.lock().unwrap_or_else(|e| e.into_inner());
         let rec = std::sync::Arc::make_mut(&mut rec);

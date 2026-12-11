@@ -669,8 +669,8 @@ pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'st
     // A halves-exchange variant (`MANGROVE_SHADER2`) keys on its bits over
     // the key of the same options without it.
     if options.halves_exchange != 0 {
-        static VARIANTS: OnceLock<Mutex<std::collections::HashMap<(u8, [u8; 32]), &'static [u8; 32]>>> =
-            OnceLock::new();
+        type Variants = std::collections::HashMap<(u8, [u8; 32]), &'static [u8; 32]>;
+        static VARIANTS: OnceLock<Mutex<Variants>> = OnceLock::new();
         let plain = translation_build(mangrove_shader::emit::Options {
             halves_exchange: 0,
             ..options
