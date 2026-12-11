@@ -89,6 +89,33 @@ pub fn created(kind: &'static str, handle: u64, gpu: u64, len: u64) {
     );
 }
 
+/// A texture (no GPU address): `id` is its gpu resource id, `len` an estimate.
+pub fn created_texture(
+    kind: &'static str,
+    handle: u64,
+    id: u64,
+    len: u64,
+    format: u32,
+    width: u32,
+    height: u32,
+) {
+    let Some(sink) = sink() else { return };
+    let mut s = sink.lock().unwrap_or_else(|e| e.into_inner());
+    s.live.insert(
+        handle,
+        Live {
+            kind,
+            gpu: 0,
+            len,
+            refs: 1,
+        },
+    );
+    line(
+        &mut s,
+        format_args!("new {kind} h={handle:#x} id={id:#x} {width}x{height} fmt={format} ~{len:#x} bytes"),
+    );
+}
+
 /// `handle` was retained (a count of ours only).
 pub fn retained(handle: u64) {
     let Some(sink) = sink() else { return };
@@ -110,10 +137,14 @@ pub fn released(handle: u64) {
     if l.refs <= 0 {
         let (kind, gpu, len) = (l.kind, l.gpu, l.len);
         s.live.remove(&handle);
-        line(
-            &mut s,
-            format_args!("free {kind} h={handle:#x} va={gpu:#x}..{:#x} len={len:#x}", gpu + len),
-        );
+        if gpu == 0 {
+            line(&mut s, format_args!("free {kind} h={handle:#x} ~{len:#x} bytes"));
+        } else {
+            line(
+                &mut s,
+                format_args!("free {kind} h={handle:#x} va={gpu:#x}..{:#x} len={len:#x}", gpu + len),
+            );
+        }
     }
 }
 

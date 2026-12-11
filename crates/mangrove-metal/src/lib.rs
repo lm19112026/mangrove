@@ -535,6 +535,70 @@ unsafe extern "C" fn ledger_release(h: Handle) {
 }
 
 #[cfg(windows)]
+type NewTexture = unsafe extern "C" fn(Handle, *mut TextureInfo) -> Handle;
+#[cfg(windows)]
+type BufferTexture = unsafe extern "C" fn(Handle, *mut TextureInfo, u64, u64) -> Handle;
+#[cfg(windows)]
+static REAL_NEW_TEXTURE: std::sync::OnceLock<NewTexture> = std::sync::OnceLock::new();
+#[cfg(windows)]
+static REAL_BUFFER_TEXTURE: std::sync::OnceLock<BufferTexture> = std::sync::OnceLock::new();
+
+/// Texture storage has no GPU address in Metal: the ledger logs its size (an
+/// estimate of 4 bytes a texel), its format and its resource id, so a fault
+/// can be matched to textures let go just before it.
+#[cfg(windows)]
+unsafe extern "C" fn ledger_new_texture(device: Handle, info: *mut TextureInfo) -> Handle {
+    let Some(f) = REAL_NEW_TEXTURE.get() else {
+        return 0;
+    };
+    // SAFETY: winemetal's own export, called as the caller would.
+    let t = unsafe { f(device, info) };
+    if t != 0 {
+        // SAFETY: the caller's live info, filled by the call.
+        let i = unsafe { &*info };
+        let bytes = u64::from(i.width)
+            * u64::from(i.height)
+            * u64::from(i.depth.max(1))
+            * u64::from(i.array_length.max(1))
+            * 4;
+        va_ledger::created_texture("texture", t, i.gpu_resource_id, bytes, i.pixel_format, i.width, i.height);
+    }
+    t
+}
+
+/// A texture over a buffer: its range in the buffer's address space is logged.
+#[cfg(windows)]
+unsafe extern "C" fn ledger_buffer_texture(
+    buffer: Handle,
+    info: *mut TextureInfo,
+    offset: u64,
+    row: u64,
+) -> Handle {
+    let Some(f) = REAL_BUFFER_TEXTURE.get() else {
+        return 0;
+    };
+    // SAFETY: winemetal's own export, called as the caller would.
+    let t = unsafe { f(buffer, info, offset, row) };
+    if t != 0 {
+        // SAFETY: the caller's live info.
+        let i = unsafe { &*info };
+        va_ledger::created_texture(
+            "buffer-texture",
+            t,
+            i.gpu_resource_id,
+            row * u64::from(i.height.max(1)),
+            i.pixel_format,
+            i.width,
+            i.height,
+        );
+        va_ledger::event(format_args!(
+            "  buffer-texture h={t:#x} over buffer h={buffer:#x} offset={offset:#x} row={row:#x}"
+        ));
+    }
+    t
+}
+
+#[cfg(windows)]
 unsafe extern "C" fn ledger_retain(h: Handle) {
     va_ledger::retained(h);
     if let Some(f) = REAL_RETAIN.get() {
@@ -631,6 +695,10 @@ impl Winemetal {
             let _ = REAL_RETAIN.set(loaded.NSObject_retain);
             loaded.NSObject_release = ledger_release;
             loaded.NSObject_retain = ledger_retain;
+            let _ = REAL_NEW_TEXTURE.set(loaded.MTLDevice_newTexture);
+            let _ = REAL_BUFFER_TEXTURE.set(loaded.MTLBuffer_newTexture);
+            loaded.MTLDevice_newTexture = ledger_new_texture;
+            loaded.MTLBuffer_newTexture = ledger_buffer_texture;
         }
         Some(loaded)
     }
