@@ -3551,10 +3551,11 @@ pub(crate) mod tests {
         assert_eq!(stores_need_patching(), fault_tracking() && rosetta());
     }
 
-    /// Address requirements for memory below 2^40.
+    /// Address requirements for memory in [4 GiB, 2^40), where the runtime places
+    /// title memory (memory below 4 GiB made a guard test fail on Windows).
     pub(crate) fn below_2_40() -> windows_sys::Win32::System::Memory::MEM_ADDRESS_REQUIREMENTS {
         windows_sys::Win32::System::Memory::MEM_ADDRESS_REQUIREMENTS {
-            LowestStartingAddress: std::ptr::null_mut(),
+            LowestStartingAddress: (1usize << 32) as *mut _,
             HighestEndingAddress: ((1usize << 40) - 1) as *mut _,
             Alignment: 0,
         }
