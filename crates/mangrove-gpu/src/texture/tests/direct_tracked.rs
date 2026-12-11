@@ -143,7 +143,10 @@ fn in_child(name: &str) -> Option<&'static crate::host::Host> {
         );
         eprintln!("skipped: no D3D12 host");
     }
-    host
+    // Memory the host reads in place and tracks is what D3DMetal does; on
+    // the software adapter the tracked refresh read all of it again (CI:
+    // "nothing changed, nothing uploaded" failed).
+    host.filter(|_| crate::needs_metal("title memory read in place by the host"))
 }
 
 /// The fixture with the switch `on` or off.
