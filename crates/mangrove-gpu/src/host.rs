@@ -196,6 +196,10 @@ struct PreparedSubmission {
     /// Of the preparing, the wait for the flight before to land at a
     /// settle (`MANGROVE_SPEC_PREP=1`; none otherwise).
     landing_wait: std::time::Duration,
+    /// Held from the start of the preparing until the submission has
+    /// landed (`MANGROVE_GPU_RELEASE_EXACT=1`): what is let go meanwhile
+    /// waits for the work prepared under it.
+    span: Option<crate::release_exact::Span>,
     #[cfg(feature = "diagnostics")]
     traced: bool,
 }
@@ -3308,6 +3312,9 @@ impl Host {
         barrier_before: &[bool],
         gpu_timing: bool,
     ) -> PreparedSubmission {
+        // First of all: from here to the landing the submission may reach
+        // objects that are let go meanwhile (`release_exact`).
+        let span = crate::release_exact::Span::begin();
         let started = std::time::Instant::now();
         let mut clock = PhaseClock(started);
         #[cfg(feature = "diagnostics")]
@@ -3638,6 +3645,7 @@ impl Host {
             started,
             prepared,
             landing_wait,
+            span,
             #[cfg(feature = "diagnostics")]
             traced,
         }
@@ -11315,27 +11323,86 @@ impl Drop for Counted {
 static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> =
     Mutex::new(std::collections::VecDeque::new());
 
+/// Objects retired while a submission's span was open (or counted from the
+/// newest submission begun, `MANGROVE_GPU_RELEASE_EXACT=1`, [`release_exact`]):
+/// in limbo until the spans open then have ended. Empty without the switch.
+static LIMBO: Mutex<crate::release_exact::Retiring<Retired>> =
+    Mutex::new(crate::release_exact::Retiring::new());
+
 /// Keeps `resource` alive until [`bury_lag`] host submissions after now.
 pub(crate) fn retire(resource: ID3D12Resource) {
     retire_any(resource);
 }
 
-/// Keeps `object` alive until [`bury_lag`] host submissions after now, then
-/// drops it on the background release thread.
-pub(crate) fn retire_any<T: Send + 'static>(object: T) {
+/// Where a retired entry waits: counted from the last submission done, or
+/// with `MANGROVE_GPU_RELEASE_EXACT=1` held in limbo while a span is open
+/// and then counted from the newest submission begun.
+fn put_retired(entry: Retired) {
+    if crate::release_exact::enabled() {
+        // The mark first: with no span open, every submission prepared
+        // before has been begun, so the ticket read after it covers it.
+        let gate = crate::release_exact::SPANS.mark();
+        if gate != 0 {
+            LIMBO
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retire(entry, gate, 0);
+            return;
+        }
+        let at = crate::release_exact::ticket(submissions_done(), submissions_begun());
+        RETIRED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back((at, entry));
+        return;
+    }
     let at = submissions_done();
-    let object: Box<dyn std::any::Any + Send> = Box::new(object);
-    let size = census_sized(&*object);
-    crate::mem_census::waiting(crate::mem_census::Queue::Retired, size);
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push_back((at, Retired(object, size)));
+        .push_back((at, entry));
+}
+
+/// Keeps `object` alive until [`bury_lag`] host submissions after now, then
+/// drops it on the background release thread.
+pub(crate) fn retire_any<T: Send + 'static>(object: T) {
+    let object: Box<dyn std::any::Any + Send> = Box::new(object);
+    let size = census_sized(&*object);
+    crate::mem_census::waiting(crate::mem_census::Queue::Retired, size);
+    put_retired(Retired(object, size));
+}
+
+/// What waited in limbo for spans that have ended now counts from the
+/// newest submission begun (read after the spans' end, so it covers all they
+/// prepared).
+fn promote_limbo() {
+    if !crate::release_exact::enabled() {
+        return;
+    }
+    let mut limbo = LIMBO.lock().unwrap_or_else(|e| e.into_inner());
+    if limbo.limbo_len() == 0 {
+        return;
+    }
+    // In this order: whatever ended before `closed` was read has begun its
+    // submissions, so the ticket covers them.
+    let closed = crate::release_exact::SPANS.closed();
+    let gated = limbo.take_gated(closed);
+    if gated.is_empty() {
+        return;
+    }
+    drop(limbo);
+    let mut ready = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    // The queue is in the order of its tickets: read under its lock.
+    let at = crate::release_exact::ticket(submissions_done(), submissions_begun());
+    for item in gated {
+        ready.push_back((at, item));
+    }
 }
 
 /// Releases retired objects whose [`bury_lag`] window has elapsed at
 /// `done_submission`.
 fn advance_retired(done_submission: u64) {
+    promote_limbo();
     let lag = bury_lag();
     let ready: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
@@ -11358,27 +11425,31 @@ pub(crate) fn retire_all<T: Send + 'static>(resources: Vec<T>) {
     if resources.is_empty() {
         return;
     }
-    let at = submissions_done();
     // One entry for the whole vector; the census counts its elements when
     // it knows their type (resources, heaps, chunks), else the vector as one
     // object of an unknown type.
     let resources: Box<dyn std::any::Any + Send> = Box::new(resources);
     let size = census_sized(&*resources);
     crate::mem_census::waiting(crate::mem_census::Queue::Retired, size);
-    RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back((at, Retired(resources, size)));
+    put_retired(Retired(resources, size));
 }
 
 /// Immediately releases all retired objects (tests).
 #[cfg(test)]
 pub(crate) fn release_retired() {
-    let retired: Vec<(u64, Retired)> = RETIRED
+    let mut retired: Vec<(u64, Retired)> = RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .drain(..)
         .collect();
+    retired.extend(
+        LIMBO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_all()
+            .into_iter()
+            .map(|r| (0, r)),
+    );
     if !retired.is_empty() {
         crate::mem_census::left(crate::mem_census::Queue::Retired, retired_size(&retired));
         release_later(Box::new(retired));

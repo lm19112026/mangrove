@@ -361,6 +361,9 @@ fn promotion() -> Option<Promotion> {
     if epochs::IN_LIMBO.load(Ordering::Relaxed) == 0 {
         return None;
     }
+    if epochs::lists_enabled() {
+        epochs::expire_stale();
+    }
     // In this order: whatever ended before `closed` was read has been sent,
     // so `ticket` covers it.
     let closed = epochs::EPOCHS.closed();

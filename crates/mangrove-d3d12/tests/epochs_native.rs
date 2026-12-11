@@ -145,3 +145,37 @@ fn scope_without_the_switch_is_inert() {
     assert_eq!(epochs::EPOCHS.open_count(), 0);
     drop(s);
 }
+
+#[test]
+fn an_epoch_open_for_too_long_is_ended_by_force() {
+    use std::time::Duration;
+    let e = Epochs::new();
+    let list = e.begin_kind("command list");
+    let later = e.begin();
+    e.end(later);
+    assert_eq!(e.closed(), 0, "the list's epoch holds everything after it");
+    assert!(e.expire(Duration::from_secs(3600)).is_empty());
+    std::thread::sleep(Duration::from_millis(20));
+    let gone = e.expire(Duration::from_millis(5));
+    assert_eq!(gone.len(), 1);
+    assert_eq!((gone[0].0, gone[0].1), (list, "command list"));
+    assert_eq!(e.closed(), 2);
+    assert_eq!(e.mark(), 0);
+    // Ending it afterwards changes nothing.
+    e.end(list);
+    assert_eq!(e.closed(), 2);
+}
+
+/// A list's epoch ends after the batch's that encoded it: an object let go
+/// between recording and the submission waits for both.
+#[test]
+fn a_list_epoch_outlives_the_batch_that_encodes_it() {
+    let e = Epochs::new();
+    let list = e.begin_kind("command list");
+    let gate = e.mark();
+    let batch = e.begin();
+    e.end(batch);
+    assert!(e.closed() < gate, "the list is still open");
+    e.end(list);
+    assert!(e.closed() >= gate);
+}

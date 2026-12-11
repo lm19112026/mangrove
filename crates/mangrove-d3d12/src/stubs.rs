@@ -122,6 +122,7 @@ impl ID3D12Device_Impl for Device_Impl {
         ppcommandlist: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
         let list = List {
+            epoch: Mutex::new(epochs::Scope::none()),
             device: self.device2(),
             kind: r#type,
             cmds: Mutex::new(std::sync::Arc::new(Recorded::default())),
@@ -1022,6 +1023,14 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         let last = prof::time(prof::P::Last);
         drop(batch);
         drop(last);
+        // Sent: the lists' own epochs (`MANGROVE_GPU_RELEASE_EXACT=1`) end
+        // after the batch's, so nothing let go meanwhile was ticketed
+        // before this work was.
+        for list in lists.iter().flatten() {
+            if let Ok(list) = list.cast_object_ref::<List>() {
+                list.release_epoch();
+            }
+        }
         submit::add(submit::S::Submissions, 1);
         submit::report();
     }
@@ -1174,6 +1183,8 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
         pallocator: windows_core::Ref<ID3D12CommandAllocator>,
         pinitialstate: windows_core::Ref<ID3D12PipelineState>,
     ) -> windows_core::Result<()> {
+        // The commands recorded before are gone.
+        self.release_epoch();
         let mut rec = self.cmds.lock().unwrap_or_else(|e| e.into_inner());
         match std::sync::Arc::get_mut(&mut rec) {
             Some(rec) => {
