@@ -400,6 +400,10 @@ type EntryAddress = (usize, u32);
 
 type HandleKey = (usize, Site, u8, bool, (u32, u32));
 
+/// A remat handle: block, entry address, byte offset, dword, offset register,
+/// sampler heap and properties.
+type RematKey = (usize, EntryAddress, u8, bool, (u32, u32));
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
