@@ -63,7 +63,7 @@ fn class_of(r: Reg) -> Class {
     match r {
         Reg::V(_) => Class::V,
         Reg::Scc => Class::Scc,
-        Reg::S(n) if matches!(n, 106 | 107 | 126 | 127) => Class::Mask,
+        Reg::S(106 | 107 | 126 | 127) => Class::Mask,
         Reg::S(_) => Class::S,
     }
 }

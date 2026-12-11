@@ -458,7 +458,7 @@ struct Lower<'a> {
     /// heap and properties ([`Lower::entry_address`]).
     entry_handles: Map<(EntryAddress, u8, bool, (u32, u32)), V>,
     /// `HalvesExchange::REMAT_HANDLES`: the same handles made once a block.
-    remat_handles: Map<(usize, EntryAddress, u8, bool, (u32, u32)), V>,
+    remat_handles: Map<RematKey, V>,
     /// Handles of descriptors chosen by control flow, made in their join
     /// block, by the choice (its `Debug` text), sampler heap and properties.
     join_handles: Map<(String, bool, (u32, u32)), V>,

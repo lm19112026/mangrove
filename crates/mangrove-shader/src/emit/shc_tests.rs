@@ -457,7 +457,8 @@ enum Count {
     Two,
     /// Up to the thread id of the host wave's first lane
     /// (`v_readfirstlane_b32`), at least one: a count the host waves need
-    /// not share.
+    /// not share. Kept for the day the test loop covers it again.
+    #[allow(dead_code)]
     FirstLane,
 }
 
