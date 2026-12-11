@@ -568,6 +568,11 @@ pub struct List {
     /// `submit::lean` (copied for it otherwise); recording again after
     /// that copies them only if that is still going on.
     pub(crate) cmds: Mutex<std::sync::Arc<Recorded>>,
+    /// The epoch the recorded commands hold open from the first until the
+    /// list is executed, reset or dropped (`MANGROVE_GPU_RELEASE_EXACT=1`):
+    /// they name objects by raw handles, which nothing keeps alive until the
+    /// `ExecuteCommandLists` that encodes them (`epochs`). Not for bundles.
+    pub(crate) epoch: Mutex<epochs::Scope>,
 }
 
 impl Drop for List {
@@ -806,6 +811,23 @@ pub unsafe extern "system" fn MangroveExecuteHeld(
     // SAFETY: lists of the caller's, on our queue.
     let held = submit::execute_held(gpu, || unsafe { q.ExecuteCommandLists(lists) });
     if held { S_OK } else { S_FALSE }
+}
+
+/// `MangroveEpochBegin`: an epoch (`epochs`) for work of the layer above
+/// that is prepared but not yet handed to `ExecuteCommandLists`
+/// (`MANGROVE_GPU_RELEASE_EXACT=1`). An object let go while it is open
+/// waits for it to end, then for the work sent by then. 0 where the layer
+/// above's release is not exact: nothing to end.
+#[unsafe(no_mangle)]
+pub extern "system" fn MangroveEpochBegin() -> u64 {
+    epochs::begin_external()
+}
+
+/// `MangroveEpochEnd`: ends the epoch `MangroveEpochBegin` returned (0 is
+/// ignored).
+#[unsafe(no_mangle)]
+pub extern "system" fn MangroveEpochEnd(epoch: u64) {
+    epochs::end_external(epoch);
 }
 
 /// `MangroveRelease`: commits what is held, in order, after the residency

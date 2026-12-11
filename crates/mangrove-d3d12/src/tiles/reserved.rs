@@ -846,7 +846,11 @@ pub(crate) unsafe fn copy(
 /// Whether the caller vouches that no work submitted before reaches the
 /// tiles mapped (`D3D12_TILE_MAPPING_FLAG_NO_HAZARD`).
 fn no_hazard(flags: D3D12_TILE_MAPPING_FLAGS) -> bool {
-    flags.0 & D3D12_TILE_MAPPING_FLAG_NO_HAZARD.0 != 0
+    // `MANGROVE_GPU_RELEASE_EXACT=1`: the vouching is not taken on trust. A
+    // mapping that overlaps the work before it remaps pages that work may
+    // still read (a page the caller saw as never mapped may be read as
+    // zeros by a flight in the air), so every mapping waits for it.
+    flags.0 & D3D12_TILE_MAPPING_FLAG_NO_HAZARD.0 != 0 && !epochs::lists_enabled()
 }
 
 /// The event values a mapping waits for and sets: two more each time,

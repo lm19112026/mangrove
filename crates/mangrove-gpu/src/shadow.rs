@@ -2112,6 +2112,26 @@ impl Shadow {
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        if crate::release_exact::enabled() {
+            // `MANGROVE_GPU_RELEASE_EXACT=1`: the run of the shared buffer
+            // and the mark bits go back only once the work that may still
+            // read or write them is done (`crate::host::retire_any`), not
+            // while a submission prepared or in the air has them in its
+            // tables, so no copy made next is written over them.
+            if let Some(base) = self.marks {
+                marks().owners.remove(&base);
+            }
+            if self.slice.is_none() {
+                crate::host::retire(self.buffer.clone());
+            }
+            if self.slice.is_some() || self.marks.is_some() {
+                crate::host::retire_any(GivenBack {
+                    slice: self.slice,
+                    marks: self.marks.map(|base| (base, pages(self.start, self.len))),
+                });
+            }
+            return;
+        }
         if let Some(slice) = self.slice {
             arena().give_back(slice);
         } else {
@@ -2121,6 +2141,36 @@ impl Drop for Shadow {
             let mut m = marks();
             m.owners.remove(&base);
             m.give_back(base, pages(self.start, self.len));
+        }
+    }
+}
+
+/// What a dropped copy gives back, after the work that may still use it
+/// (`MANGROVE_GPU_RELEASE_EXACT=1`): its run of the shared buffer and its
+/// mark bits.
+struct GivenBack {
+    slice: Option<Slice>,
+    marks: Option<(u32, u32)>,
+}
+
+impl Drop for GivenBack {
+    fn drop(&mut self) {
+        if let Some(slice) = self.slice {
+            arena().give_back(slice);
+        }
+        if let Some((base, pages)) = self.marks {
+            marks().give_back(base, pages);
+        }
+    }
+}
+
+impl Drop for Widened {
+    fn drop(&mut self) {
+        // A widened view has no run of its own and was released the instant
+        // its last owner went, with no `bury_lag` as a copy has
+        // (`MANGROVE_GPU_RELEASE_EXACT=1`): its buffer now waits like theirs.
+        if crate::release_exact::enabled() {
+            crate::host::retire(self.buffer.clone());
         }
     }
 }
