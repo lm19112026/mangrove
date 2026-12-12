@@ -1019,6 +1019,27 @@ fn workers() -> Option<&'static rayon::ThreadPool> {
         .as_ref()
 }
 
+/// `MANGROVE_HITCH_FIX=2`: the texture workers of a large refresh batch
+/// ([`crate::hitch::BURST_THREADS`]), started on first use.
+fn burst_workers() -> Option<&'static rayon::ThreadPool> {
+    static WORKERS: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    WORKERS
+        .get_or_init(|| {
+            match rayon::ThreadPoolBuilder::new()
+                .num_threads(crate::hitch::BURST_THREADS)
+                .thread_name(|i| format!("texture burst worker {i}"))
+                .build()
+            {
+                Ok(pool) => Some(pool),
+                Err(error) => {
+                    tracing::warn!(%error, "could not start the texture burst workers");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
 thread_local! {
     /// Whether this thread is already executing inside [`in_parallel`]. Nested
     /// `in_parallel` calls run inline instead of re-entering Rayon's
@@ -1056,6 +1077,11 @@ fn in_parallel_active() -> bool {
 /// current thread so Rayon cannot steal an unrelated outer job onto a thread
 /// holding a non-recursive `Mutex`.
 pub(crate) fn in_parallel(n: usize, f: impl Fn(usize) + Sync) {
+    in_parallel_on(workers(), n, f);
+}
+
+/// [`in_parallel`] on `pool` (`None`: on this thread).
+fn in_parallel_on(pool: Option<&'static rayon::ThreadPool>, n: usize, f: impl Fn(usize) + Sync) {
     if n == 0 {
         return;
     }
@@ -1064,7 +1090,7 @@ pub(crate) fn in_parallel(n: usize, f: impl Fn(usize) + Sync) {
         (0..n).for_each(f);
         return;
     }
-    if let Some(pool) = workers() {
+    if let Some(pool) = pool {
         pool.install(|| {
             (0..n).into_par_iter().for_each(|i| {
                 let _depth = ParallelDepthGuard::enter();
@@ -1089,8 +1115,23 @@ pub(crate) fn refresh_all(
         .filter(|&i| work[i].0.maybe_changed())
         .collect();
     let results: Vec<Mutex<Option<Upload>>> = changed.iter().map(|_| Mutex::new(None)).collect();
+    // `MANGROVE_HITCH_FIX`: the batch's changed pages guarded in one pass
+    // first; each refresh's take then commits them without a system call.
+    let fix = crate::hitch::fix();
+    if fix >= 1 && changed.len() >= 2 {
+        let mut pages = Vec::new();
+        for &i in &changed {
+            work[i].0.whole_changed(&mut pages);
+        }
+        crate::watch::guard_ahead(&crate::hitch::union_pages(pages));
+    }
+    let pool = if fix >= 2 && changed.len() >= crate::hitch::BURST {
+        burst_workers().or_else(workers)
+    } else {
+        workers()
+    };
     let dispatch = crate::refresh_cost::dispatched(changed.len());
-    in_parallel(changed.len(), |k| {
+    in_parallel_on(pool, changed.len(), |k| {
         dispatch.job_started();
         *results[k].lock().unwrap_or_else(|e| e.into_inner()) = work[changed[k]].0.refresh();
     });
@@ -1113,6 +1154,21 @@ pub(crate) enum WorkerRefresh {
 }
 
 impl Staging {
+    /// `MANGROVE_HITCH_FIX`: the changed pages its next refresh's tracker
+    /// take would guard, appended to `out` (none while DirectStorage bytes are
+    /// coming into its memory: that refresh waits, `MANGROVE_COMING_WAITS`).
+    pub(crate) fn whole_changed(&self, out: &mut Vec<usize>) {
+        let Some(t) = &self.tracked else {
+            return;
+        };
+        let start = self.memory as usize;
+        let end = start.saturating_add(self.layout.size as usize);
+        if crate::soft::coming_waits() && crate::soft::coming(start, end) {
+            return;
+        }
+        t.whole_changed(start, end, out);
+    }
+
     /// The title memory read to prepare this texture, before detiling.
     pub(crate) fn memory_range(&self) -> (usize, usize) {
         (self.memory as usize, self.layout.size as usize)
@@ -1237,6 +1293,14 @@ impl Staging {
         drop(cost);
         crate::host::note_preparing(2, started.elapsed().as_micros() as u64);
         crate::host::note_preparing(3, read as u64);
+        if crate::hitch::prof_on() {
+            crate::hitch::add(crate::hitch::C::Refreshes, 1);
+            crate::hitch::add(crate::hitch::C::RefreshBytes, read as u64);
+            crate::hitch::add(
+                crate::hitch::C::RefreshNs,
+                started.elapsed().as_nanos() as u64,
+            );
+        }
         buffer
     }
 
@@ -1442,6 +1506,7 @@ impl Staging {
         if let Some(t) = &self.tracked {
             let last = &mut *guard;
             let take_t = crate::refresh_cost::time(crate::refresh_cost::Phase::Take);
+            let take_h = crate::hitch::timed(crate::hitch::C::RefreshTake);
             // Most refreshes find nothing: the tracker's dense bit says so
             // without its lock (123,000 refreshes a frame, run evict3).
             #[cfg(feature = "diagnostics")]
@@ -1462,6 +1527,7 @@ impl Staging {
             let page = crate::watch::PAGE;
             update_unmapped(&mut last.unmapped, &copy, &zero);
             drop(take_t);
+            drop(take_h);
             let plan_t = crate::refresh_cost::time(crate::refresh_cost::Phase::Plan);
             // Only the subresources in the pages that changed (streamed
             // textures change page by page; a whole re-read and detile of
@@ -2339,7 +2405,10 @@ pub(crate) fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<St
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     let layout_size = layout.size as usize;
     let spans = spans(&layout, count, u32::from(d.MipLevels));
+    let tracking = crate::hitch::timed(crate::hitch::C::StagingTrackNs);
     let tracked = crate::watch::track_texture(memory as usize, layout_size);
+    drop(tracking);
+    crate::hitch::add(crate::hitch::C::StagingsMade, 1);
     // For the byte counts (`MANGROVE_TEXTURE_BYTES`): an untracked texture
     // whose memory is read in place, which the guards could track.
     let in_place = tracked.is_none()

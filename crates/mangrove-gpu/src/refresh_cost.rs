@@ -614,7 +614,9 @@ pub(crate) struct ProtectHold<'a> {
 
 /// Takes `m` for `site`; timed only with `MANGROVE_REFRESH_COST=1`.
 pub(crate) fn lock_protect(m: &std::sync::Mutex<()>, site: ProtectSite) -> ProtectHold<'_> {
-    if !on() {
+    let cost = on();
+    // `MANGROVE_HITCH_PROF=1` times the waits and holds too.
+    if !cost && !crate::hitch::prof_on() {
         return ProtectHold {
             _guard: m.lock().unwrap_or_else(|e| e.into_inner()),
             held: None,
@@ -623,10 +625,13 @@ pub(crate) fn lock_protect(m: &std::sync::Mutex<()>, site: ProtectSite) -> Prote
     let asked = Instant::now();
     let guard = m.lock().unwrap_or_else(|e| e.into_inner());
     let got = Instant::now();
-    let stat = &PROTECT_STATS[site as usize];
-    stat.locks.fetch_add(1, Relaxed);
-    stat.wait_ns
-        .fetch_add(got.duration_since(asked).as_nanos() as u64, Relaxed);
+    let waited = got.duration_since(asked).as_nanos() as u64;
+    crate::hitch::add(crate::hitch::C::ProtectWait, waited);
+    if cost {
+        let stat = &PROTECT_STATS[site as usize];
+        stat.locks.fetch_add(1, Relaxed);
+        stat.wait_ns.fetch_add(waited, Relaxed);
+    }
     ProtectHold {
         _guard: guard,
         held: Some((got, site)),
@@ -637,9 +642,12 @@ impl Drop for ProtectHold<'_> {
     fn drop(&mut self) {
         if let Some((got, site)) = self.held {
             let ns = got.elapsed().as_nanos() as u64;
-            let stat = &PROTECT_STATS[site as usize];
-            stat.held_ns.fetch_add(ns, Relaxed);
-            stat.max_held_ns.fetch_max(ns, Relaxed);
+            crate::hitch::add(crate::hitch::C::ProtectHeld, ns);
+            if on() {
+                let stat = &PROTECT_STATS[site as usize];
+                stat.held_ns.fetch_add(ns, Relaxed);
+                stat.max_held_ns.fetch_max(ns, Relaxed);
+            }
         }
     }
 }

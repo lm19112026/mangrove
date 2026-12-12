@@ -2941,6 +2941,7 @@ fn show(
     crate::hang::progress();
     #[cfg(windows)]
     crate::slow_frames::presented(frame, &crate::host::SLOW_PHASE_NAMES);
+    crate::hitch::presented();
     #[cfg(windows)]
     account_frame(frame, drained);
     #[cfg(not(windows))]

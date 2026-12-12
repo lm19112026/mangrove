@@ -713,6 +713,52 @@ pub(crate) fn forget_stale_pages_for_test(first: usize, last: usize) {
     }
 }
 
+/// The pages of `[from, to)` (within a tracker's `[start, end)`) a take
+/// guards whole: `[first, end)` in pages. A range edge inside a page leaves
+/// that page out unless it is the tracker's own edge.
+fn whole_bounds(from: usize, to: usize, start: usize, end: usize) -> (usize, usize) {
+    let first_whole = if from == start {
+        from / PAGE
+    } else {
+        from.div_ceil(PAGE)
+    };
+    let end_whole = if to == end {
+        to.div_ceil(PAGE)
+    } else {
+        to / PAGE
+    };
+    (first_whole, end_whole)
+}
+
+/// `MANGROVE_HITCH_FIX`: guards `pages` (sorted, deduplicated; the whole
+/// changed pages of the trackers a batch of texture refreshes is about to
+/// take) in one pass: one [`GUARDS`] hold, one `PROTECT_SYSCALL` hold, the
+/// runtime-page filter over the union and one `VirtualProtect` a contiguous
+/// run. Nothing is committed: the pages stay changed in every tracker, and
+/// each take that follows finds them guarded and commits them without a
+/// system call, as it does a page another tracker of the same memory took
+/// first. A write in between faults and marks the page again, as a write
+/// between a take and its read does.
+pub(crate) fn guard_ahead(pages: &[usize]) {
+    if pages.is_empty() || !fault_tracking() {
+        return;
+    }
+    let started = crate::hitch::now();
+    let mut g = guards();
+    protect_with_aliases(
+        &mut g,
+        pages,
+        &[],
+        true,
+        None,
+        crate::refresh_cost::ProtectSite::TakeMany,
+        |_| {},
+    );
+    drop(g);
+    crate::hitch::since(crate::hitch::C::GuardAhead, started);
+    crate::hitch::add(crate::hitch::C::GuardAheadPages, pages.len() as u64);
+}
+
 #[track_caller]
 fn guards() -> Held {
     let guard = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1522,6 +1568,30 @@ impl Tracked {
         out
     }
 
+    /// `MANGROVE_HITCH_FIX`: the changed pages of `[from, to)` that
+    /// [`Tracked::take_split`] would guard (whole pages of the range, as it
+    /// picks them), appended to `out`. Takes only this tracker's changed lock;
+    /// nothing changes.
+    pub(crate) fn whole_changed(&self, from: usize, to: usize, out: &mut Vec<usize>) {
+        let (from, to) = (from.max(self.start), to.min(self.end));
+        if from >= to || self.clean() {
+            return;
+        }
+        let pages: Vec<usize> = {
+            let changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+            changed
+                .range(from / PAGE..to.div_ceil(PAGE))
+                .copied()
+                .collect()
+        };
+        let (first_whole, end_whole) = whole_bounds(from, to, self.start, self.end);
+        out.extend(
+            pages
+                .into_iter()
+                .filter(|&p| p >= first_whole && p < end_whole),
+        );
+    }
+
     /// [`Tracked::take`], the runs on pages with nothing mapped apart: they
     /// read as zeros, with no copy to try (each such page cost a dozen
     /// failing kernel reads, 7-30 ms a frame in run perf4).
@@ -1544,16 +1614,7 @@ impl Tracked {
                 .collect()
         };
         // The sorted dirty pages can only be partial at either edge.
-        let first_whole = if from == self.start {
-            from / PAGE
-        } else {
-            from.div_ceil(PAGE)
-        };
-        let end_whole = if to == self.end {
-            to.div_ceil(PAGE)
-        } else {
-            to / PAGE
-        };
+        let (first_whole, end_whole) = whole_bounds(from, to, self.start, self.end);
         let first = pages.partition_point(|&p| p < first_whole);
         let end = first + pages[first..].partition_point(|&p| p < end_whole);
         let whole = &pages[first..end];
@@ -4147,6 +4208,41 @@ pub(crate) mod tests {
         drop((a, b));
         free(p);
         crate::guard_fast::set_for_test(None);
+    }
+
+    /// `MANGROVE_HITCH_FIX`: pages guarded ahead stay changed, the takes
+    /// that follow return the same runs with no protect call of their own,
+    /// and a write between the guard and the take is still seen.
+    #[test]
+    fn guarded_ahead_pages_are_taken_without_a_protect_and_writes_count() {
+        let p = pool(4);
+        let a = track(p, 2 * PAGE, true).expect("pool memory is tracked");
+        let b = track(p + 2 * PAGE, 2 * PAGE, true).expect("pool memory is tracked");
+        let mut pages = Vec::new();
+        a.whole_changed(p, p + 2 * PAGE, &mut pages);
+        b.whole_changed(p + 2 * PAGE, p + 4 * PAGE, &mut pages);
+        assert_eq!(pages, (p / PAGE..p / PAGE + 4).collect::<Vec<_>>());
+        PROTECTS.with(|n| n.set(0));
+        guard_ahead(&pages);
+        assert_eq!(PROTECTS.with(std::cell::Cell::get), 1, "one run, one call");
+        assert!(!a.clean() && !b.clean(), "guarding ahead commits nothing");
+        // SAFETY: a byte of our pool; the guarded page faults into the
+        // handler, which opens it and marks it changed again.
+        unsafe { ((p + 3 * PAGE + 8) as *mut u8).write_volatile(7) };
+        PROTECTS.with(|n| n.set(0));
+        assert_eq!(
+            a.take_split(p, p + 2 * PAGE),
+            (vec![(p, p + 2 * PAGE)], Vec::new())
+        );
+        assert_eq!(PROTECTS.with(std::cell::Cell::get), 0, "already guarded");
+        assert!(a.clean());
+        assert_eq!(
+            b.take_split(p + 2 * PAGE, p + 4 * PAGE).0,
+            vec![(p + 2 * PAGE, p + 4 * PAGE)]
+        );
+        assert!(b.clean());
+        drop((a, b));
+        free(p);
     }
 
     #[test]

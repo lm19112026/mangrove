@@ -187,6 +187,9 @@ pub mod shader2;
 mod shadow;
 #[cfg(any(windows, test))]
 mod slow_frames;
+// `MANGROVE_HITCH_PROF` / `MANGROVE_HITCH_FIX`: the heavy scene's streaming
+// hitches (per-second CPU time by category; texture refresh batches).
+pub mod hitch;
 // The software page table of streamed memory (`MANGROVE_SOFT_PAGES`, on by
 // default): the queue's page-mapping copies go into a table of ours, pages
 // mapped when touched (ReVIctory, victory-hle xmem soft).
