@@ -26,6 +26,8 @@ mod archive;
 mod clock_probe_tests;
 mod debug;
 mod dxbc;
+#[cfg(test)]
+mod fault4_tests;
 pub mod hud;
 mod icb;
 #[cfg(test)]

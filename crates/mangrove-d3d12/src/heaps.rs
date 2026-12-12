@@ -440,7 +440,7 @@ pub(crate) fn encode<'a>(
         or_args(t.runs),
     ];
     let resident = residency::active();
-    batch.encode_compute_helper(|chain, earlier| {
+    batch.encode_compute_helper("heap translation", |chain, earlier| {
         if earlier > 0 && !apart {
             chain.push(CmdMemoryBarrier {
                 base: CmdBase::new(compute::MEMORY_BARRIER),
