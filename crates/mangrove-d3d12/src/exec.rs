@@ -2083,6 +2083,7 @@ fn dispatch_with(
     // encoder's next dispatches where batched), else a chain of their own.
     // `MANGROVE_ENCODER_LABELS=1`: the encoder is named by the shader.
     batch.name_work(encoder, || p.name.clone());
+    batch.trace_work(encoder, "title");
     let batching = lean && submit::batched() && debug::msc(gpu).is_none();
     if lean && !batching {
         batch.compute_scratch.clear();

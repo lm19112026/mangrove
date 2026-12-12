@@ -403,6 +403,9 @@ pub(crate) struct Batch {
     /// converter's heap and argument buffer indices (`bind`), none known
     /// after a kernel of ours set its own.
     pub compute_bound: [Option<(Handle, u64)>; 3],
+    /// `MANGROVE_FAULT_TRACE` without `MANGROVE_ENCODER_LABELS`: the kinds
+    /// of work the open encoder ran, its label ([`Batch::trace_open`]).
+    pub trace_label: Vec<&'static str>,
     /// `MANGROVE_G2_COUNT` / `MANGROVE_COMPUTE_CONCURRENT`: what the open
     /// compute encoder's dispatches since its last memory barrier reached.
     pub g2: crate::g2::Tracker,
@@ -595,6 +598,7 @@ impl Batch {
             args: [None; 2],
             indirect_params: [None; 3],
             compute_bound: [None; 3],
+            trace_label: Vec::new(),
             g2: Default::default(),
             compute_pending: cmds::Cmds::default(),
             compute_scratch: cmds::Cmds::default(),
@@ -675,6 +679,7 @@ impl Batch {
             args: [None; 2],
             indirect_params: [None; 3],
             compute_bound: [None; 3],
+            trace_label: Vec::new(),
             g2: Default::default(),
             compute_pending: cmds::Cmds::default(),
             compute_scratch: cmds::Cmds::default(),
@@ -770,6 +775,35 @@ impl Batch {
     /// chain, `lanes`).
     fn chain(&self) -> Handle {
         crate::lanes::chain(self.gpu, self.lane)
+    }
+
+    /// `MANGROVE_FAULT_TRACE` without `MANGROVE_ENCODER_LABELS`: a new
+    /// `encoder` of `kind` ("compute", "copies", "pass") gets that label, so
+    /// a faulted encoder in the error line says what it is.
+    pub(crate) fn trace_open(&mut self, encoder: Handle, kind: &'static str) {
+        if !mangrove_metal::va_ledger::tracing() || labels::on() {
+            return;
+        }
+        self.trace_label.clear();
+        self.trace_label.push(kind);
+        if let Some(m) = self.gpu.msc.filter(|_| encoder != 0 && !self.mtl4_is(encoder)) {
+            m.label(encoder, kind);
+        }
+    }
+
+    /// As [`Batch::trace_open`]: work of `kind` ("title", "helper ...")
+    /// ran in the open `encoder`; its label lists each kind once.
+    pub(crate) fn trace_work(&mut self, encoder: Handle, kind: &'static str) {
+        if !mangrove_metal::va_ledger::tracing()
+            || labels::on()
+            || self.trace_label.contains(&kind)
+        {
+            return;
+        }
+        self.trace_label.push(kind);
+        if let Some(m) = self.gpu.msc.filter(|_| encoder != 0 && !self.mtl4_is(encoder)) {
+            m.label(encoder, &self.trace_label.join(": "));
+        }
     }
 
     /// `MANGROVE_ENCODER_LABELS=1`: `name` ran in the open `encoder`: its
@@ -941,14 +975,11 @@ impl Batch {
         (self.run_ok, self.run_beside) = (2, 2);
         let encoder = self.compute_for_dispatch();
         let before = self.dispatch_in_encoder();
+        let _ = before;
         if labels::on() {
             self.name_work(encoder, || format!("helper {what}"));
-        } else if before == 0
-            && mangrove_metal::va_ledger::tracing()
-            && let Some(m) = self.gpu.msc
-            && !self.mtl4_is(encoder)
-        {
-            m.label(encoder, &format!("helper {what}"));
+        } else {
+            self.trace_work(encoder, what);
         }
         self.compute_bound = [None; 3];
         if self.batching_encoders() {
@@ -1043,6 +1074,7 @@ impl Batch {
         if labels::on() {
             self.names.begin_encoder("compute", debug::next());
         }
+        self.trace_open(encoder, "compute");
         add_kept(S::ComputeEncoders, 1);
         self.compute_bound = [None; 3];
         self.open = Open::Compute {
@@ -1412,6 +1444,7 @@ impl Batch {
                 if labels::on() {
                     self.names.begin_encoder("copies", debug::next());
                 }
+                self.trace_open(encoder, "copies");
                 add_kept(S::BlitEncoders, 1);
             }
             self.open = Open::Blit {

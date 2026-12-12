@@ -542,6 +542,7 @@ fn open(
     if labels::on() {
         batch.names.begin_encoder("pass", debug::next());
     }
+    batch.trace_open(encoder, "pass");
     let label = debug::msc(gpu).map(|m| {
         let target = |t: &views::Target| {
             format!(
