@@ -90,7 +90,7 @@ pub(super) fn halves_first_across() -> &'static str {
 thread_local! {
     /// Set by a test that probes the value analysis behind a refusal, which
     /// selective predication would otherwise route around.
-    static NO_PREDICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static NO_PREDICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether the current test turned selective predication off.
@@ -99,6 +99,16 @@ fn predication_off() -> bool {
     return NO_PREDICATION.with(|c| c.get());
     #[cfg(not(test))]
     false
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// How the program last lowered on this thread maps the console wave
+    /// (for the offline census `shc_tests::game_options_translation`):
+    /// console wave size, group, whether it reads the console's lanes,
+    /// whether it runs in 32-lane halves, and the predication plan's size.
+    pub(crate) static LAST_WAVE: std::cell::RefCell<String> =
+        const { std::cell::RefCell::new(String::new()) };
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -305,6 +315,8 @@ pub(crate) struct Parts<'a> {
     /// With [`Lower::halves_rendezvous`]: sites downstream of a region's
     /// cycles meet too ([`Options::halves_wide_meet`](super::Options)).
     pub halves_wide_meet: bool,
+    /// No lockstep predication in halves ([`Options::halves_free_flow`](super::Options)).
+    pub halves_free_flow: bool,
     /// [`Options::halves_exchange`](super::Options).
     pub halves_exchange: u8,
     /// See [`Options::narrow_waves`](super::Options).
@@ -1067,9 +1079,47 @@ impl<'a> Lower<'a> {
                 // Lockstep loops exchange wave ballots via 32-lane `half_words`.
                 s.wave_size = Some(32);
             }
-            if halves || synced {
+            // `Options::halves_free_flow`: halves keep their branches (the
+            // exchanges meet); a split-wave LDS plan stays.
+            if synced || (halves && !x.halves_free_flow) {
                 pred = step_plan;
             }
+            #[cfg(test)]
+            LAST_WAVE.with(|c| {
+                *c.borrow_mut() = format!(
+                    "wave={wave} group={group} console_lanes={console_lanes} literal={} halves={halves} synced={synced} diamonds={} skips={} lockstep_loops={} linear_merges={} saveexec_scc={} first_lane={} why={:?}",
+                    x.st.literal,
+                    pred.diamond_joins.len(),
+                    pred.skip_bodies.len(),
+                    pred.lockstep_headers.len(),
+                    pred.linear_merges.len(),
+                    saveexec_scc.len(),
+                    halves::needs_first_lane(x, &mut alike_cache, &first_alone),
+                    {
+                        let mut why: std::collections::BTreeMap<String, usize> = Default::default();
+                        for i in insts() {
+                            let n = i.name();
+                            let hit = n.starts_with("ds_swizzle")
+                                || n.contains("permute")
+                                || n.starts_with("v_mbcnt")
+                                || matches!(
+                                    n,
+                                    "v_readlane_b32"
+                                        | "v_writelane_b32"
+                                        | "v_permlane16_b32"
+                                        | "v_permlanex16_b32"
+                                )
+                                || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some());
+                            if hit {
+                                *why.entry(n.to_string()).or_default() += 1;
+                            } else if reads_mask_as_data(x.st, i) {
+                                *why.entry(format!("mask:{n}")).or_default() += 1;
+                            }
+                        }
+                        why
+                    },
+                )
+            });
         }
         let mut no_barrier = Set::default();
         if let StageIo::Ms(ms) = &x.native.io {

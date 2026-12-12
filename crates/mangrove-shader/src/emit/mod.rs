@@ -747,6 +747,24 @@ fn cap_barriers_from(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
+/// `MANGROVE_SHADER_WAVE`: how a console wave64 program that runs in
+/// 32-lane halves maps onto the host's waves. Unset or `0`: the lockstep
+/// predication around cross-half exchanges (the default). `meet` (or `1`):
+/// the program keeps its own branches and its exchanges in divergent code
+/// meet between the halves ([`Options::halves_free_flow`]); `mangrove-gpu`
+/// asks for that translation first and keeps the predicated one where it
+/// is refused. Off by default; the shader cache keys on it.
+pub fn shader_wave() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_shader_wave(std::env::var("MANGROVE_SHADER_WAVE").ok().as_deref()))
+}
+
+/// Whether a `MANGROVE_SHADER_WAVE` value asks for the free-flow halves:
+/// `meet` or `1`.
+pub fn parse_shader_wave(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("meet" | "1"))
+}
+
 /// Whether heap indices go to their heaps unclamped (D2 step 3 (b) of the
 /// plan): the host's heaps have at least [`HEAP_VIEWS`] slots (sampler
 /// heaps, [`HEAP_SAMPLERS`]), and the descriptor handles the title's tables
@@ -973,6 +991,19 @@ pub struct Options {
     /// or not at all. The translation differs, so the shader cache keys on
     /// it.
     pub halves_wide_meet: bool,
+    /// With [`Options::halves_rendezvous`] and the three meets: a console
+    /// wave64 program in 32-lane halves keeps its own control flow (real
+    /// branches, each lane on its path) instead of the lockstep
+    /// predication (`lower::predicate`) that runs the regions around a
+    /// cross-half exchange in every lane of the group; the exchanges in
+    /// divergent code meet between the halves on group-shared memory
+    /// (`lower::meet`) where predication would have put them in step.
+    /// Exact as the meets are; a program the meets cannot serve is refused
+    /// (the caller then keeps the predicated translation). Programs whose
+    /// LDS one console wave shares (split wave barriers) keep their plan.
+    /// `MANGROVE_SHADER_WAVE=meet` ([`shader_wave`]). The translation
+    /// differs, so the shader cache keys on it.
+    pub halves_free_flow: bool,
     /// Variant of the halves exchange (`halves_exchange` bits, 0: the
     /// established protocol). Chosen per program by `MANGROVE_SHADER2`'s
     /// allow-list (`mangrove-gpu`'s `shader2`); the translation differs, so
@@ -1519,6 +1550,7 @@ fn emit_pruned(
         halves_first_meet: options.halves_first_meet,
         halves_reduce_meet: options.halves_reduce_meet,
         halves_wide_meet: options.halves_wide_meet,
+        halves_free_flow: options.halves_free_flow,
         bounds_proof: options.bounds_proof,
         halves_exchange: options.halves_exchange,
     };
