@@ -1000,7 +1000,10 @@ pub struct Options {
     /// (`lower::meet`) where predication would have put them in step.
     /// Exact as the meets are; a program the meets cannot serve is refused
     /// (the caller then keeps the predicated translation). Programs whose
-    /// LDS one console wave shares (split wave barriers) keep their plan.
+    /// LDS one console wave shares (split wave barriers) keep their plan,
+    /// and so do the regions around a `v_readfirstlane_b32` in divergent
+    /// code whose scalar lanes past the region read (every lane holds it
+    /// on the console; only predication makes it in every lane here).
     /// `MANGROVE_SHADER_WAVE=meet` ([`shader_wave`]). The translation
     /// differs, so the shader cache keys on it.
     pub halves_free_flow: bool,

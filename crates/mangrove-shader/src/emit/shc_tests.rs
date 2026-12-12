@@ -831,6 +831,120 @@ fn free_flow_halves_store_what_the_predicated_lowering_stores() {
     }
 }
 
+/// `v_cmp_eq_u32 vcc, 4, v0 >> 1`: lanes 8 and 9 (as `halves_tests`).
+const FIRST_LANES_8_9: [u32; 2] = [0x2C06_0081, 0x7D84_0684];
+/// `v_cmp_eq_u32 vcc, 20, v0 >> 1`: lanes 40 and 41.
+const FIRST_LANES_40_41: [u32; 2] = [0x2C06_0081, 0x7D84_0694];
+/// `v_cmp_eq_u32 vcc, 12, v0 & 31`: lanes 12 and 44.
+const FIRST_LANES_12_44: [u32; 2] = [0x3606_009F, 0x7D84_068C];
+/// `v_cmp_eq_u32 vcc, 8, v0 & 62`: lanes 8 and 9 of every console wave.
+const FIRST_WAVE_LANES_8_9: [u32; 2] = [0x3606_00BE, 0x7D84_0688];
+/// `v_cmp_eq_u32 vcc, 40, v0 & 62`: lanes 40 and 41 of every console wave.
+const FIRST_WAVE_LANES_40_41: [u32; 2] = [0x3606_00BE, 0x7D84_06A8];
+
+/// `halves_tests::readfirstlane_offset_in_branch` with its branch: `s12 =
+/// 7`, then in the region `mask` makes (skipped when empty) the first
+/// lane's `v0 + 7`; every lane stores `s12` after EXEC is restored.
+fn first_lane_in_branch(mask: &[u32], mbcnt: bool) -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.push(0x3420_0085); // v_lshlrev_b32 v16, 5, v0
+    w.push(0x4A08_0087); // v_add_nc_u32 v4, 7, v0
+    if mbcnt {
+        w.extend([0xD765_0001, 0x0001_00C1]); // v_mbcnt_lo_u32_b32 v1, -1, 0
+    }
+    w.extend(mask);
+    w.extend([
+        0xBE80_246A, // s_and_saveexec_b64 s[0:1], vcc
+        0xBE8C_0387, // s_mov_b32 s12, 7
+        0xBF88_0001, // s_cbranch_execz +1
+        0x7E18_0504, // v_readfirstlane_b32 s12, v4
+        0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+        0x7E04_020C, // v_mov_b32 v2, s12
+    ]);
+    w.extend(store(2, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// `halves_tests::alike_reads_in_a_region` with `inside` false: two reads
+/// of values alike in the region's lanes (1.0 and 2.0), which every lane
+/// stores after EXEC is restored.
+fn alike_reads_past_a_region(mask: &[u32], mbcnt: bool) -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        0x3420_0085, // v_lshlrev_b32 v16, 5, v0
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7E0C_0280, // v_mov_b32 v6, 0
+    ]);
+    if mbcnt {
+        w.extend([0xD765_0001, 0x0001_00C1]); // v_mbcnt_lo_u32_b32 v1, -1, 0
+    }
+    w.extend(mask);
+    w.extend([
+        0xBE80_246A, // s_and_saveexec_b64 s[0:1], vcc
+        0xBF88_0005, // s_cbranch_execz (past the region)
+        0x7E08_02AA, // v_mov_b32 v4, 42
+        0x0608_08F2, // v_add_f32 v4, 1.0, v4
+        0x7E18_0504, // v_readfirstlane_b32 s12, v4
+        0x060A_08F2, // v_add_f32 v5, 1.0, v4
+        0x7E1A_0505, // v_readfirstlane_b32 s13, v5
+        0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+        0x7E04_020C, // v_mov_b32 v2, s12
+        0x7E0C_020D, // v_mov_b32 v6, s13
+    ]);
+    w.extend(store(2, 0));
+    w.extend(store(6, 4));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// The two program families the hardware suite found wrong in free flow
+/// (a first-lane read in an EXEC region, its scalar read by lanes past
+/// the region) keep the lockstep predication around that region: the free
+/// flow translates them and stores what the predicated lowering stores.
+#[test]
+fn free_flow_keeps_predication_around_divergent_first_lane_reads() {
+    let mut cases: Vec<(String, Vec<u32>)> = Vec::new();
+    for (label, mask) in [
+        ("lower_8_9", &FIRST_LANES_8_9),
+        ("upper_40_41", &FIRST_LANES_40_41),
+        ("both_12_44", &FIRST_LANES_12_44),
+    ] {
+        for mbcnt in [false, true] {
+            cases.push((
+                format!("offset {label} mbcnt={mbcnt}"),
+                first_lane_in_branch(mask, mbcnt),
+            ));
+        }
+    }
+    for (label, mask) in [
+        ("lower_8_9", &FIRST_WAVE_LANES_8_9),
+        ("upper_40_41", &FIRST_WAVE_LANES_40_41),
+        ("both_12_44", &FIRST_LANES_12_44),
+    ] {
+        for mbcnt in [false, true] {
+            cases.push((
+                format!("alike {label} mbcnt={mbcnt}"),
+                alike_reads_past_a_region(mask, mbcnt),
+            ));
+        }
+    }
+    for (name, words) in cases {
+        for threads in [64u32, 128] {
+            let n = native(&words, true, threads, 0);
+            let base = lowered_meeting(&n, false).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let free = lowered_meeting(&n, true).unwrap_or_else(|e| panic!("{name} free: {e}"));
+            let want = run(&base, threads, 1).unwrap_or_else(|e| panic!("{name}: {e}"));
+            for seed in 0..6u64 {
+                let got = run(&free, threads, seed)
+                    .unwrap_or_else(|e| panic!("{name} {threads} free seed {seed}: {e}"));
+                assert!(got.races.is_empty(), "{name} {threads}: {:?}", got.races);
+                assert_eq!(got.out, want.out, "{name} {threads} free seed {seed}");
+            }
+        }
+    }
+}
+
 /// `MANGROVE_SHADER_WAVE` names the free-flow halves with `meet` or `1`.
 #[test]
 fn the_wave_switch_parses() {

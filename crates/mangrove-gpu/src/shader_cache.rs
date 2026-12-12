@@ -828,6 +828,40 @@ fn free_flow(options: mangrove_shader::emit::Options) -> Option<mangrove_shader:
     free_flow_when(mangrove_shader::emit::shader_wave(), options)
 }
 
+/// Whether the program in `container` keeps the predicated halves under
+/// `MANGROVE_SHADER_WAVE=meet`: `MANGROVE_SHADER_WAVE_KEEP` lists its hash
+/// (16 digits, as the log prints shader hashes; several with commas).
+/// For programs the free flow makes slower (f27e6827's `14264103296aa43a`:
+/// 24 us, its meets cost more than the predication).
+fn wave_kept(container: &[u8]) -> bool {
+    static KEEP: OnceLock<Vec<String>> = OnceLock::new();
+    let keep = KEEP.get_or_init(|| {
+        wave_keep_list(std::env::var("MANGROVE_SHADER_WAVE_KEEP").ok().as_deref())
+    });
+    !keep.is_empty() && keep.contains(&blake3::hash(container).to_hex()[..16].to_owned())
+}
+
+/// `MANGROVE_SHADER_WAVE_KEEP`'s list: 16-digit hashes; a list with a
+/// wrong entry is no list.
+fn wave_keep_list(value: Option<&str>) -> Vec<String> {
+    let value = value.unwrap_or_default().trim();
+    if value.is_empty() {
+        return Vec::new();
+    }
+    let hashes: Vec<String> = value
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .collect();
+    if hashes
+        .iter()
+        .all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        hashes
+    } else {
+        Vec::new()
+    }
+}
+
 /// [`free_flow`] with the switch's value given.
 fn free_flow_when(
     on: bool,
@@ -1070,7 +1104,7 @@ pub(crate) fn host_shader_with(
     // `MANGROVE_SHADER_WAVE=meet`: halves without lockstep predication,
     // their exchanges meeting (every meet on); where that is refused, the
     // translation the options give.
-    if let Some(free) = free_flow(options) {
+    if let Some(free) = free_flow(options).filter(|_| !wave_kept(container)) {
         let made = host_shader_with(container, free);
         if made.0.is_ok() {
             return made;
@@ -2081,6 +2115,17 @@ mod tests {
         };
         assert_eq!(translation_build(plain), build());
         assert_ne!(translation_build(meet), build());
+    }
+
+    /// `MANGROVE_SHADER_WAVE_KEEP` is a list of 16-digit program hashes.
+    #[test]
+    fn the_wave_keep_list_is_hashes() {
+        assert!(wave_keep_list(None).is_empty());
+        assert_eq!(
+            wave_keep_list(Some("14264103296AA43A, 07f451a14b13fecb")),
+            vec!["14264103296aa43a".to_owned(), "07f451a14b13fecb".to_owned()]
+        );
+        assert!(wave_keep_list(Some("14264103296aa43a,1")).is_empty());
     }
 
     /// The free-flow halves (`MANGROVE_SHADER_WAVE=meet`) have cache

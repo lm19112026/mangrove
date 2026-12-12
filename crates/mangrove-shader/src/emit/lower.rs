@@ -80,16 +80,17 @@ use cube_array::cube_arrays;
 
 type Why = &'static str;
 
-/// A first-lane read the free-flow halves ([`Parts::halves_free_flow`])
-/// cannot make: in code not every lane of the group runs, read by lanes
-/// past it, and neither a waterfall's nor one each half makes alone
-/// (`first_lane::read_alone`). On the console every lane holds the scalar
-/// the region's lanes read; without the lockstep predication the lanes
-/// outside the region never make it.
-fn free_flow_first_lane(x: &Parts, alone: &HashSet<Value>) -> bool {
+/// The blocks holding a first-lane read the free-flow halves
+/// ([`Parts::halves_free_flow`]) cannot make by themselves: in code not
+/// every lane of the group runs, read by lanes past it, and neither a
+/// waterfall's nor one each half makes alone (`first_lane::read_alone`).
+/// On the console every lane holds the scalar the region's lanes read;
+/// without the lockstep predication the lanes outside the region never
+/// make it, so those regions keep it.
+fn free_flow_first_lane_blocks(x: &Parts, alone: &HashSet<Value>) -> Vec<bool> {
     let step = in_step(x.p, x.st);
     let wf = &x.res.waterfall.reads;
-    x.p.blocks.iter().enumerate().any(|(b, blk)| {
+    x.p.blocks.iter().enumerate().map(|(b, blk)| {
         !step.get(b).copied().unwrap_or(false)
             && blk.insts.iter().any(|i| {
                 i.name() == "v_readfirstlane_b32"
@@ -98,7 +99,7 @@ fn free_flow_first_lane(x: &Parts, alone: &HashSet<Value>) -> bool {
                         .first()
                         .is_some_and(|w| wf.contains(&w.1) || alone.contains(&w.1))
             })
-    })
+    }).collect()
 }
 
 /// [`halves::FIRST_ACROSS`], for tests outside `lower`.
@@ -1102,10 +1103,39 @@ impl<'a> Lower<'a> {
             }
             // `Options::halves_free_flow`: halves keep their branches (the
             // exchanges meet); a split-wave LDS plan stays.
-            if synced || (halves && !x.halves_free_flow) {
+            if synced || (halves && (!x.halves_free_flow || x.st.literal)) {
                 pred = step_plan;
-            } else if halves && halves_refused.is_none() && free_flow_first_lane(x, &first_alone) {
-                halves_refused = Some("free-flow halves with a first-lane read in divergent code");
+            } else if halves && halves_refused.is_none() {
+                // Free flow, but a first-lane read whose scalar lanes past
+                // its region see keeps the lockstep predication around that
+                // region (every lane then holds the scalar, as on the
+                // console).
+                let only = free_flow_first_lane_blocks(x, &first_alone);
+                if only.iter().any(|&b| b) {
+                    let plan = predicate::PredicatePlan::build_for(
+                        p,
+                        x.st,
+                        in_step(p, x.st),
+                        one_wave_lds,
+                        x.host_wave32,
+                        Some(only.clone()),
+                    );
+                    // A read the full plan leaves out of step too is made
+                    // as the predicated translation makes it.
+                    let full = |b: usize| step_plan.step.get(b).copied().unwrap_or(false);
+                    if only
+                        .iter()
+                        .zip(&plan.step)
+                        .enumerate()
+                        .any(|(b, (&read, &step))| read && !step && full(b))
+                        || predication_off()
+                    {
+                        halves_refused =
+                            Some("free-flow halves with a first-lane read in divergent code");
+                    } else {
+                        pred = plan;
+                    }
+                }
             }
             #[cfg(test)]
             LAST_WAVE.with(|c| {

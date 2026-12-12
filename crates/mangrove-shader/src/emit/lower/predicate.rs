@@ -149,11 +149,25 @@ impl PredicatePlan {
         one_wave_lds: bool,
         host_wave32: bool,
     ) -> Self {
+        Self::build_for(p, st, base_step, one_wave_lds, host_wave32, None)
+    }
+
+    /// [`Self::build`] for the blocks `only` marks in place of every block
+    /// an operation needing `in_step` is in: the free-flow halves keep the
+    /// lockstep predication around those alone.
+    pub(super) fn build_for(
+        p: &Program,
+        st: &Structured,
+        base_step: Vec<bool>,
+        one_wave_lds: bool,
+        host_wave32: bool,
+        only: Option<Vec<bool>>,
+    ) -> Self {
         let n = p.blocks.len();
         if n <= 1 {
             return Self::empty(base_step);
         }
-        let needs = candidate_blocks(p, st, one_wave_lds);
+        let needs = only.unwrap_or_else(|| candidate_blocks(p, st, one_wave_lds));
         if !(0..n).any(|b| needs[b] && !base_step[b]) {
             return Self::empty(base_step);
         }
