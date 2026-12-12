@@ -543,7 +543,9 @@ fn open(
         batch.names.begin_encoder("pass", debug::next());
     }
     batch.trace_open(encoder, "pass");
-    let label = debug::msc(gpu).map(|m| {
+    // With `MANGROVE_FAULT_TRACE` too: a faulted pass names its attachments
+    // (texture handles, as the trace's `new texture h=` lines).
+    let label = debug::status_msc(gpu).map(|m| {
         let target = |t: &views::Target| {
             format!(
                 "{:#x} {}x{} f{} l{} s{}",

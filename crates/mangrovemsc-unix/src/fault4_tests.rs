@@ -375,3 +375,92 @@ fn lane_lacks_the_heap() {
 fn lane_lacks_both() {
     case(Lane::Neither, 1);
 }
+
+/// What the source of [`plain_case`] is.
+#[derive(Clone, Copy, Debug)]
+enum Plain {
+    /// A shared buffer in no residency set.
+    SharedNotResident,
+    /// A private buffer in no residency set.
+    PrivateNotResident,
+    /// A shared buffer released before the read (the control that faults).
+    Freed,
+}
+
+/// A plain Metal buffer (no sparse mapping) read by GPU address on queue 0,
+/// whose set holds only the destination: does a non-resident ordinary
+/// allocation fault, as the world-entry faults do in render passes over
+/// freshly made textures (ft-X3)?
+fn plain_case(what: Plain) {
+    if !asked() {
+        return;
+    }
+    let Some(mut two) = Two::get() else { return };
+    let n = (PAGES as usize) * WORDS;
+    let options: u64 = match what {
+        Plain::PrivateNotResident => 0x20,
+        _ => 0,
+    };
+    // SAFETY: Metal calls with their methods' signatures.
+    let (src, src_gpu) = unsafe {
+        let b = send!(
+            two.device,
+            c"newBufferWithLength:options:",
+            (n * 4) as u64 => u64,
+            options => u64;
+            -> Id
+        );
+        assert!(!b.is_null());
+        if options == 0 {
+            let cpu: *mut u32 = send!(b, c"contents"; -> *mut c_void).cast();
+            for w in 0..n {
+                cpu.add(w).write_volatile(0x5a00_0000 | w as u32);
+            }
+        }
+        (b, send!(b, c"gpuAddress"; -> u64))
+    };
+    if let Plain::Freed = what {
+        // SAFETY: ours, released once.
+        unsafe { send!(src, c"release"; -> ()) };
+    }
+    let (dst_cpu, dst_gpu) = two.plain(n);
+    let (status, error) = two.run(
+        0,
+        Args {
+            dst: dst_gpu,
+            src: src_gpu,
+            count: n as u32,
+            pad: 0,
+        },
+    );
+    let mut same = 0usize;
+    for w in 0..n {
+        // SAFETY: inside the destination's CPU mapping.
+        if unsafe { dst_cpu.add(w).read_volatile() } == 0x5a00_0000 | w as u32 {
+            same += 1;
+        }
+    }
+    println!(
+        "FAULT4-REPRO plain={what:?} src_gpu={src_gpu:#x} status={status} (4 completed, 5 error) \
+         words_through={same}/{n} error={error:?}"
+    );
+    eprintln!("FAULT4-REPRO plain={what:?} status={status} words_through={same}/{n} error={error:?}");
+}
+
+#[test]
+#[ignore = "GPU: run alone through hold.sh with MANGROVE_FAULT4_REPRO=1; may fault"]
+fn plain_shared_not_resident() {
+    plain_case(Plain::SharedNotResident);
+}
+
+#[test]
+#[ignore = "GPU: run alone through hold.sh with MANGROVE_FAULT4_REPRO=1; may fault"]
+fn plain_private_not_resident() {
+    plain_case(Plain::PrivateNotResident);
+}
+
+#[test]
+#[ignore = "GPU: run alone through hold.sh with MANGROVE_FAULT4_REPRO=1; faults"]
+fn plain_freed() {
+    plain_case(Plain::Freed);
+}
