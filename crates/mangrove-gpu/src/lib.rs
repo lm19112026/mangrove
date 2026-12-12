@@ -190,6 +190,9 @@ mod slow_frames;
 // `MANGROVE_HITCH_PROF` / `MANGROVE_HITCH_FIX`: the heavy scene's streaming
 // hitches (per-second CPU time by category; texture refresh batches).
 pub mod hitch;
+// `MANGROVE_HITCH_FIX=3`: the views the runtime mapped, answered without
+// asking Wine in the tracker take's runtime-page filter.
+pub(crate) mod views;
 // The software page table of streamed memory (`MANGROVE_SOFT_PAGES`, on by
 // default): the queue's page-mapping copies go into a table of ours, pages
 // mapped when touched (ReVIctory, victory-hle xmem soft).
@@ -311,6 +314,7 @@ pub use watch::{
     Writing as KernelWrite, fault_tracking, rosetta, stores_need_patching, title_memory_aliased,
     title_memory_remapped, title_memory_unmapping, writing as kernel_will_write,
 };
+pub use views::title_view_mapped;
 
 /// [`shader_cache::under_wine`], asked once: it looks `wine_get_version` up
 /// in ntdll, which takes Wine's loader lock, and draws ask it per descriptor,

@@ -1117,15 +1117,15 @@ pub(crate) fn refresh_all(
     let results: Vec<Mutex<Option<Upload>>> = changed.iter().map(|_| Mutex::new(None)).collect();
     // `MANGROVE_HITCH_FIX`: the batch's changed pages guarded in one pass
     // first; each refresh's take then commits them without a system call.
-    let fix = crate::hitch::fix();
-    if fix >= 1 && changed.len() >= 2 {
+    // (Levels 1 and 2 only: level 3 guards nothing ahead.)
+    if crate::hitch::guard_ahead_on() && changed.len() >= 2 {
         let mut pages = Vec::new();
         for &i in &changed {
             work[i].0.whole_changed(&mut pages);
         }
         crate::watch::guard_ahead(&crate::hitch::union_pages(pages));
     }
-    let pool = if fix >= 2 && changed.len() >= crate::hitch::BURST {
+    let pool = if crate::hitch::burst_on() && changed.len() >= crate::hitch::BURST {
         burst_workers().or_else(workers)
     } else {
         workers()

@@ -32,6 +32,16 @@
 //!   as a write after a take does).
 //! - 2: 1, and batches of at least [`BURST`] refreshes run on a pool of
 //!   [`BURST_THREADS`] texture workers instead of the usual four at most.
+//!   (Levels 1 and 2 are rejected: no gain in the hitches, and 2 of 2 runs
+//!   faulted. Kept for the record, unchanged.)
+//! - 3: no guarding ahead. The tracker take's runtime-page filter answers
+//!   the pages of views the runtime mapped (`crate::views`) and soft pages
+//!   without asking Wine (`GetWriteWatch` / `VirtualQuery`, ~570 calls a
+//!   hitch frame, under `PROTECT_SYSCALL` and Wine's `virtual_mutex`), and
+//!   `PROTECT_SYSCALL` is held around each `VirtualProtect` only (as
+//!   `MANGROVE_PROTECT_LOCK_PER_CALL`), so a take holds it for its system
+//!   calls and nothing else. Same pages guarded, in the same order, before
+//!   the same reads.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -65,18 +75,41 @@ pub(crate) fn fix() -> u8 {
     *LEVEL.get_or_init(|| {
         let level = parse_fix(std::env::var("MANGROVE_HITCH_FIX").ok().as_deref());
         if level > 0 {
-            tracing::info!(
-                level,
-                "texture refresh batches guard their changed pages in one pass first{} (MANGROVE_HITCH_FIX)",
-                if level >= 2 {
-                    ", large ones on more texture workers"
-                } else {
-                    ""
-                }
-            );
+            if level == 3 {
+                tracing::info!(
+                    level,
+                    "tracker takes answer the runtime's views without Wine and hold PROTECT_SYSCALL per VirtualProtect (MANGROVE_HITCH_FIX=3)"
+                );
+            } else {
+                tracing::info!(
+                    level,
+                    "texture refresh batches guard their changed pages in one pass first{} (MANGROVE_HITCH_FIX)",
+                    if level >= 2 {
+                        ", large ones on more texture workers"
+                    } else {
+                        ""
+                    }
+                );
+            }
         }
         level
     })
+}
+
+/// Levels 1 and 2: a refresh batch's changed pages guarded ahead.
+pub(crate) fn guard_ahead_on() -> bool {
+    matches!(fix(), 1 | 2)
+}
+
+/// Level 2: large batches on [`BURST_THREADS`].
+pub(crate) fn burst_on() -> bool {
+    fix() == 2
+}
+
+/// Level 3: the runtime-page filter answers views and soft pages here
+/// (`crate::views`), and `PROTECT_SYSCALL` is held per `VirtualProtect`.
+pub(crate) fn local_filter() -> bool {
+    fix() == 3
 }
 
 /// Refreshes in one batch from which level 2 runs it on [`BURST_THREADS`].
@@ -132,10 +165,18 @@ pub enum C {
     DsZlib,
     DsBcPack,
     DsWrite,
+    // The tracker takes' system calls (counts, every take): the runtime-page
+    // filter's pages answered here (`MANGROVE_HITCH_FIX=3`), its
+    // `GetWriteWatch` and `VirtualQuery` calls, `VirtualProtect(READONLY)`
+    // calls and those of them that failed.
+    FilterLocal,
+    FilterCalls,
+    ProtectCalls,
+    ProtectFailed,
 }
 
 /// How many counters there are.
-pub const COUNTERS: usize = C::DsWrite as usize + 1;
+pub const COUNTERS: usize = C::ProtectFailed as usize + 1;
 
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
@@ -265,7 +306,8 @@ pub(crate) fn line(secs: f64, f: &Frames, v: &[u64; COUNTERS]) -> String {
          {:.1} (tracker take {:.1}), PROTECT_SYSCALL waited {:.1} held {:.1}; host pieces ms: heap syncs \
          {:.1}, mapping batches {:.1}, pipelines {:.1}, flight waits {:.1}, flight preparing {:.1}, \
          flight launching {:.1}, host GPU runs {:.1}, present drain {:.1}; DirectStorage {:.0} requests \
-         {:.1} MB, worker ms busy {:.1}: reading {:.1}, zlib {:.1}, BCPack {:.1}, opening and writing pages {:.1}",
+         {:.1} MB, worker ms busy {:.1}: reading {:.1}, zlib {:.1}, BCPack {:.1}, opening and writing pages {:.1}; \
+         take calls: filter pages answered here {:.0}, filter calls {:.0}, VirtualProtect {:.0} ({:.0} failed)",
         f.n,
         f.longest_us as f64 / 1e3,
         f.over150,
@@ -306,6 +348,10 @@ pub(crate) fn line(secs: f64, f: &Frames, v: &[u64; COUNTERS]) -> String {
         ms(C::DsZlib),
         ms(C::DsBcPack),
         ms(C::DsWrite),
+        n(C::FilterLocal),
+        n(C::FilterCalls),
+        n(C::ProtectCalls),
+        n(C::ProtectFailed),
     )
 }
 
@@ -328,6 +374,7 @@ mod tests {
         assert_eq!(parse_fix(Some("0")), 0);
         assert_eq!(parse_fix(Some("1")), 1);
         assert_eq!(parse_fix(Some(" 2 ")), 2);
+        assert_eq!(parse_fix(Some("3")), 3);
     }
 
     #[test]
@@ -368,12 +415,16 @@ mod tests {
         assert!(l.contains("uploads 100.0 (choosing 0.0"), "{l}");
         assert!(l.contains("texture refreshes 250 reading 0.0 MB"), "{l}");
         assert!(l.contains("DirectStorage 0 requests 32.0 MB"), "{l}");
-        assert!(l.contains("opening and writing pages 2.0"), "{l}");
+        assert!(l.contains("opening and writing pages 2.0;"), "{l}");
+        assert!(
+            l.contains("filter pages answered here 0, filter calls 0, VirtualProtect 0 (0 failed)"),
+            "{l}"
+        );
     }
 
     #[test]
-    fn the_counters_end_with_the_directstorage_ones() {
-        assert_eq!(COUNTERS, 36);
+    fn the_counters_end_with_the_take_calls() {
+        assert_eq!(COUNTERS, 40);
         assert_eq!(C::PrepOther as usize, 7);
         assert_eq!(C::MapBatch as usize + 7, C::PresentDrain as usize);
     }

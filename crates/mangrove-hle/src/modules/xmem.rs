@@ -1969,6 +1969,9 @@ fn finish_map_now(
             // Pages shown elsewhere already: guarded here too if they are there.
             mangrove_gpu::title_memory_aliased(at, &others);
         }
+        // A view of ours until its unmapping is told
+        // (`MANGROVE_HITCH_FIX=3`: the guards' filter asks Wine nothing).
+        mangrove_gpu::title_view_mapped(base, len);
     });
     // Copies of title buffers reading these pages in place map them now,
     // as does the arena of direct title memory. Pages of a section with no

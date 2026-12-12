@@ -1081,6 +1081,7 @@ fn runtime_run_now(first: usize, n: usize) -> bool {
         |first, n| crate::soft::all(first * PAGE, first.saturating_add(n).saturating_mul(PAGE)),
         |first, n| {
             crate::refresh_cost::protect_filter_call(false);
+            crate::hitch::add(crate::hitch::C::FilterCalls, 1);
             write_watched_range(first * PAGE, n * PAGE)
         },
     )
@@ -2043,7 +2044,12 @@ fn protect_with_aliases(
     // (#523).
     drop(partition_t);
     let (succeeded, unmapped_found, soft_found) = g.unlock_for(|| {
-        let (filter_free, per_call) = (protect_filter_free(), protect_lock_per_call());
+        // `MANGROVE_HITCH_FIX=3`: held per `VirtualProtect` (the filter
+        // asks Wine only about pages that are no view of the runtime's).
+        let (filter_free, per_call) = (
+            protect_filter_free(),
+            protect_lock_per_call() || crate::hitch::local_filter(),
+        );
         let lock_syscall = || {
             let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::ProtectLock);
             crate::refresh_cost::lock_protect(&PROTECT_SYSCALL, site)
@@ -2083,6 +2089,10 @@ fn protect_with_aliases(
                 ) != 0
             };
             causes::protected(ok.then_some(to - from));
+            crate::hitch::add(crate::hitch::C::ProtectCalls, 1);
+            if !ok {
+                crate::hitch::add(crate::hitch::C::ProtectFailed, 1);
+            }
             ok
         };
         let unmapped_region = |page: usize| -> Option<usize> {
@@ -2108,10 +2118,29 @@ fn protect_with_aliases(
         // (`MANGROVE_DIRECT_TEXTURES_TRACKED`) is guarded as a watched
         // pool's: plain committed memory to `query_runtime_region`, which
         // refusing it left those trackers never clean.
-        let (filtered, ends) = filter_runtime_pages(&candidates, &empty, runtime_run_now, |page| {
-            crate::refresh_cost::protect_filter_call(true);
-            query_runtime_region(page)
-        });
+        let ask = |pages: &[usize]| {
+            filter_runtime_pages(pages, &empty, runtime_run_now, |page| {
+                crate::refresh_cost::protect_filter_call(true);
+                crate::hitch::add(crate::hitch::C::FilterCalls, 1);
+                query_runtime_region(page)
+            })
+        };
+        // `MANGROVE_HITCH_FIX=3`: soft pages and the pages of views the
+        // runtime mapped are answered without Wine (`crate::views`), the
+        // rest asked as before.
+        let (filtered, ends) = if crate::hitch::local_filter() {
+            let (known, unknown) = crate::views::split_known(&candidates, |page| {
+                crate::soft::any(page * PAGE, (page + 1) * PAGE)
+            });
+            let asked = if unknown.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                ask(&unknown)
+            };
+            crate::views::merge(known, asked)
+        } else {
+            ask(&candidates)
+        };
         drop(filter_t);
         let _syscall_loop = (filter_free && !per_call).then(lock_syscall);
 
@@ -2621,6 +2650,9 @@ pub fn title_memory_unmapping(at: usize, len: usize) -> Writing {
         return Writing { first: 0, last: 0 };
     }
     let len = if len == 0 { allocation_len(at) } else { len };
+    // No view of the runtime's from now on: the filter asks Wine again
+    // (`MANGROVE_HITCH_FIX=3`, `crate::views`).
+    crate::views::title_view_gone(at, len);
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     let mut g = guards();
     g.busy.push((first, last));
