@@ -80,6 +80,27 @@ use cube_array::cube_arrays;
 
 type Why = &'static str;
 
+/// A first-lane read the free-flow halves ([`Parts::halves_free_flow`])
+/// cannot make: in code not every lane of the group runs, read by lanes
+/// past it, and neither a waterfall's nor one each half makes alone
+/// (`first_lane::read_alone`). On the console every lane holds the scalar
+/// the region's lanes read; without the lockstep predication the lanes
+/// outside the region never make it.
+fn free_flow_first_lane(x: &Parts, alone: &HashSet<Value>) -> bool {
+    let step = in_step(x.p, x.st);
+    let wf = &x.res.waterfall.reads;
+    x.p.blocks.iter().enumerate().any(|(b, blk)| {
+        !step.get(b).copied().unwrap_or(false)
+            && blk.insts.iter().any(|i| {
+                i.name() == "v_readfirstlane_b32"
+                    && !i
+                        .writes
+                        .first()
+                        .is_some_and(|w| wf.contains(&w.1) || alone.contains(&w.1))
+            })
+    })
+}
+
 /// [`halves::FIRST_ACROSS`], for tests outside `lower`.
 #[cfg(all(test, windows))]
 pub(super) fn halves_first_across() -> &'static str {
@@ -1083,6 +1104,8 @@ impl<'a> Lower<'a> {
             // exchanges meet); a split-wave LDS plan stays.
             if synced || (halves && !x.halves_free_flow) {
                 pred = step_plan;
+            } else if halves && halves_refused.is_none() && free_flow_first_lane(x, &first_alone) {
+                halves_refused = Some("free-flow halves with a first-lane read in divergent code");
             }
             #[cfg(test)]
             LAST_WAVE.with(|c| {
