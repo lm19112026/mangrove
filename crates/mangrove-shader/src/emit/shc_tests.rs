@@ -355,8 +355,10 @@ pub(super) fn host_options(exchange: u8) -> super::Options {
 #[ignore = "offline census over title programs, outside the repository"]
 fn halves_exchange_census() {
     use std::fmt::Write as _;
-    let (Some(dirs), Some(out)) = (std::env::var_os("SHC_PROGRAMS"), std::env::var_os("SHC_OUT"))
-    else {
+    let (Some(dirs), Some(out)) = (
+        std::env::var_os("SHC_PROGRAMS"),
+        std::env::var_os("SHC_OUT"),
+    ) else {
         return;
     };
     let out = std::path::PathBuf::from(out);
@@ -395,7 +397,11 @@ fn halves_exchange_census() {
                 for n in per.values() {
                     *hist.entry(*n).or_default() += 1;
                 }
-                eprintln!("EXCHANGES {name} total {} ir_blocks {} per-block histogram {hist:?}", log.len(), per.len());
+                eprintln!(
+                    "EXCHANGES {name} total {} ir_blocks {} per-block histogram {hist:?}",
+                    log.len(),
+                    per.len()
+                );
             }
             match made {
                 Ok(Ok(h)) => {
@@ -420,10 +426,7 @@ fn halves_exchange_census() {
                     if let Some(t) = threads {
                         std::fs::write(
                             dir.join(format!("{digest}.json")),
-                            format!(
-                                "{{\"state\":{{\"tg_size\":[{},{},{}]}}}}",
-                                t[0], t[1], t[2]
-                            ),
+                            format!("{{\"state\":{{\"tg_size\":[{},{},{}]}}}}", t[0], t[1], t[2]),
                         )
                         .unwrap();
                     }
@@ -438,7 +441,11 @@ fn halves_exchange_census() {
                 }
                 Ok(Err(e)) => {
                     let why = e.to_string().replace(['\t', '\n'], " ");
-                    writeln!(table, "{name}\t-\t-\tv{variant}\trefused: {why}\t0\t0\t0\t-").unwrap();
+                    writeln!(
+                        table,
+                        "{name}\t-\t-\tv{variant}\trefused: {why}\t0\t0\t0\t-"
+                    )
+                    .unwrap();
                 }
                 Err(_) => {
                     writeln!(table, "{name}\t-\t-\tv{variant}\tPANIC\t0\t0\t0\t-").unwrap();
@@ -654,7 +661,6 @@ fn in_a_loop(body: &[u32], result: u32, count: Count) -> Vec<u32> {
     w
 }
 
-
 use super::bitcode::eval::{Env, Group, GroupRun, run_group};
 
 /// The lowered program run on a group of `threads` (one row) in host waves of
@@ -699,11 +705,19 @@ fn halves_exchange_variants_compute_what_the_established_lowering_computes() {
             let n = native(&words, true, threads, 0);
             let base = lowered_variant(&n, 0).unwrap_or_else(|e| panic!("{name}: {e}"));
             let want = run(&base, threads, 1).unwrap_or_else(|e| panic!("{name} {threads}: {e}"));
-            assert!(want.races.is_empty(), "{name} {threads} base: {:?}", want.races);
+            assert!(
+                want.races.is_empty(),
+                "{name} {threads} base: {:?}",
+                want.races
+            );
             assert!(!want.out.is_empty(), "{name} {threads}: nothing stored");
             for variant in [1u8, 2, 3, 4, 5, 7, 8, 16, 20, 31] {
-                let l = lowered_variant(&n, variant).unwrap_or_else(|e| panic!("{name} v{variant}: {e}"));
-                assert!(l.barriers <= base.barriers, "{name} {threads} v{variant}: more barriers");
+                let l = lowered_variant(&n, variant)
+                    .unwrap_or_else(|e| panic!("{name} v{variant}: {e}"));
+                assert!(
+                    l.barriers <= base.barriers,
+                    "{name} {threads} v{variant}: more barriers"
+                );
                 for seed in 0..6u64 {
                     let got = run(&l, threads, seed)
                         .unwrap_or_else(|e| panic!("{name} {threads} v{variant} seed {seed}: {e}"));
@@ -969,12 +983,17 @@ fn halves_exchange_variants_give_the_console_values() {
     for threads in [64u32, 96, 128] {
         for variant in [0u8, 1, 2, 3, 4, 7] {
             let at = |words: &[u32]| {
-                let l = lowered_variant(&native(words, true, threads, 0), variant).expect("lowered");
+                let l =
+                    lowered_variant(&native(words, true, threads, 0), variant).expect("lowered");
                 let r = run(&l, threads, 3).expect("run");
                 assert!(r.races.is_empty(), "{:?}", r.races);
                 r
             };
-            let waves = |t: u32| (0..t).map(|l| (l & !63, l & 63, threads.min((l & !63) + 64))).collect::<Vec<_>>();
+            let waves = |t: u32| {
+                (0..t)
+                    .map(|l| (l & !63, l & 63, threads.min((l & !63) + 64)))
+                    .collect::<Vec<_>>()
+            };
             // Sum of the thread ids of the console wave, as a float.
             let sum = at(&reduction(V_ADD_F32, 0x80, 0x7E06_0D00));
             let prefix = at(&exclusive_prefix());
@@ -984,17 +1003,49 @@ fn halves_exchange_variants_give_the_console_values() {
             for (l, (base, lane, end)) in waves(threads).into_iter().enumerate() {
                 let l = l as u32;
                 let total: u32 = (base..end).sum();
-                assert_eq!(f32::from_bits(dword(&sum, l, 0).unwrap()), total as f32, "sum {threads} v{variant} l{l}");
+                assert_eq!(
+                    f32::from_bits(dword(&sum, l, 0).unwrap()),
+                    total as f32,
+                    "sum {threads} v{variant} l{l}"
+                );
                 let before: u32 = (base..base + lane).sum();
-                assert_eq!(dword(&prefix, l, 0), Some(before), "prefix {threads} v{variant} l{l}");
+                assert_eq!(
+                    dword(&prefix, l, 0),
+                    Some(before),
+                    "prefix {threads} v{variant} l{l}"
+                );
                 let count = 40u32.min(threads).min(base + 64).saturating_sub(base);
-                assert_eq!(dword(&below, l, 0), Some(count), "ballot count {threads} v{variant} l{l}");
+                assert_eq!(
+                    dword(&below, l, 0),
+                    Some(count),
+                    "ballot count {threads} v{variant} l{l}"
+                );
                 let high = count.saturating_sub(32);
-                let high_mask = if high == 32 { u32::MAX } else { (1 << high) - 1 };
-                assert_eq!(dword(&below, l, 1), Some(high_mask), "ballot high {threads} v{variant} l{l}");
-                assert_eq!(dword(&reads, l, 0), Some(base + 3), "readlane 3 {threads} v{variant} l{l}");
-                assert_eq!(dword(&reads, l, 1), Some(base + 5), "readlane 5 {threads} v{variant} l{l}");
-                assert_eq!(dword(&first, l, 0), Some(0), "first lane {threads} v{variant} l{l}");
+                let high_mask = if high == 32 {
+                    u32::MAX
+                } else {
+                    (1 << high) - 1
+                };
+                assert_eq!(
+                    dword(&below, l, 1),
+                    Some(high_mask),
+                    "ballot high {threads} v{variant} l{l}"
+                );
+                assert_eq!(
+                    dword(&reads, l, 0),
+                    Some(base + 3),
+                    "readlane 3 {threads} v{variant} l{l}"
+                );
+                assert_eq!(
+                    dword(&reads, l, 1),
+                    Some(base + 5),
+                    "readlane 5 {threads} v{variant} l{l}"
+                );
+                assert_eq!(
+                    dword(&first, l, 0),
+                    Some(0),
+                    "first lane {threads} v{variant} l{l}"
+                );
             }
         }
     }
@@ -1012,7 +1063,10 @@ fn halves_exchange_variants_take_barriers_out() {
             .iter()
             .map(|&v| lowered_variant(&n, v).expect("lowered").barriers)
             .collect();
-        assert!(b[1..].iter().all(|&x| x <= b[0]) && b[4] <= b[3], "{name}: {b:?}");
+        assert!(
+            b[1..].iter().all(|&x| x <= b[0]) && b[4] <= b[3],
+            "{name}: {b:?}"
+        );
         println!("{name}: barriers {b:?}");
     }
     // The ticket is one barrier of a program with no exchange.
@@ -1040,7 +1094,10 @@ fn the_interpreter_finds_the_races_missing_barriers_leave() {
             },
         )
         .expect("runs without barriers");
-        assert!(!r.races.is_empty(), "v{variant}: no race found without barriers");
+        assert!(
+            !r.races.is_empty(),
+            "v{variant}: no race found without barriers"
+        );
     }
 }
 
@@ -1062,7 +1119,11 @@ fn exchanges_in_a_loop_alternate_between_two_copies() {
                 let l = lowered_variant(&n, variant).expect("variant");
                 for seed in 0..8u64 {
                     let got = run(&l, threads, seed).expect("variant runs");
-                    assert!(got.races.is_empty(), "{threads} v{variant} seed {seed}: {:?}", got.races);
+                    assert!(
+                        got.races.is_empty(),
+                        "{threads} v{variant} seed {seed}: {:?}",
+                        got.races
+                    );
                     assert_eq!(got.out, want.out, "{threads} v{variant} seed {seed}");
                 }
             }
@@ -1077,9 +1138,8 @@ fn exchanges_in_a_loop_alternate_between_two_copies() {
             lower::BREAK_EPOCH.with(|b| b.set(true));
             let broken = lowered_variant(&n, 4).expect("broken epoch");
             lower::BREAK_EPOCH.with(|b| b.set(false));
-            let found = (0..8u64).any(|seed| {
-                run(&broken, threads, seed).is_ok_and(|r| !r.races.is_empty())
-            });
+            let found = (0..8u64)
+                .any(|seed| run(&broken, threads, seed).is_ok_and(|r| !r.races.is_empty()));
             assert!(found, "{threads}: the broken alternation raced nowhere");
         }
     }
@@ -1096,7 +1156,11 @@ fn the_legacy_compare_is_the_exponent_test() {
         let exponent_zero = bits & 0x7F80_0000 == 0;
         assert_eq!(x.abs() < f32::MIN_POSITIVE, exponent_zero, "{bits:#x}");
         let flushed = if exponent_zero { 0.0f32 } else { x };
-        assert_eq!(flushed.abs() < f32::MIN_POSITIVE, exponent_zero, "flushed {bits:#x}");
+        assert_eq!(
+            flushed.abs() < f32::MIN_POSITIVE,
+            exponent_zero,
+            "flushed {bits:#x}"
+        );
     }
 }
 
@@ -1122,19 +1186,34 @@ fn legacy_products() -> Vec<u32> {
 fn the_legacy_variant_multiplies_as_the_established_lowering_does() {
     let rule = |a: u32, b: u32| {
         let zero = |x: u32| x & 0x7F80_0000 == 0;
-        if zero(a) || zero(b) { 0.0f32 } else { f32::from_bits(a) * f32::from_bits(b) }
+        if zero(a) || zero(b) {
+            0.0f32
+        } else {
+            f32::from_bits(a) * f32::from_bits(b)
+        }
     };
     let words = legacy_products();
     for threads in [64u32, 128, 192] {
         let n = native(&words, true, threads, 0);
         let base = lowered_variant(&n, 0).expect("base");
         let alt = lowered_variant(&n, 8).expect("legacy");
-        let (want, got) = (run(&base, threads, 1).expect("base run"), run(&alt, threads, 1).expect("alt run"));
+        let (want, got) = (
+            run(&base, threads, 1).expect("base run"),
+            run(&alt, threads, 1).expect("alt run"),
+        );
         assert_eq!(want.out, got.out, "{threads}");
         for l in 0..threads {
             let (a, b) = (l << 20, l << 24);
-            assert_eq!(dword(&got, l, 0), Some(rule(a, b).to_bits()), "{threads} l{l}");
-            assert_eq!(dword(&got, l, 1), Some(rule(a, a).to_bits()), "{threads} l{l} square");
+            assert_eq!(
+                dword(&got, l, 0),
+                Some(rule(a, b).to_bits()),
+                "{threads} l{l}"
+            );
+            assert_eq!(
+                dword(&got, l, 1),
+                Some(rule(a, a).to_bits()),
+                "{threads} l{l} square"
+            );
         }
     }
 }

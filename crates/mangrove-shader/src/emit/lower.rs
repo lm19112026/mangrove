@@ -25,6 +25,7 @@ use crate::structure::{Atom, Bool, LaneExit, Map, Set, Structured};
 mod atomics;
 mod back_edges;
 mod barriers;
+mod bounds;
 mod bvh;
 mod descriptor_records;
 mod ds;
@@ -49,7 +50,6 @@ pub(super) mod records;
 mod retry;
 mod root_views;
 mod round_mode;
-mod bounds;
 mod thread_limits;
 mod typed_raw;
 mod wave_shape;
@@ -90,16 +90,20 @@ type Why = &'static str;
 fn free_flow_first_lane_blocks(x: &Parts, alone: &HashSet<Value>) -> Vec<bool> {
     let step = in_step(x.p, x.st);
     let wf = &x.res.waterfall.reads;
-    x.p.blocks.iter().enumerate().map(|(b, blk)| {
-        !step.get(b).copied().unwrap_or(false)
-            && blk.insts.iter().any(|i| {
-                i.name() == "v_readfirstlane_b32"
-                    && !i
-                        .writes
-                        .first()
-                        .is_some_and(|w| wf.contains(&w.1) || alone.contains(&w.1))
-            })
-    }).collect()
+    x.p.blocks
+        .iter()
+        .enumerate()
+        .map(|(b, blk)| {
+            !step.get(b).copied().unwrap_or(false)
+                && blk.insts.iter().any(|i| {
+                    i.name() == "v_readfirstlane_b32"
+                        && !i
+                            .writes
+                            .first()
+                            .is_some_and(|w| wf.contains(&w.1) || alone.contains(&w.1))
+                })
+        })
+        .collect()
 }
 
 /// [`halves::FIRST_ACROSS`], for tests outside `lower`.
@@ -2143,7 +2147,9 @@ impl<'a> Lower<'a> {
             barriers: self.s.m.written_calls("dx.op.barrier"),
             #[cfg(test)]
             module_ops: {
-                LAST_LOWERED.with(|c| c.set((self.s.m.written_calls("dx.op.barrier"), self.sites as usize)));
+                LAST_LOWERED.with(|c| {
+                    c.set((self.s.m.written_calls("dx.op.barrier"), self.sites as usize))
+                });
                 self.s.m.written_op_names()
             },
             #[cfg(all(test, windows))]

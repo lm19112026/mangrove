@@ -312,15 +312,15 @@ mod memory_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod msc_tests;
 #[cfg(test)]
+mod real_programs;
+#[cfg(test)]
 mod records_tests;
 mod sampler;
 #[cfg(all(test, windows))]
 mod semantics_tests;
-#[cfg(test)]
-mod real_programs;
+mod shader;
 #[cfg(test)]
 mod shc_tests;
-mod shader;
 #[cfg(target_os = "macos")]
 pub(crate) use shader::BOUNDS_PROVEN;
 pub mod shader_opt;
