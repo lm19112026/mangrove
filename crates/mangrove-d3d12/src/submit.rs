@@ -403,6 +403,9 @@ pub(crate) struct Batch {
     /// converter's heap and argument buffer indices (`bind`), none known
     /// after a kernel of ours set its own.
     pub compute_bound: [Option<(Handle, u64)>; 3],
+    /// `MANGROVE_FAULT_TRACE` without `MANGROVE_ENCODER_LABELS`: the kinds
+    /// of work the open encoder ran, its label ([`Batch::trace_open`]).
+    pub trace_label: Vec<&'static str>,
     /// `MANGROVE_G2_COUNT` / `MANGROVE_COMPUTE_CONCURRENT`: what the open
     /// compute encoder's dispatches since its last memory barrier reached.
     pub g2: crate::g2::Tracker,
@@ -595,6 +598,7 @@ impl Batch {
             args: [None; 2],
             indirect_params: [None; 3],
             compute_bound: [None; 3],
+            trace_label: Vec::new(),
             g2: Default::default(),
             compute_pending: cmds::Cmds::default(),
             compute_scratch: cmds::Cmds::default(),
@@ -675,6 +679,7 @@ impl Batch {
             args: [None; 2],
             indirect_params: [None; 3],
             compute_bound: [None; 3],
+            trace_label: Vec::new(),
             g2: Default::default(),
             compute_pending: cmds::Cmds::default(),
             compute_scratch: cmds::Cmds::default(),
@@ -772,6 +777,35 @@ impl Batch {
         crate::lanes::chain(self.gpu, self.lane)
     }
 
+    /// `MANGROVE_FAULT_TRACE` without `MANGROVE_ENCODER_LABELS`: a new
+    /// `encoder` of `kind` ("compute", "copies", "pass") gets that label, so
+    /// a faulted encoder in the error line says what it is.
+    pub(crate) fn trace_open(&mut self, encoder: Handle, kind: &'static str) {
+        if !mangrove_metal::va_ledger::tracing() || labels::on() {
+            return;
+        }
+        self.trace_label.clear();
+        self.trace_label.push(kind);
+        if let Some(m) = self.gpu.msc.filter(|_| encoder != 0 && !self.mtl4_is(encoder)) {
+            m.label(encoder, kind);
+        }
+    }
+
+    /// As [`Batch::trace_open`]: work of `kind` ("title", "helper ...")
+    /// ran in the open `encoder`; its label lists each kind once.
+    pub(crate) fn trace_work(&mut self, encoder: Handle, kind: &'static str) {
+        if !mangrove_metal::va_ledger::tracing()
+            || labels::on()
+            || self.trace_label.contains(&kind)
+        {
+            return;
+        }
+        self.trace_label.push(kind);
+        if let Some(m) = self.gpu.msc.filter(|_| encoder != 0 && !self.mtl4_is(encoder)) {
+            m.label(encoder, &self.trace_label.join(": "));
+        }
+    }
+
     /// `MANGROVE_ENCODER_LABELS=1`: `name` ran in the open `encoder`: its
     /// label and its command buffer's list what they ran, under the title's
     /// open PIX event. Nothing is built or sent with the switch off.
@@ -801,7 +835,7 @@ impl Batch {
             // back autoreleased and is retained until it is done.
             unsafe {
                 let queue = crate::lanes::metal_queue(self.gpu, self.lane);
-                let c = msc
+                let c = debug::status_msc(self.gpu)
                     .and_then(|m| m.command_buffer(queue))
                     .unwrap_or_else(|| (wm.MTLCommandQueue_commandBuffer)(queue));
                 (wm.NSObject_retain)(c);
@@ -927,11 +961,26 @@ impl Batch {
     /// [`Batch::batching_encoders`], commands append directly to
     /// [`Batch::compute_pending`] so `WAIT_FOR_FENCE`, helper dispatches, and
     /// `UPDATE_FENCE` share a single Wine-to-Metal `encodeCommands` call.
-    pub(crate) fn encode_compute_helper(&mut self, encode: impl FnOnce(&mut cmds::Cmds, u32)) {
+    ///
+    /// `what` names the helper in the encoder's label: with
+    /// `MANGROVE_ENCODER_LABELS=1` among the encoder's work, with
+    /// `MANGROVE_FAULT_TRACE` on an encoder the helper opens (so a faulted
+    /// encoder that ran no title work is named in the error).
+    pub(crate) fn encode_compute_helper(
+        &mut self,
+        what: &'static str,
+        encode: impl FnOnce(&mut cmds::Cmds, u32),
+    ) {
         // Work of ours: not the title's dispatch a look ahead could move.
         (self.run_ok, self.run_beside) = (2, 2);
         let encoder = self.compute_for_dispatch();
         let before = self.dispatch_in_encoder();
+        let _ = before;
+        if labels::on() {
+            self.name_work(encoder, || format!("helper {what}"));
+        } else {
+            self.trace_work(encoder, what);
+        }
         self.compute_bound = [None; 3];
         if self.batching_encoders() {
             encode(&mut self.compute_pending, before);
@@ -1025,6 +1074,7 @@ impl Batch {
         if labels::on() {
             self.names.begin_encoder("compute", debug::next());
         }
+        self.trace_open(encoder, "compute");
         add_kept(S::ComputeEncoders, 1);
         self.compute_bound = [None; 3];
         self.open = Open::Compute {
@@ -1394,6 +1444,7 @@ impl Batch {
                 if labels::on() {
                     self.names.begin_encoder("copies", debug::next());
                 }
+                self.trace_open(encoder, "copies");
                 add_kept(S::BlitEncoders, 1);
             }
             self.open = Open::Blit {
@@ -2613,7 +2664,15 @@ fn pending_of(lane: usize) -> MutexGuard<'static, Pending> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// `MANGROVE_FAULT_FIX=1` (`mangrove_metal::quarantine`): command buffers
+/// sent, and done on every lane.
+fn quarantine_clock() -> (u64, u64) {
+    (SENT.load(Ordering::Acquire), done_ticket())
+}
+
 fn send(mut done: Done) {
+    static CLOCK: std::sync::Once = std::sync::Once::new();
+    CLOCK.call_once(|| mangrove_metal::quarantine::set_clock(quarantine_clock));
     let lane = usize::from(done.meta.lane).min(crate::lanes::LANES - 1);
     waiter(lane);
     let mut p = pending_of(lane);
@@ -3224,6 +3283,9 @@ fn waiter(lane: usize) {
                                 p.busy = None;
                             }
                             note_done_ticket();
+                            // `MANGROVE_FAULT_FIX=1`: what waited for this
+                            // work goes (nothing held: one load).
+                            mangrove_metal::quarantine::drain();
                             FINISHED[lane].notify_all();
                         }
                         Item::Reach(r) => {
@@ -3420,7 +3482,7 @@ fn finish(gpu: &Gpu, done: Done, report: bool) -> Option<(CommandBufferStatus, S
                 }
             }
             let failure = (status != CommandBufferStatus::Completed).then(|| {
-                let why = debug::msc(gpu)
+                let why = debug::status_msc(gpu)
                     .and_then(|m| m.report(done.cmdbuf))
                     .or_else(|| wm.command_buffer_error(done.cmdbuf))
                     .unwrap_or_else(|| "no error".into());
@@ -3438,6 +3500,19 @@ fn finish(gpu: &Gpu, done: Done, report: bool) -> Option<(CommandBufferStatus, S
         })
         .flatten();
     if let Some((status, why)) = &failure {
+        if mangrove_metal::va_ledger::enabled() {
+            mangrove_metal::va_ledger::mark(&format!(
+                "a command buffer ended with an error: lane {} command buffer {} ticket {} submission {} work {} committed {} ms ago; sent {} done ticket {}; {why}",
+                done.meta.lane,
+                done.meta.seq,
+                done.ticket,
+                done.meta.submission,
+                done.meta.work,
+                done.meta.committed_at.elapsed().as_millis(),
+                SENT.load(Ordering::Acquire),
+                done_ticket(),
+            ));
+        }
         add(S::Errors, 1);
         if report {
             if debug::victim(why) {

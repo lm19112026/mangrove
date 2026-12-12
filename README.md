@@ -4,7 +4,7 @@
 
 <p align="center">
 Grand Theft Auto VI is only out on consoles. This project runs the Xbox Series build on Apple Silicon Macs, from a copy of the game that you own.<br>
-It builds on a Windows project that does the same (see Credits at the end) and brings that work to the Mac through Wine and Metal.
+Mangrove is a fork of VIctory for macOS, itself built on the Windows project VIctory (see Credits at the end). Since the fork it has been changed and adapted a great deal: its own D3D12 on Metal, a rewritten shader path and many measured speed and correctness fixes.
 </p>
 
 <p align="center">
@@ -32,7 +32,14 @@ If you want to see GTA VI on a Mac, please star the repo and read <a href="CONTR
 <p align="center"><sub>Played on a 128 GB MacBook Pro M5 Max on 3 December 2026, on Mangrove's own D3D12 on Metal, rendered at 2560x1440 and upscaled to 3840x2160 with MetalFX, with frame generation ×2. Each caption gives the frame rate the game window showed at that moment. These runs used the play line of 3 December, which is on main since 5 December, with its speed switches on (see <a href="#measured-on-an-m5-max">Measured on an M5 Max</a>). Click a picture to download it at full size, and see <a href="docs/gallery.md">docs/gallery.md</a> for more.</sub></p>
 
 > [!IMPORTANT]
-> **The game is not playable yet, but its story and open world run on a Mac.** On a 128 GB MacBook Pro M5 Max with 4K output, standing still in the prison prologue takes 84 to 87 ms a frame (about 12 fps) on the benchmark line, against 111 to 114 ms on main of 2 December. In the open world, main with the play switches runs at 4 to 11 fps (95 to 241 ms a frame), or 8 to 21 fps shown with frame generation. The limit is the CPU path that feeds the GPU, not the GPU: in the open world the GPU is busy for about 90 ms of a 194 ms frame. The GPU timeout at world entry is fixed: MetalFX's upscaler needs a signed Wine loader, and the setup now signs it (unsigned, the upscaler stalled the GPU for 4 seconds and often timed out). What is still wrong: the game's hash lookup can spin forever a few minutes in (`MANGROVE_GUARD_LOOKUP=1` works around it), a band along the horizon stays black and some leaves turn neon green with `MANGROVE_RAY_SKIP=resolve`, a rectangle can show in the water, and decals and the shadows of local lights are missing. Other Macs reached 1 to 12 fps in the [earlier tester reports](#earlier-tester-reports). Macs with 32 GB or less should start with `MANGROVE_SET=16gb` or `24gb`. No game files are included here or ever will be. You need your own copy of the game.
+> **The game is not playable yet, but its story and open world run on a Mac.** Status of 13 December 2026, on a 128 GB MacBook Pro M5 Max, rendered at 2560x1440 and upscaled to 3840x2160, **without frame generation**, with the switch set in [docs/best-switches-2026-12-13.env](docs/best-switches-2026-12-13.env): the light scene (prison prologue) takes about **71 ms a frame (14 fps)**, the heavy scene (boat and lagoon) about **123 ms (8 fps)**. On 3 December the same scenes took about 76 and 132 ms with a correct picture. Every number is the median of A/B runs, and each change was adopted only after screenshot checks of faces, hair and water.
+>
+> What changed since 3 December:
+> - **Free-flowing wave halves** (`MANGROVE_SHADER_WAVE=meet`): the console's 64-wide waves run as two independent 32-wide halves on Apple's GPU and meet only where they exchange data. GPU time per frame -5 ms light, -8 to -11 ms heavy, with identical output (0 differing words on captured kernels).
+> - **Picture bugs found and avoided:** an early async present (`MANGROVE_ASYNC_PRESENT`) let the game read GPU results before they landed (missing baby face, white faces, missing water), and lossless compression of render targets with views of another format caused GPU address faults. Both are off in the switch set until they are exact; fixes are being measured.
+> - **Where the time goes now:** in the heavy scene the GPU is busy for about 74 ms and waits about 50 ms for one CPU thread of ours that prepares every submission (descriptor heap sync about 20 ms, texture staging about 13 ms). Spreading that work over the idle cores and letting the GPU read the descriptor heaps directly are the next steps. In the light scene about 85 % of the GPU time is bound by memory traffic, not by arithmetic.
+>
+> Still wrong: decals and the shadows of local lights are missing, and ray tracing is skipped. Other Macs reached 1 to 12 fps in the [earlier tester reports](#earlier-tester-reports). Macs with 32 GB or less should start with `MANGROVE_SET=16gb` or `24gb`. No game files are included here or ever will be. You need your own copy of the game.
 
 ## Measured on an M5 Max
 

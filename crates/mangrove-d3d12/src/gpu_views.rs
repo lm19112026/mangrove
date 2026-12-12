@@ -401,7 +401,7 @@ pub(crate) fn encode_ahead(
         let width = a.runs.iter().map(|r| r.count).max().unwrap_or(0);
         let height = a.runs.len().max(1) as u64;
         let resident = residency::active();
-        batch.encode_compute_helper(|chain, earlier| {
+        batch.encode_compute_helper("gpu views ahead", |chain, earlier| {
             if earlier > 0 {
                 chain.push(CmdMemoryBarrier {
                     base: CmdBase::new(compute::MEMORY_BARRIER),
@@ -874,7 +874,7 @@ pub(crate) fn encode_ahead_all(batch: &mut Batch) -> bool {
         ];
         let width = a.runs.iter().map(|r| r.count).max().unwrap_or(0);
         let height = a.runs.len().max(1) as u64;
-        batch.encode_compute_helper(|chain, earlier| {
+        batch.encode_compute_helper("gpu views ahead all", |chain, earlier| {
             if earlier > 0 {
                 chain.push(CmdMemoryBarrier {
                     base: CmdBase::new(compute::MEMORY_BARRIER),
@@ -1057,7 +1057,7 @@ pub(crate) fn apply_writes(batch: &mut Batch) {
             }
             let dst_buffer = *buffer;
             let count = chunk.len() as u64;
-            batch.encode_compute_helper(|chain, earlier| {
+            batch.encode_compute_helper("gpu views writes", |chain, earlier| {
                 if earlier > 0 {
                     chain.push(CmdMemoryBarrier {
                         base: CmdBase::new(compute::MEMORY_BARRIER),

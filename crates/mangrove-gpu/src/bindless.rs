@@ -2036,6 +2036,7 @@ pub(crate) fn uploads_for_slot_with_work(
     drop(setup);
     #[cfg(feature = "diagnostics")]
     let selecting = time_texture_upload(C::UploadSelectUs);
+    let choosing = crate::hitch::timed(crate::hitch::C::UploadSelect);
     let worker_on = crate::heap_worker::on();
     let (work, mut staged) = if let Some(work) = precollected {
         let mut staged = PtrSet::with_capacity_and_hasher(work.len(), Default::default());
@@ -2115,13 +2116,18 @@ pub(crate) fn uploads_for_slot_with_work(
     let mut readable = Vec::new();
     #[cfg(feature = "diagnostics")]
     drop(selecting);
+    drop(choosing);
     #[cfg(feature = "diagnostics")]
     let refreshing = time_texture_upload(C::UploadRefreshUs);
-    let refreshed = crate::texture::refresh_all(&work);
+    let refreshed = {
+        let _t = crate::hitch::timed(crate::hitch::C::UploadRefreshAll);
+        crate::texture::refresh_all(&work)
+    };
     #[cfg(feature = "diagnostics")]
     drop(refreshing);
     #[cfg(feature = "diagnostics")]
     let _recording = time_texture_upload(C::UploadRecordUs);
+    let _recording_hitch = crate::hitch::timed(crate::hitch::C::UploadRecord);
     for ((staging, copy), upload) in work.iter().zip(refreshed) {
         if let Some(upload) = upload {
             readable.extend(crate::texture::record_upload(list, copy, staging, &upload));

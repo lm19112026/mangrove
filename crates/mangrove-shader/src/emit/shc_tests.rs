@@ -316,6 +316,7 @@ pub(super) fn lowered_variant(
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_free_flow: false,
         halves_exchange: variant,
         bounds_proof: crate::emit::BoundsProof::Off,
         host_wave32: true,
@@ -449,6 +450,167 @@ fn halves_exchange_census() {
     std::fs::write(out.join("census.tsv"), table).unwrap();
 }
 
+/// Offline translation at the game's own options (KERNELLAB): what
+/// `mangrove-gpu`'s `runtime_options` gives under Wine with the measured
+/// switch set (no halves meets unless a refusal asks for them, as
+/// `meet_again` does), then the handle-remat variant over it, as
+/// `host_shader_with` makes it with `MANGROVE_HANDLE_REMAT=1`. Environment
+/// switches the translator reads itself (`MANGROVE_SHADER_F16_FMA`,
+/// `MANGROVE_TYPED_AS_RAW`, `MANGROVE_SHADER_BRANCHES`, ...) apply as in
+/// game. `SHC_PROGRAMS=<dir>` of `*.bin`, `SHC_OUT=<dir>`: each program's
+/// remat translation as `<out>/<digest>.in` and one line of `game.tsv`
+/// (program, base digest, remat digest), so the digest can be compared with
+/// the game's pipeline digest (`cs <digest>`).
+#[test]
+#[ignore = "offline translation of title programs, outside the repository"]
+fn game_options_translation() {
+    use std::fmt::Write as _;
+    let (Some(dir), Some(out)) = (
+        std::env::var_os("SHC_PROGRAMS"),
+        std::env::var_os("SHC_OUT"),
+    ) else {
+        return;
+    };
+    let out = std::path::PathBuf::from(out);
+    std::fs::create_dir_all(&out).unwrap();
+    let game = super::Options {
+        view_marks: true,
+        write_marks: super::WriteMarks::All,
+        atomic_locks: true,
+        atomic_lock_rounds: true,
+        bias_as_gradients: true,
+        halves_rendezvous: true,
+        // `SHC_THREAD_LIMITS=1`: a pipeline a dispatch counted in threads
+        // needs (`mangrove-gpu`'s `pipeline::thread_limited`).
+        thread_limits: std::env::var_os("SHC_THREAD_LIMITS").is_some(),
+        // Measurement only: `SHC_HOST_WAVE64=1` translates as for a host
+        // of 64-lane waves (no halves: the wave mapping's ceiling, not a
+        // program this host runs); `SHC_NO_LITERAL=1` keeps the per-lane
+        // translation where whole-wave halves would be the fallback.
+        host_wave32: std::env::var_os("SHC_HOST_WAVE64").is_none(),
+        narrow_waves: std::env::var_os("SHC_HOST_WAVE64").is_none(),
+        disable_literal_halves: std::env::var_os("SHC_NO_LITERAL").is_some(),
+        ..Default::default()
+    };
+    // `SHC_WAVE_MEET=1`: `MANGROVE_SHADER_WAVE=meet` as `mangrove-gpu`
+    // asks for it (free flow with every meet first, then the usual ones).
+    let free = super::Options {
+        halves_free_flow: true,
+        halves_first_meet: true,
+        halves_reduce_meet: true,
+        halves_wide_meet: true,
+        ..game
+    };
+    let free_first = std::env::var_os("SHC_WAVE_MEET").is_some();
+    let attempts = [
+        game,
+        super::Options {
+            halves_first_meet: true,
+            ..game
+        },
+        super::Options {
+            halves_first_meet: true,
+            halves_reduce_meet: true,
+            halves_wide_meet: true,
+            ..game
+        },
+    ];
+    // The free flow is tried before the attempt the program starts at.
+    let attempts: Vec<_> = if free_first {
+        std::iter::once(free).chain(attempts).collect()
+    } else {
+        attempts.to_vec()
+    };
+    let digest = |d: &[u8]| -> String { d[4..12].iter().map(|b| format!("{b:02x}")).collect() };
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .expect("programs folder")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "bin"))
+        .collect();
+    files.sort();
+    let mut table = String::from("program\tattempt\tbase\tremat\n");
+    for path in files {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let bytes = std::fs::read(&path).expect("program");
+        super::lower::LAST_WAVE.with(|c| c.borrow_mut().clear());
+        // Measurement only: `SHC_NO_PREDICATION=1` lowers without the
+        // halves' lockstep predication (exchanges in divergent code then
+        // meet or are refused).
+        let no_pred = std::env::var_os("SHC_NO_PREDICATION").is_some();
+        super::lower::NO_PREDICATION.with(|c| c.set(no_pred));
+        let mut done = false;
+        // `SHC_FIRST_ATTEMPT=2`: start with every meet on (the census's
+        // options; some programs' game translation was made so).
+        let first: usize = std::env::var("SHC_FIRST_ATTEMPT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        for (n, o) in attempts
+            .iter()
+            .enumerate()
+            .skip(if free_first { 0 } else { first })
+        {
+            let base = match std::panic::catch_unwind(|| super::translate_with(&bytes, *o)) {
+                Ok(Ok(base)) => base,
+                Ok(Err(e)) => {
+                    eprintln!("WAVE {name} refused attempt {n}: {e}");
+                    continue;
+                }
+                Err(_) => {
+                    eprintln!("WAVE {name} panicked attempt {n}");
+                    continue;
+                }
+            };
+            // `SHC_EXTRA_BITS=<n>`: more variant bits over the remat one
+            // (`halves_exchange`: 1 exchange, 2 ticket, 4 epoch, 8 legacy).
+            let extra: u8 = std::env::var("SHC_EXTRA_BITS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let remat = super::Options {
+                halves_exchange: super::halves_exchange::REMAT_HANDLES | extra,
+                ..*o
+            };
+            let made = std::panic::catch_unwind(|| super::translate_with(&bytes, remat));
+            let chosen = match made {
+                Ok(Ok(v))
+                    if super::HostShader {
+                        dxil: Vec::new(),
+                        ..v.clone()
+                    } == super::HostShader {
+                        dxil: Vec::new(),
+                        ..base.clone()
+                    } =>
+                {
+                    v
+                }
+                _ => base.clone(),
+            };
+            std::fs::write(
+                out.join(format!("{}.in", digest(&chosen.dxil))),
+                &chosen.dxil,
+            )
+            .unwrap();
+            // How the last lowering mapped the console wave (`lower::LAST_WAVE`).
+            let wave = super::lower::LAST_WAVE.with(|c| c.borrow().clone());
+            eprintln!("WAVE {name} {wave}");
+            writeln!(
+                table,
+                "{name}\t{n}\t{}\t{}",
+                digest(&base.dxil),
+                digest(&chosen.dxil)
+            )
+            .unwrap();
+            done = true;
+            break;
+        }
+        if !done {
+            writeln!(table, "{name}\trefused\t-\t-").unwrap();
+        }
+    }
+    std::fs::write(out.join("game.tsv"), table).unwrap();
+}
 
 /// How many passes [`in_a_loop`] makes.
 #[derive(Clone, Copy)]
@@ -557,6 +719,243 @@ fn halves_exchange_variants_compute_what_the_established_lowering_computes() {
                 }
             }
         }
+    }
+}
+
+/// [`lowered_variant`] with every halves meet on, and with the free-flow
+/// halves (`Options::halves_free_flow`, `MANGROVE_SHADER_WAVE=meet`) where
+/// `free`.
+fn lowered_meeting(
+    native: &NativeProgram,
+    free: bool,
+) -> Result<lower::Lowered, crate::ShaderError> {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, native).expect("io::raise");
+    let parts = lower::Parts {
+        native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+        view_marks: false,
+        write_marks: Default::default(),
+        atomic_locks: false,
+        atomic_lock_rounds: false,
+        atomic_umax: false,
+        racy_minmax: false,
+        bias_as_gradients: false,
+        narrow_waves: true,
+        uav_size_level0: false,
+        halves_rendezvous: true,
+        halves_first_meet: true,
+        halves_reduce_meet: true,
+        halves_wide_meet: true,
+        halves_free_flow: free,
+        halves_exchange: 0,
+        bounds_proof: crate::emit::BoundsProof::Off,
+        host_wave32: true,
+    };
+    lower::lower_limited(&parts, None, false, false, false)
+}
+
+/// The free-flow halves (`MANGROVE_SHADER_WAVE=meet`) store what the
+/// predicated lowering stores, on every group size and every order the
+/// host waves run in, with no race on the group-shared words; the program
+/// whose ballot sits behind three divergent guards keeps real branches
+/// (the predicated form runs its guarded chain in every lane): smaller.
+#[test]
+fn free_flow_halves_store_what_the_predicated_lowering_stores() {
+    let mut free_made = 0;
+    for (name, words, dwords) in programs() {
+        for threads in [64u32, 96, 128] {
+            let n = native(&words, true, threads, 0);
+            let base =
+                lowered_meeting(&n, false).unwrap_or_else(|e| panic!("{name} {threads}: {e}"));
+            let want = run(&base, threads, 1).unwrap_or_else(|e| panic!("{name} {threads}: {e}"));
+            assert!(
+                want.races.is_empty(),
+                "{name} {threads} base: {:?}",
+                want.races
+            );
+            assert!(!want.out.is_empty(), "{name} {threads}: nothing stored");
+            let free = match lowered_meeting(&n, true) {
+                Ok(l) => l,
+                // Refused: the host keeps the predicated translation.
+                Err(e) => {
+                    println!("{name} {threads}: free flow refused: {e}");
+                    continue;
+                }
+            };
+            free_made += 1;
+            for seed in 0..8u64 {
+                let got = run(&free, threads, seed)
+                    .unwrap_or_else(|e| panic!("{name} {threads} free seed {seed}: {e}"));
+                assert!(
+                    got.races.is_empty(),
+                    "{name} {threads} free seed {seed}: {:?}",
+                    got.races
+                );
+                assert_eq!(
+                    got.out, want.out,
+                    "{name} {threads} free seed {seed}: output differs ({dwords} dwords a thread)"
+                );
+            }
+        }
+    }
+    assert!(
+        free_made >= 12,
+        "only {free_made} programs translated in free flow"
+    );
+    // A ballot behind three divergent guards: the predicated form runs the
+    // guarded chain in every lane of the group and meets once; the free
+    // flow keeps the branches. (The interpreter runs no meet: a host wave's
+    // spin needs the waves to run in lockstep, which it does not model; the
+    // GPU tests of `halves_tests` run both forms on hardware.)
+    let words = lower::tests::mask_in_predicated_guards();
+    for threads in [64u32, 128] {
+        let n = native(&words, true, threads, 0);
+        let base = lowered_meeting(&n, false).expect("predicated");
+        let free = lowered_meeting(&n, true).expect("free flow");
+        assert!(
+            free.dxil.len() < base.dxil.len(),
+            "{threads}: the free flow is not smaller ({} vs {} DXIL bytes)",
+            free.dxil.len(),
+            base.dxil.len()
+        );
+    }
+}
+
+/// `v_cmp_eq_u32 vcc, 4, v0 >> 1`: lanes 8 and 9 (as `halves_tests`).
+const FIRST_LANES_8_9: [u32; 2] = [0x2C06_0081, 0x7D84_0684];
+/// `v_cmp_eq_u32 vcc, 20, v0 >> 1`: lanes 40 and 41.
+const FIRST_LANES_40_41: [u32; 2] = [0x2C06_0081, 0x7D84_0694];
+/// `v_cmp_eq_u32 vcc, 12, v0 & 31`: lanes 12 and 44.
+const FIRST_LANES_12_44: [u32; 2] = [0x3606_009F, 0x7D84_068C];
+/// `v_cmp_eq_u32 vcc, 8, v0 & 62`: lanes 8 and 9 of every console wave.
+const FIRST_WAVE_LANES_8_9: [u32; 2] = [0x3606_00BE, 0x7D84_0688];
+/// `v_cmp_eq_u32 vcc, 40, v0 & 62`: lanes 40 and 41 of every console wave.
+const FIRST_WAVE_LANES_40_41: [u32; 2] = [0x3606_00BE, 0x7D84_06A8];
+
+/// `halves_tests::readfirstlane_offset_in_branch` with its branch: `s12 =
+/// 7`, then in the region `mask` makes (skipped when empty) the first
+/// lane's `v0 + 7`; every lane stores `s12` after EXEC is restored.
+fn first_lane_in_branch(mask: &[u32], mbcnt: bool) -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.push(0x3420_0085); // v_lshlrev_b32 v16, 5, v0
+    w.push(0x4A08_0087); // v_add_nc_u32 v4, 7, v0
+    if mbcnt {
+        w.extend([0xD765_0001, 0x0001_00C1]); // v_mbcnt_lo_u32_b32 v1, -1, 0
+    }
+    w.extend(mask);
+    w.extend([
+        0xBE80_246A, // s_and_saveexec_b64 s[0:1], vcc
+        0xBE8C_0387, // s_mov_b32 s12, 7
+        0xBF88_0001, // s_cbranch_execz +1
+        0x7E18_0504, // v_readfirstlane_b32 s12, v4
+        0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+        0x7E04_020C, // v_mov_b32 v2, s12
+    ]);
+    w.extend(store(2, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// `halves_tests::alike_reads_in_a_region` with `inside` false: two reads
+/// of values alike in the region's lanes (1.0 and 2.0), which every lane
+/// stores after EXEC is restored.
+fn alike_reads_past_a_region(mask: &[u32], mbcnt: bool) -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        0x3420_0085, // v_lshlrev_b32 v16, 5, v0
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7E0C_0280, // v_mov_b32 v6, 0
+    ]);
+    if mbcnt {
+        w.extend([0xD765_0001, 0x0001_00C1]); // v_mbcnt_lo_u32_b32 v1, -1, 0
+    }
+    w.extend(mask);
+    w.extend([
+        0xBE80_246A, // s_and_saveexec_b64 s[0:1], vcc
+        0xBF88_0005, // s_cbranch_execz (past the region)
+        0x7E08_02AA, // v_mov_b32 v4, 42
+        0x0608_08F2, // v_add_f32 v4, 1.0, v4
+        0x7E18_0504, // v_readfirstlane_b32 s12, v4
+        0x060A_08F2, // v_add_f32 v5, 1.0, v4
+        0x7E1A_0505, // v_readfirstlane_b32 s13, v5
+        0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+        0x7E04_020C, // v_mov_b32 v2, s12
+        0x7E0C_020D, // v_mov_b32 v6, s13
+    ]);
+    w.extend(store(2, 0));
+    w.extend(store(6, 4));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// The two program families the hardware suite found wrong in free flow
+/// (a first-lane read in an EXEC region, its scalar read by lanes past
+/// the region) keep the lockstep predication around that region: the free
+/// flow translates them and stores what the predicated lowering stores.
+#[test]
+fn free_flow_keeps_predication_around_divergent_first_lane_reads() {
+    let mut cases: Vec<(String, Vec<u32>)> = Vec::new();
+    for (label, mask) in [
+        ("lower_8_9", &FIRST_LANES_8_9),
+        ("upper_40_41", &FIRST_LANES_40_41),
+        ("both_12_44", &FIRST_LANES_12_44),
+    ] {
+        for mbcnt in [false, true] {
+            cases.push((
+                format!("offset {label} mbcnt={mbcnt}"),
+                first_lane_in_branch(mask, mbcnt),
+            ));
+        }
+    }
+    for (label, mask) in [
+        ("lower_8_9", &FIRST_WAVE_LANES_8_9),
+        ("upper_40_41", &FIRST_WAVE_LANES_40_41),
+        ("both_12_44", &FIRST_LANES_12_44),
+    ] {
+        for mbcnt in [false, true] {
+            cases.push((
+                format!("alike {label} mbcnt={mbcnt}"),
+                alike_reads_past_a_region(mask, mbcnt),
+            ));
+        }
+    }
+    for (name, words) in cases {
+        for threads in [64u32, 128] {
+            let n = native(&words, true, threads, 0);
+            let base = lowered_meeting(&n, false).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let free = lowered_meeting(&n, true).unwrap_or_else(|e| panic!("{name} free: {e}"));
+            let want = run(&base, threads, 1).unwrap_or_else(|e| panic!("{name}: {e}"));
+            for seed in 0..6u64 {
+                let got = run(&free, threads, seed)
+                    .unwrap_or_else(|e| panic!("{name} {threads} free seed {seed}: {e}"));
+                assert!(got.races.is_empty(), "{name} {threads}: {:?}", got.races);
+                assert_eq!(got.out, want.out, "{name} {threads} free seed {seed}");
+            }
+        }
+    }
+}
+
+/// `MANGROVE_SHADER_WAVE` names the free-flow halves with `meet` or `1`.
+#[test]
+fn the_wave_switch_parses() {
+    for (v, on) in [
+        (None, false),
+        (Some("0"), false),
+        (Some("meet"), true),
+        (Some(" 1 "), true),
+        (Some("agnostic"), false),
+    ] {
+        assert_eq!(super::parse_shader_wave(v), on, "{v:?}");
     }
 }
 

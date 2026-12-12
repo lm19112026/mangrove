@@ -802,6 +802,27 @@ fn sync_fast_enabled() -> bool {
 /// its data reads the view the slot had, not nothing; and what the slot
 /// views stays entered (`crate::bindless`), so its memory is kept current
 /// until the slot is written again.
+/// `MANGROVE_STALE_LEFT_FORGET=1` (off by default; with
+/// `MANGROVE_STALE_LEFT=1`): a slot [`stale_left`] leaves is made null by
+/// the first heap sync after the view it was made from is forgotten (its
+/// resource released), as a slot holding a record of ours is. Left as it
+/// was, the slot kept naming the released resource's Metal texture: a title
+/// shader taking that index from its data read memory gone on the GPU
+/// (`kIOGPUCommandBufferCallbackErrorPageFault` in a render pass, 7-10 s
+/// after the ~1000 textures released at the heavy scene's entry, FAULT4
+/// 12 Dec). On real hardware the title's zeros there read as nothing.
+fn stale_left_forget() -> bool {
+    #[cfg(test)]
+    {
+        tests::STALE_LEFT_FORGET.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("MANGROVE_STALE_LEFT_FORGET"))
+    }
+}
+
 fn stale_left() -> bool {
     // Tests choose for themselves, so the tests of making such slots null
     // still run whatever the default.
@@ -2816,6 +2837,13 @@ impl HostHeap {
         }
     }
 
+    /// Whether the view slot `i` was last made from is forgotten
+    /// ([`stale_left_forget`]).
+    fn left_view_gone(&self, i: u32) -> bool {
+        let synced = self.synced[i as usize].load(Ordering::Acquire);
+        synced != 0 && !view_gen_current(synced as u32, (synced >> 32) as u32)
+    }
+
     #[allow(clippy::too_many_arguments)] // the sync's own, and where stale slots go
     fn sync_slots_bytes_mode(
         &self,
@@ -2840,6 +2868,7 @@ impl HostHeap {
         let mut legacy_verify = false;
 
         let left = stale_left();
+        let left_forget = left && stale_left_forget();
         if fast {
             let mut local_stale: Vec<(u32, [u32; 3])> = Vec::new();
             let stale: &mut Vec<(u32, [u32; 3])> = match gather {
@@ -2869,7 +2898,11 @@ impl HostHeap {
                             ptr = ptr.wrapping_add(step_usize);
                             let [tag, view, generation] = record;
                             if tag != VIEW_TAG || generation == 0 {
-                                if (nonzero_word >> (i & 63)) & 1 != 0 && !(left && tag != VIEW_TAG)
+                                if (nonzero_word >> (i & 63)) & 1 != 0
+                                    && (!(left && tag != VIEW_TAG)
+                                        || (left_forget
+                                            && !block_verified
+                                            && self.left_view_gone(i)))
                                 {
                                     stale.push((i, record));
                                 }
@@ -2918,7 +2951,11 @@ impl HostHeap {
                             };
                             let [tag, view, generation] = record;
                             if tag != VIEW_TAG || generation == 0 {
-                                if (nonzero_word >> (i & 63)) & 1 != 0 && !(left && tag != VIEW_TAG)
+                                if (nonzero_word >> (i & 63)) & 1 != 0
+                                    && (!(left && tag != VIEW_TAG)
+                                        || (left_forget
+                                            && !block_verified
+                                            && self.left_view_gone(i)))
                                 {
                                     stale.push((i, record));
                                 }
@@ -2983,7 +3020,8 @@ impl HostHeap {
                 };
                 let [tag, view, generation] = record;
                 if tag != VIEW_TAG {
-                    if !left && (!legacy_fast || self.made_is_nonzero(i)) {
+                    let gone = left_forget && !blocks_verified && self.left_view_gone(i);
+                    if (!left || gone) && (!legacy_fast || self.made_is_nonzero(i)) {
                         stale.push(i);
                     }
                     continue;
@@ -7233,6 +7271,62 @@ mod tests {
         /// Set in a test: heap syncs of its thread leave slots of foreign
         /// bytes as they are, as with `MANGROVE_STALE_LEFT=1`.
         pub(crate) static STALE_LEFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Set in a test: as `MANGROVE_STALE_LEFT_FORGET=1`.
+        pub(crate) static STALE_LEFT_FORGET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// With `MANGROVE_STALE_LEFT=1` and `MANGROVE_STALE_LEFT_FORGET=1` a
+    /// left slot (zeros or the title's own bytes written over our record)
+    /// is made null by the first sync after its view's resource is
+    /// released; without the second switch it keeps naming it (the FAULT4
+    /// page faults). Both the fast and the legacy sync.
+    #[test]
+    fn left_slots_go_null_once_their_resource_is_released() {
+        const SLOTS: u32 = 2_048;
+        let srv_desc = [62u32, 1, 0x1688, 0, 0, 0, 256, 0, 0, 0];
+        let write = |mem: &mut [u8], slot: usize, words: [u32; 3]| {
+            for (k, w) in words.iter().enumerate() {
+                mem[slot * 32 + 4 * k..slot * 32 + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        };
+        for (fast, forget_on) in [(false, false), (false, true), (true, false), (true, true)] {
+            let Some(host) = HostHeap::new(false, SLOTS) else {
+                break; // no host GPU here
+            };
+            let buffer = crate::resource::test_buffer(256);
+            let (ptr, len) = crate::resource::buffer_bytes(buffer).expect("buffer bytes");
+            crate::shadow::register(buffer as usize, ptr as u64, len);
+            let mut record = [0u32; 3];
+            crate::descriptor::create_srv(
+                std::ptr::null(),
+                buffer,
+                &srv_desc,
+                record.as_mut_ptr() as u64,
+            );
+            let mut mem = vec![0u8; SLOTS as usize * 32];
+            write(&mut mem, 0, record);
+            write(&mut mem, 1, record);
+            let sync = |mem: &[u8]| {
+                let start = mem.as_ptr() as u64;
+                host.sync_slots_bytes_with(0..SLOTS, start, 32, start, mem, fast);
+            };
+            sync(&mem);
+            assert!(host.made(0) && host.made(1), "fast {fast}: made");
+            STALE_LEFT.with(|left| left.set(true));
+            STALE_LEFT_FORGET.with(|f| f.set(forget_on));
+            write(&mut mem, 0, [0, 0, 0]);
+            write(&mut mem, 1, [0xdead_beef, 0x1234_5678, 7]);
+            sync(&mem);
+            assert!(host.made(0) && host.made(1), "fast {fast}: left");
+            // The title releases the resource the left slots view.
+            crate::descriptor::forget(buffer as usize);
+            sync(&mem);
+            assert_eq!(host.made(0), !forget_on, "fast {fast} forget {forget_on}: zeros slot");
+            assert_eq!(host.made(1), !forget_on, "fast {fast} forget {forget_on}: foreign slot");
+            STALE_LEFT.with(|left| left.set(false));
+            STALE_LEFT_FORGET.with(|f| f.set(false));
+            crate::object::release(buffer);
+        }
     }
 
     /// With `MANGROVE_STALE_LEFT=1` a heap sync leaves a made slot the title

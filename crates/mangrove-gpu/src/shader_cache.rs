@@ -329,6 +329,11 @@ fn relevant_build(options: &mangrove_shader::emit::Options, features: Features) 
         options.halves_wide_meet,
         b"halves wide meets",
     );
+    option(
+        Features::WAVE64,
+        options.halves_free_flow,
+        b"halves free flow",
+    );
     if options.halves_exchange != 0 {
         option(Features::WAVE64, true, &[b'x', options.halves_exchange]);
     }
@@ -648,6 +653,26 @@ pub(crate) fn under_wine() -> bool {
 /// size queries on writable images, literal halves, and unclamped heap
 /// indices): their own cache entries, one per combination.
 pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'static [u8; 32] {
+    // Free-flow halves (`MANGROVE_SHADER_WAVE=meet`): their own entries,
+    // keyed over the same translation without it.
+    if options.halves_free_flow {
+        type Free = std::collections::HashMap<[u8; 32], &'static [u8; 32]>;
+        static FREE: OnceLock<Mutex<Free>> = OnceLock::new();
+        let plain = translation_build(mangrove_shader::emit::Options {
+            halves_free_flow: false,
+            ..options
+        });
+        let mut keyed = FREE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        return keyed.entry(*plain).or_insert_with(|| {
+            let mut h = blake3::Hasher::new();
+            h.update(plain);
+            h.update(b"halves free flow");
+            Box::leak(Box::new(*h.finalize().as_bytes()))
+        });
+    }
     // The programs of a bounds-proof pair: their own entries, one per form
     // (`mangrove_shader::emit::BoundsProof`), keyed as the same translation
     // without it.
@@ -795,6 +820,64 @@ pub(crate) fn translation_build(options: mangrove_shader::emit::Options) -> &'st
     })
 }
 
+/// The options of the free-flow halves (`MANGROVE_SHADER_WAVE=meet`,
+/// [`mangrove_shader::emit::Options::halves_free_flow`]) for a translation
+/// asked for with `options`, or none: the switch is off, the host's waves
+/// are not 32 lanes, the halves may not meet, or `options` already are.
+fn free_flow(options: mangrove_shader::emit::Options) -> Option<mangrove_shader::emit::Options> {
+    free_flow_when(mangrove_shader::emit::shader_wave(), options)
+}
+
+/// Whether the program in `container` keeps the predicated halves under
+/// `MANGROVE_SHADER_WAVE=meet`: `MANGROVE_SHADER_WAVE_KEEP` lists its hash
+/// (16 digits, as the log prints shader hashes; several with commas).
+/// For programs the free flow makes slower (f27e6827's `14264103296aa43a`:
+/// 24 us, its meets cost more than the predication).
+fn wave_kept(container: &[u8]) -> bool {
+    static KEEP: OnceLock<Vec<String>> = OnceLock::new();
+    let keep = KEEP.get_or_init(|| {
+        wave_keep_list(std::env::var("MANGROVE_SHADER_WAVE_KEEP").ok().as_deref())
+    });
+    !keep.is_empty() && keep.contains(&blake3::hash(container).to_hex()[..16].to_owned())
+}
+
+/// `MANGROVE_SHADER_WAVE_KEEP`'s list: 16-digit hashes; a list with a
+/// wrong entry is no list.
+fn wave_keep_list(value: Option<&str>) -> Vec<String> {
+    let value = value.unwrap_or_default().trim();
+    if value.is_empty() {
+        return Vec::new();
+    }
+    let hashes: Vec<String> = value
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .collect();
+    if hashes
+        .iter()
+        .all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        hashes
+    } else {
+        Vec::new()
+    }
+}
+
+/// [`free_flow`] with the switch's value given.
+fn free_flow_when(
+    on: bool,
+    options: mangrove_shader::emit::Options,
+) -> Option<mangrove_shader::emit::Options> {
+    (on && options.host_wave32 && options.halves_rendezvous && !options.halves_free_flow).then_some(
+        mangrove_shader::emit::Options {
+            halves_free_flow: true,
+            halves_first_meet: true,
+            halves_reduce_meet: true,
+            halves_wide_meet: true,
+            ..options
+        },
+    )
+}
+
 pub(crate) fn runtime_options() -> mangrove_shader::emit::Options {
     // Writes through views mark their pages: copy-backs compare only those
     // (`crate::shadow::copy_back_marks`).
@@ -818,6 +901,7 @@ pub(crate) fn runtime_options() -> mangrove_shader::emit::Options {
         halves_first_meet: halves_first_meet(),
         halves_reduce_meet: halves_reduce_meet(),
         halves_wide_meet: halves_wide_meet(),
+        halves_free_flow: false,
         halves_exchange: 0,
         // Only for the pipelines a dispatch counted in threads needs it
         // for (`crate::pipeline::thread_limited`).
@@ -1017,6 +1101,15 @@ pub(crate) fn host_shader_with(
     container: &[u8],
     options: mangrove_shader::emit::Options,
 ) -> (Result<HostShader, String>, bool) {
+    // `MANGROVE_SHADER_WAVE=meet`: halves without lockstep predication,
+    // their exchanges meeting (every meet on); where that is refused, the
+    // translation the options give.
+    if let Some(free) = free_flow(options).filter(|_| !wave_kept(container)) {
+        let made = host_shader_with(container, free);
+        if made.0.is_ok() {
+            return made;
+        }
+    }
     let base = host_shader_plain(container, options);
     if options.halves_exchange != 0 {
         return base;
@@ -2022,6 +2115,63 @@ mod tests {
         };
         assert_eq!(translation_build(plain), build());
         assert_ne!(translation_build(meet), build());
+    }
+
+    /// `MANGROVE_SHADER_WAVE_KEEP` is a list of 16-digit program hashes.
+    #[test]
+    fn the_wave_keep_list_is_hashes() {
+        assert!(wave_keep_list(None).is_empty());
+        assert_eq!(
+            wave_keep_list(Some("14264103296AA43A, 07f451a14b13fecb")),
+            vec!["14264103296aa43a".to_owned(), "07f451a14b13fecb".to_owned()]
+        );
+        assert!(wave_keep_list(Some("14264103296aa43a,1")).is_empty());
+    }
+
+    /// The free-flow halves (`MANGROVE_SHADER_WAVE=meet`) have cache
+    /// entries of their own, over every key the meets give, and per-shader
+    /// keys move only for wave64 programs; the switch asks for them only
+    /// on a host of 32-lane waves whose halves may meet.
+    #[test]
+    fn the_wave_switch_keys_the_cache_and_asks_for_free_flow() {
+        let plain = mangrove_shader::emit::Options {
+            host_wave32: true,
+            halves_rendezvous: true,
+            ..Default::default()
+        };
+        let free = free_flow_when(true, plain).expect("free flow on 32-lane halves");
+        assert!(
+            free.halves_free_flow
+                && free.halves_first_meet
+                && free.halves_reduce_meet
+                && free.halves_wide_meet
+        );
+        let meets = mangrove_shader::emit::Options {
+            halves_free_flow: false,
+            ..free
+        };
+        assert_ne!(translation_build(free), translation_build(meets));
+        assert_ne!(translation_build(free), build());
+        assert_eq!(free_flow_when(false, plain), None);
+        assert_eq!(free_flow_when(true, free), None);
+        let apart = mangrove_shader::emit::Options {
+            halves_rendezvous: false,
+            ..plain
+        };
+        assert_eq!(free_flow_when(true, apart), None);
+        let wide = mangrove_shader::emit::Options {
+            host_wave32: false,
+            ..plain
+        };
+        assert_eq!(free_flow_when(true, wide), None);
+        assert_ne!(
+            relevant_build(&free, Features::WAVE64),
+            relevant_build(&meets, Features::WAVE64)
+        );
+        assert_eq!(
+            relevant_build(&free, Features::EMPTY),
+            relevant_build(&meets, Features::EMPTY)
+        );
     }
 
     /// Reduction and wide meets between the halves

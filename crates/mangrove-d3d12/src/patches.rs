@@ -357,7 +357,7 @@ fn apply_heap(batch: &mut Batch, slots: &'static Slots) {
 fn dispatch_pieces(batch: &mut Batch, pso: Handle, heap: Handle, pieces: &[(Handle, u64, u32)]) {
     let resident = residency::active();
     for (k, &(buffer, offset, count)) in pieces.iter().enumerate() {
-        batch.encode_compute_helper(|chain, earlier| {
+        batch.encode_compute_helper("view patches", |chain, earlier| {
             if k == 0 && earlier > 0 {
                 chain.push(CmdMemoryBarrier {
                     base: CmdBase::new(compute::MEMORY_BARRIER),

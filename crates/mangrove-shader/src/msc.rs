@@ -236,8 +236,17 @@ fn bounds_check_from(dxil: &[u8], all: Option<&str>, listed: Option<&str>) -> bo
 
 /// The flags [`bounds_check`] says: every D3D12 compatibility bit above,
 /// and the bounds check out where it is off.
+/// Offline measurement only (`examples/rootconvert`, never the game): the
+/// `IRCompatibilityFlags` every conversion asks for instead of
+/// [`COMPATIBILITY`]; `u32::MAX` keeps them.
+pub static COMPATIBILITY_OVERRIDE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
+
 fn compatibility(bounds_check: bool) -> u32 {
-    let mut flags = COMPATIBILITY;
+    let mut flags = match COMPATIBILITY_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        u32::MAX => COMPATIBILITY,
+        o => o,
+    };
     if !bounds_check {
         flags &= !1;
     }

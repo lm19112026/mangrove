@@ -188,6 +188,22 @@ fn with_wide_meet<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+std::thread_local! {
+    /// `emit::Options::halves_free_flow` (with every meet) for the programs
+    /// this thread lowers in halves ([`with_free_flow`]).
+    static FREE_FLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the free-flow halves (`MANGROVE_SHADER_WAVE=meet`): no
+/// lockstep predication, every exchange in divergent code meeting.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn with_free_flow<R>(f: impl FnOnce() -> R) -> R {
+    FREE_FLOW.with(|m| m.set(true));
+    let r = f();
+    FREE_FLOW.with(|m| m.set(false));
+    r
+}
+
 fn lower_halves(
     native: &NativeProgram,
     host_wave32: bool,
@@ -234,9 +250,13 @@ pub(super) fn lower_halves_limited(
         narrow_waves,
         uav_size_level0: false,
         halves_rendezvous: true,
-        halves_first_meet: FIRST_MEET.with(std::cell::Cell::get),
-        halves_reduce_meet: REDUCE_MEET.with(std::cell::Cell::get),
-        halves_wide_meet: WIDE_MEET.with(std::cell::Cell::get),
+        halves_first_meet: FIRST_MEET.with(std::cell::Cell::get)
+            || FREE_FLOW.with(std::cell::Cell::get),
+        halves_reduce_meet: REDUCE_MEET.with(std::cell::Cell::get)
+            || FREE_FLOW.with(std::cell::Cell::get),
+        halves_wide_meet: WIDE_MEET.with(std::cell::Cell::get)
+            || FREE_FLOW.with(std::cell::Cell::get),
+        halves_free_flow: FREE_FLOW.with(std::cell::Cell::get),
         halves_exchange: 0,
         host_wave32,
     };
@@ -1296,7 +1316,7 @@ fn differences_with_buffer(
             shader(lower_halves(&n, true, narrow_waves, true).expect("literal halves")),
         )]
     } else if wave64 {
-        vec![
+        let mut forms = vec![
             (
                 "halves",
                 shader(lower_halves(&n, true, narrow_waves, literal).expect("halves")),
@@ -1305,7 +1325,13 @@ fn differences_with_buffer(
                 "wave64",
                 shader(lowered_with(&n, false, narrow_waves).expect("one wave64")),
             ),
-        ]
+        ];
+        // `MANGROVE_SHADER_WAVE=meet`: the free-flow halves where they
+        // translate (the host keeps the predicated form where they do not).
+        if let Ok(free) = with_free_flow(|| lower_halves(&n, true, narrow_waves, literal)) {
+            forms.push(("halves free flow", shader(free)));
+        }
+        forms
     } else {
         vec![(
             "wave32",
@@ -3789,6 +3815,7 @@ fn thread_ticket_relabels_2d_and_partial_tail_groups_bijectively() {
                 halves_first_meet: false,
                 halves_reduce_meet: false,
                 halves_wide_meet: false,
+                halves_free_flow: false,
                 halves_exchange: 0,
                 native: prog,
                 p: &p,
@@ -4174,6 +4201,7 @@ fn lane_masks_in_divergent_code_meet_between_halves() {
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_free_flow: false,
         halves_exchange: 0,
         host_wave32: true,
     });

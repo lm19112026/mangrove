@@ -287,6 +287,7 @@ fn lower_program(words: &[u32]) -> Result<HostShader, String> {
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_free_flow: false,
         halves_exchange: 0,
         native: &native,
         p: &p,
