@@ -24,6 +24,14 @@ pub(crate) fn msc(gpu: &Gpu) -> Option<&'static Msc> {
     gpu.msc.filter(|_| on())
 }
 
+/// mangrovemsc for command buffers that report their encoders' execution
+/// status ([`msc`], or `MANGROVE_FAULT_TRACE` with batching as it is): only
+/// for making command buffers and reading their errors, nothing else.
+pub(crate) fn status_msc(gpu: &Gpu) -> Option<&'static Msc> {
+    gpu.msc
+        .filter(|_| on() || mangrove_metal::va_ledger::tracing())
+}
+
 /// With `MANGROVE_D3D12_DUMP` naming a folder, each shader converted for a
 /// pipeline is written there by its digest ([`digest`]): `<digest>.in` as
 /// the pipeline was given it (DXIL, or shader model 5 bytecode, which

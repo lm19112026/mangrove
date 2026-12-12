@@ -801,7 +801,7 @@ impl Batch {
             // back autoreleased and is retained until it is done.
             unsafe {
                 let queue = crate::lanes::metal_queue(self.gpu, self.lane);
-                let c = msc
+                let c = debug::status_msc(self.gpu)
                     .and_then(|m| m.command_buffer(queue))
                     .unwrap_or_else(|| (wm.MTLCommandQueue_commandBuffer)(queue));
                 (wm.NSObject_retain)(c);
@@ -2613,7 +2613,15 @@ fn pending_of(lane: usize) -> MutexGuard<'static, Pending> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// `MANGROVE_FAULT_FIX=1` (`mangrove_metal::quarantine`): command buffers
+/// sent, and done on every lane.
+fn quarantine_clock() -> (u64, u64) {
+    (SENT.load(Ordering::Acquire), done_ticket())
+}
+
 fn send(mut done: Done) {
+    static CLOCK: std::sync::Once = std::sync::Once::new();
+    CLOCK.call_once(|| mangrove_metal::quarantine::set_clock(quarantine_clock));
     let lane = usize::from(done.meta.lane).min(crate::lanes::LANES - 1);
     waiter(lane);
     let mut p = pending_of(lane);
@@ -3224,6 +3232,9 @@ fn waiter(lane: usize) {
                                 p.busy = None;
                             }
                             note_done_ticket();
+                            // `MANGROVE_FAULT_FIX=1`: what waited for this
+                            // work goes (nothing held: one load).
+                            mangrove_metal::quarantine::drain();
                             FINISHED[lane].notify_all();
                         }
                         Item::Reach(r) => {
@@ -3420,7 +3431,7 @@ fn finish(gpu: &Gpu, done: Done, report: bool) -> Option<(CommandBufferStatus, S
                 }
             }
             let failure = (status != CommandBufferStatus::Completed).then(|| {
-                let why = debug::msc(gpu)
+                let why = debug::status_msc(gpu)
                     .and_then(|m| m.report(done.cmdbuf))
                     .or_else(|| wm.command_buffer_error(done.cmdbuf))
                     .unwrap_or_else(|| "no error".into());
@@ -3438,7 +3449,19 @@ fn finish(gpu: &Gpu, done: Done, report: bool) -> Option<(CommandBufferStatus, S
         })
         .flatten();
     if let Some((status, why)) = &failure {
-        mangrove_metal::va_ledger::mark("a command buffer ended with an error");
+        if mangrove_metal::va_ledger::enabled() {
+            mangrove_metal::va_ledger::mark(&format!(
+                "a command buffer ended with an error: lane {} command buffer {} ticket {} submission {} work {} committed {} ms ago; sent {} done ticket {}; {why}",
+                done.meta.lane,
+                done.meta.seq,
+                done.ticket,
+                done.meta.submission,
+                done.meta.work,
+                done.meta.committed_at.elapsed().as_millis(),
+                SENT.load(Ordering::Acquire),
+                done_ticket(),
+            ));
+        }
         add(S::Errors, 1);
         if report {
             if debug::victim(why) {

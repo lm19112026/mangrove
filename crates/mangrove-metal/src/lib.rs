@@ -34,6 +34,7 @@ pub mod render;
 pub mod quit_drain;
 pub mod shutdown_signal;
 pub mod tghint;
+pub mod quarantine;
 pub mod va_ledger;
 
 /// A Metal object as `winemetal` names it (`obj_handle_t`; 0 is none).
@@ -527,8 +528,14 @@ static REAL_RETAIN: std::sync::OnceLock<unsafe extern "C" fn(Handle)> = std::syn
 
 #[cfg(windows)]
 unsafe extern "C" fn ledger_release(h: Handle) {
-    va_ledger::released(h);
-    if let Some(f) = REAL_RELEASE.get() {
+    let last = va_ledger::released(h);
+    if let Some(&f) = REAL_RELEASE.get() {
+        // `MANGROVE_FAULT_FIX=1`: our last release of an allocation waits
+        // for the work sent before it (`quarantine`).
+        if let Some(bytes) = last.filter(|_| quarantine::on()) {
+            quarantine::hold(quarantine::Deferred::Release(f, h), bytes);
+            return;
+        }
         // SAFETY: winemetal's own export, called as the caller would.
         unsafe { f(h) };
     }
@@ -689,8 +696,9 @@ impl Winemetal {
             MTLCaptureManager_stopCapture: export!(MTLCaptureManager_stopCapture),
         };
         if va_ledger::enabled() {
-            // `MANGROVE_VA_LEDGER`: count our retains and releases of the
-            // objects it knows, to log when they go.
+            // `MANGROVE_VA_LEDGER`, `MANGROVE_FAULT_TRACE`,
+            // `MANGROVE_FAULT_FIX`: count our retains and releases of the
+            // objects it knows, to log (or hold back) when they go.
             let _ = REAL_RELEASE.set(loaded.NSObject_release);
             let _ = REAL_RETAIN.set(loaded.NSObject_retain);
             loaded.NSObject_release = ledger_release;
@@ -2759,7 +2767,16 @@ impl Msc {
         let mut p = TilesParams::new(tiles_op::HEAP_RELEASE);
         p.heap = heap.heap;
         p.buffer = heap.buffer;
-        va_ledger::released(heap.buffer);
+        let last = va_ledger::released(heap.buffer);
+        if let (Some(f), true) = (self.tiles, quarantine::on()) {
+            // `MANGROVE_FAULT_FIX=1`: the heap and its buffer go later.
+            let bytes = last.unwrap_or(heap.size);
+            quarantine::hold(
+                quarantine::Deferred::Tiles(f, tiles_op::HEAP_RELEASE, heap.heap, heap.buffer),
+                bytes,
+            );
+            return;
+        }
         // SAFETY: by the caller.
         let _ = unsafe { self.tiles(&mut p) };
     }
@@ -2803,13 +2820,22 @@ impl Msc {
     pub unsafe fn tiles_buffer_release(&self, buffer: &TilesBuffer) {
         let mut p = TilesParams::new(tiles_op::BUFFER_RELEASE);
         p.buffer = buffer.buffer;
-        va_ledger::released(buffer.buffer);
+        let last = va_ledger::released(buffer.buffer);
+        if let (Some(f), true) = (self.tiles, quarantine::on()) {
+            // `MANGROVE_FAULT_FIX=1`: our hold on the sparse buffer goes
+            // later.
+            quarantine::hold(
+                quarantine::Deferred::Tiles(f, tiles_op::BUFFER_RELEASE, 0, buffer.buffer),
+                last.unwrap_or(0),
+            );
+            return;
+        }
         // SAFETY: by the caller.
         let _ = unsafe { self.tiles(&mut p) };
     }
 
     fn ledger_map(buffer: Handle, ops: &[TileOp], unmap: &[TileUnmap]) {
-        if !va_ledger::enabled() {
+        if !va_ledger::mapping_wanted() {
             return;
         }
         let o: Vec<(u64, u64, u64)> = ops
