@@ -927,11 +927,29 @@ impl Batch {
     /// [`Batch::batching_encoders`], commands append directly to
     /// [`Batch::compute_pending`] so `WAIT_FOR_FENCE`, helper dispatches, and
     /// `UPDATE_FENCE` share a single Wine-to-Metal `encodeCommands` call.
-    pub(crate) fn encode_compute_helper(&mut self, encode: impl FnOnce(&mut cmds::Cmds, u32)) {
+    ///
+    /// `what` names the helper in the encoder's label: with
+    /// `MANGROVE_ENCODER_LABELS=1` among the encoder's work, with
+    /// `MANGROVE_FAULT_TRACE` on an encoder the helper opens (so a faulted
+    /// encoder that ran no title work is named in the error).
+    pub(crate) fn encode_compute_helper(
+        &mut self,
+        what: &'static str,
+        encode: impl FnOnce(&mut cmds::Cmds, u32),
+    ) {
         // Work of ours: not the title's dispatch a look ahead could move.
         (self.run_ok, self.run_beside) = (2, 2);
         let encoder = self.compute_for_dispatch();
         let before = self.dispatch_in_encoder();
+        if labels::on() {
+            self.name_work(encoder, || format!("helper {what}"));
+        } else if before == 0
+            && mangrove_metal::va_ledger::tracing()
+            && let Some(m) = self.gpu.msc
+            && !self.mtl4_is(encoder)
+        {
+            m.label(encoder, &format!("helper {what}"));
+        }
         self.compute_bound = [None; 3];
         if self.batching_encoders() {
             encode(&mut self.compute_pending, before);

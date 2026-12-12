@@ -1777,7 +1777,7 @@ fn geometry_groups(
         }
         // Without a count, the records stand in for it (not read).
         let count = job.count.unwrap_or(job.records);
-        batch.encode_compute_helper(|chain, before| {
+        batch.encode_compute_helper("geometry groups", |chain, before| {
             if before > 0 {
                 chain.push(CmdMemoryBarrier {
                     base: CmdBase::new(compute::MEMORY_BARRIER),
@@ -1857,7 +1857,7 @@ fn count_records(
         cpu.cast::<[u32; 4]>()
             .write_unaligned([n as u32, (stride / 4) as u32, words as u32, 0]);
     }
-    batch.encode_compute_helper(|chain, before| {
+    batch.encode_compute_helper("count records", |chain, before| {
         if before > 0 {
             chain.push(CmdMemoryBarrier {
                 base: CmdBase::new(compute::MEMORY_BARRIER),
