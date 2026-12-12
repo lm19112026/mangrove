@@ -719,7 +719,11 @@ fn range_ok(addr: u64, len: usize, keep: impl Fn(u32) -> bool) -> bool {
         if got == 0 || info.State != MEM_COMMIT || !keep(info.Protect) {
             return false;
         }
-        cursor += (info.RegionSize as u64).max(1);
+        // `RegionSize` counts from the region base (the page that holds
+        // `cursor`), not from `cursor`, so step from the base; stepping from
+        // `cursor` skips the start of the next region.
+        let next = (info.BaseAddress as u64).saturating_add(info.RegionSize as u64);
+        cursor = next.max(cursor + 1);
     }
     true
 }

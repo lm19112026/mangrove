@@ -622,6 +622,7 @@ impl PhaseClock {
         let ns = (now - self.0).as_nanos() as u64;
         PREP_PHASES[phase as usize].fetch_add(ns, Ordering::Relaxed);
         crate::slow_frames::add_phase(phase as usize, ns);
+        crate::hitch::phase(phase as usize, ns);
         self.0 = now;
     }
 }

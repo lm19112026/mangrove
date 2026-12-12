@@ -121,6 +121,7 @@ static LAST_PRESENT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 /// One `c` piece took `ns` nanoseconds (when `MANGROVE_SLOW_FRAME_MS` is on).
 pub(crate) fn add(c: Counter, ns: u64) {
+    crate::hitch::piece(c as usize, ns);
     if wall_threshold_us().is_some() {
         COUNT[c as usize].fetch_add(1, Ordering::Relaxed);
         NS[c as usize].fetch_add(ns, Ordering::Relaxed);
@@ -131,7 +132,8 @@ pub(crate) fn add(c: Counter, ns: u64) {
 pub(crate) struct Timed(Counter, std::time::Instant);
 
 pub(crate) fn timed(c: Counter) -> Option<Timed> {
-    wall_threshold_us().map(|_| Timed(c, std::time::Instant::now()))
+    (wall_threshold_us().is_some() || crate::hitch::prof_on())
+        .then(|| Timed(c, std::time::Instant::now()))
 }
 
 impl Drop for Timed {

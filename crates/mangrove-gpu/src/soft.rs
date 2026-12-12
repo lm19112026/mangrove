@@ -306,6 +306,8 @@ pub fn title_memory_soft_mapped(at: usize, len: usize) {
         SOFT.set(page, false);
     }
     crate::watch::title_memory_remapped(at, len);
+    // A view of the runtime's from now on (`MANGROVE_HITCH_FIX=3`).
+    crate::views::title_view_mapped(at, len);
 }
 
 /// The pages bytes are coming into ([`title_memory_coming`]), each with how

@@ -3664,6 +3664,8 @@ pub fn title_memory_committed(at: usize, len: usize) {
         return;
     }
     negative::invalidate_memory(at as u64, (at as u64).saturating_add(len as u64));
+    // Plain memory now: no view of the runtime's (`MANGROVE_HITCH_FIX=3`).
+    crate::views::title_view_gone(at, len);
 }
 
 /// Why [`find_uncached_checked`] found nothing.

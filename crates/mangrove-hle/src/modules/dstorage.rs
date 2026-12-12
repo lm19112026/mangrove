@@ -1132,6 +1132,12 @@ fn work(scheduler: &'static Scheduler) {
         drop(lanes);
         let started = std::time::Instant::now();
         let result = execute(&job.request, &mut input);
+        if mangrove_gpu::hitch::prof_on() {
+            use mangrove_gpu::hitch::{C, add};
+            add(C::DsBusy, started.elapsed().as_nanos() as u64);
+            add(C::DsRequests, 1);
+            add(C::DsBytes, u64::from(job.request.destination_size));
+        }
         let locking = waits::on().then(std::time::Instant::now);
         lanes = scheduler.lock();
         if let Some(locking) = locking {
@@ -1497,7 +1503,9 @@ impl Lane {
 fn write_pages(pages: &[usize], offset: usize, data: &[u8]) -> bool {
     let _coming = super::xmem::soft::coming_into(pages, offset, data.len());
     let writing = waits::on().then(std::time::Instant::now);
+    let writing_hitch = mangrove_gpu::hitch::now();
     let written = super::xmem::write_physical(pages, offset, data);
+    mangrove_gpu::hitch::since(mangrove_gpu::hitch::C::DsWrite, writing_hitch);
     if let Some(writing) = writing {
         waits::add(&waits::PAGE_WRITE_NS, writing);
     }
@@ -1905,9 +1913,11 @@ fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
     into_destination(request, size, |out| match tables {
         Some(tables) => {
             let decoding = waits::on().then(std::time::Instant::now);
+            let decoding_hitch = mangrove_gpu::hitch::now();
             let decoded = bcpack::decode(bc, &source, out, tables)
                 .map(|()| out.len())
                 .map_err(|e| fail(INVALID_DATA, &e.to_string()));
+            mangrove_gpu::hitch::since(mangrove_gpu::hitch::C::DsBcPack, decoding_hitch);
             if let Some(decoding) = decoding {
                 waits::add(&waits::BCPACK_NS, decoding);
             }
@@ -1940,6 +1950,10 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
         INVALID_DATA
     });
     INFLATING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    mangrove_gpu::hitch::add(
+        mangrove_gpu::hitch::C::DsZlib,
+        started.elapsed().as_nanos() as u64,
+    );
     if waits::on() {
         waits::add(&waits::INFLATE_NS, started);
     }
@@ -2044,6 +2058,10 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         files.read_at(out, offset)
     });
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    mangrove_gpu::hitch::add(
+        mangrove_gpu::hitch::C::DsRead,
+        started.elapsed().as_nanos() as u64,
+    );
     if waits::on() {
         waits::add(&waits::READ_NS, started);
     }
@@ -2096,8 +2114,10 @@ fn into_destination(
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and the pages
         // of them the table shows before that.
+        let opening = mangrove_gpu::hitch::now();
         super::xmem::soft::before_kernel_write(request.destination as usize, len);
         let _writing = mangrove_gpu::kernel_will_write(request.destination as usize, len);
+        mangrove_gpu::hitch::since(mangrove_gpu::hitch::C::DsWrite, opening);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
