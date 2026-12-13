@@ -1,10 +1,11 @@
-<p align="center"><img src="docs/images/banner.svg" alt="Mangrove for macOS: a neon tropical sunset with palm trees, a coastal skyline and a MacBook on the shore"></p>
+<p align="center"><img src="docs/images/banner.svg" alt="Tarpon for macOS: a neon tropical sunset with palm trees, a coastal skyline and a MacBook on the shore"></p>
 
-<h1 align="center">Mangrove for macOS</h1>
+<h1 align="center">Tarpon for macOS</h1>
 
 <p align="center">
 Grand Theft Auto VI is only out on consoles. This project runs the Xbox Series build on Apple Silicon Macs, from a copy of the game that you own.<br>
-Mangrove is a fork of VIctory for macOS, itself built on the Windows project VIctory (see Credits at the end). Since the fork it has been changed and adapted a great deal: its own D3D12 on Metal, a rewritten shader path and many measured speed and correctness fixes.
+Tarpon is a fork of VIctory for macOS, itself built on the Windows project VIctory (see Credits at the end). Since the fork it has been changed and adapted a great deal: its own D3D12 on Metal, a rewritten shader path and many measured speed and correctness fixes.<br>
+<sub>Formerly called Mangrove. Renamed on 13 December 2026 to avoid confusion with an unrelated project of that name. Internal names such as <code>mangrove.sh</code>, <code>mangrove.toml</code> and the <code>MANGROVE_*</code> switches stay for now.</sub>
 </p>
 
 <p align="center">
@@ -20,16 +21,16 @@ If you want to see GTA VI on a Mac, please star the repo and read <a href="CONTR
 
 <table>
 <tr>
-<td width="50%"><a href="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224531.jpg"><img src="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224531.jpg" alt="A man in a cap stands at the bow of a boat on green water and looks at a long bridge under towering clouds"></a><br><sub>A boat ride towards the bridge, <b>7 fps</b> (137 ms a frame, 15 fps shown with frame generation)</sub></td>
-<td width="50%"><a href="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224732.jpg"><img src="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224732.jpg" alt="The player steers a motorboat under a concrete bridge in bright sun, with the minimap and a subtitle on screen"></a><br><sub>Under the bridge in the open world, <b>4 fps</b> (241 ms a frame, 5,331 draws)</sub></td>
+<td width="50%"><a href="https://github.com/lm19112026/tarpon/releases/download/screenshots-2026-12-03/224531.jpg"><img src="https://github.com/lm19112026/tarpon/releases/download/screenshots-2026-12-03/224531.jpg" alt="A man in a cap stands at the bow of a boat on green water and looks at a long bridge under towering clouds"></a><br><sub>A boat ride towards the bridge, <b>7 fps</b> (137 ms a frame, 15 fps shown with frame generation)</sub></td>
+<td width="50%"><a href="https://github.com/lm19112026/tarpon/releases/download/screenshots-2026-12-03/224732.jpg"><img src="https://github.com/lm19112026/tarpon/releases/download/screenshots-2026-12-03/224732.jpg" alt="The player steers a motorboat under a concrete bridge in bright sun, with the minimap and a subtitle on screen"></a><br><sub>Under the bridge in the open world, <b>4 fps</b> (241 ms a frame, 5,331 draws)</sub></td>
 </tr>
 <tr>
-<td width="50%"><a href="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224129.jpg"><img src="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224129.jpg" alt="Close-up of a woman in an orange prison top in a sunlit room, with detailed hair and skin"></a><br><sub>An indoor cutscene in the prison, <b>11 fps</b> (95 ms a frame, 21 fps shown)</sub></td>
-<td width="50%"><a href="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224330.jpg"><img src="https://github.com/lm19112026/mangrove/releases/download/screenshots-2026-12-03/224330.jpg" alt="A bearded man in a backwards cap and a white shirt on a boat, with mangroves, water and storm clouds behind him"></a><br><sub>A cutscene on the boat, <b>4 fps</b> (228 ms a frame, 2,973 draws)</sub></td>
+<td width="50%"><a href="https://github.com/lm19112026/tarpon/releases/download/screenshots-2026-12-03/224129.jpg"><img src="https://github.com/lm19112026/tarpon/releases/download/screenshots-2026-12-03/224129.jpg" alt="Close-up of a woman in an orange prison top in a sunlit room, with detailed hair and skin"></a><br><sub>An indoor cutscene in the prison, <b>11 fps</b> (95 ms a frame, 21 fps shown)</sub></td>
+<td width="50%"><a href="https://github.com/lm19112026/tarpon/releases/download/screenshots-2026-12-03/224330.jpg"><img src="https://github.com/lm19112026/tarpon/releases/download/screenshots-2026-12-03/224330.jpg" alt="A bearded man in a backwards cap and a white shirt on a boat, with mangroves, water and storm clouds behind him"></a><br><sub>A cutscene on the boat, <b>4 fps</b> (228 ms a frame, 2,973 draws)</sub></td>
 </tr>
 </table>
 
-<p align="center"><sub>Played on a 128 GB MacBook Pro M5 Max on 3 December 2026, on Mangrove's own D3D12 on Metal, rendered at 2560x1440 and upscaled to 3840x2160 with MetalFX, with frame generation ×2. Each caption gives the frame rate the game window showed at that moment. These runs used the play line of 3 December, which is on main since 5 December, with its speed switches on (see <a href="#measured-on-an-m5-max">Measured on an M5 Max</a>). Click a picture to download it at full size, and see <a href="docs/gallery.md">docs/gallery.md</a> for more.</sub></p>
+<p align="center"><sub>Played on a 128 GB MacBook Pro M5 Max on 3 December 2026, on Tarpon's own D3D12 on Metal, rendered at 2560x1440 and upscaled to 3840x2160 with MetalFX, with frame generation ×2. Each caption gives the frame rate the game window showed at that moment. These runs used the play line of 3 December, which is on main since 5 December, with its speed switches on (see <a href="#measured-on-an-m5-max">Measured on an M5 Max</a>). Click a picture to download it at full size, and see <a href="docs/gallery.md">docs/gallery.md</a> for more.</sub></p>
 
 > [!IMPORTANT]
 > **The game is not playable yet, but its story and open world run on a Mac.** Status of 13 December 2026, on a 128 GB MacBook Pro M5 Max, rendered at 2560x1440 and upscaled to 3840x2160, **without frame generation**, with the switch set in [docs/best-switches-2026-12-13.sh](docs/best-switches-2026-12-13.sh): the light scene (prison prologue) takes about **71 ms a frame (14 fps)**, the heavy scene (boat and lagoon) about **123 ms (8 fps)**. With frame generation (`MANGROVE_FRAMEGEN=1`, one generated frame between two rendered ones, measured 1.98x) that shows as about **28 fps light and 16 fps heavy**; the rendered rate above is the one that counts for input and for our target of 30 rendered fps. On 3 December the same scenes took about 76 and 132 ms with a correct picture. Every number is the median of A/B runs, and each change was adopted only after screenshot checks of faces, hair and water.
@@ -45,7 +46,7 @@ If you want to see GTA VI on a Mac, please star the repo and read <a href="CONTR
 
 <p align="center"><img src="docs/images/frame-times.svg" width="760" alt="Bar chart of frame time on an M5 Max in 4K. Standing-still benchmark of 2 December 2026: main 111 to 114 ms, with zero copy 91 to 94 ms, with the title CPU switches 85 to 88 ms, with descriptor stores 84 to 87 ms. Open world on 3 December with frame generation: 95 ms in an indoor cutscene up to 241 ms under the bridge, session median 194 ms."></p>
 
-Every number here comes from one 128 GB MacBook Pro M5 Max (18 cores) on macOS 27.2, running Mangrove's own D3D12 on Metal (`MANGROVE_HOST=metal`) with `MANGROVE_SET=m5pro`. The game renders at 2560x1440 (`MANGROVE_FFX_SCALE=2/3`), and the picture is upscaled to 3840x2160. A frame is the time between two of the game's presents, as Mangrove's frame report gives it every 5 seconds (`X fps, Y ms/frame`). With frame generation, the rendered frame is the one quoted.
+Every number here comes from one 128 GB MacBook Pro M5 Max (18 cores) on macOS 27.2, running Tarpon's own D3D12 on Metal (`MANGROVE_HOST=metal`) with `MANGROVE_SET=m5pro`. The game renders at 2560x1440 (`MANGROVE_FFX_SCALE=2/3`), and the picture is upscaled to 3840x2160. A frame is the time between two of the game's presents, as Tarpon's frame report gives it every 5 seconds (`X fps, Y ms/frame`). With frame generation, the rendered frame is the one quoted.
 
 - **The standing-still benchmark** (29 November to 2 December) starts from the prologue save in the prison and replays the same input every run. It measures 75 to 150 seconds of the settled world and takes the median of the 5-second windows. After each run the screenshots were compared with a reference: a faster run with a wrong picture did not count, and a gain counted only once it repeated.
 - **The play sessions** (3 December) were played with a controller through the open world, boat rides and cutscenes, at 1,500 to 5,700 draws a frame. They show the real game, but they are not a controlled comparison, and the frame time rises with the draws.
@@ -65,13 +66,13 @@ Each speed change is behind a switch, off by default until it has been measured 
 
 ## What works today
 
-Every part of Mangrove now runs on an Apple Silicon Mac, and its full test suite passes on a MacBook with an M4 chip.
+Every part of Tarpon now runs on an Apple Silicon Mac, and its full test suite passes on a MacBook with an M4 chip.
 
 | Part | What it does | On the Mac |
 | --- | --- | --- |
 | Loader | Maps the game's executable and DLLs into one process and runs its code unchanged | Works |
 | Console runtime | Stands in for the Xbox: memory, files, saves, input, audio and network rules | Works |
-| GPU layer | Turns the console's Direct3D 12.X into desktop Direct3D 12 | Works on Metal, through Mangrove's own D3D12 on Metal (`MANGROVE_HOST=metal`) or Apple's D3DMetal |
+| GPU layer | Turns the console's Direct3D 12.X into desktop Direct3D 12 | Works on Metal, through Tarpon's own D3D12 on Metal (`MANGROVE_HOST=metal`) or Apple's D3DMetal |
 | Shader recompiler | Recompiles the console GPU's shaders, checked against the hardware's results | All 69 checks pass on Metal |
 | Test suite | 1,922 tests across every crate under Wine, 908 natively | 1,860 and 885 passed, 0 failed, on main on 29 November 2026 |
 
@@ -83,14 +84,14 @@ Getting there took a few Mac-specific fixes, and each one is explained in [docs/
 
 ## Earlier tester reports
 
-Before Mangrove, people who own the game ran it on their own Macs with VIctory for macOS, the project Mangrove was forked from, and reported back in that project's issues from 25 November to 3 December 2026. The game started, played its audio and ran its menus, and later reached the prison and the open world. Their reports stay here. The issue numbers refer to that project's tracker, which is no longer online.
+Before Tarpon, people who own the game ran it on their own Macs with VIctory for macOS, the project Tarpon was forked from, and reported back in that project's issues from 25 November to 3 December 2026. The game started, played its audio and ran its menus, and later reached the prison and the open world. Their reports stay here. The issue numbers refer to that project's tracker, which is no longer online.
 
 <details>
 <summary>All tester reports, 25 November to 3 December 2026</summary>
 
 | Mac | What happened | Issue |
 | --- | --- | --- |
-| M1 Max, 32 GB, Series S, 3 December | On Mangrove's own D3D12 on Metal (`MANGROVE_HOST=metal`) with the m1max set, standing in the prison cell, main of 3 December (`3e9ce50`) took a median of 244 ms a frame against 289 to 292 ms on `09adc77`, about 16 % less with no switch changed. Preparing went from 69 to 46 ms, the GPU from 180 to 170 ms and copying back from 28 to 22 ms. | #1122 |
+| M1 Max, 32 GB, Series S, 3 December | On Tarpon's own D3D12 on Metal (`MANGROVE_HOST=metal`) with the m1max set, standing in the prison cell, main of 3 December (`3e9ce50`) took a median of 244 ms a frame against 289 to 292 ms on `09adc77`, about 16 % less with no switch changed. Preparing went from 69 to 46 ms, the GPU from 180 to 170 ms and copying back from 28 to 22 ms. | #1122 |
 | M4 Pro, 24 GB, Series S, 30 November | On macOS 26.6.2 all nine runs hung the GPU queue for good 30 seconds to five minutes into the world, and no switch helped. After updating only macOS to 27.2.1, the same build played through the prologue into the prison with no hang at 2.6 to 4.1 fps (243 to 378 ms a frame), with hazy lighting and slow streaming. | #928 |
 | M3 Pro, 18 GB, Series S, 30 November | With `MANGROVE_SET=16gb`, `MANGROVE_UPSCALER=6`, `MANGROVE_STEP_OVER=pool` and `MANGROVE_SKIP_BINK=1`, the world ran at 2 to 3 fps and a run lasted 32 minutes, up to the first aiming mission, with no crash. Without `MANGROVE_STEP_OVER=pool` the first run stopped 11 minutes in at the title's pool trap. Looser memory marks made no measurable difference. | #881 |
 | M4 Max, Series S, 30 November | Without fault tracking the world crawled at 0.1 to 0.2 fps. With `MANGROVE_SET=m5pro` and `MANGROVE_UPSCALER=6` the menus ran at 30 fps and the settled world at 3.8 to 5.1 fps (197 to 265 ms a frame, 2,700 to 4,450 draws). | #855 |
@@ -107,7 +108,7 @@ Before Mangrove, people who own the game ran it on their own Macs with VIctory f
 | M4 Max, 128 GB, Series S, 29 November | With `MANGROVE_SET=m5pro`, `MANGROVE_UPSCALER=6` and `MANGROVE_GPU_BUDGET_MB=49152` at 1280x720 the menus ran at 31 to 33 fps and the prologue's world at 11 to 12 fps (82 to 94 ms a frame) with the game's pools full. Without `MANGROVE_UPSCALER=6` the world load stopped on the FSR4 size check. The budget held 15.8 GB of heaps and textures with no eviction. The tester warmed the pipelines first (2,440 compiled in 213 s). | #829 |
 | M4 Max, 128 GB, Series S, 29 November | With no switches the game reached the main menu at a steady 30 fps and aliased about 4.7 GB of title buffers with no copy. Two mesh shaders were over Metal's 32 KiB output limit and took the fallback path. The prison cell was not reached in the 10 minutes of the run. | #798 |
 | M5 MacBook Air | Got past the early Rosetta hang. The intro animation and the menu appeared with a local workaround that showed the game's 3840x2160 image directly, and the first scene's audio played. Without the workaround the window stays black. | #1, #15 |
-| M5 Pro | With the Series S profile the game presented 64 frames of real drawing, all of them black, and then stopped on one of the game's own checks during start-up. Packages kept one per subfolder made it stop even earlier, and Mangrove now says so at start-up. | #24 |
+| M5 Pro | With the Series S profile the game presented 64 frames of real drawing, all of them black, and then stopped on one of the game's own checks during start-up. Packages kept one per subfolder made it stop even earlier, and Tarpon now says so at start-up. | #24 |
 | M5 | At the Player prompt the game's 3840x2160 image held the picture while the 1920x1080 image sent to the window was black. | #15 |
 | M2 Max, 32 GB, Series X | On 25 and 26 November, with CrossOver 26.3 and D3DMetal 4.0 beta 3, #167, #178 and local unmerged patches (mesh output counting and linking, and an opt-out of the wave32 path), the game reached the in-world prologue cinematics and the opening credits, with `MANGROVE_KEYS` passing the prompts. In one earlier run the gameplay HUD appeared on screen; that player control responds has not been verified. Compiler disconnects fell to 0 and one mesh-size rejection remained. Heavy frames took about 2 to 10 s. Some runs ended in the game's heartbeat check, at different times in the world, and others reached a 30-minute cap. In the two runs that held A for 30 s during the opening cinematic, the picture went almost empty, which the runs without that hold did not do. | #28 |
 | M2 Pro, 32 GB, Series X | On 25 and 26 November the game reached the world, the opening credits and the prologue's first gameplay prompt ("Move around / Move the camera"), and the camera followed input from the keyboard stand-in pad, at about 2 s per world frame. One run lasted almost 35 minutes before the game's watchdog stopped it. On main `b6dd0b1` with fault tracking the prologue yard drew recognisably (fence, guard tower, sky, figures), where a day earlier it was red and neon smears. Lighting is still broken and some layers are stale. | #50, #131 |
@@ -128,7 +129,7 @@ Before Mangrove, people who own the game ran it on their own Macs with VIctory f
 | M3 Max, Series X | On 25 November the picture showed with no workaround. The intro played and the game reached the "Vice City, two years ago" title card, where it froze while Apple's shader compiler kept crashing. A second run with a warm shader cache had no compiler crashes, but the window went black after the loading artwork. In a later run the game world appeared on screen before the game's own watchdog stopped it, with frames taking up to 28 seconds, most of it copying memory. With the store patch from #59 and #60 and fault tracking on, loading ran at 26 fps instead of 8 and copies fell from 158.7 MB to under 1 MB per frame, until a freeze about three minutes in. After the freeze fixes, plain main stayed in the world for over 20 minutes without freezing, at 0.1 to 0.2 fps, with far fewer shader compiler crashes (37 against about 150). With today's speed changes frames there were 14% faster, and a later run stayed in the world for 11 minutes before the game's own timing checks gave up at about 12 seconds per frame. | #50 |
 
 
-The black screen from #15 is solved: on Series S Mangrove now shows the game's scene plane and draws its UI plane on top. Loading used to crawl because Mangrove copied all of the game's memory on every submission, since tracking which pages changed hangs Rosetta on the game's AVX stores. #59 and #60 rewrite those 1,234 stores at load time so tracking can run. The loading freeze is fixed: Wine's file metadata calls from our shader cache (#72, #75) and write guards that reached the process heap (#78) caused two deadlocks. The open problems now are the game's speed in the world (about 2 to 3 seconds per frame on most Macs, and under 1 second with the atomic lock rounds from #257, which are now the default under Wine; the time is split between preparing copies, the GPU, copying back and memory protection changes), lighting that is still broken in the world (#15) and crashes in Apple's shader compiler while the game builds its world shaders.
+The black screen from #15 is solved: on Series S Tarpon now shows the game's scene plane and draws its UI plane on top. Loading used to crawl because Tarpon copied all of the game's memory on every submission, since tracking which pages changed hangs Rosetta on the game's AVX stores. #59 and #60 rewrite those 1,234 stores at load time so tracking can run. The loading freeze is fixed: Wine's file metadata calls from our shader cache (#72, #75) and write guards that reached the process heap (#78) caused two deadlocks. The open problems now are the game's speed in the world (about 2 to 3 seconds per frame on most Macs, and under 1 second with the atomic lock rounds from #257, which are now the default under Wine; the time is split between preparing copies, the GPU, copying back and memory protection changes), lighting that is still broken in the world (#15) and crashes in Apple's shader compiler while the game builds its world shaders.
 
 </details>
 
@@ -136,13 +137,13 @@ The black screen from #15 is solved: on Series S Mangrove now shows the game's s
 
 ## How it works
 
-<p align="center"><img src="docs/images/stack.svg" width="720" alt="The layers between the game and the Mac: the game's code, Mangrove, CrossOver Wine and Direct3D 12 on Metal (Mangrove's own or D3DMetal), Rosetta 2 and Metal, and the Apple Silicon Mac at the bottom"></p>
+<p align="center"><img src="docs/images/stack.svg" width="720" alt="The layers between the game and the Mac: the game's code, Tarpon, CrossOver Wine and Direct3D 12 on Metal (Tarpon's own or D3DMetal), Rosetta 2 and Metal, and the Apple Silicon Mac at the bottom"></p>
 
-The Xbox Series version of the game is x86-64 code, like a Windows program. Mangrove loads that code and supplies everything the console would have supplied. On a Mac, Mangrove itself runs as a Windows program:
+The Xbox Series version of the game is x86-64 code, like a Windows program. Tarpon loads that code and supplies everything the console would have supplied. On a Mac, Tarpon itself runs as a Windows program:
 
 - **Rosetta 2** runs the x86-64 code, including the AVX2 instructions that the game uses.
 - **CrossOver Wine** provides Windows. The setup builds it from the source that CodeWeavers publishes, because Apple's D3DMetal only works with that branch of Wine.
-- **Direct3D 12 on Metal** comes from Mangrove itself (`MANGROVE_HOST=metal`, see [docs/backend.md](docs/backend.md)) or from **D3DMetal** in Apple's Game Porting Toolkit. Mangrove's own route can put Metal buffers over the game's memory with no copy, which D3DMetal cannot, and all the M5 Max numbers above use it.
+- **Direct3D 12 on Metal** comes from Tarpon itself (`MANGROVE_HOST=metal`, see [docs/backend.md](docs/backend.md)) or from **D3DMetal** in Apple's Game Porting Toolkit. Tarpon's own route can put Metal buffers over the game's memory with no copy, which D3DMetal cannot, and all the M5 Max numbers above use it.
 
 ## Set it up in three steps
 
@@ -151,8 +152,8 @@ You need an Apple Silicon Mac (M1 or newer) on macOS 15 Sequoia or newer, [Homeb
 **1. Get the code.**
 
 ```bash
-git clone https://github.com/lm19112026/mangrove.git
-cd mangrove
+git clone https://github.com/lm19112026/tarpon.git
+cd tarpon
 ```
 
 **2. Download Apple's Game Porting Toolkit.** Apple only gives D3DMetal to signed-in developers, so this is the one step nobody can do for you. Open the [Apple developer downloads](https://developer.apple.com/download/all/?q=game%20porting%20toolkit), sign in with any Apple account (a free one works), and download the newest **Game Porting Toolkit** `.dmg`. Leave it in your Downloads folder and do not open it. Use version 4.0 beta 3 or newer: every tester who has reached the game world used it, and the D3DMetal 3.0 that CrossOver bundles cannot keep compiled pipelines (#30). One tester with 4.0 beta 3 still stops at an early start-up check of the game, so the version is not the whole story there (#24).
@@ -163,11 +164,11 @@ cd mangrove
 ./setup.sh
 ```
 
-The setup installs what it needs with Homebrew. It then builds the x86_64 libraries and CrossOver Wine, adds D3DMetal from the toolkit, and builds Mangrove. The first run takes about an hour, almost all of it spent building Wine. If anything stops it, fix what it says and run it again, because finished steps are skipped.
+The setup installs what it needs with Homebrew. It then builds the x86_64 libraries and CrossOver Wine, adds D3DMetal from the toolkit, and builds Tarpon. The first run takes about an hour, almost all of it spent building Wine. If anything stops it, fix what it says and run it again, because finished steps are skipped.
 
 The builds use every core, which makes the fans run high. To keep the Mac cooler, cap them with `MANGROVE_JOBS`: `MANGROVE_JOBS=4 ./setup.sh` uses four, and takes longer.
 
-When it says **Setup finished**, you can check that Mangrove starts:
+When it says **Setup finished**, you can check that Tarpon starts:
 
 ```bash
 tools/macos/mangrove.sh --version
@@ -185,7 +186,7 @@ tools/macos/mangrove.sh run --execute <the game's executable>
 
 For now this gets as far as the Windows original does, as the note at the top explains.
 
-The M5 Max numbers at the top all use Mangrove's own D3D12 on Metal instead of D3DMetal. Its Wine needs DXMT's winemetal and mangrovemsc, so run the setup as `MANGROVE_WINEMETAL=1 ./setup.sh`, then start the game with `MANGROVE_HOST=metal` in front of the command above. [docs/backend.md](docs/backend.md) explains how that route works.
+The M5 Max numbers at the top all use Tarpon's own D3D12 on Metal instead of D3DMetal. Its Wine needs DXMT's winemetal and mangrovemsc, so run the setup as `MANGROVE_WINEMETAL=1 ./setup.sh`, then start the game with `MANGROVE_HOST=metal` in front of the command above. [docs/backend.md](docs/backend.md) explains how that route works.
 
 To warm the pipelines a previous run requested, or recover a large D3DMetal cache, see [Prewarm a recorded working set](docs/macos.md#prewarm-a-recorded-working-set).
 
@@ -207,7 +208,7 @@ These optional switches omit selected shader pipelines; they do not set a numeri
 See [Experimental far-layer skips](docs/far-layer-experiments.md) for usage, scope, and limitations.
 
 Set `MANGROVE_WINDOW_SECONDARY=1` to open the game window on the only non-primary
-display. This requires two extended displays. If Mangrove cannot select a single
+display. This requires two extended displays. If Tarpon cannot select a single
 secondary display, it leaves the game window hidden. With more than one extra display,
 `MANGROVE_WINDOW_SECONDARY=x,y` picks the one that holds that desktop point instead.
 `MANGROVE_WINDOW_MAX=WIDTHxHEIGHT`
@@ -232,7 +233,7 @@ WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=b" tools/macos/test-wine.sh --workspace -
 The project needs test results from as many Macs as possible. The [Mac test fleet](docs/fleet.md) runs both test suites on your Mac and reports the counts to this repository. It uses only the project's own tests, never a game. Paste this into an AI coding agent on your Mac, such as Claude Code, Codex or Cursor:
 
 ```text
-Read docs/fleet-join.md and follow it to help test Mangrove on my Mac. Ask me once before installing or posting anything, then keep going until I say stop.
+Read docs/fleet-join.md and follow it to help test Tarpon on my Mac. Ask me once before installing or posting anything, then keep going until I say stop.
 ```
 
 Please read [docs/fleet-legal.md](docs/fleet-legal.md) first. You can also run the fleet by hand with `tools/fleet/fleet.sh`.
@@ -310,14 +311,14 @@ ordinary release builds and require an explicit `1`; no diagnostics build is nee
 | `tools/macos/` | The Wine build, the library build, the launcher and the test runner |
 | `tools/fleet/` | The Mac test fleet: the worker, the issue queue and its tests ([docs/fleet.md](docs/fleet.md)) |
 | `docs/macos.md` | The full story of the port, the problems found and how each was fixed |
-| `crates/` | Mangrove's runtime: loader, console runtime, GPU layer, shader recompiler and formats |
-| `docs/architecture.md` | How Mangrove itself is put together |
+| `crates/` | Tarpon's runtime: loader, console runtime, GPU layer, shader recompiler and formats |
+| `docs/architecture.md` | How Tarpon itself is put together |
 
 The code is almost all Rust: about 286,000 lines, 98% of the repository. GitHub also shows about 2% shell and 0.1% HLSL, and both are there on purpose.
 
 The shell scripts, about 4,500 lines, drive other programs rather than doing work of their own. `setup.sh` and the scripts in `tools/macos/` install Homebrew packages, open the Game Porting Toolkit image, build CrossOver Wine and its libraries with their own configure and make, and start Wine. Rust would only call the same commands. The largest share is the test fleet in `tools/fleet/` (about 2,400 lines), which runs on volunteers' Macs with nothing but the system shell, git and the GitHub CLI, so it works before Rust is installed. It could move into `cargo xtask` one day, and it has its own test suite (`tools/fleet/test.sh`) until then.
 
-The HLSL is code that runs on the GPU, which Rust cannot be compiled for here. Mangrove turns the game's console shaders into DXIL from Rust, but a few small shaders of its own (the indirect argument clamp in `crates/mangrove-gpu/src/indirect-clamp.hlsl`, the plane compositing, the ambient light stand-in, and some test shaders) are written in HLSL and compiled at run time by the Direct3D shader compiler. Most of them are short strings inside the Rust files, and only three are files of their own.
+The HLSL is code that runs on the GPU, which Rust cannot be compiled for here. Tarpon turns the game's console shaders into DXIL from Rust, but a few small shaders of its own (the indirect argument clamp in `crates/mangrove-gpu/src/indirect-clamp.hlsl`, the plane compositing, the ambient light stand-in, and some test shaders) are written in HLSL and compiled at run time by the Direct3D shader compiler. Most of them are short strings inside the Rust files, and only three are files of their own.
 
 ## Legal
 
@@ -327,7 +328,7 @@ The code is licensed under the [GNU General Public License v3.0](LICENSE).
 
 ## Credits
 
-Mangrove started as a fork of VIctory for macOS (pragyaangaur/VIctory-macOS) by Pragyaan Gaur and its contributors, which is built on VIctory (https://github.com/Marvisak/VIctory) by Marvisak. The loader, the console runtime, the GPU layer and the shader recompiler come from VIctory; the Mac build, the Wine and Metal setup and the Mac fixes come from VIctory for macOS. The full history of both, with every author, is kept in this repository. Both are licensed under GPL-3.0, and so is Mangrove.
+Tarpon started as a fork of VIctory for macOS (pragyaangaur/VIctory-macOS) by Pragyaan Gaur and its contributors, which is built on VIctory (https://github.com/Marvisak/VIctory) by Marvisak. The loader, the console runtime, the GPU layer and the shader recompiler come from VIctory; the Mac build, the Wine and Metal setup and the Mac fixes come from VIctory for macOS. The full history of both, with every author, is kept in this repository. Both are licensed under GPL-3.0, and so is Tarpon.
 
 Code comments name the forks that work was ported from by a short name:
 
