@@ -29,8 +29,8 @@
 //! (a store, an atomic, a structured or typed read, a read at an offset
 //! that is not constant) has no pair.
 
-use super::*;
 use super::super::BoundsProof;
+use super::*;
 
 /// What a handle a call uses is.
 enum Handle {
