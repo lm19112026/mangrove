@@ -1,0 +1,15 @@
+[alias]
+xtask = "run --quiet --package xtask --"
+
+# macOS cross build for running under Wine (see docs/macos.md).
+[target.x86_64-pc-windows-gnullvm]
+linker = "tools/macos/gnullvm-cc.sh"
+
+# C for the gnullvm target (mimalloc in `mangrove-alloc`, blake3's assembly):
+# the same clang, sysroot and runtime as the linker. mimalloc puts its
+# thread-exit and process hooks in `.CRT$XL*` TLS-callback sections with
+# `#pragma const_seg`, which clang honours only with MS extensions; without
+# them the hooks never run and a thread's heap is never given back.
+[env]
+CC_x86_64_pc_windows_gnullvm = { value = "tools/macos/gnullvm-cc.sh", relative = true }
+CFLAGS_x86_64_pc_windows_gnullvm = "-fms-extensions"

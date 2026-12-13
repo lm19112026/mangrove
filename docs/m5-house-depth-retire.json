@@ -1,0 +1,509 @@
+{
+  "feature": "depth_retire_batch",
+  "runs": [
+    {
+      "label": "fps-d01-bundle-ab",
+      "order": "ab",
+      "matched_pairs": 20,
+      "complete_cycles": 10,
+      "median_draws": 5767.0,
+      "full_mixed_run_fps": 10.841,
+      "mixed_run_fps_by_30s": [
+        11.867,
+        11.133,
+        10.867,
+        9.5
+      ],
+      "capture_frame_ids": [
+        1121,
+        1145,
+        1313,
+        1337,
+        1505,
+        1529,
+        1697,
+        1721,
+        1889,
+        1913,
+        2081,
+        2105,
+        2273,
+        2297
+      ],
+      "unexpected_capture_ids": [],
+      "missing_capture_ids": [],
+      "scores": {
+        "original": {
+          "intervals_per_arm": 520,
+          "elapsed_ms": [
+            48493.216,
+            47018.026
+          ],
+          "rendered_fps": [
+            10.723149398876743,
+            11.059588082238927
+          ],
+          "gain_pct": 3.1374987967380807,
+          "complete_cycles": {
+            "intervals_per_arm": 520,
+            "elapsed_ms": [
+              48493.216,
+              47018.026
+            ],
+            "rendered_fps": [
+              10.723149398876743,
+              11.059588082238927
+            ],
+            "gain_pct": 3.1374987967380807
+          }
+        },
+        "capture_only": {
+          "intervals_per_arm": 513,
+          "elapsed_ms": [
+            47686.724,
+            46301.613
+          ],
+          "rendered_fps": [
+            10.757711097956738,
+            11.079527618184706
+          ],
+          "gain_pct": 2.991496214181577,
+          "complete_cycles": {
+            "intervals_per_arm": 506,
+            "elapsed_ms": [
+              47047.820999999996,
+              45693.376
+            ],
+            "rendered_fps": [
+              10.755014562736074,
+              11.073815163055583
+            ],
+            "gain_pct": 2.96420426453059
+          }
+        },
+        "capture_plus_minus_two": {
+          "intervals_per_arm": 473,
+          "elapsed_ms": [
+            44009.969000000005,
+            42800.435
+          ],
+          "rendered_fps": [
+            10.747564943751721,
+            11.051289548809493
+          ],
+          "gain_pct": 2.825985296644773,
+          "complete_cycles": {
+            "intervals_per_arm": 426,
+            "elapsed_ms": [
+              39661.136999999995,
+              38572.636
+            ],
+            "rendered_fps": [
+              10.740993128865671,
+              11.044098723250338
+            ],
+            "gain_pct": 2.821951292102498
+          }
+        }
+      }
+    },
+    {
+      "label": "fps-d01-bundle-ba",
+      "order": "ba",
+      "matched_pairs": 12,
+      "complete_cycles": 6,
+      "median_draws": 8046.0,
+      "full_mixed_run_fps": 6.893,
+      "mixed_run_fps_by_30s": [
+        6.7,
+        6.633,
+        6.9,
+        7.333
+      ],
+      "capture_frame_ids": [
+        1266,
+        1290,
+        1458,
+        1482,
+        1650,
+        1674,
+        1842,
+        1866,
+        2034,
+        2058
+      ],
+      "unexpected_capture_ids": [],
+      "missing_capture_ids": [],
+      "scores": {
+        "original": {
+          "intervals_per_arm": 312,
+          "elapsed_ms": [
+            45441.925,
+            45281.109
+          ],
+          "rendered_fps": [
+            6.865906318889439,
+            6.890290606619198
+          ],
+          "gain_pct": 0.35515031224171434,
+          "complete_cycles": {
+            "intervals_per_arm": 312,
+            "elapsed_ms": [
+              45441.925,
+              45281.109000000004
+            ],
+            "rendered_fps": [
+              6.865906318889439,
+              6.890290606619197
+            ],
+            "gain_pct": 0.35515031224169213
+          }
+        },
+        "capture_only": {
+          "intervals_per_arm": 308,
+          "elapsed_ms": [
+            44755.608,
+            44640.241
+          ],
+          "rendered_fps": [
+            6.881819145435361,
+            6.899604327852979
+          ],
+          "gain_pct": 0.2584372248348732,
+          "complete_cycles": {
+            "intervals_per_arm": 304,
+            "elapsed_ms": [
+              44174.836,
+              44041.954000000005
+            ],
+            "rendered_fps": [
+              6.881745978638155,
+              6.902509366410036
+            ],
+            "gain_pct": 0.3017168584300345
+          }
+        },
+        "capture_plus_minus_two": {
+          "intervals_per_arm": 284,
+          "elapsed_ms": [
+            41286.57,
+            41222.918
+          ],
+          "rendered_fps": [
+            6.87875016016104,
+            6.8893715869410315
+          ],
+          "gain_pct": 0.15440925360985513,
+          "complete_cycles": {
+            "intervals_per_arm": 256,
+            "elapsed_ms": [
+              37287.91,
+              37133.770000000004
+            ],
+            "rendered_fps": [
+              6.865496081705839,
+              6.893994334536999
+            ],
+            "gain_pct": 0.41509386200215825
+          }
+        }
+      }
+    },
+    {
+      "label": "fps-d01-bundle-hold-ba",
+      "order": "ba",
+      "matched_pairs": 22,
+      "complete_cycles": 11,
+      "median_draws": 5805,
+      "full_mixed_run_fps": 11.788,
+      "mixed_run_fps_by_30s": [
+        12.733,
+        12.367,
+        11.6,
+        10.433
+      ],
+      "capture_frame_ids": [
+        1106,
+        1130,
+        1298,
+        1322,
+        1490,
+        1514,
+        1682,
+        1706,
+        1874,
+        1898,
+        2066,
+        2090,
+        2258,
+        2282,
+        2450,
+        2474
+      ],
+      "unexpected_capture_ids": [],
+      "missing_capture_ids": [],
+      "scores": {
+        "original": {
+          "intervals_per_arm": 572,
+          "elapsed_ms": [
+            49316.545,
+            47704.405
+          ],
+          "rendered_fps": [
+            11.59854162533081,
+            11.990506956328247
+          ],
+          "gain_pct": 3.379436343457165,
+          "complete_cycles": {
+            "intervals_per_arm": 572,
+            "elapsed_ms": [
+              49316.545,
+              47704.405
+            ],
+            "rendered_fps": [
+              11.59854162533081,
+              11.990506956328247
+            ],
+            "gain_pct": 3.379436343457165
+          }
+        },
+        "capture_only": {
+          "intervals_per_arm": 564,
+          "elapsed_ms": [
+            48503.701,
+            46911.012
+          ],
+          "rendered_fps": [
+            11.627978656721474,
+            12.022763439850753
+          ],
+          "gain_pct": 3.395128205718523,
+          "complete_cycles": {
+            "intervals_per_arm": 556,
+            "elapsed_ms": [
+              47809.793000000005,
+              46233.32
+            ],
+            "rendered_fps": [
+              11.629416592537849,
+              12.02595876739979
+            ],
+            "gain_pct": 3.40982001725163
+          }
+        },
+        "capture_plus_minus_two": {
+          "intervals_per_arm": 518,
+          "elapsed_ms": [
+            44705.542,
+            43212.342
+          ],
+          "rendered_fps": [
+            11.586930318393186,
+            11.987316031146843
+          ],
+          "gain_pct": 3.4554942659668964,
+          "complete_cycles": {
+            "intervals_per_arm": 464,
+            "elapsed_ms": [
+              40060.788,
+              38675.139
+            ],
+            "rendered_fps": [
+              11.582398229410764,
+              11.99737123116739
+            ],
+            "gain_pct": 3.58278996747754
+          }
+        }
+      }
+    },
+    {
+      "label": "fps-d01-bundle-hold-ab",
+      "order": "ab",
+      "matched_pairs": 14,
+      "complete_cycles": 7,
+      "median_draws": 5886,
+      "full_mixed_run_fps": 7.623,
+      "mixed_run_fps_by_30s": [
+        7.133,
+        7.5,
+        7.867,
+        7.967
+      ],
+      "capture_frame_ids": [
+        1171,
+        1195,
+        1363,
+        1387,
+        1555,
+        1579,
+        1747,
+        1771,
+        1939,
+        1963
+      ],
+      "unexpected_capture_ids": [],
+      "missing_capture_ids": [],
+      "scores": {
+        "original": {
+          "intervals_per_arm": 364,
+          "elapsed_ms": [
+            47725.628,
+            47670.37
+          ],
+          "rendered_fps": [
+            7.626929497920908,
+            7.6357703957405825
+          ],
+          "gain_pct": 0.11591686827685521,
+          "complete_cycles": {
+            "intervals_per_arm": 364,
+            "elapsed_ms": [
+              47725.628000000004,
+              47670.369999999995
+            ],
+            "rendered_fps": [
+              7.626929497920907,
+              7.635770395740583
+            ],
+            "gain_pct": 0.11591686827689962
+          }
+        },
+        "capture_only": {
+          "intervals_per_arm": 359,
+          "elapsed_ms": [
+            46941.659,
+            46967.738
+          ],
+          "rendered_fps": [
+            7.647791059110204,
+            7.643544596505798
+          ],
+          "gain_pct": -0.05552534805912668,
+          "complete_cycles": {
+            "intervals_per_arm": 354,
+            "elapsed_ms": [
+              46282.266,
+              46305.445999999996
+            ],
+            "rendered_fps": [
+              7.648717977637482,
+              7.644889113042989
+            ],
+            "gain_pct": -0.050058906678041026
+          }
+        },
+        "capture_plus_minus_two": {
+          "intervals_per_arm": 331,
+          "elapsed_ms": [
+            43407.177,
+            43546.942
+          ],
+          "rendered_fps": [
+            7.625467097295914,
+            7.6009929698393055
+          ],
+          "gain_pct": -0.32095250224458693,
+          "complete_cycles": {
+            "intervals_per_arm": 298,
+            "elapsed_ms": [
+              39116.691000000006,
+              39207.513999999996
+            ],
+            "rendered_fps": [
+              7.61823130693749,
+              7.600583908482442
+            ],
+            "gain_pct": -0.2316469235973173
+          }
+        }
+      }
+    }
+  ],
+  "pooled": {
+    "original": {
+      "intervals_per_arm": 1768,
+      "elapsed_ms": [
+        190977.314,
+        187673.91
+      ],
+      "rendered_fps": [
+        9.25764407808144,
+        9.420595542555702
+      ],
+      "gain_pct": 1.760182861858639,
+      "complete_cycles": {
+        "intervals_per_arm": 1768,
+        "elapsed_ms": [
+          190977.314,
+          187673.91
+        ],
+        "rendered_fps": [
+          9.25764407808144,
+          9.420595542555702
+        ],
+        "gain_pct": 1.760182861858639,
+        "within_launch_cycle_bootstrap_95_pct": [
+          0.41639703474121764,
+          3.0046155325825987
+        ]
+      }
+    },
+    "capture_only": {
+      "intervals_per_arm": 1744,
+      "elapsed_ms": [
+        187887.692,
+        184820.604
+      ],
+      "rendered_fps": [
+        9.282140737563585,
+        9.436177364727149
+      ],
+      "gain_pct": 1.659494630804259,
+      "complete_cycles": {
+        "intervals_per_arm": 1720,
+        "elapsed_ms": [
+          185314.71600000001,
+          182274.096
+        ],
+        "rendered_fps": [
+          9.281507897084653,
+          9.436338117951768
+        ],
+        "gain_pct": 1.6681580469887658,
+        "within_launch_cycle_bootstrap_95_pct": [
+          0.3258235029582379,
+          2.9174367111323702
+        ]
+      }
+    },
+    "capture_plus_minus_two": {
+      "intervals_per_arm": 1606,
+      "elapsed_ms": [
+        173409.258,
+        170782.637
+      ],
+      "rendered_fps": [
+        9.261327904419035,
+        9.40376626225768
+      ],
+      "gain_pct": 1.5379906565091916,
+      "complete_cycles": {
+        "intervals_per_arm": 1444,
+        "elapsed_ms": [
+          156126.526,
+          153589.059
+        ],
+        "rendered_fps": [
+          9.248908798495906,
+          9.401711354973534
+        ],
+        "gain_pct": 1.6521144256766318,
+        "within_launch_cycle_bootstrap_95_pct": [
+          0.10424781118303583,
+          2.9634932571015287
+        ]
+      }
+    }
+  }
+}

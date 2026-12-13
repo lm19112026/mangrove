@@ -1,0 +1,38 @@
+winemac: position fullscreen masks in window coordinates
+
+Both window rectangles are in desktop coordinates. Cocoa sizes the
+window from the visible rectangle, but draws the black bars relative to
+its content view. Subtract the visible origin before creating the mask,
+then use Cocoa points, just as the client view does in Retina mode.
+Otherwise the monitor's desktop offset shifts the opening in the mask.
+
+Like Wine, this patch is under the LGPL 2.1 or later.
+
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -1728,6 +1728,14 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
+     if (fullscreen || fullscreen != data->fullscreen)
+     {
+-        CGRect rect = (fullscreen && !EqualRect(&data->rects.window, &data->rects.visible)) ? cgrect_from_rect(data->rects.window) : CGRectZero;
++        CGRect rect = CGRectZero;
++
++        if (fullscreen && !EqualRect(&data->rects.window, &data->rects.visible))
++        {
++            /* The mask is drawn inside the Cocoa window, whose frame uses the visible rect. */
++            RECT local = data->rects.window;
++            OffsetRect(&local, -data->rects.visible.left, -data->rects.visible.top);
++            rect = cgrect_from_rect(local);
++        }
+         macdrv_set_window_mask(data->cocoa_window, rect);
+         data->fullscreen = fullscreen;
+     }
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -3778,4 +3778,4 @@ void macdrv_set_window_mask(macdrv_window w, CGRect rect)
+     OnMainThread(^{
+-        [window setMask:rect];
++        [window setMask:cgrect_mac_from_win(rect)];
+     });
+ }

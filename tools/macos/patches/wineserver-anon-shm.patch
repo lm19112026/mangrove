@@ -1,0 +1,81 @@
+wineserver: keep large anonymous sections in POSIX shared memory on macOS.
+
+An anonymous section (CreateFileMapping with no file) is a temp file in the
+server directory, mapped by every view. On macOS that makes it a file
+mapping: under memory pressure the kernel writes its dirty pages back to
+the file and reads them in again, page by page at the disk's speed, rather
+than compressing them as it does the process's other memory. Mangrove's
+XMemAllocatePhysicalPages is such a section, holding the title's physical
+memory (Grand Theft Auto VI: a 4.2 GB temp file, `lsof`), and DirectStorage
+decompresses textures into it. In GTA's loading and first world minute on
+an 18 GB Mac, vm_stat counted 25 GB paged in and 6.3 GB paged out of mapped
+files in four minutes (swap: 0.4 GB in, 1.0 GB out), and the DirectStorage
+workers sampled then sat on one instruction in miniz's inflate, a fault.
+
+POSIX shared memory is anonymous memory the kernel compresses and swaps.
+Its objects take a single ftruncate and only shared mappings (MAP_PRIVATE
+gives EINVAL, and pread fails), so only sections of WINE_SHM_SECTIONS_MB
+(64 by default; 0 turns this off) and more use it; smaller sections, and
+any shm_open or ftruncate failure, keep the temp file.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-crossover-wine.sh.
+
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -411,7 +411,44 @@
+     unlink( name );
+     if (temp_dir_fd != server_dir_fd) fchdir( server_dir_fd );
+ }
++
++#ifdef __APPLE__
++/* A large anonymous section on macOS (a title's physical memory, gigabytes) in a temp file is a file mapping:
++ * under memory pressure the kernel writes its dirty pages back to the file and reads them in again, at the
++ * disk's speed and a fault each, instead of compressing them like the rest of the process's memory. POSIX
++ * shared memory is anonymous memory the kernel compresses and swaps. Its objects take one ftruncate and only
++ * shared mappings, and cannot be read or written as files, so only sections of WINE_SHM_SECTIONS_MB (64 by
++ * default; 0 turns this off) and more use it, whose views are shared. -1 and the temp file otherwise. */
++static int create_shm_file( file_pos_t size )
++{
++    static int min_mb = -1;
++    static unsigned int counter;
++    char name[32];
++    int i, fd = -1;
+ 
++    if (min_mb < 0)
++    {
++        const char *env = getenv( "WINE_SHM_SECTIONS_MB" );
++        min_mb = env ? atoi( env ) : 64;
++        if (min_mb < 0) min_mb = 0;
++    }
++    if (!min_mb || size < (file_pos_t)min_mb << 20) return -1;
++    for (i = 0; i < 16 && fd == -1; i++)
++    {
++        snprintf( name, sizeof(name), "/wine-%d-%x", (int)getpid(), counter++ );
++        fd = shm_open( name, O_RDWR | O_CREAT | O_EXCL, 0600 );
++    }
++    if (fd == -1) return -1;
++    shm_unlink( name );
++    if (ftruncate( fd, size ) == -1)
++    {
++        close( fd );
++        return -1;
++    }
++    return fd;
++}
++#endif
++
+ /* find a memory view from its base address */
+ struct memory_view *find_mapped_view( struct process *process, client_ptr_t base )
+ {
+@@ -1143,6 +1180,10 @@
+         }
+         if ((flags & SEC_RESERVE) && !(mapping->committed = create_ranges())) goto error;
+         mapping->size = round_size( mapping->size, page_mask );
++#ifdef __APPLE__
++        if ((unix_fd = create_shm_file( mapping->size )) != -1) mapping->tmp_name[0] = 0;
++        else
++#endif
+         if ((unix_fd = create_temp_file( mapping->size, mapping->tmp_name )) == -1) goto error;
+         if (!(mapping->fd = create_anonymous_fd( &mapping_fd_ops, unix_fd, &mapping->obj,
+                                                  FILE_SYNCHRONOUS_IO_NONALERT ))) goto error;

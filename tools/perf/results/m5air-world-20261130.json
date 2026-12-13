@@ -1,0 +1,138 @@
+{
+ "what": "Benchmarks of Grand Theft Auto VI in the prologue cell on a fanless MacBook Air, 30 November 2026; findings in docs/m5-air.md",
+ "mac": "MacBook Air (Mac17,3), Apple M5 (10 cores), 16 GB, macOS 27.0 (26A428), with the CrossOver Wine and D3DMetal that setup.sh builds",
+ "build": "main 44d4fff with d8f614a reverted (it stops the title at start on this Mac, #894), release build",
+ "method": "As in m5air-world-20261129.json: MANGROVE_KEYS='2-150/1:Enter', MANGROVE_INPUT_REPLAY=tools/macos/bench/stand-still.json, MANGROVE_BENCH_WARMUP=900, a guard that stops the game below 5 % free system memory (it never fired). Every run set MANGROVE_SET=m5air-16gb with --console series-x unless 'switches' says otherwise; 'switches' lists what a run set beyond that. world_reports_settled are medians of the last 24 frame-rate lines with at least 90 % of the run's average draws.",
+ "runs": [
+  {
+   "label": "base",
+   "round": "F: parallel preparation",
+   "ended": "2026-11-30 20:04 local",
+   "warmup_frames_asked": 900,
+   "frames_asked": 120,
+   "switches": {},
+   "world_reports_settled": {
+    "frame_ms": 295.2,
+    "preparing_ms": 84.1,
+    "gpu_ms": 164.6,
+    "copy_back_ms": 32.2,
+    "draws": 4872.5,
+    "submissions_in_flight": 31.3,
+    "waiting_for_last_to_land_ms": 139.9,
+    "gpu_idle_ms": 127.6,
+    "gpu_idle_nothing_to_run_ms": 9.6,
+    "gpu_idle_preparing_ms": 117.8,
+    "evicting_ms": 2.9,
+    "heap_sync_ms": 24.8,
+    "uploads_ms": 12.6,
+    "list_steps_ms": 22.2,
+    "refreshes_ms": 17.9,
+    "reports": 24
+   },
+   "bench": {
+    "world_frames": 120,
+    "warmup_frames": 901,
+    "frame_ms": {
+     "avg": 294.201,
+     "median": 294.86,
+     "p95": 328.013,
+     "p99": 339.73,
+     "low_5pct_fps": 2.986,
+     "low_1pct_fps": 2.921
+    },
+    "draws": {
+     "avg": 4743.075,
+     "min": 4142,
+     "max": 5073
+    },
+    "zero_draw_world_frames": 0,
+    "black_frames": 0,
+    "device_removed": false,
+    "vram_used_peak_mb": 7426.891,
+    "vram_budget_mb": 12124.172,
+    "ram_working_set_peak_mb": 3945.195,
+    "input_script_sha256": "bb0d15bcbbaa69d7fb51de6a017437cf69cec478ba629e45a5ec904671e20a23"
+   }
+  },
+  {
+   "label": "prep-ahead",
+   "round": "F",
+   "ended": "2026-11-30 20:12 local",
+   "warmup_frames_asked": 900,
+   "frames_asked": 120,
+   "switches": {
+    "MANGROVE_PREP_AHEAD": "1",
+    "MANGROVE_MAX_FLIGHTS": "3"
+   },
+   "world_reports_settled": {
+    "frame_ms": 313.9,
+    "preparing_ms": 85.4,
+    "gpu_ms": 170.9,
+    "copy_back_ms": 33.0,
+    "draws": 4819.5,
+    "submissions_in_flight": 31.2,
+    "waiting_for_last_to_land_ms": 142.3,
+    "gpu_idle_ms": 140.6,
+    "gpu_idle_nothing_to_run_ms": 9.6,
+    "gpu_idle_preparing_ms": 131.1,
+    "evicting_ms": 2.8,
+    "heap_sync_ms": 25.4,
+    "uploads_ms": 11.9,
+    "list_steps_ms": 23.0,
+    "refreshes_ms": 18.4,
+    "reports": 24
+   },
+   "note": "Ran second, two minutes after base, so warmer.",
+   "bench": {
+    "world_frames": 120,
+    "warmup_frames": 901,
+    "frame_ms": {
+     "avg": 313.16,
+     "median": 310.761,
+     "p95": 348.247,
+     "p99": 364.284,
+     "low_5pct_fps": 2.795,
+     "low_1pct_fps": 2.745
+    },
+    "draws": {
+     "avg": 4763.767,
+     "min": 4490,
+     "max": 5088
+    },
+    "zero_draw_world_frames": 0,
+    "black_frames": 0,
+    "device_removed": false,
+    "vram_used_peak_mb": 6484.938,
+    "vram_budget_mb": 12124.172,
+    "ram_working_set_peak_mb": 4800.051,
+    "input_script_sha256": "bb0d15bcbbaa69d7fb51de6a017437cf69cec478ba629e45a5ec904671e20a23"
+   }
+  },
+  {
+   "label": "tiles-budget4g",
+   "round": "G: physical tiles with a GPU budget",
+   "ended": "2026-11-30 20:21 local",
+   "warmup_frames_asked": 900,
+   "frames_asked": 120,
+   "switches": {
+    "MANGROVE_PHYSICAL_TILES": "1",
+    "MANGROVE_GPU_BUDGET_MB": "4096"
+   },
+   "note": "No bench report: about 60 s in, in the menus, 8 Metal kIOGPUCommandBufferCallbackErrorOutOfMemory errors, then 'the host queue stopped running work, and a new queue does not run it either'."
+  },
+  {
+   "label": "tiles-seriess-budget2g",
+   "round": "G",
+   "ended": "2026-11-30 20:31 local",
+   "warmup_frames_asked": 900,
+   "frames_asked": 120,
+   "switches": {
+    "console": "series-s",
+    "MANGROVE_UPSCALER": "6",
+    "MANGROVE_PHYSICAL_TILES": "1",
+    "MANGROVE_GPU_BUDGET_MB": "2048"
+   },
+   "note": "No bench report: reached the cell, then about 1,000 Metal OutOfMemory errors, missing textures and 0.4-1.8 fps (evicting 102 ms a frame); stopped by hand."
+  }
+ ]
+}

@@ -1,0 +1,45 @@
+[package]
+name = "mangrove"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mangrove-core.workspace = true
+mangrove-pe.workspace = true
+mangrove-loader.workspace = true
+mangrove-hle.workspace = true
+mangrove-gpu.workspace = true
+mangrove-shader = { workspace = true, features = ["host"] }
+mangrove-game.workspace = true
+memmap2.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+tracing.workspace = true
+mangrove-alloc = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[features]
+default = ["mimalloc"]
+# mimalloc in place of the Windows heap (`mangrove-alloc`; `MANGROVE_ALLOC=system`
+# goes back to the heap at run time, `--no-default-features` builds without it).
+mimalloc = ["dep:mangrove-alloc", "mangrove-gpu/mimalloc"]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "mangrove-core/diagnostics",
+    "mangrove-hle/diagnostics",
+    "mangrove-loader/diagnostics",
+    "mangrove-shader/diagnostics",
+]
+
+[lints]
+workspace = true
