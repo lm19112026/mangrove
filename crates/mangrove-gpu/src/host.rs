@@ -87,7 +87,7 @@ thread_local! {
     static LANDS_ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Threads marked [`Holding`] now (a thread nested in its own counts once).
+/// Threads marked [`Holding`] now (a nested mark counts once).
 static HOLDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether some thread holds the submission lock now ([`Holding`]).
@@ -208,9 +208,8 @@ pub(crate) struct Quiet<'a> {
     holding: Option<Holding>,
     held: Option<std::sync::MutexGuard<'a, u64>>,
     /// `Host::land` too: with `MANGROVE_PIPELAND=landlock` a landing on
-    /// `mangrove-flight` does not need `Host::submitted`, so holding that
-    /// alone would not keep one (and its staging copies, and its scan of
-    /// the shared mark bitmaps) out of the quiet time.
+    /// `mangrove-flight` does not need `Host::submitted`, so that alone
+    /// would not keep a landing out of the quiet time.
     land: Option<flight::LandHeld<'a>>,
     landed: bool,
 }

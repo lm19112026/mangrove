@@ -21,6 +21,9 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
     // source, named by the recorded program's id, never the title's shaders.
     "metal", // Our own helper scripts (tools/hand: the hand-kernel build).
     "py",
+    // Our own native macOS helpers (tools/macos: the pad bridge in
+    // Objective-C, the ray tracing check in Swift).
+    "m", "swift",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
