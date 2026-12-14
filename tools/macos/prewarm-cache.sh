@@ -36,9 +36,9 @@ framework="$winebin/../lib/external/D3DMetal.framework"
 }
 
 # Avoid both Wine and executable identity aliasing the user's title.
-root="$(mktemp -d /tmp/mangrove-prewarm.XXXXXXXX)"
+root="$(mktemp -d /tmp/tarpon-prewarm.XXXXXXXX)"
 root="$(cd "$root" && pwd -P)"
-base="mangrove-prewarm-${root##*.}"
+base="tarpon-prewarm-${root##*.}"
 name="$base.exe"
 driver="$(getconf DARWIN_USER_CACHE_DIR)d3dm/$name"
 [ ! -e "$driver" ] && [ ! -L "$driver" ] || exit 1
@@ -48,19 +48,19 @@ echo "Synthetic driver cache: $driver"
 # Use the same shader helpers for any binaries that need building.
 if [ -z "$cli" ] || [ -z "$fixture" ]; then
     DXC_LIB="$framework/Versions/A/Resources/libdxcompiler.dylib"
-    if [ -z "${MANGROVE_HELPER_DXC:-}" ] && [ -f "$DXC_LIB" ]; then
+    if [ -z "${TARPON_HELPER_DXC:-}" ] && [ -f "$DXC_LIB" ]; then
         sh tools/macos/dxc-d3dmetal.sh "$root/dxc-d3dmetal"
-        export DXC_LIB MANGROVE_HELPER_DXC="$root/dxc-d3dmetal"
+        export DXC_LIB TARPON_HELPER_DXC="$root/dxc-d3dmetal"
     fi
 fi
 if [ -z "$cli" ]; then
-    cargo build --locked --release -p mangrove --target "$target"
-    cli="$(cargo metadata --format-version 1 --no-deps | plutil -extract target_directory raw -o - -)/$target/release/mangrove.exe"
+    cargo build --locked --release -p tarpon --target "$target"
+    cli="$(cargo metadata --format-version 1 --no-deps | plutil -extract target_directory raw -o - -)/$target/release/tarpon.exe"
 fi
 if [ -z "$fixture" ]; then
-    cargo test --locked --release -p mangrove-gpu --target "$target" --no-run \
+    cargo test --locked --release -p tarpon-gpu --target "$target" --no-run \
         --message-format=json > "$root/build.jsonl"
-    fixture="$(sed -nE 's/.*"executable":"([^"]*\/mangrove_gpu-[^"]*\.exe)".*/\1/p' "$root/build.jsonl")"
+    fixture="$(sed -nE 's/.*"executable":"([^"]*\/tarpon_gpu-[^"]*\.exe)".*/\1/p' "$root/build.jsonl")"
 fi
 [ -f "$cli" ] && [ -f "$fixture" ]
 mkdir "$root/cli" "$root/fixture"
@@ -92,19 +92,19 @@ windows_path() {
 }
 
 choose_cache() {
-    MANGROVE_CACHE_DIR="$(windows_path "$1")"
-    export MANGROVE_CACHE_DIR
+    TARPON_CACHE_DIR="$(windows_path "$1")"
+    export TARPON_CACHE_DIR
 }
 
 cli_run() {
-    child_env MANGROVE_CACHE_DIR="$MANGROVE_CACHE_DIR" "$wine" "$cli" "$@"
+    child_env TARPON_CACHE_DIR="$TARPON_CACHE_DIR" "$wine" "$cli" "$@"
 }
 
 fixture_run() {
-    child_env MANGROVE_CACHE_DIR="$MANGROVE_CACHE_DIR" \
-        MANGROVE_PREWARM_TEST_PACK="$(windows_path "$root/pack")" \
-        MANGROVE_PREWARM_TEST_COUNT="$count" MANGROVE_PREWARM_TEST_ROUNDS="$rounds" \
-        MANGROVE_PREWARM_TEST_PHASE="$1" \
+    child_env TARPON_CACHE_DIR="$TARPON_CACHE_DIR" \
+        TARPON_PREWARM_TEST_PACK="$(windows_path "$root/pack")" \
+        TARPON_PREWARM_TEST_COUNT="$count" TARPON_PREWARM_TEST_ROUNDS="$rounds" \
+        TARPON_PREWARM_TEST_PHASE="$1" \
         "$wine" "$fixture" --ignored --exact --nocapture \
         pipeline::prewarm_cache_test::synthetic_prewarm_cache
 }
@@ -187,10 +187,10 @@ restart_sample() {
         exec env -i HOME="$HOME" USER="$USER" PATH="$PATH" \
             WINEPREFIX="$root/prefix" WINEDEBUG=-all \
             'WINEDLLOVERRIDES=mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b' \
-            MANGROVE_CACHE_DIR="$MANGROVE_CACHE_DIR" \
-            MANGROVE_PREWARM_TEST_PACK="$(windows_path "$root/pack")" \
-            MANGROVE_PREWARM_TEST_ROUNDS="$rounds" MANGROVE_PREWARM_TEST_PHASE=run \
-            MANGROVE_PREWARM_TEST_SIGNALS="$(windows_path "$arm/signals")" \
+            TARPON_CACHE_DIR="$TARPON_CACHE_DIR" \
+            TARPON_PREWARM_TEST_PACK="$(windows_path "$root/pack")" \
+            TARPON_PREWARM_TEST_ROUNDS="$rounds" TARPON_PREWARM_TEST_PHASE=run \
+            TARPON_PREWARM_TEST_SIGNALS="$(windows_path "$arm/signals")" \
             "$wine" "$fixture" --ignored --exact --nocapture \
             pipeline::prewarm_cache_test::synthetic_prewarm_cache
     ) > "$arm/runtime.log" 2>&1 &

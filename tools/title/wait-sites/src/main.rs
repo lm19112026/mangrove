@@ -4,9 +4,9 @@ use std::path::PathBuf;
 
 use anyhow::Context as _;
 use clap::Parser;
-use mangrove_wait_sites::{Options, log::Log, pdata::Image, render};
+use tarpon_wait_sites::{Options, log::Log, pdata::Image, render};
 
-/// Prints, for the longest waits of a MANGROVE_WAIT_SITES log, the title
+/// Prints, for the longest waits of a TARPON_WAIT_SITES log, the title
 /// function that holds each site and the functions that call it.
 #[derive(Parser)]
 struct Args {

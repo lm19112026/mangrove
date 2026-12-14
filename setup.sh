@@ -1,20 +1,20 @@
 #!/bin/zsh
-# One-step setup of Mangrove for macOS on an Apple Silicon Mac.
+# One-step setup of Tarpon for macOS on an Apple Silicon Mac.
 #
 #   ./setup.sh
 #
 # It installs the tools it needs with Homebrew, builds an x86_64 Wine from
 # CodeWeavers' CrossOver source, adds Apple's D3DMetal from the Game Porting
-# Toolkit in your Downloads folder, and builds Mangrove. Run it again at any
+# Toolkit in your Downloads folder, and builds Tarpon. Run it again at any
 # time: finished steps are skipped. The first run takes about an hour.
 #
 # The builds use every core. To keep the Mac cooler and quieter at the cost
-# of a longer first run, cap them with MANGROVE_JOBS, for example
-#   MANGROVE_JOBS=4 ./setup.sh
+# of a longer first run, cap them with TARPON_JOBS, for example
+#   TARPON_JOBS=4 ./setup.sh
 set -eu
-[[ -z ${MANGROVE_JOBS:-} || $MANGROVE_JOBS == <1-> ]] || { print -u2 "MANGROVE_JOBS must be a whole number of 1 or more, not '$MANGROVE_JOBS'"; exit 1; }
-# Cargo has its own setting; MANGROVE_JOBS sets it too unless it is set already.
-[[ -n ${MANGROVE_JOBS:-} ]] && export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$MANGROVE_JOBS}"
+[[ -z ${TARPON_JOBS:-} || $TARPON_JOBS == <1-> ]] || { print -u2 "TARPON_JOBS must be a whole number of 1 or more, not '$TARPON_JOBS'"; exit 1; }
+# Cargo has its own setting; TARPON_JOBS sets it too unless it is set already.
+[[ -n ${TARPON_JOBS:-} ]] && export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$TARPON_JOBS}"
 ROOT="${0:A:h}"
 # Resolve an explicit image path relative to the caller before changing folders.
 dmg="${GPTK_DMG:-}"
@@ -56,7 +56,7 @@ if (( ${#missing} )); then
 fi
 export PATH="$BREW/opt/rustup/bin:$PATH"
 
-# 3. Rust with the Windows target Mangrove is built for on a Mac.
+# 3. Rust with the Windows target Tarpon is built for on a Mac.
 say "setting up Rust"
 rustup show active-toolchain > /dev/null 2>&1 || rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
 rustup target add x86_64-pc-windows-gnullvm > /dev/null
@@ -64,9 +64,9 @@ rustup target add x86_64-pc-windows-gnullvm > /dev/null
 # Wine's build breaks on paths with spaces, so the large build folders live
 # under a space-free link in the cache folder. There is one link for every
 # checkout, so it names whichever checkout ran setup last (a fleet task's
-# too): the build goes through it, and tools/macos/mangrove.sh and
+# too): the build goes through it, and tools/macos/tarpon.sh and
 # test-wine.sh take this checkout's own target/wine-cx first.
-ALIAS="$HOME/Library/Caches/mangrove-macos"
+ALIAS="$HOME/Library/Caches/tarpon-macos"
 mkdir -p "$ALIAS" "$ROOT/target"
 ln -sfn "$ROOT/target" "$ALIAS/target"
 WINE_DIR="$ALIAS/target/wine-cx"
@@ -78,7 +78,7 @@ tools/macos/build-deps.sh "$ALIAS/target/deps-x86"
 # 5. CrossOver Wine, with the patches in tools/macos/patches and SDL2 for game
 # controllers. The builder decides whether it can update just the affected
 # libraries or needs to reinstall the full release.
-if [[ -x $WINE_DIR/bin/wine && -f $WINE_DIR/.mangrove-patches && -f $WINE_DIR/.mangrove-patch-paths && "$(cat "$WINE_DIR/.mangrove-patches" 2> /dev/null)" == "$(tools/macos/build-crossover-wine.sh --stamp)" ]]; then
+if [[ -x $WINE_DIR/bin/wine && -f $WINE_DIR/.tarpon-patches && -f $WINE_DIR/.tarpon-patch-paths && "$(cat "$WINE_DIR/.tarpon-patches" 2> /dev/null)" == "$(tools/macos/build-crossover-wine.sh --stamp)" ]]; then
   say "Wine already built"
 elif [[ -x $WINE_DIR/bin/wine ]]; then
   say "updating the installed CrossOver Wine"
@@ -154,36 +154,39 @@ tools/macos/sign-wine.sh "$WINE_DIR" || die "Wine's loaders could not be signed 
 
 # 6b. DXMT's winemetal, the bridge the opt-in Metal host uses (#221,
 # docs/backend.md). The default route (D3D12 through D3DMetal) does not use
-# it, so it is fetched only with MANGROVE_WINEMETAL=1 while the Metal host is
+# it, so it is fetched only with TARPON_WINEMETAL=1 while the Metal host is
 # being built, and a failed download only warns.
-if [[ ${MANGROVE_WINEMETAL:-0} == 1 ]]; then
+if [[ ${TARPON_WINEMETAL:-0} == 1 ]]; then
   tools/macos/install-winemetal.sh "$WINE_DIR" \
     || print -P "%F{yellow}warning:%f winemetal could not be installed; the Metal host stays unavailable. Run ./setup.sh again to retry"
-  # mangrovemsc: Apple's Metal Shader Converter (the one inside D3DMetal) for
-  # Mangrove's own D3D12 on Metal (MANGROVE_HOST=metal), as a Wine builtin DLL
+  # tarponmsc: Apple's Metal Shader Converter (the one inside D3DMetal) for
+  # Tarpon's own D3D12 on Metal (TARPON_HOST=metal), as a Wine builtin DLL
   # and its unix library.
-  tools/macos/build-mangrovemsc.sh "$WINE_DIR" \
-    || print -P "%F{yellow}warning:%f mangrovemsc could not be built; the Metal host stays unavailable. Run ./setup.sh again to retry"
+  tools/macos/build-tarponmsc.sh "$WINE_DIR" \
+    || print -P "%F{yellow}warning:%f tarponmsc could not be built; the Metal host stays unavailable. Run ./setup.sh again to retry"
 fi
 
-# 7. Mangrove itself.
-say "building Mangrove"
-[[ -f mangrove.toml ]] || cp mangrove.example.toml mangrove.toml
-# mangrove.sh owns the single release build: it sets MANGROVE_HELPER_DXC when
+# 7. Tarpon itself.
+say "building Tarpon"
+if [[ ! -f tarpon.toml && -f mangrove.toml ]]; then
+  cp mangrove.toml tarpon.toml  # a config from before the rename
+fi
+[[ -f tarpon.toml ]] || cp tarpon.example.toml tarpon.toml
+# tarpon.sh owns the single release build: it sets TARPON_HELPER_DXC when
 # D3DMetal's DXC is there, and a separate build here without it would make
-# mangrove-gpu's build.rs see the variable appear and rebuild and relink
-# mangrove a second time. --version starts Mangrove under Wine without reading
-# mangrove.toml, whose example game_dir does not exist yet, so a fresh setup
+# tarpon-gpu's build.rs see the variable appear and rebuild and relink
+# tarpon a second time. --version starts Tarpon under Wine without reading
+# tarpon.toml, whose example game_dir does not exist yet, so a fresh setup
 # does not fail here. Stderr stays visible, and captured stdout is printed on
 # failure so diagnostics from either Cargo or a custom Wine wrapper are kept.
-version_out=$(tools/macos/mangrove.sh --version) || {
+version_out=$(tools/macos/tarpon.sh --version) || {
   [[ -n "$version_out" ]] && print -r -- "$version_out" >&2
-  die "Mangrove failed to build or start under Wine. Run tools/macos/mangrove.sh --version to see why"
+  die "Tarpon failed to build or start under Wine. Run tools/macos/tarpon.sh --version to see why"
 }
 
 print
 print -P "%F{green}Setup finished.%f"
-print "Put your own copy of the game in a folder, set game_dir in mangrove.toml, check it with"
-print "  tools/macos/mangrove.sh config"
+print "Put your own copy of the game in a folder, set game_dir in tarpon.toml, check it with"
+print "  tools/macos/tarpon.sh config"
 print "and start it with:"
-print "  tools/macos/mangrove.sh run --execute <the game's executable>"
+print "  tools/macos/tarpon.sh run --execute <the game's executable>"

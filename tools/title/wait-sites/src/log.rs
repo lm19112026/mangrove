@@ -1,4 +1,4 @@
-//! Reads the lines `MANGROVE_WAIT_SITES` logs (`crates/mangrove-hle/src/wait_sites.rs`):
+//! Reads the lines `TARPON_WAIT_SITES` logs (`crates/tarpon-hle/src/wait_sites.rs`):
 //! `wait-site` rows by second, and the `wait-sites` summary of each second.
 
 use std::collections::BTreeMap;
@@ -126,12 +126,12 @@ mod tests {
     /// Lines as `wait_sites::Window::report` writes them, behind a logger's
     /// prefix.
     pub const SAMPLE: &str = "\
-2026-12-08T10:00:01Z  INFO mangrove_hle::wait_sites: wait-sites sec=1 frames=2 waits=4 wait_ms=34.0 per_frame_ms=17.0 kinds=fence-event:15.5,sleep:1.5
-2026-12-08T10:00:01Z  INFO mangrove_hle::wait_sites: wait-site sec=1 rank=1 site=game.exe+0x1234 kind=fence-event thread=title-aaa n=2 total_ms=30.0 max_ms=20.0 per_frame_ms=15.0 up=game.exe+0x2222,game.exe+0x3333
-2026-12-08T10:00:01Z  INFO mangrove_hle::wait_sites: wait-site sec=1 rank=2 site=game.exe+0x5000 kind=sleep thread=render_worker n=1 total_ms=3.0 max_ms=3.0 per_frame_ms=1.5 up=-,-
+2026-12-08T10:00:01Z  INFO tarpon_hle::wait_sites: wait-sites sec=1 frames=2 waits=4 wait_ms=34.0 per_frame_ms=17.0 kinds=fence-event:15.5,sleep:1.5
+2026-12-08T10:00:01Z  INFO tarpon_hle::wait_sites: wait-site sec=1 rank=1 site=game.exe+0x1234 kind=fence-event thread=title-aaa n=2 total_ms=30.0 max_ms=20.0 per_frame_ms=15.0 up=game.exe+0x2222,game.exe+0x3333
+2026-12-08T10:00:01Z  INFO tarpon_hle::wait_sites: wait-site sec=1 rank=2 site=game.exe+0x5000 kind=sleep thread=render_worker n=1 total_ms=3.0 max_ms=3.0 per_frame_ms=1.5 up=-,-
 unrelated line wait-site without words
-2026-12-08T10:00:02Z  INFO mangrove_hle::wait_sites: wait-sites sec=2 frames=3 waits=1 wait_ms=10.0 per_frame_ms=3.3 kinds=fence-event:3.3
-2026-12-08T10:00:02Z  INFO mangrove_hle::wait_sites: wait-site sec=2 rank=1 site=game.exe+0x1234 kind=fence-event thread=title-bbb n=1 total_ms=10.0 max_ms=10.0 per_frame_ms=3.3 up=-,-
+2026-12-08T10:00:02Z  INFO tarpon_hle::wait_sites: wait-sites sec=2 frames=3 waits=1 wait_ms=10.0 per_frame_ms=3.3 kinds=fence-event:3.3
+2026-12-08T10:00:02Z  INFO tarpon_hle::wait_sites: wait-site sec=2 rank=1 site=game.exe+0x1234 kind=fence-event thread=title-bbb n=1 total_ms=10.0 max_ms=10.0 per_frame_ms=3.3 up=-,-
 ";
 
     #[test]

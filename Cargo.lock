@@ -344,224 +344,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
-name = "mangrove"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "mangrove-alloc",
- "mangrove-core",
- "mangrove-game",
- "mangrove-gpu",
- "mangrove-hle",
- "mangrove-loader",
- "mangrove-pe",
- "mangrove-shader",
- "memchr",
- "memmap2",
- "tempfile",
- "tracing",
- "walkdir",
-]
-
-[[package]]
-name = "mangrove-alloc"
-version = "0.1.0"
-dependencies = [
- "mangrove-core",
- "mimalloc",
- "windows-sys",
-]
-
-[[package]]
-name = "mangrove-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "same-file",
- "serde",
- "tempfile",
- "thiserror",
- "toml",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "mangrove-d3d12"
-version = "0.1.0"
-dependencies = [
- "mangrove-alloc",
- "mangrove-metal",
- "tracing",
- "windows",
- "windows-core",
-]
-
-[[package]]
-name = "mangrove-dxgi"
-version = "0.1.0"
-dependencies = [
- "windows",
- "windows-core",
- "windows-sys",
-]
-
-[[package]]
-name = "mangrove-formats"
-version = "0.1.0"
-
-[[package]]
-name = "mangrove-game"
-version = "0.1.0"
-dependencies = [
- "memchr",
- "miniz_oxide",
-]
-
-[[package]]
-name = "mangrove-gpu"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "mangrove-alloc",
- "mangrove-core",
- "mangrove-formats",
- "mangrove-game",
- "mangrove-gpu",
- "mangrove-loader",
- "mangrove-metal",
- "mangrove-pipeline",
- "mangrove-shader",
- "miniz_oxide",
- "rayon",
- "sha2",
- "smallvec",
- "tempfile",
- "tracing",
- "tracing-subscriber",
- "windows",
- "windows-sys",
-]
-
-[[package]]
-name = "mangrove-hle"
-version = "0.1.0"
-dependencies = [
- "mangrove-core",
- "mangrove-formats",
- "mangrove-gpu",
- "mangrove-loader",
- "mangrove-metal",
- "mangrove-mp-api",
- "mangrove-pe",
- "miniz_oxide",
- "opus-pure",
- "same-file",
- "tempfile",
- "tracing",
- "windows",
- "windows-core",
- "windows-sys",
-]
-
-[[package]]
-name = "mangrove-loader"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "mangrove-core",
- "mangrove-pe",
- "serde",
- "tempfile",
- "thiserror",
- "toml",
- "tracing",
- "windows-sys",
-]
-
-[[package]]
-name = "mangrove-metal"
-version = "0.1.0"
-dependencies = [
- "windows-sys",
-]
-
-[[package]]
-name = "mangrove-mp-api"
-version = "0.1.0"
-
-[[package]]
-name = "mangrove-pe"
-version = "0.1.0"
-dependencies = [
- "object",
- "thiserror",
-]
-
-[[package]]
-name = "mangrove-pipeline"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "mangrove-core",
- "tempfile",
- "tracing",
-]
-
-[[package]]
-name = "mangrove-shader"
-version = "0.1.0"
-dependencies = [
- "mangrove-metal",
- "miniz_oxide",
- "thiserror",
- "windows",
- "windows-sys",
-]
-
-[[package]]
-name = "mangrove-wait-sites"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "mangrove-pe",
-]
-
-[[package]]
-name = "mangrovefx"
-version = "0.1.0"
-dependencies = [
- "windows-sys",
-]
-
-[[package]]
-name = "mangrovefx-unix"
-version = "0.1.0"
-dependencies = [
- "mangrove-metal",
-]
-
-[[package]]
-name = "mangrovemsc"
-version = "0.1.0"
-dependencies = [
- "windows-sys",
-]
-
-[[package]]
-name = "mangrovemsc-unix"
-version = "0.1.0"
-dependencies = [
- "mangrove-shader",
-]
-
-[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -825,6 +607,224 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "tarpon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "memchr",
+ "memmap2",
+ "tarpon-alloc",
+ "tarpon-core",
+ "tarpon-game",
+ "tarpon-gpu",
+ "tarpon-hle",
+ "tarpon-loader",
+ "tarpon-pe",
+ "tarpon-shader",
+ "tempfile",
+ "tracing",
+ "walkdir",
+]
+
+[[package]]
+name = "tarpon-alloc"
+version = "0.1.0"
+dependencies = [
+ "mimalloc",
+ "tarpon-core",
+ "windows-sys",
+]
+
+[[package]]
+name = "tarpon-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "same-file",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "tarpon-d3d12"
+version = "0.1.0"
+dependencies = [
+ "tarpon-alloc",
+ "tarpon-metal",
+ "tracing",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
+name = "tarpon-dxgi"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-core",
+ "windows-sys",
+]
+
+[[package]]
+name = "tarpon-formats"
+version = "0.1.0"
+
+[[package]]
+name = "tarpon-game"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "miniz_oxide",
+]
+
+[[package]]
+name = "tarpon-gpu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "miniz_oxide",
+ "rayon",
+ "sha2",
+ "smallvec",
+ "tarpon-alloc",
+ "tarpon-core",
+ "tarpon-formats",
+ "tarpon-game",
+ "tarpon-gpu",
+ "tarpon-loader",
+ "tarpon-metal",
+ "tarpon-pipeline",
+ "tarpon-shader",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
+name = "tarpon-hle"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide",
+ "opus-pure",
+ "same-file",
+ "tarpon-core",
+ "tarpon-formats",
+ "tarpon-gpu",
+ "tarpon-loader",
+ "tarpon-metal",
+ "tarpon-mp-api",
+ "tarpon-pe",
+ "tempfile",
+ "tracing",
+ "windows",
+ "windows-core",
+ "windows-sys",
+]
+
+[[package]]
+name = "tarpon-loader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "serde",
+ "tarpon-core",
+ "tarpon-pe",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "tracing",
+ "windows-sys",
+]
+
+[[package]]
+name = "tarpon-metal"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
+name = "tarpon-mp-api"
+version = "0.1.0"
+
+[[package]]
+name = "tarpon-pe"
+version = "0.1.0"
+dependencies = [
+ "object",
+ "thiserror",
+]
+
+[[package]]
+name = "tarpon-pipeline"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "tarpon-core",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "tarpon-shader"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide",
+ "tarpon-metal",
+ "thiserror",
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
+name = "tarpon-wait-sites"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "tarpon-pe",
+]
+
+[[package]]
+name = "tarponfx"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
+name = "tarponfx-unix"
+version = "0.1.0"
+dependencies = [
+ "tarpon-metal",
+]
+
+[[package]]
+name = "tarponmsc"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
+name = "tarponmsc-unix"
+version = "0.1.0"
+dependencies = [
+ "tarpon-shader",
 ]
 
 [[package]]
