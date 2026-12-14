@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs mangrove-gpu's footprint probe under Wine and D3DMetal and reads
+# Runs tarpon-gpu's footprint probe under Wine and D3DMetal and reads
 # `footprint -p` of its Wine process at each step: the rows of graphics
 # memory and the whole footprint, in MB.
 # Usage: tools/macos/footprint-probe.sh [test name] [out.tsv]
@@ -9,11 +9,11 @@ set -e
 cd "$(dirname "$0")/../.."
 TEST="${1:-footprint_probe}"
 OUT="${2:-target/$TEST.tsv}"
-DIR="$(mktemp -d /tmp/mangrove-footprint.XXXXXX)"
+DIR="$(mktemp -d /tmp/tarpon-footprint.XXXXXX)"
 trap 'rm -rf "$DIR"' EXIT
-MANGROVE_FOOTPRINT_DIR="Z:$(printf '%s' "$DIR" | tr / '\\')"
-export MANGROVE_FOOTPRINT_DIR
-tools/macos/test-wine.sh -p mangrove-gpu --lib "footprint_probe::$TEST" -- --exact --ignored --nocapture --test-threads=1 &
+TARPON_FOOTPRINT_DIR="Z:$(printf '%s' "$DIR" | tr / '\\')"
+export TARPON_FOOTPRINT_DIR
+tools/macos/test-wine.sh -p tarpon-gpu --lib "footprint_probe::$TEST" -- --exact --ignored --nocapture --test-threads=1 &
 RUN=$!
 
 # A footprint size ("7177 MB", "2160 KB", "0 B") in MB.
@@ -24,7 +24,7 @@ printf 'step\tgraphics_mapped_dirty\tgraphics_unmapped\tfootprint\twhat\n' > "$O
 n=1
 while kill -0 "$RUN" 2>/dev/null; do
     if [ -f "$DIR/phase-$n" ]; then
-        pid="$(pgrep -f 'mangrove_gpu-[0-9a-f]+\.exe' | tail -1)"
+        pid="$(pgrep -f 'tarpon_gpu-[0-9a-f]+\.exe' | tail -1)"
         FP="$(footprint -p "$pid" 2>/dev/null)"
         total="$(printf '%s\n' "$FP" | awk '/phys_footprint:/ { print $2, $3 }' | mb)"
         printf '%s\t%s\t%s\t%s\t%s\n' "$n" "$(row 'IOAccelerator \(graphics\)')" \

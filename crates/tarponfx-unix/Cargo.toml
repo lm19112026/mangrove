@@ -1,0 +1,17 @@
+[package]
+name = "tarponfx-unix"
+description = "The Mac side of tarponfx: MetalFX's frame interpolator for Tarpon's Windows code under Wine (#221)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+tarpon-metal.workspace = true
+
+[lints]
+workspace = true

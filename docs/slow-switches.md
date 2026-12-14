@@ -82,7 +82,7 @@ Timeline and shape:
 2. **Light scene = host and cadence bound.** The GPU idles waiting for the next
    submission (33–55 ms), there are no fence waits, and the present-path waits
    and the pacer show up directly in the frame time.
-3. **The pacer is an amplifier (confirmed in code).** `MANGROVE_PRESENT_PACING=gpu`
+3. **The pacer is an amplifier (confirmed in code).** `TARPON_PRESENT_PACING=gpu`
    leaves a present whose drawable waited more than 2 ms out of the cadence and
    resets the period to `None` until two more consecutive presents complete
    (`pacing.rs`, `GpuCadence::record`). Clears and copies push the drawable wait
@@ -109,7 +109,7 @@ Timeline and shape:
 
 ## 4. Fix plan (everything off by default, with a check mode)
 
-- **F1 — hold the period across a dropped present** (`MANGROVE_PACING_HOLD`,
+- **F1 — hold the period across a dropped present** (`TARPON_PACING_HOLD`,
   shipped with this branch): a present that waited for its drawable keeps its
   GPU end as the cadence's last present without feeding the EMA, so the period
   survives the exclusion instead of resetting. `check` counts the presents whose
@@ -136,16 +136,16 @@ Timeline and shape:
 
 ### Switches shipped for F2 and F3 (off by default)
 
-- `MANGROVE_D3D12_CLEARS_RUNS=check|1` (F2, copies): a copy whose read and write
+- `TARPON_D3D12_CLEARS_RUNS=check|1` (F2, copies): a copy whose read and write
   spans name Metal objects and none of the textures with a kept clear leaves the
-  clears kept and may fly on a Metal 4 run (`MANGROVE_METAL4=1`). `check` counts
+  clears kept and may fly on a Metal 4 run (`TARPON_METAL4=1`). `check` counts
   (`ClearsKeptByCopy`) and settles as before. Dispatches (`ClearsKeptByDispatch`)
   keep the clears when no root view names a texture we hold and no bound heap
   slot is a cleared texture (every slot of every bound heap counts as reached,
   whether a table names it or not; a root view that is no buffer of ours may
   reach anything, so it settles). Only clears kept by `CLEARS_AHEAD` exist to
   be kept: with it off the switch has nothing to act on.
-- `MANGROVE_D3D12_BLIT_CLOSE=check|1` with `MANGROVE_D3D12_BLIT_KEEP_MAX=N`
+- `TARPON_D3D12_BLIT_CLOSE=check|1` with `TARPON_D3D12_BLIT_KEEP_MAX=N`
   (F3, default 32): a merged blit encoder kept across more than N barriers ends
   at the next one, and a merged blit encoder still open at the end of a
   command list ends there (`Batch::list_end`, `BlitsClosedAtList`), so the
@@ -159,14 +159,14 @@ Timeline and shape:
 
 ## 5. Acceptance for the next measurement
 
-A/B on the n7 base env with `MANGROVE_PACING_HOLD=check` (count) and `=1`
+A/B on the n7 base env with `TARPON_PACING_HOLD=check` (count) and `=1`
 (effect), each on top of base, clears and copies. Accept: clears' and copies'
 light-scene ms within ~3 ms of base, the drawable and encoder-lock waits down,
 the slow-frame count down; the heavy scene unchanged; the fast switches
 unchanged.
-## 6. Pacing: why `MANGROVE_PACING_HOLD` latches, and `MANGROVE_PACING_FREE`
+## 6. Pacing: why `TARPON_PACING_HOLD` latches, and `TARPON_PACING_FREE`
 
-`MANGROVE_PRESENT_PACING=gpu` asks Metal to show each drawable no sooner than
+`TARPON_PRESENT_PACING=gpu` asks Metal to show each drawable no sooner than
 the period after the one before, the period being the spacing of the GPU ends
 of consecutive presents. Under that pacer the GPU ends are no sample of the
 title's frame time: a frame's present blit starts after its drawable, and the
@@ -175,7 +175,7 @@ period above the real frame time therefore feeds on itself (frames take the
 period, the samples say so), and with frame times that vary the EMA of
 `max(frame, period)` also drifts up. The plain pacer escapes because a
 present whose drawable came late drops the period (no pacing, the queue
-drains, the next samples are natural again). `MANGROVE_PACING_HOLD=1` removes
+drains, the next samples are natural again). `TARPON_PACING_HOLD=1` removes
 that escape: in the 8 Dec run (`n14-c-pacing`) 87% of the gameplay presents
 were late, the period sat at 147..179 ms (mean 151) against 103..112 ms
 without it, the title thread waited 59 ms/frame for drawables and the GPU
@@ -184,7 +184,7 @@ idled: 134 ms/frame against 101..107. `pacing.rs`'s
 by a loading hitch, frames of 70..150 ms: hold settles at 151 ms mean frame
 time, plain and free at the title's own 112 ms).
 
-`MANGROVE_PACING_FREE=1` (off by default; `check` keeps and counts it) takes
+`TARPON_PACING_FREE=1` (off by default; `check` keeps and counts it) takes
 the period from the title thread's own presents (entry to entry less the time
 it sat asking for a drawable), asks for at most 90% of it, halves that share
 at every late drawable and lets it creep back 0.02 a clean present; below 20%
@@ -193,9 +193,9 @@ it asks for nothing. The per-frame line counts the pacer's cost either way:
 and the asks; display sync is not modelled), the drawable wait right after a
 paced present, periods dropped, and the pacer's own CPU.
 
-`MANGROVE_FRAME_STATS` (on; `0` turns it off): the per-frame line ends with the
+`TARPON_FRAME_STATS` (on; `0` turns it off): the per-frame line ends with the
 second's least, median, 95th percentile and longest frame, the frames over 2x
 the median and a cause for each (shader translation and pipelines, synchronous
 work, drawable and encoder-lock waits of the present, CPU drains, DirectStorage
-waits and flight landings noted through `MangroveFrameNote`, the present's wait
+waits and flight landings noted through `TarponFrameNote`, the present's wait
 for the frame's GPU work, pacer rebuilds, else "other").

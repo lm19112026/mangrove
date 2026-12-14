@@ -2,35 +2,35 @@
 # no gain (510 to 540 ms a frame against 512 to 585 ms), with more time
 # copying, so it is not a recommendation. It is the m1max set plus every switch
 # that keeps the game's memory and the GPU's in one place, as Ahmet
-# Dedeler's mac-newbase branch does with MANGROVE_ALIAS, _POOL and _TILES.
+# Dedeler's mac-newbase branch does with TARPON_ALIAS, _POOL and _TILES.
 # That branch spends 32 ms a frame preparing against our 140 ms on the same
 # M1 Max, with no copy-back (#771). Run it with --console series-s, and
-# please post settled frame times (MANGROVE_BENCH_WARMUP=400) against
-# MANGROVE_SET=m1max on #771, with memory use. One tester saw
-# MANGROVE_PHYSICAL_TILES with MANGROVE_PLACED_TWIN fill a 32 GB Mac (#662),
+# please post settled frame times (TARPON_BENCH_WARMUP=400) against
+# TARPON_SET=m1max on #771, with memory use. One tester saw
+# TARPON_PHYSICAL_TILES with TARPON_PLACED_TWIN fill a 32 GB Mac (#662),
 # so this set leaves PLACED_TWIN out. Watch memory on Macs with 32 GB or less.
 #
-# Use it with MANGROVE_SET=zerocopy tools/macos/mangrove.sh run ... A variable
+# Use it with TARPON_SET=zerocopy tools/macos/tarpon.sh run ... A variable
 # already set in the environment wins over its line here. One NAME=value a
 # line; lines starting with # are skipped.
 
 # The m1max set (see m1max.txt for why each one is there).
-MANGROVE_PATCH_MASKED=all
-MANGROVE_FAULT_TRACKING=1
-MANGROVE_NO_HANG_WATCHDOG=1
+TARPON_PATCH_MASKED=all
+TARPON_FAULT_TRACKING=1
+TARPON_NO_HANG_WATCHDOG=1
 WINEMSYNC=1
-MANGROVE_ASYNC_SUBMIT=1
-MANGROVE_STEP_OVER=pool
-MANGROVE_AMBIENT=1
-MANGROVE_QUICK_SYNC=1
-MANGROVE_DISJOINT_SPANS=1
-MANGROVE_CENSUS_FAST=1
+TARPON_ASYNC_SUBMIT=1
+TARPON_STEP_OVER=pool
+TARPON_AMBIENT=1
+TARPON_QUICK_SYNC=1
+TARPON_DISJOINT_SPANS=1
+TARPON_CENSUS_FAST=1
 # Zero copy. Title buffers are already aliased by default under Rosetta and
 # D3DMetal on Macs with 20 GB or more, so this set leaves that to the default.
 # Title memory outside any buffer is aliased too, not copied (#669).
-MANGROVE_ALIAS_LOOSE=1
+TARPON_ALIAS_LOOSE=1
 # The game's physical pages become GPU heaps, and buffers over them are
 # read in place through tiles (#653). Ahmet's _POOL and _TILES do the same.
-MANGROVE_PHYSICAL_TILES=1
-# The game's own upscaler on Series S, as Ahmet's MANGROVE_OWN_UPSCALER.
-MANGROVE_UPSCALER=6
+TARPON_PHYSICAL_TILES=1
+# The game's own upscaler on Series S, as Ahmet's TARPON_OWN_UPSCALER.
+TARPON_UPSCALER=6

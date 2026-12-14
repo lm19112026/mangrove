@@ -1,7 +1,7 @@
 // padbridge: reads the pads through Apple's GameController framework and
-// keeps their state in a small mapped file that Mangrove's GameInput reads
-// (MANGROVE_PAD_BRIDGE, crates/mangrove-hle/src/modules/gameinput_bridge.rs,
-// which documents the layout). tools/macos/mangrove.sh builds and starts it.
+// keeps their state in a small mapped file that Tarpon's GameInput reads
+// (TARPON_PAD_BRIDGE, crates/tarpon-hle/src/modules/gameinput_bridge.rs,
+// which documents the layout). tools/macos/tarpon.sh builds and starts it.
 //
 //   padbridge FILE [--watch-pid PID] [--dump SECONDS]
 //

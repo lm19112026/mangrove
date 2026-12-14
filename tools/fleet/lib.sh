@@ -342,14 +342,14 @@ failure_topic() { # BINARY::TEST NORMALISED_TEXT
         *nan* | *"not finite"*) echo numerics ;;
         *d3dmetal* | *metal*) echo d3dmetal ;;
         *wine*) echo wine ;;
-        mangrove_shader* | *shader*) echo shader ;;
-        mangrove_gpu* | *d3d12*) echo gpu ;;
-        mangrove_hle*) echo hle ;;
-        mangrove_loader* | mangrove_pe* | load_probe*) echo loader ;;
-        mangrove_formats*) echo formats ;;
-        mangrove_pipeline*) echo pipeline ;;
-        mangrove_game*) echo game-support ;;
-        mangrove_core*) echo core ;;
+        tarpon_shader* | *shader*) echo shader ;;
+        tarpon_gpu* | *d3d12*) echo gpu ;;
+        tarpon_hle*) echo hle ;;
+        tarpon_loader* | tarpon_pe* | load_probe*) echo loader ;;
+        tarpon_formats*) echo formats ;;
+        tarpon_pipeline*) echo pipeline ;;
+        tarpon_game*) echo game-support ;;
+        tarpon_core*) echo core ;;
         xtask*) echo build ;;
         *) echo other ;;
     esac

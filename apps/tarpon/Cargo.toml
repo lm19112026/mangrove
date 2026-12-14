@@ -1,0 +1,45 @@
+[package]
+name = "tarpon"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tarpon-core.workspace = true
+tarpon-pe.workspace = true
+tarpon-loader.workspace = true
+tarpon-hle.workspace = true
+tarpon-gpu.workspace = true
+tarpon-shader = { workspace = true, features = ["host"] }
+tarpon-game.workspace = true
+memmap2.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+tracing.workspace = true
+tarpon-alloc = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[features]
+default = ["mimalloc"]
+# mimalloc in place of the Windows heap (`tarpon-alloc`; `TARPON_ALLOC=system`
+# goes back to the heap at run time, `--no-default-features` builds without it).
+mimalloc = ["dep:tarpon-alloc", "tarpon-gpu/mimalloc"]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "tarpon-core/diagnostics",
+    "tarpon-hle/diagnostics",
+    "tarpon-loader/diagnostics",
+    "tarpon-shader/diagnostics",
+]
+
+[lints]
+workspace = true

@@ -3,8 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use mangrove_pe::ImageInfo;
-use mangrove_pe::layout::{self, dir};
+use tarpon_pe::ImageInfo;
+use tarpon_pe::layout::{self, dir};
 
 const UNW_FLAG_CHAININFO: u8 = 0x4;
 /// `IMAGE_SCN_CNT_CODE` and `IMAGE_SCN_MEM_EXECUTE`: either marks code.
@@ -146,7 +146,7 @@ impl<'a> Image<'a> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use mangrove_pe::builder::{CODE, DATA, PeBuilder};
+    use tarpon_pe::builder::{CODE, DATA, PeBuilder};
 
     /// An image whose code is three functions and a cold part of the first:
     ///

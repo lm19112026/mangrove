@@ -2,8 +2,8 @@
 // inputs, checked against a CPU reference (ray tracing on Metal, stage 2a;
 // notes rt-2026-12-13.md).
 //
-// Reads the files `MANGROVE_RT_METAL_DUMP` writes (format in
-// crates/mangrove-hle/src/modules/rt_metal.rs, `dump`): for every
+// Reads the files `TARPON_RT_METAL_DUMP` writes (format in
+// crates/tarpon-hle/src/modules/rt_metal.rs, `dump`): for every
 // bottom-level build it makes an MTLPrimitiveAccelerationStructure (one
 // triangle geometry per D3D12 geometry, its 3x4 transform applied), traces
 // rays through it with an intersection query in a compute kernel and

@@ -1,6 +1,6 @@
-//! Names the title functions behind a `MANGROVE_WAIT_SITES` log's sites.
+//! Names the title functions behind a `TARPON_WAIT_SITES` log's sites.
 //!
-//! The log (see `crates/mangrove-hle/src/wait_sites.rs`) lists, per second, the
+//! The log (see `crates/tarpon-hle/src/wait_sites.rs`) lists, per second, the
 //! title code addresses (`module+0xrva`) that blocked, what on and for how
 //! long. [`render`] takes the log and the title's own file (given at run
 //! time, never stored here) and, for each of the longest sites, prints the
