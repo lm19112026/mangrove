@@ -170,6 +170,11 @@ impl Snapshot {
         }
     }
 
+    /// Nothing captured or compared: free for another owner.
+    fn is_clear(&self) -> bool {
+        self.spans.is_empty() && self.compared.is_empty()
+    }
+
     pub(super) fn clear(&mut self) {
         self.compared.clear();
         self.spans.clear();
@@ -177,6 +182,69 @@ impl Snapshot {
             self.last_size = self.bytes.len();
             give_back(std::mem::take(&mut self.bytes));
         }
+    }
+}
+
+/// The snapshots of a host copy by owner (`crate::pipeland::owners`): one,
+/// of owner `ALL`, unless `MANGROVE_PIPELAND=owners`. A cleared snapshot is
+/// taken again by the next owner (its warm size with it), so there are no
+/// more than owners with declared ranges at once.
+#[derive(Default)]
+pub(super) struct Befores {
+    own: Vec<(u64, Snapshot)>,
+}
+
+impl Befores {
+    /// The snapshot a landing of `upto` compares `[start, end)` with: of the
+    /// owners `<= upto` (its own; a flight may have declared under two
+    /// values), the latest whose bytes cover the range.
+    pub(super) fn covering(&mut self, upto: u64, start: usize, end: usize) -> Option<&mut Snapshot> {
+        self.own
+            .iter_mut()
+            .filter(|(o, s)| *o <= upto && s.covers(start, end))
+            .max_by_key(|(o, _)| *o)
+            .map(|(_, s)| s)
+    }
+
+    /// `owner`'s snapshot: its own, else a cleared one taken over, else a
+    /// new one.
+    pub(super) fn of(&mut self, owner: u64) -> &mut Snapshot {
+        let i = match self.own.iter().position(|(o, _)| *o == owner) {
+            Some(i) => i,
+            None => match self.own.iter().position(|(_, s)| s.is_clear()) {
+                Some(i) => {
+                    self.own[i].0 = owner;
+                    i
+                }
+                None => {
+                    self.own.push((owner, Snapshot::default()));
+                    self.own.len() - 1
+                }
+            },
+        };
+        &mut self.own[i].1
+    }
+
+    /// A refresh of the copy's bytes at `start` before the GPU runs: the
+    /// baseline of every owner's captured bytes there.
+    pub(super) fn refresh(&mut self, start: usize, host: &[u8]) {
+        for (_, s) in &mut self.own {
+            s.refresh(start, host);
+        }
+    }
+
+    /// The last declared range of owners `<= upto` went back: their
+    /// snapshots are cleared.
+    pub(super) fn clear_upto(&mut self, upto: u64) {
+        for (_, s) in self.own.iter_mut().filter(|(o, _)| *o <= upto) {
+            s.clear();
+        }
+    }
+
+    /// The captured bytes of every owner.
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.own.iter().map(|(_, s)| s.len()).sum()
     }
 }
 

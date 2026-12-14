@@ -29,7 +29,7 @@ use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text,
 };
 use super::{storage, xuser};
-use crate::runtime;
+use crate::{hostfs, runtime};
 
 pub const PROVIDER: Guid = Guid::new(
     0x704c_3f58,
@@ -150,7 +150,7 @@ impl Version {
     }
 
     fn sizes(&self) -> Vec<(String, u64)> {
-        let size = |i| std::fs::metadata(self.blob(i)).map_or(0, |m| m.len());
+        let size = |i| hostfs::info(&self.blob(i)).map_or(0, |m| m.len);
         let blobs = self.blobs.iter().enumerate();
         blobs.map(|(i, n)| (n.clone(), size(i))).collect()
     }
@@ -189,7 +189,7 @@ fn version_number(file: &str) -> Option<u64> {
 /// The names in version folder `dir`: container, display, blobs. Return
 /// `None` if the manifest is missing or invalid or a listed blob is not a file.
 fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
-    let bytes = match std::fs::read(dir.join(MANIFEST)) {
+    let bytes = match hostfs::read(&dir.join(MANIFEST)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -199,8 +199,8 @@ fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
     };
     let blobs = names.split_off(2);
     for i in 0..blobs.len() {
-        match std::fs::metadata(dir.join(i.to_string())) {
-            Ok(info) if info.is_file() => {}
+        match hostfs::info(&dir.join(i.to_string())) {
+            Ok(info) if !info.dir => {}
             Ok(_) => return Ok(None),
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
@@ -299,10 +299,10 @@ fn commit(
     blobs: &[(&str, Source<'_>)],
 ) -> std::io::Result<()> {
     let staged = dir.join(format!("v{number}.new"));
-    if staged.exists() {
+    if hostfs::exists(&staged) {
         std::fs::remove_dir_all(&staged)?;
     }
-    std::fs::create_dir_all(&staged)?;
+    hostfs::create_dir_all(&staged)?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
         let mut file = std::fs::File::create(path)?;
         file.write_all(data)?;
@@ -314,7 +314,7 @@ fn commit(
             Source::Data(data) => write(path, data)?,
             // Files are never changed in place, so sharing one is safe.
             Source::Kept(from) => {
-                std::fs::hard_link(from, &path).or_else(|_| write(path, &std::fs::read(from)?))?
+                std::fs::hard_link(from, &path).or_else(|_| write(path, &hostfs::read(from)?))?
             }
         }
         step();
@@ -334,7 +334,7 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let path = entry.path();
         let file = entry.file_name().to_string_lossy().into_owned();
-        if !path.is_dir() {
+        if !hostfs::is_dir(&path) {
             continue;
         }
         if file.ends_with(".gone") {
@@ -362,7 +362,7 @@ fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<PathBuf> {
     let dir = container_dir(root, name);
     let done = current_named(&dir, name)?.is_some(); // a crash after the commit
     if !done {
-        let display = std::fs::read_to_string(old.join(".display")).unwrap_or_default();
+        let display = hostfs::read_to_string(&old.join(".display")).unwrap_or_default();
         let mut blobs = Vec::new();
         for entry in std::fs::read_dir(old)? {
             let entry = entry?;
@@ -370,7 +370,7 @@ fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<PathBuf> {
             let Some(blob) = file.to_str().and_then(decode) else {
                 continue;
             };
-            blobs.push((blob, std::fs::read(entry.path())?));
+            blobs.push((blob, hostfs::read(&entry.path())?));
         }
         blobs.sort();
         let sources: Vec<_> = blobs
@@ -439,7 +439,7 @@ impl Provider {
         let root = saves
             .join(format!("{:016X}", xuser::XUID))
             .join(file_name(config));
-        std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
+        hostfs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
         let _saves = saves_lock();
         containers(&root); // converts old containers now
         Ok(Provider { root })
@@ -589,7 +589,7 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
                 .iter()
                 .position(|b| *b == name)
                 .ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
+            let data = hostfs::read(&version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
             Ok((name, data))
         })
         .collect()
@@ -661,11 +661,10 @@ fn report(
             .filter(|(name, _)| keep(name))
             .filter_map(|(name, dir)| current_named(&dir, &name).ok().flatten())
             .map(|v| {
-                let modified = std::fs::metadata(v.dir.join(MANIFEST))
-                    .and_then(|m| m.modified())
+                let modified = hostfs::info(&v.dir.join(MANIFEST))
                     .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs() as i64);
+                    .and_then(|m| m.modified)
+                    .unwrap_or(0);
                 let size = v.sizes().iter().map(|(_, s)| s).sum();
                 let count = v.blobs.len() as u32;
                 (cstring(&v.name), cstring(&v.display), count, size, modified)

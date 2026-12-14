@@ -338,6 +338,29 @@ impl<S> Held<S> {
     }
 }
 
+/// `MANGROVE_HEAPSYNC_COVER_CHAIN=1` ([`Held::visit_released_with`]): where
+/// GPU work already released writes a waited value.
+#[cfg(any(windows, test))]
+pub(crate) struct Chain<'a, S> {
+    /// Whether a segment's deferred bottom-of-pipe writes meet a wait.
+    pub(crate) will_write: &'a dyn Fn(&S, &ValueWait) -> bool,
+    /// Whether work outside the held queues (a flight in the air, a piece
+    /// just taken) writes a value meeting a wait at its bottom of pipe.
+    pub(crate) elsewhere: &'a dyn Fn(&ValueWait) -> bool,
+}
+
+/// What a release walk found ([`Held::visit_released_with`]).
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Visited {
+    /// A segment not seen released is left held back.
+    pub(crate) left: bool,
+    /// Released with a wait met by a released segment of the queues.
+    pub(crate) via_held: u32,
+    /// Released with a wait met by work outside the queues.
+    pub(crate) via_elsewhere: u32,
+}
+
 /// Predicate checking whether a ready segment can join the in-progress coalesced piece.
 pub(crate) type CanJoin<'a, S> = &'a dyn Fn(&[(S, bool)], &S) -> bool;
 
@@ -1098,7 +1121,7 @@ impl<S> Held<S> {
 
     /// Reserves an idle queue while its caller executes an immediate action
     /// outside the lock. The caller must hold the submission drain lock.
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn start_if_idle(&mut self, queue: usize) -> bool {
         if self.holds_work(queue) {
             return false;
@@ -1142,6 +1165,127 @@ impl<S> Held<S> {
             .min()
     }
 
+    /// `MANGROVE_HEAPSYNC_COVER=1` (`crate::queue`): each queue from its
+    /// head, the list segments nothing ahead of them on their queue holds
+    /// back and whose own waits hold now, up to the first item that holds
+    /// the queue back (a fence Wait not reached, a segment whose waits do
+    /// not all hold, or one whose comparison is not known). A segment
+    /// `seen` says was released before stands as released: its waits are
+    /// not read again. `release` gets each released segment not seen
+    /// before. Whether a segment not seen released is left held back.
+    #[cfg(any(windows, test))]
+    pub(crate) fn visit_released(
+        &self,
+        read: &dyn Fn(u64, u8) -> Option<u64>,
+        fence: &dyn Fn(usize) -> u64,
+        seen: &dyn Fn(&S) -> bool,
+        release: &mut dyn FnMut(&S),
+    ) -> bool {
+        self.visit_released_with(read, fence, seen, release, None).left
+    }
+
+    /// [`Self::visit_released`], and with `chain`
+    /// (`MANGROVE_HEAPSYNC_COVER_CHAIN=1`) a wait that does not hold yet
+    /// counts as met when GPU work already released writes its value at its
+    /// bottom of pipe: a segment seen released (on any queue; `seen` must
+    /// tell a segment `release` got in this walk), or work outside the held
+    /// queues (`Chain::elsewhere`: a flight in the air, a piece just taken).
+    /// Such a segment runs once that GPU work has run, with nothing more
+    /// from the title, so it is released now. The walk is repeated while it
+    /// releases something and something is left (a writer on a queue walked
+    /// after its waiter).
+    #[cfg(any(windows, test))]
+    pub(crate) fn visit_released_with(
+        &self,
+        read: &dyn Fn(u64, u8) -> Option<u64>,
+        fence: &dyn Fn(usize) -> u64,
+        seen: &dyn Fn(&S) -> bool,
+        release: &mut dyn FnMut(&S),
+        chain: Option<&Chain<'_, S>>,
+    ) -> Visited {
+        let mut out = Visited::default();
+        // Bounded: each pass but the last releases at least one segment.
+        for _ in 0..8 {
+            let mut left = false;
+            let mut new = false;
+            for (_, items) in &self.queues {
+                let mut back = false;
+                for (item, ..) in items {
+                    match item {
+                        Item::Segment(s, waits) => {
+                            if seen(s) {
+                                continue;
+                            }
+                            if back {
+                                left = true;
+                                continue;
+                            }
+                            // 0: every wait holds now; 1: one met by a
+                            // released segment of the queues; 2: one met by
+                            // work outside them.
+                            let mut how = 0u8;
+                            let met = waits.iter().all(|w| match w.holds(read) {
+                                Some(true) => true,
+                                Some(false) => match chain {
+                                    Some(c) if self.released_writes(w, seen, c.will_write) => {
+                                        how = how.max(1);
+                                        true
+                                    }
+                                    Some(c) if (c.elsewhere)(w) => {
+                                        how = 2;
+                                        true
+                                    }
+                                    _ => false,
+                                },
+                                None => false,
+                            });
+                            if met {
+                                release(s);
+                                new = true;
+                                match how {
+                                    1 => out.via_held += 1,
+                                    2 => out.via_elsewhere += 1,
+                                    _ => {}
+                                }
+                            } else {
+                                back = true;
+                                left = true;
+                            }
+                        }
+                        Item::FenceWait(f, v) => {
+                            if !back && fence(*f) < *v {
+                                back = true;
+                            }
+                        }
+                        Item::Signal(..) | Item::Action(_) => {}
+                    }
+                }
+            }
+            out.left = left;
+            if chain.is_none() || !new || !left {
+                break;
+            }
+        }
+        out
+    }
+
+    /// `MANGROVE_HEAPSYNC_COVER_CHAIN=1`: whether a segment of the queues
+    /// seen released writes a value meeting `wait` at its bottom of pipe.
+    #[cfg(any(windows, test))]
+    fn released_writes(
+        &self,
+        wait: &ValueWait,
+        seen: &dyn Fn(&S) -> bool,
+        will_write: &dyn Fn(&S, &ValueWait) -> bool,
+    ) -> bool {
+        self.queues.iter().any(|(_, items)| {
+            items.iter().any(|(item, ..)| match item {
+                Item::Segment(p, _) => seen(p) && will_write(p, wait),
+                _ => false,
+            })
+        })
+    }
+
     /// Whether no queue holds anything and none is currently running.
     pub(crate) fn is_empty(&self) -> bool {
         self.running.is_empty() && self.queues.is_empty()
@@ -1171,6 +1315,117 @@ impl<S> Held<S> {
             }
         }
         forced
+    }
+
+    /// For the hang watchdog: every held item that names `fence` (a Signal
+    /// of it or a Wait for it), as `queue name: #index (of n) what`, with
+    /// what stands at its queue's head when that is something else.
+    pub(crate) fn mentions(&self, fence: usize, name: &dyn Fn(usize) -> String) -> Vec<String> {
+        let mut out = Vec::new();
+        for (q, items) in &self.queues {
+            for (i, (item, ..)) in items.iter().enumerate() {
+                let what = match item {
+                    Item::Signal(f, v) if *f == fence => format!("a Signal to {v}"),
+                    Item::FenceWait(f, v) if *f == fence => format!("a Wait for {v}"),
+                    _ => continue,
+                };
+                let head = if i == 0 {
+                    String::new()
+                } else {
+                    match &items[0].0 {
+                        Item::Segment(..) => ", behind a list segment at the head".to_string(),
+                        Item::Signal(f, v) => format!(", behind a Signal of fence {f:#x} to {v}"),
+                        Item::FenceWait(f, v) => {
+                            format!(", behind a Wait for fence {f:#x} to reach {v}")
+                        }
+                        Item::Action(_) => ", behind work of ours".to_string(),
+                    }
+                };
+                out.push(format!(
+                    "queue {}: #{i} of {} {what}{head}",
+                    name(*q),
+                    items.len()
+                ));
+            }
+        }
+        out
+    }
+
+    /// What every queue holds, for the hang watchdog (`MANGROVE_HANG_DUMP`):
+    /// a line per queue that holds items or runs work outside the lock,
+    /// with how many items, how long its head has waited and what the head
+    /// is (a segment's waits that do not hold; the value a fence Wait wants
+    /// and the fence's value now). `name` names a queue. Reads nothing but
+    /// `read` and `fence`, takes no lock.
+    pub(crate) fn hang_lines(
+        &self,
+        read: &dyn Fn(u64, u8) -> Option<u64>,
+        fence: &dyn Fn(usize) -> u64,
+        name: &dyn Fn(usize) -> String,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for (q, items) in &self.queues {
+            let running = if self.running.contains(q) {
+                ", running work outside the lock"
+            } else {
+                ""
+            };
+            let Some((head, since, _)) = items.front() else {
+                continue;
+            };
+            let what = match head {
+                Item::Segment(_, waits) => {
+                    let unmet: Vec<String> = waits
+                        .iter()
+                        .filter(|w| w.holds(read) != Some(true))
+                        .map(|w| {
+                            format!(
+                                "{:#x} ({} bytes, now {}) by comparison {} with {:#x} mask {:#x}",
+                                w.address,
+                                w.bytes,
+                                read(w.address, w.bytes).map_or_else(
+                                    || "unreadable".to_string(),
+                                    |v| format!("{v:#x}")
+                                ),
+                                w.comparison,
+                                w.reference,
+                                w.mask
+                            )
+                        })
+                        .collect();
+                    if unmet.is_empty() {
+                        format!("a list segment, its {} waits hold", waits.len())
+                    } else {
+                        format!(
+                            "a list segment waiting for {} of its {} waits: {}",
+                            unmet.len(),
+                            waits.len(),
+                            unmet.join("; ")
+                        )
+                    }
+                }
+                Item::Signal(f, v) => format!("a Signal of fence {f:#x} to {v}"),
+                Item::FenceWait(f, v) => {
+                    format!("a Wait for fence {f:#x} to reach {v} (now {})", fence(*f))
+                }
+                Item::Action(_) => "work of ours (page mappings or a present)".to_string(),
+            };
+            out.push(format!(
+                "queue {}: {} held{running}; the head for {:.1} s: {what}",
+                name(*q),
+                items.len(),
+                since.elapsed().as_secs_f64()
+            ));
+        }
+        for q in &self.running {
+            if !self.queues.iter().any(|(h, _)| h == q) {
+                out.push(format!(
+                    "queue {}: nothing held, running work outside the lock",
+                    name(*q)
+                ));
+            }
+        }
+        out
     }
 }
 
@@ -1213,6 +1468,137 @@ mod tests {
             reference,
             mask: u64::MAX,
         }
+    }
+
+    /// `MANGROVE_HEAPSYNC_COVER=1`: a segment counts as released when
+    /// nothing ahead of it on its queue holds it back and its own waits hold;
+    /// one seen released before stands; one behind a fence Wait not reached,
+    /// or behind a segment whose waits do not hold, is left back until they
+    /// do.
+    #[test]
+    fn released_segments_are_those_nothing_holds_back() {
+        let mut held: Held<&'static str> = Held::new();
+        held.push(1, Item::Segment("a", Vec::new()));
+        held.push(1, Item::Segment("b", vec![ge(0x100, 2)]));
+        held.push(1, Item::Segment("c", Vec::new()));
+        held.push(2, Item::Segment("x", Vec::new()));
+        held.push(2, Item::FenceWait(7, 3));
+        held.push(2, Item::Segment("y", Vec::new()));
+        held.push(3, Item::Signal(7, 1));
+        held.push(3, Item::Segment("z", vec![ge(0x200, 1)]));
+        let memory = RefCell::new(HashMap::from([(0x100u64, 1u64), (0x200, 1)]));
+        let fences = RefCell::new(HashMap::from([(7usize, 0u64)]));
+        let seen: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+        let walk = || {
+            let read = |a: u64, _| memory.borrow().get(&a).copied();
+            let fence = |f: usize| *fences.borrow().get(&f).unwrap_or(&0);
+            let mut new = Vec::new();
+            let left = held.visit_released(
+                &read,
+                &fence,
+                &|s| seen.borrow().contains(s),
+                &mut |s| new.push(*s),
+            );
+            seen.borrow_mut().extend(new.iter().copied());
+            (new, left)
+        };
+        // b's wait does not hold: b and c behind it stay back; y is behind
+        // the fence Wait; z's wait holds behind a Signal.
+        assert_eq!(walk(), (vec!["a", "x", "z"], true));
+        // Nothing new: those seen stand, the rest still back.
+        assert_eq!(walk(), (Vec::new(), true));
+        memory.borrow_mut().insert(0x100, 2);
+        assert_eq!(walk(), (vec!["b", "c"], true));
+        fences.borrow_mut().insert(7, 3);
+        assert_eq!(walk(), (vec!["y"], false));
+        // A wait on memory that cannot be read, or a comparison not known,
+        // holds its queue back.
+        let mut held: Held<&'static str> = Held::new();
+        let mut odd = ge(0x300, 0);
+        odd.comparison = 99;
+        held.push(1, Item::Segment("u", vec![ge(0x400, 0)]));
+        held.push(1, Item::Segment("v", Vec::new()));
+        held.push(2, Item::Segment("w", vec![odd]));
+        let read = |a: u64, _| memory.borrow().get(&a).copied();
+        let fence = |_| 0;
+        let mut got = Vec::new();
+        assert!(held.visit_released(&read, &fence, &|_| false, &mut |s| got.push(*s)));
+        assert!(got.is_empty(), "{got:?}");
+    }
+
+    /// `MANGROVE_HEAPSYNC_COVER_CHAIN=1`: a wait not holding yet counts as
+    /// met when a released segment (on any queue, also one walked after the
+    /// waiter) or work outside the queues writes its value; a writer not
+    /// released itself (behind a wait the title meets from the CPU), a value
+    /// that does not meet the wait, or no writer at all keep it back. Without
+    /// the chain the walk is the plain one.
+    #[test]
+    fn segments_behind_released_gpu_writes_are_released() {
+        let mut held: Held<&'static str> = Held::new();
+        // Queue 1: c1 waits for p2's write (queue 2, walked later); d1 behind
+        // it has no waits.
+        held.push(1, Item::Segment("c1", vec![ge(0x100, 5)]));
+        held.push(1, Item::Segment("d1", Vec::new()));
+        held.push(2, Item::Segment("p2", Vec::new()));
+        // Queue 3: e3 waits for a flight in the air (0x200).
+        held.push(3, Item::Segment("e3", vec![ge(0x200, 1)]));
+        // Queue 4: g4 waits for a CPU label; h4 waits for g4's write: both back.
+        held.push(4, Item::Segment("g4", vec![ge(0x300, 1)]));
+        held.push(4, Item::Segment("h4", vec![ge(0x400, 1)]));
+        // Queue 5: k5 waits for a value p2 writes too low.
+        held.push(5, Item::Segment("k5", vec![ge(0x500, 9)]));
+        let writes: HashMap<&str, Vec<(u64, u64)>> = HashMap::from([
+            ("p2", vec![(0x100, 5), (0x500, 3)]),
+            ("g4", vec![(0x400, 1)]),
+        ]);
+        let will_write = |s: &&'static str, w: &ValueWait| {
+            writes.get(s).is_some_and(|v| {
+                v.iter()
+                    .rev()
+                    .find(|&&(a, _)| a == w.address)
+                    .is_some_and(|&(_, value)| w.holds_for(value) == Some(true))
+            })
+        };
+        let elsewhere = |w: &ValueWait| w.address == 0x200;
+        let chain = Chain {
+            will_write: &will_write,
+            elsewhere: &elsewhere,
+        };
+        let read = |_: u64, _| Some(0u64);
+        let fence = |_| 0;
+        let seen: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+        // The plain walk: only p2 (no waits).
+        let plain = held.visit_released_with(
+            &read,
+            &fence,
+            &|s| seen.borrow().contains(s),
+            &mut |s| seen.borrow_mut().push(*s),
+            None,
+        );
+        assert_eq!(*seen.borrow(), vec!["p2"]);
+        assert_eq!(plain, Visited { left: true, via_held: 0, via_elsewhere: 0 });
+        seen.borrow_mut().clear();
+        let chained = held.visit_released_with(
+            &read,
+            &fence,
+            &|s| seen.borrow().contains(s),
+            &mut |s| seen.borrow_mut().push(*s),
+            Some(&chain),
+        );
+        // First pass: p2, e3 (in the air); second: c1 (p2 released), d1.
+        assert_eq!(*seen.borrow(), vec!["p2", "e3", "c1", "d1"]);
+        assert_eq!(chained, Visited { left: true, via_held: 1, via_elsewhere: 1 });
+        // The CPU label moves: g4, then h4 behind g4's write.
+        let read = |a: u64, _| Some(u64::from(a == 0x300));
+        let more = held.visit_released_with(
+            &read,
+            &fence,
+            &|s| seen.borrow().contains(s),
+            &mut |s| seen.borrow_mut().push(*s),
+            Some(&chain),
+        );
+        assert_eq!(*seen.borrow(), vec!["p2", "e3", "c1", "d1", "g4", "h4"]);
+        assert_eq!(more, Visited { left: true, via_held: 1, via_elsewhere: 0 });
     }
 
     fn pump_with(
@@ -2823,5 +3209,62 @@ mod tests {
             );
             assert_eq!(take_all(true), naive, "round {round}");
         }
+    }
+
+    #[test]
+    fn hang_lines_name_each_queues_head_and_what_it_waits_for() {
+        let mut held: Held<&'static str> = Held::new();
+        // Queue 1: a segment whose wait does not hold, then a Signal.
+        held.push(1, Item::Segment("a", vec![ge(0x100, 5), ge(0x200, 1)]));
+        held.push(1, Item::Signal(0xf0, 9));
+        // Queue 2: a fence Wait not reached.
+        held.push(2, Item::FenceWait(0xf1, 7));
+        // Queue 3: runs work outside the lock with nothing held.
+        assert!(held.start_if_idle(3));
+        let read = |a: u64, _: u8| match a {
+            0x100 => Some(4),
+            0x200 => Some(1),
+            _ => None,
+        };
+        let fence = |f: usize| if f == 0xf1 { 6 } else { 0 };
+        let name = |q: usize| format!("q{q}");
+        let lines = held.hang_lines(&read, &fence, &name);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[0].starts_with("queue q1: 2 held; the head for "),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[0].ends_with(
+                "a list segment waiting for 1 of its 2 waits: 0x100 (8 bytes, now 0x4) by \
+                 comparison 7 with 0x5 mask 0xffffffffffffffff"
+            ),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with("queue q2: 1 held; ")
+                && lines[1].ends_with("a Wait for fence 0xf1 to reach 7 (now 6)"),
+            "{}",
+            lines[1]
+        );
+        assert_eq!(
+            lines[2],
+            "queue q3: nothing held, running work outside the lock"
+        );
+        // Nothing held and nothing running: no lines.
+        let empty: Held<&'static str> = Held::new();
+        assert!(empty.hang_lines(&read, &fence, &name).is_empty());
+        // The items naming a fence, wherever they stand.
+        assert_eq!(
+            held.mentions(0xf0, &name),
+            vec!["queue q1: #1 of 2 a Signal to 9, behind a list segment at the head".to_string()]
+        );
+        assert_eq!(
+            held.mentions(0xf1, &name),
+            vec!["queue q2: #0 of 1 a Wait for 7".to_string()]
+        );
+        assert!(held.mentions(0xf2, &name).is_empty());
     }
 }

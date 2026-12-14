@@ -156,6 +156,45 @@ fn build() -> &'static [u8; 32] {
         } else {
             k
         };
+        // Redundant merges (`MANGROVE_SHADER_SPILL`): entries of their own for
+        // each level, the others' keys unchanged.
+        let k = match mangrove_shader::emit::shader_spill() {
+            0 => k,
+            level => {
+                tracing::info!(level, "MANGROVE_SHADER_SPILL: redundant merges taken out");
+                let mut h = blake3::Hasher::new();
+                h.update(&k);
+                h.update(b"shader spill");
+                h.update(&[level]);
+                *h.finalize().as_bytes()
+            }
+        };
+        // Guarded runs as branches (`MANGROVE_SHADER_GUARDS`): entries of
+        // their own for each run size, the others' keys unchanged.
+        let k = match mangrove_shader::emit::shader_guards() {
+            0 => k,
+            min => {
+                tracing::info!(min, "MANGROVE_SHADER_GUARDS: guarded runs as branches");
+                let mut h = blake3::Hasher::new();
+                h.update(&k);
+                h.update(b"shader guards");
+                h.update(&(min as u64).to_le_bytes());
+                *h.finalize().as_bytes()
+            }
+        };
+        // Register pressure (`MANGROVE_SHADER_REGPRESS`): entries of their
+        // own for each mask, the others' keys unchanged.
+        let k = match mangrove_shader::emit::shader_regpress() {
+            0 => k,
+            mask => {
+                tracing::info!(mask, "MANGROVE_SHADER_REGPRESS: register pressure passes on");
+                let mut h = blake3::Hasher::new();
+                h.update(&k);
+                h.update(b"shader regpress");
+                h.update(&[mask]);
+                *h.finalize().as_bytes()
+            }
+        };
         // Exact shortcuts and diagnostics (`MANGROVE_SHADER_OPT`): entries of
         // their own for each mask, the others' keys unchanged.
         let k = match mangrove_shader::emit::shader_opt::shader_opt() {
@@ -165,6 +204,33 @@ fn build() -> &'static [u8; 32] {
                 let mut h = blake3::Hasher::new();
                 h.update(&k);
                 h.update(b"shader opt");
+                h.update(&mask.to_le_bytes());
+                *h.finalize().as_bytes()
+            }
+        };
+        // Fewer integer instructions (`MANGROVE_SHADER_INTOPS`): entries of
+        // their own for each mask, the others' keys unchanged.
+        let k = match mangrove_shader::emit::intops::intops() {
+            0 => k,
+            mask => {
+                tracing::info!(mask, "MANGROVE_SHADER_INTOPS: integer-op rewrites on");
+                let mut h = blake3::Hasher::new();
+                h.update(&k);
+                h.update(b"shader intops");
+                h.update(&mask.to_le_bytes());
+                *h.finalize().as_bytes()
+            }
+        };
+        // Console float rules dropped (`MANGROVE_SHADER_FLOATRULES`, not
+        // exact): entries of their own for each mask, the others' keys
+        // unchanged.
+        let k = match mangrove_shader::emit::floatrules::floatrules() {
+            0 => k,
+            mask => {
+                tracing::info!(mask, "MANGROVE_SHADER_FLOATRULES: console float rules dropped");
+                let mut h = blake3::Hasher::new();
+                h.update(&k);
+                h.update(b"shader floatrules");
                 h.update(&mask.to_le_bytes());
                 *h.finalize().as_bytes()
             }
@@ -266,6 +332,33 @@ fn relevant_build(options: &mangrove_shader::emit::Options, features: Features) 
     if mangrove_shader::emit::heap_indices_in_range() {
         h.update(b"heap indices in range");
     }
+    // Redundant merges (`MANGROVE_SHADER_SPILL`): any program can change, so
+    // every entry keys on a level other than 0.
+    match mangrove_shader::emit::shader_spill() {
+        0 => {}
+        level => {
+            h.update(b"shader spill");
+            h.update(&[level]);
+        }
+    }
+    // Guarded runs as branches (`MANGROVE_SHADER_GUARDS`): any program can
+    // change, so every entry keys on a run size other than 0.
+    match mangrove_shader::emit::shader_guards() {
+        0 => {}
+        min => {
+            h.update(b"shader guards");
+            h.update(&(min as u64).to_le_bytes());
+        }
+    }
+    // Register pressure (`MANGROVE_SHADER_REGPRESS`): any program can
+    // change, so every entry keys on a mask other than 0.
+    match mangrove_shader::emit::shader_regpress() {
+        0 => {}
+        mask => {
+            h.update(b"shader regpress");
+            h.update(&[mask]);
+        }
+    }
     // One program's features: the option's value only where its feature is.
     let mut option = |bit: Features, on: bool, tag: &[u8]| {
         if features.contains(bit) {
@@ -356,6 +449,24 @@ fn relevant_build(options: &mangrove_shader::emit::Options, features: Features) 
     if features.contains(Features::OPT) {
         h.update(b"shader opt");
         h.update(&mangrove_shader::emit::shader_opt::shader_opt().to_le_bytes());
+    }
+    // The integer-op rewrites (`MANGROVE_SHADER_INTOPS`), for the programs
+    // a bit can change.
+    if features.contains(Features::INTOPS) {
+        let mask = mangrove_shader::emit::intops::intops();
+        if mask != 0 {
+            h.update(b"shader intops");
+            h.update(&mask.to_le_bytes());
+        }
+    }
+    // The dropped console float rules (`MANGROVE_SHADER_FLOATRULES`), for
+    // the programs a bit can change.
+    if features.contains(Features::FLOATRULES) {
+        let mask = mangrove_shader::emit::floatrules::floatrules();
+        if mask != 0 {
+            h.update(b"shader floatrules");
+            h.update(&mask.to_le_bytes());
+        }
     }
     *h.finalize().as_bytes()
 }

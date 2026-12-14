@@ -55,6 +55,13 @@ impl Features {
     /// quad permutation, a group barrier in a program that writes buffers
     /// or images, a read mark.
     pub const OPT: Self = Self(1 << 9);
+    /// A site `MANGROVE_SHADER_INTOPS` can change ([`super::intops`]): a
+    /// legacy multiply, a denormal flush, a normalized code's float.
+    pub const INTOPS: Self = Self(1 << 10);
+    /// A site `MANGROVE_SHADER_FLOATRULES` can change
+    /// ([`super::floatrules`]): a legacy multiply or fused multiply-add, a
+    /// denormal flush, a maximum or minimum.
+    pub const FLOATRULES: Self = Self(1 << 11);
 
     /// Whether every bit of `other` is in `self`.
     pub const fn contains(self, other: Self) -> bool {

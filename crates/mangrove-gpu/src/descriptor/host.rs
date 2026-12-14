@@ -1876,6 +1876,62 @@ enum KeptUpdate {
     Template(usize),
 }
 
+/// A slot's hold for [`HostHeap::keep_batch_vals`]: its own, or a
+/// template's shared within one batch of a heap sync
+/// (`MANGROVE_KEEP_SHARED=1`), cloned only where the slot takes it.
+enum KeptVal {
+    Own(Kept),
+    Shared(std::rc::Rc<Option<Kept>>),
+}
+
+impl KeptVal {
+    /// What the slot is to hold.
+    fn as_kept(&self) -> &Kept {
+        match self {
+            KeptVal::Own(k) => k,
+            KeptVal::Shared(t) => t.as_ref().as_ref().unwrap_or(&None),
+        }
+    }
+
+    /// What the slot is to hold, its own (a clone of a shared one).
+    fn into_kept(self) -> Kept {
+        match self {
+            KeptVal::Own(k) => k,
+            KeptVal::Shared(t) => t.as_ref().clone().flatten(),
+        }
+    }
+}
+
+/// `MANGROVE_KEEP_SHARED=1`: a heap sync's slots made from a template share
+/// its hold until the slot takes it: the `AddRef` of the host resource (one
+/// of a few big host buffers every part touches) and the slice's `Arc`
+/// clone are made only where the slot did not hold that resource and slice
+/// already (most buffer slots move within the same host buffer). The slots
+/// end holding the same objects as with a clone each. Off by default.
+fn keep_shared_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MANGROVE_KEEP_SHARED");
+        if on {
+            tracing::info!(
+                "a heap sync's slots made from a template share its hold until a slot takes it \
+                 (MANGROVE_KEEP_SHARED=1)"
+            );
+        }
+        on
+    })
+}
+
+/// `MANGROVE_KEEP_SHARED=1`: slots made from a template that already held
+/// its resource and slice (no clone), and those that took a clone.
+static KEPT_SHARED: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `MANGROVE_KEEP_SHARED=1`: the counts since the last call (frame report).
+pub(crate) fn take_kept_shared() -> Option<[u64; 2]> {
+    keep_shared_on().then(|| KEPT_SHARED.each_ref().map(|c| c.swap(0, Ordering::Relaxed)))
+}
+
 impl HostHeap {
     fn keep_batch_entries(
         &self,
@@ -1903,13 +1959,30 @@ impl HostHeap {
     /// `self.kept` and pushes displaced host resources into `retired` for the
     /// caller to retire outside locks.
     fn keep_batch(&self, updates: Vec<(u32, Kept)>, retired: &mut Vec<RetiredView>) {
-        if updates.is_empty() {
+        self.keep_batch_vals(
+            updates.into_iter().map(|(index, k)| (index, KeptVal::Own(k))),
+            retired,
+        );
+    }
+
+    /// [`HostHeap::keep_batch`] with updates that may share a template's
+    /// hold (`MANGROVE_KEEP_SHARED=1`, [`KeptVal::Shared`]): cloned (an
+    /// `AddRef` of the host resource, its slice's `Arc`) only where the slot
+    /// does not already hold that resource and slice.
+    fn keep_batch_vals(
+        &self,
+        updates: impl IntoIterator<Item = (u32, KeptVal)>,
+        retired: &mut Vec<RetiredView>,
+    ) {
+        let mut updates = updates.into_iter().peekable();
+        if updates.peek().is_none() {
             return;
         }
         let mut widened_changes: Vec<(std::sync::Arc<crate::shadow::Widened>, bool)> = Vec::new();
         {
             let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-            for (index, resource) in updates {
+            for (index, val) in updates {
+                let resource = val.as_kept();
                 let Some(slot) = kept.slot(index as usize, resource.is_some()) else {
                     continue;
                 };
@@ -1930,27 +2003,33 @@ impl HostHeap {
                     _ => false,
                 };
                 if same_resource {
-                    if let (Some(cur), Some((_, new_src))) = (slot.as_mut(), resource) {
+                    if let (Some(cur), Some((_, new_src))) = (slot.as_mut(), resource.as_ref()) {
                         let same_slice = matches!(
-                            (&cur.1, &new_src),
+                            (&cur.1, new_src),
                             (Some(HeldSource::Buffer), Some(HeldSource::Buffer)) | (None, None)
                         ) || matches!(
-                            (&cur.1, &new_src),
+                            (&cur.1, new_src),
                             (Some(HeldSource::Shadow(a)), Some(HeldSource::Shadow(b)))
                                 if std::sync::Arc::ptr_eq(a, b)
                         );
                         if !same_slice
                             && let Some(HeldSource::Shadow(slice)) =
-                                std::mem::replace(&mut cur.1, new_src)
+                                std::mem::replace(&mut cur.1, new_src.clone())
                         {
                             // Different views can share one arena buffer. The
                             // old slice cannot be recycled until the GPU retires it.
                             retired.push((cur.0.clone(), Some(slice)));
                         }
                     }
+                    if matches!(val, KeptVal::Shared(_)) {
+                        KEPT_SHARED[0].fetch_add(1, Ordering::Relaxed);
+                    }
                     continue;
                 }
-                let old = std::mem::replace(slot, resource);
+                if matches!(val, KeptVal::Shared(_)) {
+                    KEPT_SHARED[1].fetch_add(1, Ordering::Relaxed);
+                }
+                let old = std::mem::replace(slot, val.into_kept());
                 let new = slot
                     .as_ref()
                     .map(|(r, _)| windows::core::Interface::as_raw(r) as usize);
@@ -3088,7 +3167,8 @@ impl HostHeap {
         crate::descriptor::sync_stat(crate::descriptor::SyncStat::Batches, 1);
         struct CachedTemplate {
             src: D3D12_CPU_DESCRIPTOR_HANDLE,
-            kept: Option<Kept>,
+            // Shared by the slots made from it (`MANGROVE_KEEP_SHARED=1`).
+            kept: std::rc::Rc<Option<Kept>>,
             mark: Option<(u32, u32)>,
             quick: bool,
         }
@@ -3188,7 +3268,7 @@ impl HostHeap {
                     }
                     templates[kidx] = Some(CachedTemplate {
                         src,
-                        kept: hit.kept,
+                        kept: std::rc::Rc::new(hit.kept),
                         mark: hit.mark,
                         quick: false,
                     });
@@ -3296,7 +3376,8 @@ impl HostHeap {
             }
             // `MANGROVE_SYNC_PARALLEL`: a part holds its own slots' stripes.
             let _slots = self.made.for_batch();
-            let mut kept_updates: Vec<(u32, Kept)> = Vec::with_capacity(stale.len());
+            let mut kept_updates: Vec<(u32, KeptVal)> = Vec::with_capacity(stale.len());
+            let share_kept = keep_shared_on();
             let mut copies = CopyQueue::with_capacity(stale.len());
             let mut viewed_updates: Vec<(u32, crate::bindless::BatchUpdate<'_>)> = if self.sampler {
                 Vec::new()
@@ -3424,7 +3505,7 @@ impl HostHeap {
                             write_address(data, index as usize, None);
                         }
                         if self.kept(index) {
-                            kept_updates.push((index, None));
+                            kept_updates.push((index, KeptVal::Own(None)));
                         }
                         if !self.sampler {
                             viewed_updates.push((index, crate::bindless::BatchUpdate::Clear));
@@ -3479,6 +3560,8 @@ impl HostHeap {
                 self.made.set(index, key);
                 split.lap(4);
 
+                // `MANGROVE_KEEP_SHARED=1`: a template's hold, shared.
+                let mut shared_kept: Option<std::rc::Rc<Option<Kept>>> = None;
                 let (kept, mark) = if later {
                     deferred += 1;
                     if !self.sampler && !keep_old {
@@ -3497,7 +3580,12 @@ impl HostHeap {
                         if let Some(tpl) = &templates[kidx] {
                             from_template += 1;
                             copies.push_one(self.cpu(index), tpl.src);
-                            (tpl.kept.clone(), None)
+                            if share_kept {
+                                shared_kept = Some(tpl.kept.clone());
+                                (None, None)
+                            } else {
+                                (tpl.kept.as_ref().clone(), None)
+                            }
                         } else if next_template < templates_end {
                             let t = next_template;
                             next_template += 1;
@@ -3528,7 +3616,7 @@ impl HostHeap {
                             copies.push_one(self.cpu(index), src);
                             templates[kidx] = Some(CachedTemplate {
                                 src,
-                                kept: k.clone(),
+                                kept: std::rc::Rc::new(k.clone()),
                                 mark: None,
                                 quick: true,
                             });
@@ -3574,7 +3662,12 @@ impl HostHeap {
                             view_cache::stat(view_cache::SERVED, 1);
                         }
                         copies.push_one(self.cpu(index), tpl.src);
-                        (tpl.kept.clone(), tpl.mark)
+                        if share_kept {
+                            shared_kept = Some(tpl.kept.clone());
+                            (None, tpl.mark)
+                        } else {
+                            (tpl.kept.as_ref().clone(), tpl.mark)
+                        }
                     } else if next_template < templates_end {
                         let t = next_template;
                         next_template += 1;
@@ -3609,7 +3702,7 @@ impl HostHeap {
                         copies.push_one(self.cpu(index), src);
                         templates[kidx] = Some(CachedTemplate {
                             src,
-                            kept: k.clone(),
+                            kept: std::rc::Rc::new(k.clone()),
                             mark: m,
                             quick: false,
                         });
@@ -3653,9 +3746,12 @@ impl HostHeap {
                 if !keep_old {
                     self.set_mark(index, mark);
                 }
+                // `MANGROVE_KEEP_SHARED=1`: the template's, as a clone of it
+                // would have been.
+                let kept_some = kept.is_some() || shared_kept.as_ref().is_some_and(|t| t.is_some());
                 if !self.sampler {
                     if let Some(resolved_buf) = resolved_buf
-                        && kept.is_some()
+                        && kept_some
                     {
                         viewed_updates.push((
                             index,
@@ -3667,12 +3763,15 @@ impl HostHeap {
                     } else {
                         viewed_updates.push((
                             index,
-                            crate::bindless::BatchUpdate::View(view, kept.is_some()),
+                            crate::bindless::BatchUpdate::View(view, kept_some),
                         ));
                     }
                 }
-                let kept = kept.flatten();
-                let ready = if is_tex[kidx] && kept.is_none() {
+                let kept = match shared_kept {
+                    Some(t) => KeptVal::Shared(t),
+                    None => KeptVal::Own(kept.flatten()),
+                };
+                let ready = if is_tex[kidx] && kept.as_kept().is_none() {
                     0
                 } else {
                     key
@@ -3712,7 +3811,7 @@ impl HostHeap {
 
             sync_stat(S::CopyUs, copying.elapsed().as_micros() as u64);
             clock = std::time::Instant::now();
-            self.keep_batch(kept_updates, &mut retired);
+            self.keep_batch_vals(kept_updates, &mut retired);
             lap(S::KeepUs, &mut clock);
             if !self.sampler {
                 #[cfg(test)]
@@ -5258,6 +5357,18 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
 }
 
 pub(super) fn view_address_words(view: &View) -> [u32; 4] {
+    if structure_views()
+        && let Some(location) = structure_location(view)
+    {
+        static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        if FIRST.swap(false, Ordering::Relaxed) {
+            tracing::info!(
+                location = format_args!("{location:#x}"),
+                "the first acceleration structure view given its address (MANGROVE_STRUCTURE_VIEWS)"
+            );
+        }
+        return [location as u32, (location >> 32) as u32 & 0xFFFF, 0, 0];
+    }
     if let Some(words) = texture_words(view) {
         words
     } else {
@@ -5269,6 +5380,43 @@ pub(super) fn view_address_words(view: &View) -> [u32; 4] {
         };
         [address as u32, (address >> 32) as u32 & 0xFFFF, records, 0]
     }
+}
+
+/// `MANGROVE_STRUCTURE_VIEWS=1` (off by default): a ray-tracing
+/// acceleration structure's shader view (dimension 11, made without a
+/// resource) gives its view address slot the structure's address. The
+/// title's trace programs read that address as the root of the BVH they
+/// walk (`mangrove_shader` "View addresses", `emit/lower/bvh.rs`); off,
+/// such a view is neither a buffer nor a texture, its slot reads 0 and
+/// every ray walks memory at 0 and misses. Only useful with the structures
+/// built (`MANGROVE_BVH_BUILDER=1`) and the ray passes run
+/// (`MANGROVE_RAY_SKIP=0`); with the builder held back it would hand the
+/// traces structures that were never built.
+fn structure_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MANGROVE_STRUCTURE_VIEWS").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "MANGROVE_STRUCTURE_VIEWS=1: an acceleration structure's view gives shaders the structure's address"
+            );
+        }
+        on
+    })
+}
+
+/// The address an acceleration structure's shader view names
+/// (`D3D12_SHADER_RESOURCE_VIEW_DESC.RaytracingAccelerationStructure.Location`,
+/// dwords 4-5 of the description), if `view` is one and names any.
+fn structure_location(view: &View) -> Option<u64> {
+    let View::Shader(_, Some(desc)) = view else {
+        return None;
+    };
+    if desc[1] != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32 {
+        return None;
+    }
+    let location = u64::from(desc[4]) | (u64::from(desc[5]) << 32);
+    (location != 0).then_some(location)
 }
 
 /// Writes slot `index`'s words into the view addresses at `data` (the
@@ -7104,6 +7252,27 @@ mod tests {
     use super::*;
     use crate::descriptor::tests::MIRROR_TESTS;
 
+    /// An acceleration structure's view (dimension 11) names its
+    /// structure's address in dwords 4-5; other views and a zero location
+    /// name none (`MANGROVE_STRUCTURE_VIEWS`).
+    #[test]
+    fn a_structure_view_names_its_location() {
+        let mut desc = [0u32; 10];
+        desc[1] = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+        desc[4] = 0x5678_9a00;
+        desc[5] = 0x12;
+        assert_eq!(structure_location(&View::Shader(0, Some(desc))), Some(0x12_5678_9a00));
+        let mut zero = desc;
+        zero[4] = 0;
+        zero[5] = 0;
+        assert_eq!(structure_location(&View::Shader(0, Some(zero))), None);
+        let mut buffer = desc;
+        buffer[1] = D3D12_SRV_DIMENSION_BUFFER.0 as u32;
+        assert_eq!(structure_location(&View::Shader(0, Some(buffer))), None);
+        assert_eq!(structure_location(&View::Shader(0, None)), None);
+        assert_eq!(structure_location(&View::Unordered(0, 0, Some(desc))), None);
+    }
+
     /// `MANGROVE_MIRROR_DEFER=1`: a copy into a made slot whose
     /// publication lock another thread holds is queued, in the order the
     /// title wrote them, and [`HostHeap::drain_deferred`] makes the queue
@@ -8036,6 +8205,102 @@ mod tests {
         assert_eq!(dimension(None), D3D12_UAV_DIMENSION_TEXTURE2D);
         // Multisampled UAVs need a cap; they stay 2D.
         assert_eq!(dimension(Some(6)), D3D12_UAV_DIMENSION_TEXTURE2D);
+    }
+
+    /// `MANGROVE_KEEP_SHARED=1`: slots given a template's shared hold end
+    /// holding what a clone each would have left (the same resource, the
+    /// template's slice), and a clone is taken only where the slot did not
+    /// hold the resource already.
+    #[test]
+    fn shared_template_holds_leave_the_slots_as_clones_would() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let buffer = || {
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: a plain committed buffer with an output slot here.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: 256,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut buffer,
+                    )
+                    .unwrap();
+            }
+            buffer.unwrap()
+        };
+        let (a, b) = (buffer(), buffer());
+        let raw = |r: &ID3D12Resource| windows::core::Interface::as_raw(r) as usize;
+        let counts = || KEPT_SHARED.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let run = |shared: bool| {
+            let heap = HostHeap::new(false, 16)?;
+            let mut retired = Vec::new();
+            heap.keep_batch(
+                vec![
+                    (1, Some((a.clone(), None))),
+                    (2, Some((b.clone(), None))),
+                    (3, Some((a.clone(), Some(HeldSource::Buffer)))),
+                ],
+                &mut retired,
+            );
+            let tpl_a: std::rc::Rc<Option<Kept>> = std::rc::Rc::new(Some(Some((a.clone(), None))));
+            let tpl_none: std::rc::Rc<Option<Kept>> = std::rc::Rc::new(None);
+            let val = |t: &std::rc::Rc<Option<Kept>>| {
+                if shared {
+                    KeptVal::Shared(t.clone())
+                } else {
+                    KeptVal::Own(t.as_ref().clone().flatten())
+                }
+            };
+            let before = counts();
+            heap.keep_batch_vals(
+                vec![
+                    (1, val(&tpl_a)),
+                    (2, val(&tpl_a)),
+                    (3, val(&tpl_a)),
+                    (4, val(&tpl_a)),
+                    (5, val(&tpl_none)),
+                ],
+                &mut retired,
+            );
+            let after = counts();
+            let kept = heap.kept.lock().unwrap();
+            let slots: Vec<Option<(usize, bool)>> = (1..6)
+                .map(|i| {
+                    kept.get(i)
+                        .map(|(r, s)| (raw(r), matches!(s, Some(HeldSource::Buffer))))
+                })
+                .collect();
+            Some((slots, [after[0] - before[0], after[1] - before[1]]))
+        };
+        let Some((own, own_counts)) = run(false) else {
+            return;
+        };
+        let (shared, shared_counts) = run(true).expect("a heap");
+        let held_a = Some((raw(&a), false));
+        assert_eq!(own, [held_a, held_a, held_a, held_a, None], "clones");
+        assert_eq!(shared, own, "shared holds end as clones would");
+        assert_eq!(own_counts, [0, 0], "nothing shared");
+        assert_eq!(shared_counts, [2, 2], "slots 1 and 3 held a already; 2 and 4 took a clone");
     }
 
     /// A null 3D UAV made on the real device leaves it alive.

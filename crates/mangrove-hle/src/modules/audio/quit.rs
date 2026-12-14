@@ -586,6 +586,8 @@ fn quit(path: &[u16]) -> ! {
         DeleteFileW(path.as_ptr());
         GetCurrentThreadId()
     };
+    // Before any thread ends: the rumble thread sends the motors' stop.
+    crate::modules::gameinput::stop_rumbles();
     let (encoding, flights) = settle_metal();
     let mut keep = vec![me];
     let (sender, started) = mpsc::channel();

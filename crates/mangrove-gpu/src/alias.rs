@@ -1741,7 +1741,8 @@ pub(crate) mod tests {
 
     /// [`declared_writes_in_place_child`] with both switches off, with
     /// `MANGROVE_INPLACE_MARKED_ONLY=1`, and with
-    /// `MANGROVE_INPLACE_MARKED_WIDENED=1`, each in a child of its own (the
+    /// `MANGROVE_INPLACE_MARKED_WIDENED=1` (also with
+    /// `MANGROVE_INPLACE_KEEP_EXACT=1`), each in a child of its own (the
     /// switches are read once), with fault tracking and aliasing on.
     #[test]
     fn declared_writes_in_place_go_to_their_marks() {
@@ -1754,6 +1755,13 @@ pub(crate) mod tests {
             &[][..],
             &[("MANGROVE_INPLACE_MARKED_ONLY", "1")][..],
             &[("MANGROVE_INPLACE_MARKED_WIDENED", "1")][..],
+            // As the st-B runs: the copies left to their marks and their
+            // widened views kept with the submission, a widened view's
+            // buffer retired when dropped.
+            &[
+                ("MANGROVE_INPLACE_MARKED_WIDENED", "1"),
+                ("MANGROVE_INPLACE_KEEP_EXACT", "1"),
+            ][..],
         ] {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child
@@ -1766,7 +1774,8 @@ pub(crate) mod tests {
                 .env("MANGROVE_FAULT_TRACKING", "1")
                 .env("MANGROVE_ALIAS_BUFFERS", "1")
                 .env_remove("MANGROVE_INPLACE_MARKED_ONLY")
-                .env_remove("MANGROVE_INPLACE_MARKED_WIDENED");
+                .env_remove("MANGROVE_INPLACE_MARKED_WIDENED")
+                .env_remove("MANGROVE_INPLACE_KEEP_EXACT");
             for &(name, value) in switches {
                 child.env(name, value);
             }

@@ -259,6 +259,7 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::warn!(code, from = %host::callers(), "title exits");
+    super::gameinput::stop_rumbles();
     host::exit(code)
 }
 
@@ -269,6 +270,7 @@ pub extern "C" fn exit(code: i32) -> ! {
 /// as Windows does not run them for `ExitProcess`.
 pub extern "system" fn ExitProcess(code: u32) -> ! {
     tracing::warn!(code, from = %host::callers(), "title calls ExitProcess");
+    super::gameinput::stop_rumbles();
     #[cfg(windows)]
     mangrove_loader::exit_notices();
     host::exit_process(code)

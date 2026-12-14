@@ -202,6 +202,29 @@ pub fn run(
             }
         }
     }
+    // `MANGROVE_HANG_STACKS=1`: when the hang watchdog fires, every thread's
+    // stack is unwound and logged, the title frames above each wait named
+    // (mangrove_loader::hang_stacks; the freeze of 13 Dec had every title
+    // thread in a kernel wait, which neither the spin read nor `sample` placed).
+    // With the hang watchdog, the title's patched fence waits under way
+    // (`MANGROVE_MWAITX_WAKE=1` notes them) are named in each dump with the
+    // fence they poll and what could still move it.
+    #[cfg(windows)]
+    if std::env::var_os("MANGROVE_HANG_DUMP").is_some_and(|v| v == "1") {
+        mangrove_gpu::add_hang_reporter(report_fence_waits);
+    }
+    #[cfg(windows)]
+    if mangrove_loader::hang_stacks::wanted() {
+        mangrove_loader::hang_stacks::arm(image.base());
+        mangrove_gpu::add_hang_reporter(mangrove_loader::hang_stacks::report);
+        if std::env::var_os("MANGROVE_HANG_DUMP").is_some_and(|v| v == "1") {
+            println!("hang stacks    armed: the hang watchdog unwinds every thread");
+        } else {
+            println!(
+                "hang stacks    armed, but it runs only with the hang watchdog (MANGROVE_HANG_DUMP=1)"
+            );
+        }
+    }
     // The title's output size, render scale and upscaler (`MANGROVE_OUTPUT`,
     // `MANGROVE_RENDER_SCALE`, `MANGROVE_UPSCALER`; the output size 1280x720
     // on a Mac without the first, the other two off without theirs),
@@ -467,6 +490,9 @@ pub fn run(
     // MANGROVE_SKIP_BINK asks for it (bound as before otherwise); beneath
     // the FidelityFX interposer, which only looks at its own DLL.
     let with_dlls = mangrove_hle::modules::bink::SkipMovies { inner: &with_dlls };
+    // The title's calls into its BVH builder are recorded when
+    // MANGROVE_RT_METAL=1 asks for it (bound as before otherwise).
+    let with_dlls = mangrove_hle::modules::rt_metal::RtHooks { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -581,6 +607,37 @@ fn nested_package(path: &Path) -> Option<std::path::PathBuf> {
         .join(path.file_stem()?)
         .join(path.file_name()?);
     nested.is_file().then_some(nested)
+}
+
+/// The hang watchdog's report of the title's patched fence waits under way
+/// (`MANGROVE_HANG_DUMP=1`): the thread, the value it wants, how long it has
+/// asked for it, and the fence's state (mangrove_gpu::fence::describe_word).
+#[cfg(windows)]
+fn report_fence_waits() {
+    let waits = mangrove_loader::amd::fence_waits_now();
+    let mut text = format!(
+        "hang fence waits (MANGROVE_HANG_DUMP): {} title threads asked a patched fence wait in the last 0.5 s{}",
+        waits.len(),
+        if mangrove_loader::amd::wake_mode() {
+            ""
+        } else {
+            " (without MANGROVE_MWAITX_WAKE=1 the title's target is not known)"
+        }
+    );
+    let wake = mangrove_loader::amd::wake_mode();
+    for w in waits {
+        text += &format!(
+            "\n  thread {:#x} has waited {:.1} s {} {} at {:#x}: {}",
+            w.tid,
+            w.waited_ms as f64 / 1e3,
+            if wake { "for" } else { "for a change from" },
+            w.target,
+            w.line,
+            mangrove_gpu::fence::describe_word(w.line, wake.then_some(w.target))
+        );
+    }
+    tracing::error!("{text}");
+    eprintln!("{text}");
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and
@@ -743,6 +800,7 @@ impl LateDlls {
                 // As at startup: Bink imports of DLLs loaded later too
                 // (MANGROVE_SKIP_BINK; bound as before otherwise).
                 let resolver = mangrove_hle::modules::bink::SkipMovies { inner: &resolver };
+                let resolver = mangrove_hle::modules::rt_metal::RtHooks { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",

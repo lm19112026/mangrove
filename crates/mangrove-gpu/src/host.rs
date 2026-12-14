@@ -13,10 +13,14 @@ mod direct_copy_tests;
 #[cfg(test)]
 mod direct_tests;
 mod flight;
+/// `MANGROVE_STAGING_WRITTEN`'s record of a texture a preparation stages
+/// although it is queued on a landing (`crate::bindless`).
+pub(crate) use flight::staging_behind::PrepStaged;
 pub(crate) mod gpu_copies;
 mod held;
 mod known;
 mod launchwaits;
+mod mapwait;
 mod overlap;
 mod pipelines;
 #[cfg(test)]
@@ -75,6 +79,20 @@ thread_local! {
     /// The thread holds the submission lock ([`HostGpu::execute`] or
     /// [`HostGpu::quiet`]).
     static HOLDS_SUBMISSIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `MANGROVE_PIPELAND=landlock` (step 1a.4): the thread lands under the
+    /// landing lock alone (`mangrove-flight`), not holding the submission
+    /// lock. The other half of what `HOLDS_SUBMISSIONS` meant: this thread
+    /// must not take the submission lock (lock order `Host::submitted` ->
+    /// `Host::land`), and lands nothing but its own flight.
+    static LANDS_ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Threads marked [`Holding`] now (a thread nested in its own counts once).
+static HOLDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether some thread holds the submission lock now ([`Holding`]).
+fn submissions_held() -> bool {
+    HOLDERS.load(Ordering::Acquire) > 0
 }
 
 /// The thread holds the submission lock while this lives.
@@ -82,13 +100,36 @@ struct Holding(bool);
 
 impl Holding {
     fn enter() -> Self {
-        Holding(HOLDS_SUBMISSIONS.with(|h| h.replace(true)))
+        let was = HOLDS_SUBMISSIONS.with(|h| h.replace(true));
+        if !was {
+            HOLDERS.fetch_add(1, Ordering::AcqRel);
+        }
+        Holding(was)
     }
 }
 
 impl Drop for Holding {
     fn drop(&mut self) {
         HOLDS_SUBMISSIONS.with(|h| h.set(self.0));
+        if !self.0 {
+            HOLDERS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// The thread lands under the landing lock alone while this lives
+/// ([`LANDS_ALONE`]).
+struct LandsAlone(bool);
+
+impl LandsAlone {
+    fn enter() -> Self {
+        LandsAlone(LANDS_ALONE.with(|h| h.replace(true)))
+    }
+}
+
+impl Drop for LandsAlone {
+    fn drop(&mut self) {
+        LANDS_ALONE.with(|h| h.set(self.0));
     }
 }
 
@@ -166,6 +207,11 @@ pub(crate) fn with_async_compute_direct<R>(on: bool, f: impl FnOnce() -> R) -> R
 pub(crate) struct Quiet<'a> {
     holding: Option<Holding>,
     held: Option<std::sync::MutexGuard<'a, u64>>,
+    /// `Host::land` too: with `MANGROVE_PIPELAND=landlock` a landing on
+    /// `mangrove-flight` does not need `Host::submitted`, so holding that
+    /// alone would not keep one (and its staging copies, and its scan of
+    /// the shared mark bitmaps) out of the quiet time.
+    land: Option<flight::LandHeld<'a>>,
     landed: bool,
 }
 
@@ -173,6 +219,7 @@ impl Drop for Quiet<'_> {
     fn drop(&mut self) {
         // Drop in strict order: thread-local flag, then submission lock, and
         // only after releasing `submitted` notify held queues if a flight landed.
+        self.land.take();
         self.holding.take();
         self.held.take();
         if self.landed {
@@ -221,6 +268,13 @@ pub(crate) struct Host {
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
+    /// The landing lock: held by every landing, from taking the flight off
+    /// the front of `flight` to its tail. Lock order: `submitted` -> `land`
+    /// -> our D3D12's encoder lock; `flight` stays a leaf. Every landing
+    /// path but `mangrove-flight` with `MANGROVE_PIPELAND=landlock` holds
+    /// `submitted` too, so a holder of `submitted` that takes it waits for
+    /// a landing under way (step 1a.4).
+    land: Mutex<()>,
     /// Per-flight-slot end-of-submission marks (`MANGROVE_PREP_AHEAD` /
     /// `MANGROVE_MAX_FLIGHTS` keep up to `MAX_FLIGHTS_CAP` submissions in flight
     /// without arming one mark while another is still executing on the GPU).
@@ -682,6 +736,36 @@ fn marked_in_place() -> (bool, bool) {
     })
 }
 
+/// A copy dropped from the copy-back list, with its widened views.
+type KeptCopy = (
+    std::sync::Arc<crate::shadow::Shadow>,
+    Vec<std::sync::Arc<crate::shadow::Widened>>,
+);
+
+/// How far `MANGROVE_INPLACE_KEEP_EXACT` goes for in-place ranges left to
+/// their marks (off by default): `1` keeps the copy (and its widened views)
+/// of every range dropped from the copy-back list alive with the submission's
+/// retired objects, as the whole-range path does, and retires a widened
+/// view's buffer instead of releasing it at once ([`crate::shadow::Widened`]);
+/// `2` also refreshes the widened views over the whole declared range.
+pub(crate) fn inplace_keep_exact() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let level = crate::switch::keep_level(
+            std::env::var_os("MANGROVE_INPLACE_KEEP_EXACT")
+                .as_deref()
+                .and_then(std::ffi::OsStr::to_str),
+        );
+        if level > 0 {
+            tracing::info!(
+                level,
+                "in-place copies left to their marks stay alive with the submission (MANGROVE_INPLACE_KEEP_EXACT)"
+            );
+        }
+        level
+    })
+}
+
 /// [`marked_in_place`], for tests.
 #[cfg(test)]
 pub(crate) fn marked_in_place_for_test() -> (bool, bool) {
@@ -1109,6 +1193,7 @@ fn create() -> windows::core::Result<Host> {
             enhanced_barriers_supported,
             fence,
             submitted: Mutex::new(0),
+            land: Mutex::new(()),
             marks: [const { OnceLock::new() }; MAX_FLIGHTS_CAP],
             split_marks: Mutex::new(Some(Vec::new())),
             barrier_lists: [const { Mutex::new(Some(Vec::new())) }; MAX_FLIGHTS_CAP],
@@ -1463,6 +1548,12 @@ pub(crate) struct HostList {
     /// list's draws or dispatches, once it has any (`crate::timing_cuts`).
     #[cfg(feature = "diagnostics")]
     timed: Mutex<Option<crate::timing_cuts::Timed>>,
+    /// `MANGROVE_HEAPSYNC_COVER=1`: the least number of a heap sync that
+    /// takes what the title wrote for this list before its release (its
+    /// `ExecuteCommandLists`, or the moment its waits were seen to hold);
+    /// 0 while it is not seen released (`crate::queue`,
+    /// `crate::prep_overlap::skip_own_sync`).
+    sync_released: std::sync::atomic::AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a host list is recorded by the
@@ -2974,6 +3065,7 @@ impl HostGpu for Host {
                 .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
                 .flatten();
             Ok(HostList {
+                sync_released: std::sync::atomic::AtomicU64::new(0),
                 allocator: Mutex::new((allocator, std::time::Instant::now())),
                 depth_bounds: self
                     .depth_bounds_supported
@@ -3036,6 +3128,26 @@ impl HostGpu for Host {
             flight::land_ahead(flight::Early::Quiet);
             return None;
         }
+        if LANDS_ALONE.with(std::cell::Cell::get) {
+            // A landing under the landing lock alone (step 1a.4) may not
+            // wait for the submission lock (lock order): it holds other
+            // threads' submissions off only if the lock is free now, and
+            // lands nothing (it is landing the one flight it may). With a
+            // preparation holding it, that one's lists are not on the queue
+            // yet; counted, as the case issue #31 is about is not excluded.
+            return match self.submitted.try_lock() {
+                Ok(held) => Some(Quiet {
+                    holding: Some(Holding::enter()),
+                    held: Some(held),
+                    land: None,
+                    landed: false,
+                }),
+                Err(_) => {
+                    crate::pipeland::note_beside(crate::pipeland::Beside::HeapMade);
+                    None
+                }
+            };
+        }
         let mut held = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let holding = Holding::enter();
         // Ensure the GPU is completely idle before descriptor heap creation /
@@ -3044,6 +3156,7 @@ impl HostGpu for Host {
         Some(Quiet {
             holding: Some(holding),
             held: Some(held),
+            land: Some(self.hold_land()),
             landed,
         })
     }
@@ -3375,7 +3488,14 @@ impl Host {
         // `MANGROVE_SYNC_LANDS=1`: behind flights, on a thread of its own
         // while this one lands those the GPU has run.
         PREP_FENCE.store(submitted + 1, Ordering::Relaxed);
-        flight::sync_lands::sync_heaps();
+        // `MANGROVE_HEAPSYNC_COVER=1`: none of its own where a finished sync
+        // (of `mangrove-prep-next`) took the ranges after everything these
+        // lists' slots depend on.
+        if !(crate::prep_overlap::skip_on()
+            && crate::prep_overlap::skip_own_sync(runs.iter().map(|l| l.sync_needs())))
+        {
+            flight::sync_lands::sync_heaps();
+        }
         // Slots left as they were while the last submission ran, because
         // the texture they now view was made meanwhile (`MANGROVE_SHOW_AFTER`).
         crate::descriptor::show_held();
@@ -3479,6 +3599,7 @@ impl Host {
             landed: landed_for_uploads,
             checked: checked_uploads,
             now: staged_now,
+            prep_staged,
         } = flight::before_texture_uploads(&heaps, &textures);
         // `MANGROVE_STAGING_BEHIND=1`: the textures left for the landing of
         // the flight in the air are staged by it, not here.
@@ -3490,11 +3611,12 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let uploading =
             crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::UploadsUs);
-        let uploads = crate::bindless::uploads_for_slot_with_work(
+        let uploads = crate::bindless::uploads_for_slot_staged(
             flight_slot,
             &heaps,
             &textures,
             checked_uploads,
+            &prep_staged,
         );
         #[cfg(feature = "diagnostics")]
         drop(uploading);
@@ -3617,6 +3739,10 @@ impl Host {
         drop(barrier_pool);
         batch.flush();
         batch.finish_gpu_writes();
+        // PIPELAND2 (`MANGROVE_PIPELAND=shown`): host copies showing what the
+        // flights ahead write, made or passed by since the refresh queued at
+        // the start, are taken too.
+        flight::shown_again();
         clock.lap(Phase::Refreshes);
         #[cfg(feature = "diagnostics")]
         batch.log_refreshes(submitted + 1, runs.len());
@@ -3820,7 +3946,7 @@ impl Host {
         if peek {
             flight::peeked(crate::shadow::peek_marks().len());
         } else {
-            crate::shadow::copy_back_marks_for(&withheld, withholding, scan_memory);
+            crate::shadow::copy_back_marks_upto(&withheld, withholding, scan_memory, done);
         }
         // Texture views left null that shaders read: made for what follows.
         let read = if peek {
@@ -3862,8 +3988,10 @@ impl Host {
         // widened views keeps its whole ranges unless
         // `MANGROVE_INPLACE_MARKED_WIDENED=1`. Why the others are marked
         // whole is counted ([`log_in_place_whole`]).
+        let mut kept_copies: Vec<KeptCopy> = Vec::new();
         {
             let (marks_on, widened_ok) = (marked_in_place_only(), marked_in_place_widened());
+            let keep_level = inplace_keep_exact();
             let mut i = 0;
             back.retain(|(shadow, address, len, goes_back)| {
                 let marked = marked_only[i];
@@ -3880,6 +4008,15 @@ impl Host {
                 ) {
                     None => {
                         IN_PLACE_LEFT.fetch_add(*len as u64, Ordering::Relaxed);
+                        if keep_level > 0 {
+                            // The copy leaves the list the submission retires, and
+                            // its widened views (read by flights still in the air)
+                            // are held by nothing else once their lists are gone.
+                            kept_copies.push((shadow.clone(), shadow.widened_arcs()));
+                            if keep_level > 1 {
+                                shadow.refresh_widened_range(*address, *len);
+                            }
+                        }
                         false
                     }
                     Some(why) => {
@@ -3913,10 +4050,10 @@ impl Host {
                     let (shadow, items) = &groups[i];
                     for &(address, len, goes_back) in items {
                         if goes_back {
-                            let written = shadow.copy_back(address, len);
+                            let written = shadow.copy_back_for(address, len, done);
                             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
                         } else {
-                            shadow.keep_writes(address, len);
+                            shadow.keep_writes_for(address, len, done);
                             crate::memory::note_withheld(len as u64);
                             crate::memory::drop_withheld(address, len);
                         }
@@ -3926,10 +4063,10 @@ impl Host {
                 for (shadow, address, len, goes_back) in &back {
                     let (address, len) = (*address, *len);
                     if *goes_back {
-                        let written = shadow.copy_back(address, len);
+                        let written = shadow.copy_back_for(address, len, done);
                         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
                     } else {
-                        shadow.keep_writes(address, len);
+                        shadow.keep_writes_for(address, len, done);
                         crate::memory::note_withheld(len as u64);
                         crate::memory::drop_withheld(address, len);
                     }
@@ -3939,10 +4076,10 @@ impl Host {
             for (shadow, address, len, goes_back) in &back {
                 let (address, len) = (*address, *len);
                 if *goes_back {
-                    let written = shadow.copy_back(address, len);
+                    let written = shadow.copy_back_for(address, len, done);
                     COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
                 } else {
-                    shadow.keep_writes(address, len);
+                    shadow.keep_writes_for(address, len, done);
                     crate::memory::note_withheld(len as u64);
                     crate::memory::drop_withheld(address, len);
                 }
@@ -3976,7 +4113,7 @@ impl Host {
         // copies and retired GPU objects stay alive across `bury_lag`
         // submissions (~2 frames by default) so D3DMetal/AGX never faults on
         // recently retired buffer or texture virtual addresses.
-        retire_any((batch, back, withheld, heaps));
+        retire_any((batch, back, withheld, heaps, kept_copies));
         advance_retired(done);
         self.log_messages();
     }
@@ -6185,6 +6322,30 @@ impl HostList {
         self.deferred().waits.push(wait);
     }
 
+    /// `MANGROVE_HEAPSYNC_COVER=1`: the list is submitted again; not seen
+    /// released until the queues see it so ([`Self::note_released`]).
+    pub(crate) fn submitted_for_sync(&self) {
+        self.sync_released.store(0, Ordering::SeqCst);
+    }
+
+    /// `MANGROVE_HEAPSYNC_COVER=1`: seen released now, when a sync numbered
+    /// `needs` (`crate::prep_overlap::released_now`) or later takes what the
+    /// title wrote for it.
+    pub(crate) fn note_released(&self, needs: u64) {
+        let _ = self.sync_released.compare_exchange(0, needs, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    /// `MANGROVE_HEAPSYNC_COVER=1`: whether it was seen released.
+    pub(crate) fn seen_released(&self) -> bool {
+        self.sync_released.load(Ordering::SeqCst) != 0
+    }
+
+    /// `MANGROVE_HEAPSYNC_COVER=1`: the least number of a sync covering it
+    /// (0: not seen released).
+    pub(crate) fn sync_needs(&self) -> u64 {
+        self.sync_released.load(Ordering::SeqCst)
+    }
+
     /// The memory values the list waits for before it starts.
     pub(crate) fn waits(&self) -> Vec<crate::hold::ValueWait> {
         self.deferred().waits.clone()
@@ -7024,7 +7185,7 @@ impl HostList {
                             batch.flush();
                         }
                     }
-                    shadow.writing(*address, *len, *marked);
+                    shadow.writing_for(*address, *len, *marked, preparing_owner());
                     // Constants among these bytes are the shaders' from
                     // here on, which no snapshot holds.
                     if rewritten_on {
@@ -7798,14 +7959,15 @@ impl Batch {
         // `MANGROVE_FLIGHT_LEDGER`: the writes are made by the landing of the
         // flight in the air, after its copy-back; refreshes that meet what it
         // writes land it as ever (`flush_work`).
-        if flight::defer_declared_writes(&mut writes) {
+        let owner = preparing_owner();
+        if flight::defer_declared_writes(&mut writes, owner) {
             self.flush();
             return;
         }
         flight::land_ahead(flight::Early::Overlap);
         self.flush();
         for (shadow, address, len, marked) in writes {
-            shadow.writing(address, len, marked);
+            shadow.writing_for(address, len, marked, owner);
         }
     }
 
@@ -9801,6 +9963,9 @@ struct Presenter {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    /// The colour space the swap chain shows its buffers in
+    /// (`DXGI_COLOR_SPACE_TYPE`; set only with `MANGROVE_PRESENT_HDR`).
+    space: i32,
     copy: HostList,
     hwnd: HWND,
     meter: Meter,
@@ -10410,7 +10575,9 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
-        let target = client_size(p.hwnd).unwrap_or(native);
+        let target = client_size(p.hwnd)
+            .map(|c| crate::composite::scaled_target(c, crate::composite::present_scale()))
+            .unwrap_or(native);
         let size = crate::composite::output_size_for_target(native, target);
         // The grade works on what a UNORM view reads (`swap_format`).
         let grade =
@@ -10537,6 +10704,33 @@ impl Host {
                     tracing::warn!(error = %e, width, height, format = format.0, "swap chain not resized");
                     return None;
                 }
+            }
+        }
+        // HDR presentation (`MANGROVE_PRESENT_HDR`): the swap chain shows the
+        // shown plane's own colour space (HDR10 on an RGB10A2 layer tagged
+        // BT.2100 PQ with EDR on) where its format carries it, else SDR.
+        if crate::present_hdr::mode() == crate::present_hdr::Mode::Pq {
+            let want = crate::present_hdr::layer_space(format.0, crate::present_hdr::shown_space());
+            if p.space != want {
+                // SAFETY: our swap chain; its buffers are already in `format`.
+                match unsafe { p.swap_chain.SetColorSpace1(DXGI_COLOR_SPACE_TYPE(want)) } {
+                    Ok(()) => tracing::info!(
+                        frame,
+                        format = format.0,
+                        space = want,
+                        plane_space = crate::present_hdr::shown_space(),
+                        "HDR presentation: the swap chain's colour space"
+                    ),
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        frame,
+                        format = format.0,
+                        space = want,
+                        "HDR presentation: the swap chain refused the colour space"
+                    ),
+                }
+                // Not asked again every frame after a refusal.
+                p.space = want;
             }
         }
         let state = D3D12_RESOURCE_STATES(state as i32);
@@ -11056,6 +11250,7 @@ impl Host {
                 width,
                 height,
                 format,
+                space: crate::present_hdr::SPACE_SDR,
                 copy,
                 hwnd,
                 meter: Meter::new(),
@@ -11236,6 +11431,15 @@ pub(super) static SUBMISSIONS_BEGUN: std::sync::atomic::AtomicU64 =
 /// ahead of [`submissions_done`], the GPU may still run the newest ones.
 pub(crate) fn submissions_begun() -> u64 {
     SUBMISSIONS_BEGUN.load(Ordering::Acquire)
+}
+
+/// The owner (`crate::pipeland::owners`) of what the preparation running now
+/// declares on host copies: above the fence value of every submission
+/// handed to the queue before it, and at most its own (a preparation runs
+/// under `Host::submitted`, before its launch counts it; a mark probe
+/// between them only raises its own value).
+pub(crate) fn preparing_owner() -> u64 {
+    submissions_begun() + 1
 }
 
 /// How many host submissions a retired GPU object or recycled command list

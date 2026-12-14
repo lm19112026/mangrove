@@ -530,6 +530,32 @@ pub(crate) fn early(p: &Arc<Pending>) {
     }
 }
 
+/// Draws dropped since the start because their pipeline was not made within
+/// the frame's graphics budget ([`wait`]).
+static BUDGET_DROPS: AtomicU64 = AtomicU64::new(0);
+/// Draws that waited half a second or more for a cold pipeline under
+/// `MANGROVE_PIPELINE_DRAWS_WAIT=1`, since the start.
+static LONG_DRAW_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// `MANGROVE_PIPELINE_DRAWS_WAIT=1` (off by default): a draw waits for its
+/// cold pipeline as a compute dispatch does (until it is made, unless the
+/// compiler stalls on it: [`COMPUTE_BUDGET`]), instead of being dropped once
+/// the frame's graphics budget ([`super::schedule::GRAPHICS_BUDGET`], half a
+/// second) is spent: no draw of the title is left out for want of a pipeline
+/// that is being made. The frame waits that much longer instead.
+pub(crate) fn draws_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MANGROVE_PIPELINE_DRAWS_WAIT");
+        if on {
+            tracing::info!(
+                "MANGROVE_PIPELINE_DRAWS_WAIT=1: draws wait for their cold pipelines until made (no frame budget, no drop)"
+            );
+        }
+        on
+    })
+}
+
 /// Waits for `p` while frame `frame` has budget left. Compute pipelines with
 /// `MANGROVE_SYNC_COMPUTE_PSO` enabled wait until they are made (unless the
 /// compiler stalls on one, or `MANGROVE_COMPUTE_FRAME_BUDGET` bounds the
@@ -540,9 +566,10 @@ fn wait(p: &Pending, frame: u64) {
     const LONG_COMPUTE_WAIT: Duration = Duration::from_millis(500);
     /// Compute waits that long, since the start.
     static LONG_COMPUTE_WAITS: AtomicU64 = AtomicU64::new(0);
+    let sync = p.compute || draws_wait();
     let outcome = BUDGETS.wait_for(
         frame,
-        p.compute,
+        sync,
         || {
             p.making_since
                 .get()
@@ -551,7 +578,32 @@ fn wait(p: &Pending, frame: u64) {
         || p.made.get().is_some(),
         &DONE,
     );
-    if outcome.compute_timed_out && !p.compute_dropped.swap(true, Ordering::Relaxed) {
+    if !outcome.ready && !p.compute && p.made.get().is_none() {
+        // A draw whose pipeline was not made within the frame's graphics
+        // budget: dropped by its caller (`ready` returns `None`).
+        let n = BUDGET_DROPS.fetch_add(1, Ordering::Relaxed);
+        if n < 64 || n.is_power_of_two() {
+            tracing::warn!(
+                shaders = ?p.shaders,
+                frame,
+                waited_ms = outcome.waited.as_millis() as u64,
+                drops_so_far = n + 1,
+                "a draw dropped: its cold pipeline was not made within the frame's graphics budget (MANGROVE_PIPELINE_DRAWS_WAIT=1 waits instead)"
+            );
+        }
+    }
+    if !p.compute && sync && outcome.ready && outcome.waited >= LONG_COMPUTE_WAIT {
+        let n = LONG_DRAW_WAITS.fetch_add(1, Ordering::Relaxed);
+        if n < 64 || n.is_power_of_two() {
+            tracing::info!(
+                shaders = ?p.shaders,
+                frame,
+                waited_ms = outcome.waited.as_millis() as u64,
+                "a draw waited for its cold pipeline (MANGROVE_PIPELINE_DRAWS_WAIT=1, not dropped)"
+            );
+        }
+    }
+    if p.compute && outcome.compute_timed_out && !p.compute_dropped.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             shaders = ?p.shaders,
             frame,
@@ -560,7 +612,7 @@ fn wait(p: &Pending, frame: u64) {
             "compute dispatch dropped: pipeline was not ready within the compute wait budget"
         );
     }
-    if outcome.used_compute_budget && outcome.ready && outcome.waited >= LONG_COMPUTE_WAIT {
+    if p.compute && outcome.used_compute_budget && outcome.ready && outcome.waited >= LONG_COMPUTE_WAIT {
         let n = LONG_COMPUTE_WAITS.fetch_add(1, Ordering::Relaxed);
         if n < 64 || n.is_power_of_two() {
             tracing::info!(
@@ -571,7 +623,7 @@ fn wait(p: &Pending, frame: u64) {
             );
         }
     }
-    if outcome.pipeline_timed_out && !p.compute_given_up.swap(true, Ordering::Relaxed) {
+    if p.compute && outcome.pipeline_timed_out && !p.compute_given_up.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             shaders = ?p.shaders,
             budget_secs = COMPUTE_BUDGET.as_secs(),

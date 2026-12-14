@@ -158,8 +158,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // Direct title memory: the lookups made for these lists see the
         // arena's changes the title made before it submitted them.
         crate::direct::submitting();
+        // `MANGROVE_HEAPSYNC_COVER=1`: each segment is seen released below.
+        let skip = crate::prep_overlap::skip_on();
         for &l in lists {
             for segment in crate::list::segments(l) {
+                if skip {
+                    segment.submitted_for_sync();
+                }
                 let waits = segment.waits();
                 // Whose queue it is, for a flight cut over two host queues
                 // (`MANGROVE_ASYNC_QUEUE=1`, `host::split`).
@@ -171,6 +176,12 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             }
         }
         account().submissions += 1;
+        // `MANGROVE_HEAPSYNC_COVER=1`: the segments nothing holds back are
+        // released now, after the title wrote their slots (and those it held
+        // back before, whose waits hold now).
+        if skip {
+            note_released(&held);
+        }
         // `MANGROVE_SYNC_AT_ECL=1`: the heap sync for what the title wrote
         // starts now, beside the flight in the air.
         crate::prep_overlap::at_submit();
@@ -199,6 +210,86 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::Relaxed) {
         tracing::warn!(count, "command lists submitted; no host GPU runs them");
+    }
+}
+
+/// `MANGROVE_HEAPSYNC_COVER=1`: the held list segments nothing holds back
+/// any more (`crate::hold::Held::visit_released`) are seen released now: a
+/// sync that begins after this takes what the title wrote for them, which it
+/// did before their release (`crate::prep_overlap`). Each release is noted
+/// after it was seen. A segment taken before it was seen released has its
+/// own sync at its preparation.
+///
+/// `MANGROVE_HEAPSYNC_COVER_CHAIN=1`: a segment whose waits GPU work already
+/// released meets (a released segment's bottom-of-pipe write, a flight in the
+/// air asked without waiting for its lock) is released now too
+/// (`crate::hold::Held::visit_released_with`).
+#[cfg(windows)]
+fn note_released(held: &Holding) {
+    let walking = std::time::Instant::now();
+    if crate::prep_overlap::chain_on() {
+        let host = crate::host::host();
+        let in_air = |w: &crate::hold::ValueWait| host.is_some_and(|h| h.in_air_bop_writes_now(w));
+        let visited = note_released_chained(held, &in_air);
+        crate::prep_overlap::note_chain(visited.via_held, visited.via_elsewhere, false);
+    } else {
+        let _ = held.visit_released(
+            &read_value,
+            &held_fence,
+            &|s| s.seen_released(),
+            &mut |s| s.note_released(crate::prep_overlap::released_now()),
+        );
+    }
+    crate::prep_overlap::note_walk(walking.elapsed().as_nanos() as u64);
+}
+
+/// `MANGROVE_HEAPSYNC_COVER_CHAIN=1`: the release walk with waits met by
+/// released segments of the queues or by `elsewhere`.
+#[cfg(windows)]
+pub(crate) fn note_released_chained(
+    held: &Holding,
+    elsewhere: &dyn Fn(&crate::hold::ValueWait) -> bool,
+) -> crate::hold::Visited {
+    let will_write =
+        |s: &std::sync::Arc<crate::host::HostList>, w: &crate::hold::ValueWait| s.will_write(w);
+    held.visit_released_with(
+        &read_value,
+        &held_fence,
+        &|s| s.seen_released(),
+        &mut |s| s.note_released(crate::prep_overlap::released_now()),
+        Some(&crate::hold::Chain {
+            will_write: &will_write,
+            elsewhere,
+        }),
+    )
+}
+
+/// `MANGROVE_HEAPSYNC_COVER_CHAIN=1`, on the submit worker as it takes a
+/// piece (`taken`) from the queues: the held segments whose waits the piece,
+/// a flight in the air or a released segment writes are released now.
+#[cfg(windows)]
+fn note_released_at_take(held: &Holding, taken: &[(std::sync::Arc<crate::host::HostList>, bool)]) {
+    let walking = std::time::Instant::now();
+    // The piece itself is released: the pump took it with its waits met.
+    for (s, _) in taken {
+        s.note_released(crate::prep_overlap::released_now());
+    }
+    let host = crate::host::host();
+    let elsewhere = |w: &crate::hold::ValueWait| {
+        taken.iter().any(|(s, _)| s.will_write(w))
+            || host.is_some_and(|h| h.in_air_bop_writer(w).is_some())
+    };
+    let visited = note_released_chained(held, &elsewhere);
+    crate::prep_overlap::note_chain(visited.via_held, visited.via_elsewhere, true);
+    crate::prep_overlap::note_walk(walking.elapsed().as_nanos() as u64);
+}
+
+/// `MANGROVE_HEAPSYNC_COVER=1`: a fence moved on the CPU (the title's
+/// Signal): the held segments it lets go are seen released now.
+#[cfg(windows)]
+pub(crate) fn note_released_after_signal() {
+    if crate::prep_overlap::skip_on() {
+        note_released(&held());
     }
 }
 
@@ -879,6 +970,13 @@ fn pump_ready_under_drain(why: Why) -> bool {
                     &can_join,
                     coalesce_pieces() && !crate::host::async_compute_enabled(),
                 );
+                // `MANGROVE_HEAPSYNC_COVER_CHAIN=1`: what waits for this
+                // piece's (or the flights in the air's) writes is released now.
+                if crate::prep_overlap::chain_on()
+                    && let Some(Ready::Segments { segments, .. }) = &item
+                {
+                    note_released_at_take(&held, segments);
+                }
                 if item.is_none() && !held.is_empty() {
                     start_held_timer();
                 }
@@ -986,7 +1084,18 @@ fn pump_ready_under_drain(why: Why) -> bool {
                     crate::copystat::add(crate::copystat::C::PumpExecutes, 1);
                     let waits = std::mem::take(&mut waits);
                     if crate::host::flight1_enabled() {
-                        host.execute_flight1_on(run_segments, barriers, use_async, &waits);
+                        // `MANGROVE_SLICE=1`: with no flight in the air, the
+                        // part runs as growing slices; the waits at the
+                        // head of the first.
+                        if crate::slice::enabled() && !host.has_in_flight() {
+                            let mut waits = Some(waits);
+                            crate::slice::run_sliced(run_segments, barriers, |s, b| {
+                                let w = waits.take().unwrap_or_default();
+                                host.execute_flight1_on(s, b, use_async, &w);
+                            });
+                        } else {
+                            host.execute_flight1_on(run_segments, barriers, use_async, &waits);
+                        }
                     } else {
                         host.execute_sync_segments(run_segments, barriers);
                     }
@@ -1045,6 +1154,9 @@ fn pump_unlocked(why: Why) {
     waits.acquired();
     let _on = OnSubmit::enter();
     let entered = std::time::Instant::now();
+    if crate::timeline::critpath_on() {
+        DRAIN_LOCKED.with(|c| c.set(Some(entered)));
+    }
     pump_ready_under_drain(why);
     add_run(why, entered);
 }
@@ -1084,6 +1196,51 @@ pub(crate) fn drain_submit(why: Why) {
         }
     }
     add_run(why, entered);
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// `MANGROVE_CRITPATH=1`: when this thread's last drain took the pump
+    /// lock (the PresentX record takes it).
+    static DRAIN_LOCKED: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `MANGROVE_CRITPATH=1`: one PresentX's record, made when it returns.
+#[cfg(windows)]
+struct PresentRecord {
+    enter: Option<std::time::Instant>,
+    drained: Option<std::time::Instant>,
+}
+
+#[cfg(windows)]
+impl PresentRecord {
+    fn enter() -> Self {
+        let on = crate::timeline::critpath_on();
+        if on {
+            DRAIN_LOCKED.with(|c| c.set(None));
+        }
+        Self {
+            enter: on.then(std::time::Instant::now),
+            drained: None,
+        }
+    }
+
+    fn drained(&mut self) {
+        if self.enter.is_some() {
+            self.drained = Some(std::time::Instant::now());
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PresentRecord {
+    fn drop(&mut self) {
+        if let Some(enter) = self.enter {
+            let locked = DRAIN_LOCKED.with(std::cell::Cell::take);
+            crate::timeline::present(enter, locked, self.drained);
+        }
+    }
 }
 
 /// Called by synchronous `Host::execute` callers (`present`, `resource.rs`,
@@ -2179,15 +2336,36 @@ fn plane_resources(planes: u32, plane: *const Plane) -> (Vec<Vec<This>>, bool) {
     (all, sdr_alternate)
 }
 
+/// The first plane's `ColorSpace` (byte offset 0x28, as in the public Xbox
+/// HDR10 sample's layout) as a colour space a layer shows
+/// ([`crate::present_hdr::plane_space`]), else unknown.
+#[cfg(windows)]
+fn first_plane_space(planes: u32, plane: *const Plane) -> i32 {
+    let mut b = [0u8; 8];
+    if planes == 0
+        || plane.is_null()
+        || !crate::host::read_into((plane as usize + 0x28) as *const u8, &mut b)
+    {
+        return crate::present_hdr::SPACE_UNKNOWN;
+    }
+    crate::present_hdr::plane_space(u64::from_le_bytes(b))
+}
+
 /// Logs when the available planes or selected picture change: each plane's
 /// resources as (width, height, host format) (#15: the first plane held a
 /// black 1920x1080 texture while a larger render target held the picture).
 #[cfg(windows)]
-fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], selected: Option<usize>) {
+fn log_planes(
+    frame: u64,
+    planes: u32,
+    found: &[Vec<This>],
+    selected: Option<usize>,
+    first_space: i32,
+) {
     use std::sync::Mutex;
     /// A resource's width, height and host format.
     type Shown = (u64, u32, i32);
-    type PlaneReport = (u32, Vec<Vec<Shown>>, Option<usize>);
+    type PlaneReport = (u32, Vec<Vec<Shown>>, Option<usize>, i32);
     static LAST: Mutex<Option<PlaneReport>> = Mutex::new(None);
     let sizes: Vec<Vec<Shown>> = found
         .iter()
@@ -2204,16 +2382,17 @@ fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], selected: Option<usi
                 .collect()
         })
         .collect();
-    let now = Some((planes, sizes, selected));
+    let now = Some((planes, sizes, selected, first_space));
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if *last != now {
-        let (planes, sizes, selected) = now.as_ref().expect("just set");
+        let (planes, sizes, selected, first_space) = now.as_ref().expect("just set");
         tracing::info!(
             frame,
             planes,
             found = sizes.len(),
             selected = ?selected,
             resources = ?sizes,
+            first_plane_color_space = first_space,
             "presented planes: each plane's resources as (width, height, format), and the selected source if usable"
         );
         *last = now;
@@ -2687,11 +2866,41 @@ pub(crate) fn hang_state() -> String {
     let work = crate::hang::try_state(&SUBMIT_WORK.0, "mangrove-submit's work flag", |w| {
         format!("asked {w}")
     });
-    let held = crate::hang::try_state(&HELD, "HELD", |_| String::new());
+    // What each queue holds and what its head waits for: a title wait for
+    // GPU work we hold back shows here (the fence values are read without
+    // a lock, as the title reads them).
+    let held = crate::hang::try_state(&HELD, "HELD", |h| {
+        let lines = h.hang_lines(&read_value, &|f| crate::fence::value(f as This), &|q| {
+            format!("{q:#x} (type {})", kind(q))
+        });
+        if lines.is_empty() {
+            "nothing held".to_string()
+        } else {
+            lines.join("; ")
+        }
+    });
     format!(
         "queues: {drain}; {work}; {held}; frames presented {}",
         FRAMES.load(Ordering::Relaxed)
     )
+}
+
+/// For the hang watchdog ([`crate::fence::describe_word`]): what the queues
+/// hold that names `fence`, the queues' lock only tried.
+#[cfg(windows)]
+pub(crate) fn held_mentions(fence: usize) -> String {
+    match HELD.try_lock() {
+        Ok(h) => {
+            let m = h.mentions(fence, &|q| format!("{q:#x} (type {})", kind(q)));
+            if m.is_empty() {
+                "the queues hold nothing that names it".to_string()
+            } else {
+                format!("the queues hold: {}", m.join("; "))
+            }
+        }
+        Err(std::sync::TryLockError::Poisoned(_)) => "the queues' lock is poisoned".to_string(),
+        Err(std::sync::TryLockError::WouldBlock) => "the queues' lock is held".to_string(),
+    }
 }
 
 /// The frame report's line for [`QUEUED_PRESENTS`]: nothing unless presents
@@ -2803,6 +3012,8 @@ extern "system" fn present(
     // The title's own time starts when this returns (`TitleGap`).
     #[cfg(windows)]
     let _returning = PresentReturning;
+    #[cfg(windows)]
+    let mut _record = PresentRecord::enter();
     crate::cores::presenting();
     crate::title_split::presented();
     #[cfg(feature = "diagnostics")]
@@ -2815,6 +3026,7 @@ extern "system" fn present(
     #[cfg(windows)]
     if present_queued() && FRAMES.load(Ordering::Relaxed) > 0 && crate::host::host().is_some() {
         let (found, sdr_alternate) = plane_resources(planes, plane_parameters);
+        let first_space = first_plane_space(planes, plane_parameters);
         for &r in found.iter().flatten() {
             object::add_ref(r);
         }
@@ -2832,7 +3044,7 @@ extern "system" fn present(
                 .iter()
                 .map(|p| p.iter().map(|&r| r as This).collect())
                 .collect();
-            show(planes, &found, sdr_alternate, false, fg_snap);
+            show(planes, &found, sdr_alternate, first_space, false, fg_snap);
             for &r in found.iter().flatten() {
                 object::release_ref(r);
             }
@@ -2847,6 +3059,7 @@ extern "system" fn present(
         note_drain(Drain::Present);
         let _frame_piece = crate::slow_frames::timed(crate::slow_frames::Counter::PresentDrain);
         drain_submit(Why::Present);
+        _record.drained();
     } else {
         pump_held(Why::Present);
     }
@@ -2854,17 +3067,22 @@ extern "system" fn present(
     pump_held(Why::Present);
     #[cfg(windows)]
     let (found, sdr_alternate) = plane_resources(planes, plane_parameters);
+    #[cfg(windows)]
+    let first_space = first_plane_space(planes, plane_parameters);
     #[cfg(not(windows))]
     let (found, sdr_alternate): (Vec<Vec<This>>, bool) = {
         let _ = (this, plane_parameters);
         (Vec::new(), false)
     };
+    #[cfg(not(windows))]
+    let first_space = crate::present_hdr::SPACE_UNKNOWN;
     #[cfg(windows)]
     let fg_snap = crate::external::take_latest_framegen_snapshot();
     show(
         planes,
         &found,
         sdr_alternate,
+        first_space,
         true,
         #[cfg(windows)]
         fg_snap,
@@ -2934,6 +3152,7 @@ fn show(
     planes: u32,
     found: &[Vec<This>],
     sdr_alternate: bool,
+    first_space: i32,
     drained: bool,
     #[cfg(windows)] fg_snap: Option<crate::external::FrameGenSnapshot>,
 ) {
@@ -2945,7 +3164,7 @@ fn show(
     #[cfg(windows)]
     account_frame(frame, drained);
     #[cfg(not(windows))]
-    let _ = (planes, found, sdr_alternate, drained);
+    let _ = (planes, found, sdr_alternate, first_space, drained);
     #[cfg(windows)]
     crate::shadow::trim_pools();
     if frame.is_power_of_two() {
@@ -3001,10 +3220,30 @@ fn show(
     let mut black_frame = false;
     #[cfg(not(windows))]
     let black_frame = false;
+    // With HDR presentation (`MANGROVE_PRESENT_HDR`) the HDR10 plane is
+    // shown, not its SDR copy for game DVR.
     #[cfg(windows)]
-    let (shown, picture) = shown_plane(found, sdr_alternate);
+    let hdr = crate::present_hdr::mode() == crate::present_hdr::Mode::Pq;
     #[cfg(windows)]
-    log_planes(frame, planes, found, picture.as_ref().map(|_| shown));
+    let (shown, picture) = shown_plane(found, sdr_alternate && !hdr);
+    #[cfg(windows)]
+    log_planes(
+        frame,
+        planes,
+        found,
+        picture.as_ref().map(|_| shown),
+        first_space,
+    );
+    // The shown plane's colour space, for the swap chain: the SDR copy's is
+    // G22/BT.709 by its detection; another plane's is not known.
+    #[cfg(windows)]
+    if hdr {
+        crate::present_hdr::set_shown_space(if shown == 0 {
+            first_space
+        } else {
+            crate::present_hdr::SPACE_SDR
+        });
+    }
     #[cfg(windows)]
     if let Some((resource, picture)) = picture
         && let Some(host) = crate::host::host()
@@ -3017,7 +3256,21 @@ fn show(
         let state = picture.state.swap(COPY_SOURCE, Relaxed);
         // The other plane's first resource, blended over the picture unless
         // `MANGROVE_PRESENT_COMPOSITE=0` (#15: the 4K UI on Series S).
-        let other = (found.len() == 2 && !sdr_alternate)
+        // An HDR10 plane is not blended with another (an SDR copy of it, or
+        // UI in another colour space, would be mixed into PQ code values):
+        // the planes line above tells what the other one is.
+        let hdr10_alone = hdr && first_space == crate::present_hdr::SPACE_HDR10;
+        if hdr10_alone && found.len() > 1 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    planes = found.len(),
+                    sdr_alternate,
+                    "HDR presentation: only the HDR10 plane is shown; the others are not blended over it"
+                );
+            });
+        }
+        let other = (found.len() == 2 && !sdr_alternate && !hdr10_alone)
             .then(|| found[1 - shown].first().copied())
             .flatten()
             .filter(|&o| o != resource && crate::composite::wanted())

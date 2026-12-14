@@ -142,6 +142,9 @@ pub(crate) struct ArmWork {
     pub(crate) heaps: Vec<std::sync::Arc<crate::bindless::Viewed>>,
     /// Where the copies armed go, for the new flight to disarm when it lands.
     pub(crate) sink: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<crate::shadow::Shadow>>>>,
+    /// The new flight's fence value: the owner of what it arms
+    /// (`crate::pipeland::owners`).
+    pub(crate) flight: u64,
 }
 
 /// What a preparation left for a landing.
@@ -153,8 +156,8 @@ pub(crate) enum Effect {
     /// The arming of the new flight.
     Arm(ArmWork),
     /// Declared writes of the new flight into copies the flight ahead
-    /// writes.
-    Writing(Vec<DeclaredWrite>),
+    /// writes, with their owner (`crate::host::preparing_owner`).
+    Writing(u64, Vec<DeclaredWrite>),
     /// Refreshes of host copies over memory the flight ahead writes
     /// (`MANGROVE_REFRESH_BEHIND=1`): the bytes are copied from title
     /// memory after its copy-back.
@@ -171,7 +174,7 @@ impl Effect {
             Effect::Read(..) => Kind::Fill,
             Effect::Stage(_) => Kind::TextureStage,
             Effect::Arm(_) => Kind::Arm,
-            Effect::Writing(_) => Kind::Writing,
+            Effect::Writing(..) => Kind::Writing,
             Effect::Refresh(_) => Kind::Refresh,
         }
     }
@@ -181,7 +184,7 @@ impl Effect {
         match self {
             Effect::Read(_, q) => (q.src, q.len),
             Effect::Stage(l) => l.range(),
-            Effect::Arm(_) | Effect::Writing(_) | Effect::Refresh(_) => (0, 0),
+            Effect::Arm(_) | Effect::Writing(..) | Effect::Refresh(_) => (0, 0),
         }
     }
 }
@@ -243,6 +246,16 @@ impl Ledger {
         })
     }
 
+    /// The title memory its reads and stagings read (`[at, at + len)`), for
+    /// the preparation's checks while its flight is landing (step 1a.4).
+    pub(crate) fn sources(&self) -> Vec<(usize, usize)> {
+        self.entries
+            .iter()
+            .map(|e| e.effect.source())
+            .filter(|&(_, len)| len > 0)
+            .collect()
+    }
+
     /// Drops the staging (run early by the mark probe of a landing: it must
     /// not run again), keeps the reads (which run again after it).
     pub(crate) fn drop_stages(&mut self) {
@@ -256,6 +269,21 @@ impl Ledger {
             .iter()
             .filter(|e| matches!(e.effect, Effect::Stage(_)))
             .count()
+    }
+
+    /// Its effects by kind (`MANGROVE_PIPELAND=count`).
+    pub(crate) fn kind_counts(&self) -> crate::pipeland::LedgerKinds {
+        let mut k = crate::pipeland::LedgerKinds::default();
+        for e in &self.entries {
+            match e.effect.kind() {
+                Kind::Snapshot | Kind::Fill => k.reads += 1,
+                Kind::TextureStage => k.stages += 1,
+                Kind::Arm => k.arms += 1,
+                Kind::Writing => k.writings += 1,
+                Kind::Refresh => k.refreshes += 1,
+            }
+        }
+        k
     }
 
     #[cfg(test)]
@@ -412,7 +440,7 @@ pub(super) fn activate(host: &super::Host, ledger: &Ledger) {
         .iter()
         .filter_map(|e| match &e.effect {
             Effect::Read(_, q) => Some((*q, e.epoch)),
-            Effect::Stage(_) | Effect::Arm(_) | Effect::Writing(_) | Effect::Refresh(_) => None,
+            Effect::Stage(_) | Effect::Arm(_) | Effect::Writing(..) | Effect::Refresh(_) => None,
         })
         .collect();
     let stages: Vec<&staging_behind::Late> = ledger
@@ -420,7 +448,7 @@ pub(super) fn activate(host: &super::Host, ledger: &Ledger) {
         .iter()
         .filter_map(|e| match &e.effect {
             Effect::Stage(l) => Some(l),
-            Effect::Read(..) | Effect::Arm(_) | Effect::Writing(_) | Effect::Refresh(_) => None,
+            Effect::Read(..) | Effect::Arm(_) | Effect::Writing(..) | Effect::Refresh(_) => None,
         })
         .collect();
     if on {
@@ -509,10 +537,10 @@ pub(super) fn activate(host: &super::Host, ledger: &Ledger) {
     // kept or pages armed now, after the copy-back of this flight.
     let mut writings = 0u64;
     for e in &ledger.entries {
-        if let Effect::Writing(list) = &e.effect {
+        if let Effect::Writing(owner, list) = &e.effect {
             let t = std::time::Instant::now();
             for (shadow, address, len, marked) in list {
-                shadow.writing(*address, *len, *marked);
+                shadow.writing_for(*address, *len, *marked, *owner);
             }
             writings += 1;
             if on {
@@ -530,7 +558,7 @@ pub(super) fn activate(host: &super::Host, ledger: &Ledger) {
     for e in &ledger.entries {
         if let Effect::Arm(work) = &e.effect {
             let t = std::time::Instant::now();
-            let armed = super::arm_undeclared(&work.segments, &work.heaps);
+            let armed = super::arm_undeclared(&work.segments, &work.heaps, work.flight);
             *work.sink.lock().unwrap_or_else(|e| e.into_inner()) = armed;
             armings += 1;
             if on {

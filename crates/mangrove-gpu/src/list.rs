@@ -975,6 +975,9 @@ extern "system" fn close(this: This) -> HRESULT {
     if !defer::close(this) {
         close_now(this);
     }
+    // `MANGROVE_CRITPATH=1`: when the title had its lists ready.
+    #[cfg(windows)]
+    crate::timeline::list_closed();
     S_OK
 }
 
@@ -990,6 +993,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    // `MANGROVE_CRITPATH=1`: when the title began recording.
+    #[cfg(windows)]
+    crate::timeline::list_reset();
     #[cfg(windows)]
     {
         // What it recorded is translated first (`defer`); the next

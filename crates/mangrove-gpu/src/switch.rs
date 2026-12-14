@@ -63,3 +63,23 @@ mod tests {
         assert!(on_by_default("MANGROVE_TEST_DEFINITELY_UNSET_SWITCH"));
     }
 }
+
+/// `MANGROVE_INPLACE_KEEP_EXACT` from the variable's value: unset or `0` is off,
+/// `2` is the widened refresh too, anything else is `1`.
+pub(crate) fn keep_level(value: Option<&str>) -> u8 {
+    match value {
+        None | Some("0") | Some("") => 0,
+        Some("2") => 2,
+        Some(_) => 1,
+    }
+}
+
+#[cfg(test)]
+#[test]
+pub(crate) fn keep_levels_follow_the_value() {
+    assert_eq!(keep_level(None), 0);
+    assert_eq!(keep_level(Some("0")), 0);
+    assert_eq!(keep_level(Some("1")), 1);
+    assert_eq!(keep_level(Some("2")), 2);
+    assert_eq!(keep_level(Some("on")), 1);
+}

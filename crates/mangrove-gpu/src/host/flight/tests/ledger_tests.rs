@@ -520,7 +520,11 @@ fn refresh_once(host: &Host, behind: bool) -> bool {
     let (b_ptr, b, b_copy) = spec_page(true);
     let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
     let value = 0x7B7B_0001 + u32::from(behind);
-    let (run, preparing, stale) = (ledger::effects_run(), landed_by_preparing(), ledger::stale());
+    let (run, preparing, stale) = (
+        ledger::effects_run(),
+        landed_by_preparing(),
+        ledger::stale(),
+    );
     let queued = refreshes_deferred();
     TEST_PAUSE_LANDING.store(true, Ordering::Release);
     host.execute_flight1(vec![writes_at_landing(host, b, value, true)], vec![]);
@@ -533,14 +537,25 @@ fn refresh_once(host: &Host, behind: bool) -> bool {
     host.finish_flight_now();
     // SAFETY: both flights have landed; valid memory.
     unsafe {
-        assert_eq!(b_ptr.cast::<u32>().read_volatile(), value, "the landing's write");
-        assert_eq!(out_ptr.cast::<u32>().read_volatile(), value, "the next flight read it");
+        assert_eq!(
+            b_ptr.cast::<u32>().read_volatile(),
+            value,
+            "the landing's write"
+        );
+        assert_eq!(
+            out_ptr.cast::<u32>().read_volatile(),
+            value,
+            "the next flight read it"
+        );
     }
     assert_eq!(ledger::stale(), stale, "no stale read");
     if behind && decided {
         assert_eq!(landed_here, preparing, "no landing by a preparing thread");
         assert!(ledger::effects_run() > run, "the landing made the refresh");
-        assert!(refreshes_deferred() > queued, "the refresh was queued on the landing");
+        assert!(
+            refreshes_deferred() > queued,
+            "the refresh was queued on the landing"
+        );
     }
     if !behind {
         assert_eq!(refreshes_deferred(), queued, "off: nothing queued");
@@ -557,13 +572,19 @@ fn refresh(behind: bool) {
     let _shown = CopyShownOff::new();
     let _wait = LandWaitMode::new(LandWait::On);
     let _refresh = RefreshBehindMode::new(behind);
-    assert!(needs_gpu_wait(host), "no GPU wait for a CPU-signalled fence here: the test proves nothing");
+    assert!(
+        needs_gpu_wait(host),
+        "no GPU wait for a CPU-signalled fence here: the test proves nothing"
+    );
     let queued = refreshes_deferred();
     with_max_flights(4, || until_taken(|| refresh_once(host, behind)));
     // The branch ran (until_taken passes only for a run that decided as
     // asked; a test that returned early proves nothing).
     if behind {
-        assert!(refreshes_deferred() > queued, "the queued-refresh branch never ran");
+        assert!(
+            refreshes_deferred() > queued,
+            "the queued-refresh branch never ran"
+        );
     }
 }
 
@@ -575,4 +596,147 @@ fn on_a_refresh_of_what_the_flight_ahead_writes_is_made_by_its_landing() {
 #[test]
 fn off_a_refresh_of_what_the_flight_ahead_writes_lands_it() {
     refresh(false);
+}
+
+/// PIPELAND2 (`MANGROVE_PIPELAND=shown`): how a run of [`shown_once`] goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    /// As the best set: `MANGROVE_COPY_SHOWN_SETTLE=1`, the part off: the
+    /// preparation behind lands the flight (the settle).
+    Settles,
+    /// The part on: the copy's refresh queued on the flight's ledger.
+    Queued,
+    /// The negative control: the part on, the bit taken out, nothing queued.
+    Broken,
+}
+
+/// Behind a flight whose shaders write a page through one view's host copy
+/// (known writes, `MANGROVE_PREP_AHEAD=ranges`), a flight reading the same
+/// physical page through the other view's copy, which is clean when asked
+/// and goes dirty only at the landing (the copy shows the pages the flight
+/// writes: [`Unknown::CopyShown`]). The landing is held until both are
+/// prepared. Settled, the preparation lands the first flight; queued, it
+/// does not, the second flight waits on the GPU for the landing, whose
+/// ledger refreshes the copy after the copy-back: both read the write. The
+/// negative control reads the copy without it (so the test sees a missing
+/// refresh). Returns whether the run took the path asked for.
+fn shown_once(host: &Host, how: Shown, round: u32) -> bool {
+    crate::resource::evict_unused();
+    let page = crate::watch::PAGE;
+    let (a, b) = crate::watch::tests::twin_views(1);
+    let stale = 0x1111_0000 + round;
+    // SAFETY: our fresh views of one page.
+    unsafe { (a as *mut u32).write_volatile(stale) };
+    crate::shadow::register(a, a as u64, page as u64);
+    crate::shadow::register(b, b as u64, page as u64);
+    let a_copy = crate::shadow::find(a as u64, page as u64).expect("a copy at the first address");
+    let b_copy = crate::shadow::find(b as u64, page as u64).expect("a copy at the second address");
+    a_copy.update(a, page);
+    b_copy.update(b, page);
+    let tracked = b_copy.dirty_bit().is_some() && b_copy.clean();
+    let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+    let value = 0x5A5A_0000 + round;
+    let preparing = landed_by_preparing();
+    let queued = crate::pipeland::shown_count(crate::pipeland::ShownAt::Queued);
+    TEST_PAUSE_LANDING.store(true, Ordering::Release);
+    host.execute_flight1(vec![writes_back(host, &a_copy, a as u64, value)], vec![]);
+    let first = flights_in_air(host) == 1;
+    let clean_at_the_ask = b_copy.clean();
+    host.execute_flight1(vec![reads(host, &b_copy, b as u64, &out)], vec![]);
+    let in_air = flights_in_air(host);
+    let landed_here = landed_by_preparing() - preparing;
+    let queued = crate::pipeland::shown_count(crate::pipeland::ShownAt::Queued) - queued;
+    TEST_PAUSE_LANDING.store(false, Ordering::Release);
+    host.finish_flight_now();
+    // SAFETY: both flights have landed; our views and mapped output.
+    let (title, read) = unsafe {
+        (
+            (b as *const u32).read_volatile(),
+            out_ptr.cast::<u32>().read_volatile(),
+        )
+    };
+    crate::shadow::unregister(a, a as u64);
+    crate::shadow::unregister(b, b as u64);
+    assert_eq!(title, value, "the flight's write reached the page, seen at the other address");
+    if !tracked {
+        crate::skipped_gpu_test("the second view's copy has no write tracking here");
+        return true;
+    }
+    let taken = first && clean_at_the_ask;
+    if !taken {
+        return false;
+    }
+    match how {
+        Shown::Settles => {
+            assert_eq!(queued, 0, "settled: nothing queued");
+            assert_eq!(read, value, "settled: the flight behind read the write");
+            in_air == 1 && landed_here >= 1
+        }
+        Shown::Queued => {
+            assert_eq!(read, value, "queued: the flight behind read the write the landing's refresh brought");
+            if in_air == 2 {
+                assert_eq!(queued, 1, "queued once, at the start of the preparation");
+                assert_eq!(landed_here, 0, "no landing by the preparing thread");
+            }
+            in_air == 2
+        }
+        Shown::Broken => {
+            if in_air == 2 {
+                assert_eq!(read, stale, "the negative control read the copy without the write");
+            }
+            in_air == 2
+        }
+    }
+}
+
+/// [`shown_once`] in the best set's modes (`MANGROVE_FLIGHT_LEDGER=1`,
+/// `MANGROVE_REFRESH_BEHIND=1`, `MANGROVE_COPY_SHOWN_SETTLE=1`,
+/// `MANGROVE_MARKS_LAND_WAIT=1`), with `MANGROVE_PIPELAND=shown` or not.
+fn shown(how: Shown) {
+    let Some(host) = host() else {
+        return;
+    };
+    let _mode = LedgerMode::new(Mode::On);
+    let _wait = LandWaitMode::new(LandWait::On);
+    let _refresh = RefreshBehindMode::new(true);
+    let shown_prev = TEST_COPY_SHOWN.swap(2, Ordering::AcqRel);
+    let settle_prev = TEST_COPY_SHOWN_SETTLE.swap(2, Ordering::AcqRel);
+    let part = if how == Shown::Settles { 0 } else { 32 };
+    let config_prev = crate::pipeland::TEST_CONFIG.swap(1 + part, Ordering::AcqRel);
+    let broken_prev = TEST_SHOWN_BROKEN.swap(how == Shown::Broken, Ordering::AcqRel);
+    assert!(
+        needs_gpu_wait(host),
+        "no GPU wait for a CPU-signalled fence here: the test proves nothing"
+    );
+    let mut round = 0;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_max_flights(4, || {
+            until_taken(|| {
+                round += 1;
+                shown_once(host, how, round)
+            })
+        })
+    }));
+    TEST_SHOWN_BROKEN.store(broken_prev, Ordering::Release);
+    crate::pipeland::TEST_CONFIG.store(config_prev, Ordering::Release);
+    TEST_COPY_SHOWN_SETTLE.store(settle_prev, Ordering::Release);
+    TEST_COPY_SHOWN.store(shown_prev, Ordering::Release);
+    if let Err(e) = result {
+        std::panic::resume_unwind(e);
+    }
+}
+
+#[test]
+fn pipeland2_shown_off_a_copy_showing_the_flights_write_settles() {
+    shown(Shown::Settles);
+}
+
+#[test]
+fn pipeland2_shown_a_copy_showing_the_flights_write_is_refreshed_by_its_landing() {
+    shown(Shown::Queued);
+}
+
+#[test]
+fn pipeland2_shown_negative_control_without_the_refresh_reads_stale() {
+    shown(Shown::Broken);
 }

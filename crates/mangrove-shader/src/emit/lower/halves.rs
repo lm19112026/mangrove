@@ -405,11 +405,7 @@ impl Lower<'_> {
         // `HalvesExchange::SITE_SLOTS`: an exchange every lane runs once has
         // words of its own, so nothing of an earlier exchange can be
         // overwritten and the barrier before the store goes.
-        let site = if borrowed {
-            None
-        } else {
-            self.site_words::<N>(group, at)
-        };
+        let site = if borrowed { None } else { self.site_words::<N>(group, at) };
         let arrays = site.unwrap_or(arrays);
         // `HalvesExchange::EPOCH`: the other exchanges alternate between two
         // copies of their words, which is what lets one barrier do.
@@ -614,11 +610,7 @@ impl Lower<'_> {
         let mut made = Vec::with_capacity(N);
         for j in 0..N {
             let arr = self.s.m.array(dwords, self.s.t.i32);
-            made.push(
-                self.s
-                    .m
-                    .global(&format!("half_site{}_{j}", self.sites), arr, 3),
-            );
+            made.push(self.s.m.global(&format!("half_site{}_{j}", self.sites), arr, 3));
         }
         self.sites += 1;
         made.try_into().ok()

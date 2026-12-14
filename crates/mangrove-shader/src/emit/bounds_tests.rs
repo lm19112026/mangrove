@@ -108,8 +108,8 @@ fn lowered(words: &[u32], heap_store: bool, mode: BoundsProof) -> Result<lower::
     };
     let p = ir::build(&native.code, native.wave64, native.vgprs).map_err(|e| e.to_string())?;
     let st = structure::structure(&p).map_err(|e| e.to_string())?;
-    let res =
-        resource::track(&p, &native.layout, native.stage, Some(&st)).map_err(|e| e.to_string())?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+        .map_err(|e| e.to_string())?;
     let io = io::raise(&p, &native).map_err(|e| e.to_string())?;
     lower::lower(&lower::Parts {
         halves_rendezvous: false,
@@ -151,12 +151,8 @@ fn marked(dxil: &[u8]) -> bool {
 fn a_program_reading_heap_constants_has_a_pair() {
     let plain = lowered(HEAP_CONSTANTS_TO_GROUP_MEMORY, false, BoundsProof::Off).expect("plain");
     assert!(!marked(&plain.dxil));
-    let un = lowered(
-        HEAP_CONSTANTS_TO_GROUP_MEMORY,
-        false,
-        BoundsProof::Unchecked,
-    )
-    .unwrap_or_else(|e| panic!("unchecked: {e}"));
+    let un = lowered(HEAP_CONSTANTS_TO_GROUP_MEMORY, false, BoundsProof::Unchecked)
+        .unwrap_or_else(|e| panic!("unchecked: {e}"));
     let ch = lowered(HEAP_CONSTANTS_TO_GROUP_MEMORY, false, BoundsProof::Checked)
         .unwrap_or_else(|e| panic!("checked: {e}"));
     assert!(marked(&un.dxil), "the unchecked program carries the marker");
@@ -172,10 +168,7 @@ fn a_program_reading_heap_constants_has_a_pair() {
 fn a_store_through_a_heap_view_has_no_pair() {
     for mode in [BoundsProof::Unchecked, BoundsProof::Checked] {
         let e = lowered(HEAP_CONSTANTS_TO_TABLE_UAV, true, mode).err();
-        assert!(
-            e.is_some(),
-            "{mode:?}: a pair for a program that stores through a heap view"
-        );
+        assert!(e.is_some(), "{mode:?}: a pair for a program that stores through a heap view");
     }
 }
 
@@ -188,11 +181,7 @@ fn the_converter_leaves_its_checks_out_of_the_unchecked_program() {
     };
     let size = |mode| {
         let l = lowered(HEAP_CONSTANTS_TO_GROUP_MEMORY, false, mode).expect("lowered");
-        converter
-            .convert(&l.dxil, "main")
-            .expect("converted")
-            .metallib
-            .len()
+        converter.convert(&l.dxil, "main").expect("converted").metallib.len()
     };
     let (checked, unchecked) = (size(BoundsProof::Checked), size(BoundsProof::Unchecked));
     eprintln!("metallib bytes: checked {checked}, unchecked {unchecked}");

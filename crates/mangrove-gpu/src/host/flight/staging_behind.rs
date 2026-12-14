@@ -114,6 +114,79 @@ pub(crate) fn on() -> bool {
     mode() == Mode::On
 }
 
+/// Tests: 0 as the environment says, 1 off, 2 on (`MANGROVE_STAGING_WRITTEN`).
+#[cfg(test)]
+pub(crate) static TEST_WRITTEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `MANGROVE_STAGING_WRITTEN=1` (off by default; acts with `=1` of this
+/// module's switch or the effect ledger): of the textures a preparation
+/// would queue for the landing of the flight in the air, those whose
+/// tracked pages had already changed before that landing are staged by the
+/// preparation itself, as any other texture, into the new flight's upload
+/// list. They are queued all the same, marked so ([`PrepStaged`]): the
+/// landing only asks their trackers whether its own writes changed a page
+/// since, and only then refreshes them, and detiles the subresources the
+/// upload list copies again into the very staging space it copies from
+/// ([`crate::texture::Staging::redetile`]); the new flight's GPU, which
+/// waits for the landing, copies the bytes as they are after it. What the
+/// landing stages is so narrowed to what its own writes changed: the title's
+/// stores, streamed bytes and earlier writes are staged before the flight
+/// lands, where the GPU is still busy with it.
+pub(crate) fn written_only() -> bool {
+    #[cfg(test)]
+    match TEST_WRITTEN.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::value_is_on(std::env::var_os("MANGROVE_STAGING_WRITTEN").as_deref());
+        if on {
+            tracing::info!(
+                "MANGROVE_STAGING_WRITTEN=1: textures already changed before a landing are staged by the preparation; \
+                 the landing re-stages only what its own writes changed"
+            );
+        }
+        on
+    })
+}
+
+/// Tests: leave out the landing's detiling again (to show a test misses
+/// nothing without it).
+#[cfg(test)]
+pub(crate) static TEST_SKIP_REDETILE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Tests: `MANGROVE_STAGING_WRITTEN`'s counts so far, never reset by a test:
+/// staged by the preparation, changed again at the landing, detiled again,
+/// failed to.
+#[cfg(test)]
+pub(crate) fn written_counts() -> [u64; 4] {
+    [C::PrepStaged, C::PrepDirty, C::Redetiled, C::RedetileFailed]
+        .map(|c| WRITTEN_TOTALS[c as usize - C::PrepStaged as usize].load(Ordering::Acquire))
+}
+
+/// The counts of [`written_counts`], kept apart from the frame line's.
+#[cfg(test)]
+static WRITTEN_TOTALS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A texture the preparation staged itself although the flight in the air
+/// may write its memory (`MANGROVE_STAGING_WRITTEN`): the upload its list
+/// copies from, and where that staging space starts in the mapped buffer.
+/// Empty until the preparation's refresh gave one (or where it gave none:
+/// then nothing of it is copied by the list, and the landing stages it as
+/// any queued texture).
+#[derive(Default)]
+pub(crate) struct PrepStaged(Mutex<Option<(crate::texture::Upload, usize)>>);
+
+impl PrepStaged {
+    /// The preparation's upload of the texture.
+    pub(crate) fn fill(&self, upload: crate::texture::Upload, data: usize) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((upload, data));
+    }
+}
+
 /// A texture whose staging waits for a landing.
 #[derive(Clone)]
 pub(crate) struct Late {
@@ -127,6 +200,8 @@ pub(crate) struct Late {
     /// state shaders read a heap's texture in for one that was in another
     /// (`MANGROVE_FLIGHT_LEDGER`; its recorded state is that one already).
     pub(crate) after: u32,
+    /// `MANGROVE_STAGING_WRITTEN`: staged by the preparation too.
+    pub(crate) prep: Option<Arc<PrepStaged>>,
 }
 
 impl Late {
@@ -191,13 +266,34 @@ enum C {
     /// and the preparations that queued any.
     HeapQueued,
     HeapPreps,
+    /// Queued textures whose pages had changed when the landing asked
+    /// (each a refresh; the others are a bit read).
+    Dirty,
+    /// `MANGROVE_STAGING_WRITTEN`: textures staged by the preparation and
+    /// queued for the landing's look only; of them, changed again by the
+    /// time of the landing, and those whose upload list's staging was
+    /// detiled again (and could not be: counted, never expected).
+    PrepStaged,
+    PrepDirty,
+    Redetiled,
+    RedetileFailed,
+    /// Flights launched with a GPU wait for a landing that stages textures
+    /// queued on it, and of them those whose bottom-of-pipe writes and marks
+    /// ask for no landing or an earlier one (the queued textures alone set
+    /// the value waited for).
+    QueuedWaits,
+    QueuedOnly,
 }
-const COUNTS: usize = C::HeapPreps as usize + 1;
+const COUNTS: usize = C::QueuedOnly as usize + 1;
 static COUNTERS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static HELD_COUNTS: [AtomicU64; HELD] = [const { AtomicU64::new(0) }; HELD];
 
 fn add(c: C, n: u64) {
     COUNTERS[c as usize].fetch_add(n, Ordering::Relaxed);
+    #[cfg(test)]
+    if (C::PrepStaged as usize..=C::RedetileFailed as usize).contains(&(c as usize)) {
+        WRITTEN_TOTALS[c as usize - C::PrepStaged as usize].fetch_add(n, Ordering::AcqRel);
+    }
 }
 
 /// Per kind (dimension, DXGI format): textures met and bytes covered.
@@ -246,6 +342,21 @@ pub(super) fn note_held(why: Held) {
 /// `n` textures were queued for a landing.
 pub(super) fn note_queued(n: usize) {
     add(C::Queued, n as u64);
+}
+
+/// `n` textures were staged by the preparation and queued for a look only
+/// (`MANGROVE_STAGING_WRITTEN`).
+pub(super) fn note_prep_staged(n: usize) {
+    add(C::PrepStaged, n as u64);
+}
+
+/// A flight was launched with a GPU wait for a landing with textures queued
+/// on it; `only`: its other reasons ask for no landing or an earlier one.
+pub(super) fn note_queued_wait(only: bool) {
+    add(C::QueuedWaits, 1);
+    if only {
+        add(C::QueuedOnly, 1);
+    }
 }
 
 /// The queue of our own, its fence and the list reused for the copies.
@@ -336,9 +447,50 @@ pub(super) fn run(host: &Host, late: &[Late]) {
         .iter()
         .map(|l| (l.staging.clone(), l.copy.clone()))
         .collect();
-    let refreshed = crate::texture::refresh_all(&work);
+    let dirty: Vec<bool> = late.iter().map(|l| l.staging.maybe_changed()).collect();
+    let refreshed: Vec<Option<crate::texture::Upload>> = crate::texture::refresh_all(&work);
     add(C::Landings, 1);
     add(C::Run, late.len() as u64);
+    add(C::Dirty, dirty.iter().filter(|&&d| d).count() as u64);
+    // `MANGROVE_STAGING_WRITTEN`: a texture the preparation staged that
+    // changed again since. Its upload list (not run yet: the new flight
+    // waits on the GPU for this landing) copies the subresources it
+    // detiled then; where a subresource the refresh above found changed is
+    // among them, they are detiled again, from the memory as it is now, into
+    // the space the list copies from. What changed outside them is copied
+    // below, before the list runs, as for any queued texture.
+    for (i, l) in late.iter().enumerate() {
+        let Some(prep) = &l.prep else {
+            continue;
+        };
+        if !dirty[i] {
+            continue;
+        }
+        add(C::PrepDirty, 1);
+        let Some(now) = &refreshed[i] else {
+            continue;
+        };
+        let held = prep.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((upload, data)) = held.as_ref() else {
+            continue;
+        };
+        let meets = upload
+            .2
+            .iter()
+            .any(|&(s, _)| now.2.iter().any(|&(n, _)| n == s));
+        #[cfg(test)]
+        let meets = meets && !TEST_SKIP_REDETILE.load(Ordering::Acquire);
+        if meets {
+            if l.staging.redetile(upload, *data) {
+                add(C::Redetiled, 1);
+            } else {
+                // The list may copy bytes from before this landing: the
+                // next preparation stages the whole texture again.
+                add(C::RedetileFailed, 1);
+                l.staging.invalidate();
+            }
+        }
+    }
     add(C::RefreshUs, started.elapsed().as_micros() as u64);
     let uploads: Vec<(usize, &crate::texture::Upload)> = refreshed
         .iter()
@@ -470,7 +622,11 @@ pub(super) fn log(frames: f64) {
          textures per frame {:.1} (only the mark bound {:.1}; pages already changed {:.1}), covering {:.2} MB; by \
          kind: {}; queued for a landing {:.1} (of them heap textures {:.1} in {:.1} preparations); landings that staged {:.1} ({:.1} textures, {:.1} uploaded: {:.1} \
          subresources, {:.2} MB of staging); CPU cost per frame: refresh {:.2} ms, record and submit {:.2} ms in \
-         {:.1} lists, wait for them {:.2} ms; still landing the flight for: {}",
+         {:.1} lists, wait for them {:.2} ms; still landing the flight for: {}; landing checks per frame: queued {:.1}, \
+         changed when the landing asked {:.1}, uploaded {:.1}; MANGROVE_STAGING_WRITTEN {}: staged by the preparation \
+         instead {:.1}, of them changed again at the landing {:.1}, staging detiled again {:.1} (failed {:.1}, must be \
+         0); flights waiting on the GPU for a landing with queued textures {:.1} (for a later landing than any other \
+         reason asks, or with none: {:.1})",
         if mode == Mode::On { "1" } else { "check" },
         per(C::Preps),
         per(C::Met),
@@ -491,6 +647,16 @@ pub(super) fn log(frames: f64) {
         per(C::Lists),
         ms(C::WaitUs),
         held.join(", "),
+        per(C::Run),
+        per(C::Dirty),
+        per(C::Uploaded),
+        if written_only() { "on" } else { "off" },
+        per(C::PrepStaged),
+        per(C::PrepDirty),
+        per(C::Redetiled),
+        per(C::RedetileFailed),
+        per(C::QueuedWaits),
+        per(C::QueuedOnly),
     );
 }
 

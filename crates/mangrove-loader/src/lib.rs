@@ -27,6 +27,7 @@ mod crash;
 pub mod crt_routines;
 pub mod descriptor_sites;
 pub mod graphics_experiments;
+pub mod hang_stacks;
 pub mod map_budget;
 pub mod masked;
 #[cfg(windows)]
@@ -36,7 +37,7 @@ pub mod probe_guard;
 pub(crate) mod publish;
 pub mod resolution;
 pub mod resolve;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod stacks;
 pub mod target_pool;
 pub mod time_step;

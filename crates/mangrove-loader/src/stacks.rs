@@ -1,6 +1,11 @@
 //! Where every thread is: `MANGROVE_STACKS=<seconds>[,<seconds>...]` prints
 //! each thread's unwound stack as `module+rva` that many seconds after
 //! [`dump_stacks_on_schedule`], to find what a title waits on.
+//!
+//! The scheduled dumps are a diagnostics build's; reading a thread's frames
+//! ([`frames_into`]) also serves the hang watchdog's `MANGROVE_HANG_STACKS`
+//! (`crate::hang_stacks`) in every build.
+#![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 
 use std::ffi::c_void;
 
@@ -111,7 +116,7 @@ fn modules(file: &std::fs::File) {
 /// Replaces `ids` with the ids of this process's other threads, at most
 /// `limit` of them. False if no snapshot could be taken. Allocates nothing
 /// itself while `ids` has room for `limit`.
-fn other_threads(ids: &mut Vec<u32>, limit: usize) -> bool {
+pub(crate) fn other_threads(ids: &mut Vec<u32>, limit: usize) -> bool {
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (me, process, snapshot) = unsafe {
         (
@@ -254,6 +259,15 @@ fn dump_stacks() {
 /// The thread's frames and its current and base scheduling priority (0-31).
 fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
+    let priorities = frames_into(thread, &mut frames);
+    (frames, priorities)
+}
+
+/// [`frames_of`] into `frames` (cleared first), which allocates nothing
+/// while it has room for `MAX_FRAMES`: the thread is suspended meanwhile and
+/// may hold the heap's lock. Returns its current and base priority.
+pub(crate) fn frames_into(thread: HANDLE, frames: &mut Vec<u64>) -> (i32, i32) {
+    frames.clear();
     let mut info: BasicInfo = BasicInfo {
         exit_status: 0,
         teb: std::ptr::null(),
@@ -266,7 +280,7 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     // the query and the read below.
     // SAFETY: a thread of this process that is not this one.
     if unsafe { SuspendThread(thread) } == u32::MAX {
-        return (frames, (0, 0));
+        return (0, 0);
     }
     // SAFETY: writes `info`, whose layout and size are the system's.
     let status = unsafe {
@@ -281,7 +295,7 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     if status != 0 || info.teb.is_null() {
         // SAFETY: suspended above.
         unsafe { ResumeThread(thread) };
-        return (frames, (0, 0));
+        return (0, 0);
     }
     // SAFETY: the TEB of a suspended thread of this process: its NT_TIB
     // holds the stack base at +8 and the stack limit at +0x10.
@@ -294,11 +308,11 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     // the unwinder's own.
     unsafe {
         if GetThreadContext(thread, &mut context.0) != 0 {
-            unwind_into(context.0, low, high, &mut frames);
+            unwind_into(context.0, low, high, frames);
         }
         ResumeThread(thread);
     }
-    (frames, (info.priority, info.base_priority))
+    (info.priority, info.base_priority)
 }
 
 fn start_of(thread: HANDLE) -> usize {

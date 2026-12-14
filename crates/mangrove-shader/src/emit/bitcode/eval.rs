@@ -446,6 +446,7 @@ fn run(m: &Module, env: &Env) -> Result<Run, String> {
     Err("no return after a million blocks".into())
 }
 
+
 // ---- a whole group ----
 
 /// A group of threads to run together: host waves of `wave` lanes (the
@@ -665,10 +666,7 @@ pub(crate) fn run_group(m: &Module, env: &Env, group: &Group) -> Result<GroupRun
         }
         return Err(format!(
             "deadlock in round {round}: lanes wait at {:?}",
-            live.iter()
-                .map(|l| (l.id, l.at))
-                .take(8)
-                .collect::<Vec<_>>()
+            live.iter().map(|l| (l.id, l.at)).take(8).collect::<Vec<_>>()
         ));
     }
     Err("no end after two million rounds".into())
@@ -804,10 +802,7 @@ fn advance(l: &mut Lane<'_>, m: &Module, g: &Group, sh: &mut Shared) -> Result<(
                 let Val::Ptr(arr, _) = l.t.get(*base)? else {
                     return Err("a getelementptr from something that is not an array".into());
                 };
-                Some(Val::Ptr(
-                    arr,
-                    idx.last().map_or(Ok(0), |&v| l.t.get(v)?.u32())?,
-                ))
+                Some(Val::Ptr(arr, idx.last().map_or(Ok(0), |&v| l.t.get(v)?.u32())?))
             }
             Op::Load(p) => {
                 let Val::Ptr(arr, at) = l.t.get(*p)? else {

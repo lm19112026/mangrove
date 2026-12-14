@@ -92,9 +92,9 @@ pub(crate) fn used_bytes(dir: &Path) -> u64 {
     };
     entries
         .flatten()
-        .map(|e| match e.metadata() {
-            Ok(m) if m.is_dir() => used_bytes(&e.path()),
-            Ok(m) => m.len(),
+        .map(|e| match crate::hostfs::info(&e.path()) {
+            Ok(m) if m.dir => used_bytes(&e.path()),
+            Ok(m) => m.len,
             Err(_) => 0,
         })
         .sum()

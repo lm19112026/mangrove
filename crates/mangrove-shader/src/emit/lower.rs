@@ -25,7 +25,6 @@ use crate::structure::{Atom, Bool, LaneExit, Map, Set, Structured};
 mod atomics;
 mod back_edges;
 mod barriers;
-mod bounds;
 mod bvh;
 mod descriptor_records;
 mod ds;
@@ -33,6 +32,7 @@ mod f64;
 mod first_lane;
 mod fma16;
 mod format_load;
+mod intops;
 /// Format loads that move 16-bit halves without the d16 form, a child
 /// module so it shares the emitter's state.
 #[path = "half_views.rs"]
@@ -50,6 +50,7 @@ pub(super) mod records;
 mod retry;
 mod root_views;
 mod round_mode;
+mod bounds;
 mod thread_limits;
 mod typed_raw;
 mod wave_shape;
@@ -90,20 +91,16 @@ type Why = &'static str;
 fn free_flow_first_lane_blocks(x: &Parts, alone: &HashSet<Value>) -> Vec<bool> {
     let step = in_step(x.p, x.st);
     let wf = &x.res.waterfall.reads;
-    x.p.blocks
-        .iter()
-        .enumerate()
-        .map(|(b, blk)| {
-            !step.get(b).copied().unwrap_or(false)
-                && blk.insts.iter().any(|i| {
-                    i.name() == "v_readfirstlane_b32"
-                        && !i
-                            .writes
-                            .first()
-                            .is_some_and(|w| wf.contains(&w.1) || alone.contains(&w.1))
-                })
-        })
-        .collect()
+    x.p.blocks.iter().enumerate().map(|(b, blk)| {
+        !step.get(b).copied().unwrap_or(false)
+            && blk.insts.iter().any(|i| {
+                i.name() == "v_readfirstlane_b32"
+                    && !i
+                        .writes
+                        .first()
+                        .is_some_and(|w| wf.contains(&w.1) || alone.contains(&w.1))
+            })
+    }).collect()
 }
 
 /// [`halves::FIRST_ACROSS`], for tests outside `lower`.
@@ -181,6 +178,12 @@ std::thread_local! {
     /// earlier exchange of the block whose position all its operands precede).
     pub(crate) static EXCHANGE_SITES: std::cell::RefCell<Vec<(usize, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static LAST_LOWERED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// Test-only: what the redundant-merge pass did in the last lowering.
+    pub(crate) static LAST_SPILL: std::cell::RefCell<super::bitcode::merges::Report> = std::cell::RefCell::new(Default::default());
+    /// What the guarded-runs pass (`MANGROVE_SHADER_GUARDS`) did in the last lowering.
+    pub(crate) static LAST_GUARDS: std::cell::RefCell<super::bitcode::branches::Report> = std::cell::RefCell::new(Default::default());
+    /// What the scalar-read sinking (`MANGROVE_SHADER_REGPRESS` bit 1) did in the last lowering.
+    pub(crate) static LAST_SINK: std::cell::RefCell<super::bitcode::sink::Report> = std::cell::RefCell::new(Default::default());
 }
 
 pub(crate) struct Lowered {
@@ -2040,6 +2043,43 @@ impl<'a> Lower<'a> {
         self.fill_phis()?;
         // A program of a bounds-proof pair tests its reads first.
         self.bounds_guard().map_err(|why| unsupported(0, why))?;
+        // Redundant merges (`MANGROVE_SHADER_SPILL`): every stage (what any
+        // lane outside its own arithmetic reads is kept on every lane).
+        let spill = super::shader_spill();
+        if spill > 0 {
+            let report = self.s.m.redundant_merges(spill);
+            #[cfg(test)]
+            LAST_SPILL.with(|c| *c.borrow_mut() = report.clone());
+            let _ = report;
+        }
+        // Guarded runs as branches (`MANGROVE_SHADER_GUARDS`).
+        let guards = super::shader_guards();
+        if guards > 0 {
+            let report = self.s.m.guard_branches(guards);
+            #[cfg(test)]
+            LAST_GUARDS.with(|c| *c.borrow_mut() = report.clone());
+            let _ = report;
+        }
+        // Scalar memory reads sunk to their uses (`MANGROVE_SHADER_REGPRESS`
+        // bit 1). Writes to the private bitmaps alias no title memory.
+        if super::shader_regpress() & super::REGPRESS_SINK != 0 {
+            let private: Vec<V> = [self.s.view_writes, self.s.memory_dirty]
+                .into_iter()
+                .flatten()
+                .collect();
+            let mask = super::shader_regpress();
+            let loops = mask & super::REGPRESS_LOOPS != 0;
+            let textures = mask & super::REGPRESS_TEXTURES == 0;
+            let report = self.s.m.sink_scalar_reads(
+                &private,
+                super::bitcode::sink::MAX_CLONE,
+                loops,
+                textures,
+            );
+            #[cfg(test)]
+            LAST_SINK.with(|c| *c.borrow_mut() = report.clone());
+            let _ = report;
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -2147,9 +2187,7 @@ impl<'a> Lower<'a> {
             barriers: self.s.m.written_calls("dx.op.barrier"),
             #[cfg(test)]
             module_ops: {
-                LAST_LOWERED.with(|c| {
-                    c.set((self.s.m.written_calls("dx.op.barrier"), self.sites as usize))
-                });
+                LAST_LOWERED.with(|c| c.set((self.s.m.written_calls("dx.op.barrier"), self.sites as usize)));
                 self.s.m.written_op_names()
             },
             #[cfg(all(test, windows))]
@@ -3098,6 +3136,9 @@ impl<'a> Lower<'a> {
     /// A 32-bit denormal as the console's float mode reads it: a zero of its
     /// sign, decided on the bits (the host's own denormal mode varies).
     fn ftz(&mut self, f: V) -> V {
+        if let Some(f) = self.ftz_needless(f) {
+            return f;
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let (exp, sign, zero) = (
@@ -3117,6 +3158,9 @@ impl<'a> Lower<'a> {
     /// -0 ordered below +0 (RDNA2 ISA, `v_max_f32`), where the compare and
     /// select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
+        if let Some(r) = self.max_min_late(max, a, b) {
+            return r;
+        }
         let (a, b) = (self.ftz(a), self.ftz(b));
         self.max_min_flushed(max, a, b)
     }
@@ -3125,6 +3169,9 @@ impl<'a> Lower<'a> {
     fn max_min_flushed(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        if self.order_needless() {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -3155,6 +3202,9 @@ impl<'a> Lower<'a> {
     fn legacy_fmad(&mut self, a: V, b: V, c: V) -> V {
         let cur = self.cur;
         let fused = self.fmad(a, b, c);
+        if self.legacy_needless() {
+            return fused;
+        }
         let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(cur, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(cur, pred::OEQ, b, zero);
@@ -3462,6 +3512,9 @@ impl<'a> Lower<'a> {
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        if let Some(r) = self.legacy_mul_intops(m) {
+            return r;
+        }
         let exp = self.s.m.i32(0x7F80_0000);
         let izero = self.s.m.i32(0);
         if self.x.halves_exchange & super::halves_exchange::LEGACY_COMPARE != 0 {
@@ -4881,7 +4934,18 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// A scalar memory load; with `MANGROVE_SHADER_REGPRESS` bit 1 the
+    /// read-only calls it makes are tagged for `bitcode::sink`.
     fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
+        let first = self.s.m.inst_count();
+        let r = self.smem_lowered(inst, site);
+        if super::shader_regpress() & super::REGPRESS_SINK != 0 {
+            self.s.m.tag_scalar_reads(first);
+        }
+        r
+    }
+
+    fn smem_lowered(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Fields::Smem {
             data,
             offset,

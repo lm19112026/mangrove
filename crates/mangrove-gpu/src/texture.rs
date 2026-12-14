@@ -1109,12 +1109,24 @@ fn in_parallel_on(pool: Option<&'static rayon::ThreadPool>, n: usize, f: impl Fn
 pub(crate) fn refresh_all(
     work: &[(Arc<Staging>, Arc<crate::resource::HostTexture>)],
 ) -> Vec<Option<Upload>> {
+    refresh_all_spaced(work)
+        .into_iter()
+        .map(|r| r.map(|(upload, _)| upload))
+        .collect()
+}
+
+/// [`refresh_all`], each upload with where its staging space starts in the
+/// mapped staging buffer ([`Staging::refresh`]).
+pub(crate) fn refresh_all_spaced(
+    work: &[(Arc<Staging>, Arc<crate::resource::HostTexture>)],
+) -> Vec<Option<(Upload, usize)>> {
     // Most find nothing changed (their trackers' clean bits say so): those
     // are not handed to threads.
     let changed: Vec<usize> = (0..work.len())
         .filter(|&i| work[i].0.maybe_changed())
         .collect();
-    let results: Vec<Mutex<Option<Upload>>> = changed.iter().map(|_| Mutex::new(None)).collect();
+    let results: Vec<Mutex<Option<(Upload, usize)>>> =
+        changed.iter().map(|_| Mutex::new(None)).collect();
     // `MANGROVE_HITCH_FIX`: the batch's changed pages guarded in one pass
     // first; each refresh's take then commits them without a system call.
     // (Levels 1 and 2 only: level 3 guards nothing ahead.)
@@ -1136,7 +1148,7 @@ pub(crate) fn refresh_all(
         *results[k].lock().unwrap_or_else(|e| e.into_inner()) = work[changed[k]].0.refresh();
     });
     drop(dispatch);
-    let mut out: Vec<Option<Upload>> = vec![None; work.len()];
+    let mut out: Vec<Option<(Upload, usize)>> = vec![None; work.len()];
     for (k, r) in results.into_iter().enumerate() {
         out[changed[k]] = r.into_inner().unwrap_or_else(|e| e.into_inner());
     }
@@ -1277,11 +1289,21 @@ impl Staging {
 
     /// A staging buffer with the texture memory detiled into it if it
     /// changed since the last time (and is mapped at all), and the
-    /// subresources that changed (only those are detiled and to be copied).
-    pub(crate) fn refresh(&self) -> Option<Upload> {
+    /// subresources that changed (only those are detiled and to be copied);
+    /// with the address its staging space starts at in the mapped staging
+    /// buffer (`MANGROVE_STAGING_WRITTEN`: a landing may detile the same
+    /// subresources there again, [`Staging::redetile`]).
+    pub(crate) fn refresh(&self) -> Option<(Upload, usize)> {
         let started = std::time::Instant::now();
         let cost = crate::refresh_cost::start();
-        let (read, buffer) = self.refresh_now(Self::detile);
+        let space = std::cell::Cell::new(0usize);
+        let (read, buffer) = self.refresh_now(|s: &Self, tiled: &[u8], subs: &[Sub]| {
+            s.detile_into(tiled, subs, &mut |size| {
+                let made = staging_space(size)?;
+                space.set(made.2 as usize);
+                Some(made)
+            })
+        });
         cost.end(
             match (&buffer, read) {
                 (Some(_), _) => crate::refresh_cost::Outcome::Upload,
@@ -1301,7 +1323,81 @@ impl Staging {
                 started.elapsed().as_nanos() as u64,
             );
         }
-        buffer
+        buffer.map(|upload| (upload, space.get()))
+    }
+
+    /// `MANGROVE_STAGING_WRITTEN`: detiles `upload`'s subresources from the
+    /// memory as it is now into the very staging space an earlier refresh
+    /// detiled them into (`data`: where that space starts, from
+    /// [`Staging::refresh`]), so a copy recorded from it before, which
+    /// has not run yet, copies these bytes. The same subresources give the
+    /// same placement, so every byte lands where that copy reads it. False
+    /// where it could not be done (a subresource not detiled, or bytes coming
+    /// in from DirectStorage: what is read now may hold half of them).
+    pub(crate) fn redetile(&self, upload: &Upload, data: usize) -> bool {
+        let (buffer, at, subs) = upload;
+        if data == 0 || subs.is_empty() {
+            return false;
+        }
+        let size = self.layout.size as usize;
+        let start = self.memory as usize;
+        let guard = crate::refresh_cost::lock_last(&self.last);
+        if guard.snapshot_retired {
+            return false;
+        }
+        let end = start.saturating_add(size);
+        if crate::soft::coming_waits() && crate::soft::coming(start, end) {
+            return false;
+        }
+        let coming_before = crate::soft::coming_seq();
+        let mut scratch = Scratch::take(size);
+        let read = &mut scratch.0[..size];
+        let span = |i: usize| self.spans.get(i).copied().unwrap_or((0, size));
+        // Every byte of each subresource: a band's rows lie inside its span.
+        let mut spans: Vec<(usize, usize)> = subs
+            .iter()
+            .map(|&(i, _)| span(i as usize))
+            .map(|(a, b)| (a.min(size), b.min(size)))
+            .filter(|&(a, b)| a < b)
+            .collect();
+        spans.sort_unstable();
+        spans.dedup();
+        if self.tracked.is_some() {
+            let _ = read_tracked_spans(
+                read,
+                start,
+                spans.iter().copied(),
+                &guard.unmapped,
+                coalesce_reads(),
+                |off, dst| {
+                    let src = self.memory.wrapping_add(off);
+                    #[cfg(target_arch = "x86_64")]
+                    direct_read::copy(dst, src);
+                    #[cfg(not(target_arch = "x86_64"))]
+                    crate::host::copy_tracked_texture(dst, src);
+                },
+            );
+        } else {
+            for &(a, b) in &spans {
+                if !crate::host::read_into(self.memory.wrapping_add(a), &mut read[a..b]) {
+                    return false;
+                }
+            }
+        }
+        if crate::soft::coming_waits() && crate::soft::coming_since(start, end, coming_before) {
+            return false;
+        }
+        let mut given = false;
+        let done = self.detile_into(read, subs, &mut |_| {
+            // One space only: the one the copy reads.
+            if given {
+                return None;
+            }
+            given = true;
+            Some((buffer.clone(), *at, data as *mut u8))
+        });
+        drop(guard);
+        done.is_some()
     }
 
     /// Refreshes title memory on the background heap worker without touching
@@ -1877,6 +1973,7 @@ impl Staging {
 
     /// Detiles `subresources` of `tiled` (the texture's memory) into a
     /// staging buffer (`None` if none could be had or a subresource could
+    #[cfg(test)]
     /// not be read).
     fn detile(&self, tiled: &[u8], subresources: &[Sub]) -> Option<(ID3D12Resource, u64)> {
         self.detile_into(tiled, subresources, &mut staging_space)

@@ -123,7 +123,12 @@ mod heap_worker;
 pub use hang::add_reporter as add_hang_reporter;
 #[cfg(any(windows, test))]
 mod hdr_probe;
+// HDR presentation (`MANGROVE_PRESENT_HDR`); the display module of
+// mangrove-hle asks it what to tell the title.
+pub mod present_hdr;
 mod hold;
+#[cfg(any(windows, test))]
+mod slice;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
@@ -135,6 +140,9 @@ pub(crate) mod metal;
 #[cfg(any(windows, test))]
 mod land_why;
 pub mod list;
+// Pipelined landing (`MANGROVE_PIPELAND`): decisions and counters are plain std, so their tests run everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod pipeland;
 #[cfg(all(windows, test))]
 mod list_bench;
 #[cfg(windows)]
