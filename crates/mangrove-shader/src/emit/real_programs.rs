@@ -18,12 +18,17 @@ pub(super) fn captured() -> Vec<(String, Vec<u8>)> {
             })
         });
     let Some(dir) = dir else { return Vec::new() };
-    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
     let mut out: Vec<(String, Vec<u8>)> = rd
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "bin"))
         .filter_map(|e| {
-            Some((e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).ok()?))
+            Some((
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).ok()?,
+            ))
         })
         .collect();
     out.sort();
@@ -33,7 +38,9 @@ pub(super) fn captured() -> Vec<(String, Vec<u8>)> {
 /// The compute program of a title container.
 pub(super) fn native_of(bytes: &[u8]) -> Option<NativeProgram> {
     let c = crate::Container::parse(bytes).ok()?;
-    let part = c.part(crate::FourCC::DXIL).or(c.part(crate::FourCC::ACCC))?;
+    let part = c
+        .part(crate::FourCC::DXIL)
+        .or(c.part(crate::FourCC::ACCC))?;
     crate::native_programs(part.data).ok()?.into_iter().next()
 }
 
@@ -129,7 +136,8 @@ pub(super) fn peaks(p: &ir::Program, real_vgprs: u8, real_sgprs: u8) -> Peaks {
             let mut out: std::collections::HashSet<Value> = phi_args[bi].clone();
             for s in b.exit.successors() {
                 let succ = &p.blocks[s];
-                let defs: std::collections::HashSet<Value> = succ.phis.iter().map(|x| x.value).collect();
+                let defs: std::collections::HashSet<Value> =
+                    succ.phis.iter().map(|x| x.value).collect();
                 for v in &live_in[s] {
                     if !defs.contains(v) {
                         out.insert(*v);
@@ -156,7 +164,11 @@ pub(super) fn peaks(p: &ir::Program, real_vgprs: u8, real_sgprs: u8) -> Peaks {
             let mut li = live;
             // keep phi values themselves live-in for pressure purposes
             for ph in &b.phis {
-                if out.contains(&ph.value) || b.insts.iter().any(|i| i.reads.iter().any(|r| r.1 == ph.value)) {
+                if out.contains(&ph.value)
+                    || b.insts
+                        .iter()
+                        .any(|i| i.reads.iter().any(|r| r.1 == ph.value))
+                {
                     li.insert(ph.value);
                 }
             }
@@ -181,7 +193,11 @@ pub(super) fn peaks(p: &ir::Program, real_vgprs: u8, real_sgprs: u8) -> Peaks {
                 }
                 c
             };
-            eprintln!("IRBLOCK {bi} insts {} live_out v/s/mask/scc {:?}", b.insts.len(), c(&live_out[bi]));
+            eprintln!(
+                "IRBLOCK {bi} insts {} live_out v/s/mask/scc {:?}",
+                b.insts.len(),
+                c(&live_out[bi])
+            );
         }
     }
     // Peak scan.
@@ -233,7 +249,12 @@ pub(super) fn peaks(p: &ir::Program, real_vgprs: u8, real_sgprs: u8) -> Peaks {
             break;
         }
     }
-    pk.dead_phis = p.blocks.iter().flat_map(|b| &b.phis).filter(|ph| !used.contains(&ph.value)).count();
+    pk.dead_phis = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.phis)
+        .filter(|ph| !used.contains(&ph.value))
+        .count();
     pk
 }
 
@@ -298,7 +319,9 @@ fn exchange_batching_census_of_the_captured_programs() {
     }
     let mut out = String::from("program\texchanges\tbatches\tir_blocks\n");
     for (name, bytes) in &progs {
-        let Some((n, b, k)) = exchange_census(bytes) else { continue };
+        let Some((n, b, k)) = exchange_census(bytes) else {
+            continue;
+        };
         assert!(b <= n && (n == 0) == (b == 0), "{name}");
         out.push_str(&format!("{name}\t{n}\t{b}\t{k}\n"));
     }
@@ -336,8 +359,13 @@ fn remat_handles_keep_the_interface_of_every_captured_program() {
             &bytes,
             super::shc_tests::host_options(super::halves_exchange::REMAT_HANDLES),
         );
-        let (Ok(base), Ok(remat)) = (base, remat) else { continue };
-        let strip = |h: &super::HostShader| super::HostShader { dxil: Vec::new(), ..h.clone() };
+        let (Ok(base), Ok(remat)) = (base, remat) else {
+            continue;
+        };
+        let strip = |h: &super::HostShader| super::HostShader {
+            dxil: Vec::new(),
+            ..h.clone()
+        };
         assert!(strip(&base) == strip(&remat), "{name}: interface differs");
     }
 }

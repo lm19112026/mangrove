@@ -914,7 +914,12 @@ impl Module {
                 let copies: Vec<V> = (0..args.len()).map(|_| take()).collect();
                 self.push(block, ty, Op::Call(f, copies))
             }
-            Op::Phi(_) | Op::Gep(..) | Op::Load(_) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {
+            Op::Phi(_)
+            | Op::Gep(..)
+            | Op::Load(_)
+            | Op::Store(..)
+            | Op::AtomicRmw(..)
+            | Op::CmpXchg(..) => {
                 return None;
             }
         };
@@ -1013,7 +1018,9 @@ impl Module {
             for &i in &self.blocks[b].body {
                 if let (true, Op::Call(f, _)) = (plan.live[i as usize], &self.insts[i as usize].op)
                 {
-                    *names.entry(self.funcs[*f as usize].name.clone()).or_insert(0) += 1;
+                    *names
+                        .entry(self.funcs[*f as usize].name.clone())
+                        .or_insert(0) += 1;
                 }
             }
         }
