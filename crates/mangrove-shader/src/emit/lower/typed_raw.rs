@@ -256,13 +256,20 @@ impl Lower<'_> {
     /// the float nearest to `a / d` for `0 <= a < d`, `d = 2^w - 1`, with
     /// `kk = floor(2^32 / d)` and `r = 2^32 mod d` (widths 2, 7, 8, 10, 15
     /// and 16: not 11 or 12, see there).
-    fn norm_quotient_by(&mut self, a: V, kk: V, r: V, d: V) -> V {
+    ///
+    /// `rd` (the f32 nearest to `1 / d`) is given where
+    /// `MANGROVE_SHADER_INTOPS` takes the small quotient without an integer
+    /// division ([`Self::small_quotient`]).
+    fn norm_quotient_by(&mut self, a: V, (kk, r, d, rd): (V, V, V, Option<V>)) -> V {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let one = k(self, 1);
         let q = self.s.m.bin(c, Bin::Mul, a, kk);
         let t = self.s.m.bin(c, Bin::Mul, a, r);
-        let more = self.s.m.bin(c, Bin::UDiv, t, d);
+        let more = match rd.and_then(|rd| self.small_quotient(t, rd)) {
+            Some(more) => more,
+            None => self.s.m.bin(c, Bin::UDiv, t, d),
+        };
         let q = self.s.m.bin(c, Bin::Add, q, more);
         let k8 = k(self, 8);
         let top = self.s.m.bin(c, Bin::LShr, q, k8);
@@ -291,7 +298,7 @@ impl Lower<'_> {
 
     /// The constants [`Self::norm_quotient_by`] takes for the divisor
     /// `2^w - 1`, `w` one of `widths` at run time (the last if none).
-    fn norm_constants(&mut self, w: V, widths: &[u32]) -> (V, V, V) {
+    fn norm_constants(&mut self, w: V, widths: &[u32]) -> (V, V, V, Option<V>) {
         let parts = |w: u32| {
             let d = (1u64 << w) - 1;
             (
@@ -300,18 +307,26 @@ impl Lower<'_> {
                 d as u32,
             )
         };
+        let reciprocal = |w: u32| (1.0f32 / ((1u32 << w) - 1) as f32).to_bits();
+        let no_div = self.norm_no_div();
         let (&last, rest) = widths.split_last().expect("a width");
         let (kk, r, d) = parts(last);
-        let mut out = (self.s.m.i32(kk), self.s.m.i32(r), self.s.m.i32(d));
+        let rd = no_div.then(|| self.s.m.f32(reciprocal(last)));
+        let mut out = (self.s.m.i32(kk), self.s.m.i32(r), self.s.m.i32(d), rd);
         for &width in rest {
             let (kk, r, d) = parts(width);
             let here = self.is_const(w, width);
             let c = self.cur;
             let (kk, r, d) = (self.s.m.i32(kk), self.s.m.i32(r), self.s.m.i32(d));
+            let rd = out.3.map(|prev| {
+                let x = self.s.m.f32(reciprocal(width));
+                self.s.m.select(c, here, x, prev)
+            });
             out = (
                 self.s.m.select(c, here, kk, out.0),
                 self.s.m.select(c, here, r, out.1),
                 self.s.m.select(c, here, d, out.2),
+                rd,
             );
         }
         out
@@ -327,8 +342,8 @@ impl Lower<'_> {
         let (zero, one) = (k(self, 0), k(self, 1));
         let one_f = k(self, 1.0f32.to_bits());
         // Unsigned: 8, 16, 10 and 2 bits.
-        let (kk, r, d) = self.norm_constants(w, &[16, 10, 2, 8]);
-        let q = self.norm_quotient_by(f, kk, r, d);
+        let constants = self.norm_constants(w, &[16, 10, 2, 8]);
+        let q = self.norm_quotient_by(f, constants);
         let top = self.s.m.cmp(c, pred::EQ, f, mask);
         let unsigned = self.s.m.select(c, top, one_f, q);
         // Signed: the magnitude over 2^(w-1) - 1 (7 or 15 bits).
@@ -337,8 +352,8 @@ impl Lower<'_> {
         let minus = self.s.m.bin(c, Bin::Sub, zero, s);
         let m = self.s.m.select(c, neg, minus, s);
         let less = self.s.m.bin(c, Bin::Sub, w, one);
-        let (kk, r, d) = self.norm_constants(less, &[15, 7]);
-        let q = self.norm_quotient_by(m, kk, r, d);
+        let constants = self.norm_constants(less, &[15, 7]);
+        let q = self.norm_quotient_by(m, constants);
         let ends = self.s.m.cmp(c, pred::IUGE, m, high);
         let q = self.s.m.select(c, ends, one_f, q);
         let sign = k(self, 0x8000_0000);

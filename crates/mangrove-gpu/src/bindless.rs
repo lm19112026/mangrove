@@ -1984,11 +1984,34 @@ pub(crate) fn uploads_for_slot(
 /// work collected under `heaps`' locks by [`collect_checked_work`] so a
 /// `MANGROVE_PREP_AHEAD=ranges` preparation refreshes only the sources it
 /// already checked against the in-flight submission's writes.
+#[cfg(test)]
 pub(crate) fn uploads_for_slot_with_work(
     slot: usize,
     heaps: &[Arc<Viewed>],
     textures: &[UploadItem],
     precollected: Option<Vec<UploadItem>>,
+) -> Option<Uploads> {
+    uploads_for_slot_staged(slot, heaps, textures, precollected, &[])
+}
+
+/// A texture the preparation stages although it is queued on the landing of
+/// the flight in the air too (`MANGROVE_STAGING_WRITTEN`), and where its
+/// upload is told.
+pub(crate) type PrepStagedItem = (Arc<crate::texture::Staging>, Arc<crate::host::PrepStaged>);
+
+/// The upload list of slot `slot % MAX_FLIGHTS_CAP` (as `uploads_for_slot`),
+/// optionally reusing pre-verified `precollected` upload work collected under
+/// `heaps`' locks by [`collect_checked_work`] so a `MANGROVE_PREP_AHEAD=ranges`
+/// preparation refreshes only the sources it already checked against the
+/// in-flight submission's writes. The upload each of `prep_staged` gets is
+/// told to its record, for the landing it is queued on
+/// (`MANGROVE_STAGING_WRITTEN`).
+pub(crate) fn uploads_for_slot_staged(
+    slot: usize,
+    heaps: &[Arc<Viewed>],
+    textures: &[UploadItem],
+    precollected: Option<Vec<UploadItem>>,
+    prep_staged: &[PrepStagedItem],
 ) -> Option<Uploads> {
     #[cfg(feature = "diagnostics")]
     use crate::copystat::{C, time_texture_upload};
@@ -2121,8 +2144,24 @@ pub(crate) fn uploads_for_slot_with_work(
     let refreshing = time_texture_upload(C::UploadRefreshUs);
     let refreshed = {
         let _t = crate::hitch::timed(crate::hitch::C::UploadRefreshAll);
-        crate::texture::refresh_all(&work)
+        crate::texture::refresh_all_spaced(&work)
     };
+    // `MANGROVE_STAGING_WRITTEN`: each recorded below, in this list, which
+    // runs only after the landing those textures are queued on.
+    if !prep_staged.is_empty() {
+        let records: std::collections::HashMap<*const crate::texture::Staging, _> = prep_staged
+            .iter()
+            .map(|(staging, record)| (Arc::as_ptr(staging), record))
+            .collect();
+        for ((staging, _), upload) in work.iter().zip(&refreshed) {
+            if let (Some((upload, data)), Some(record)) =
+                (upload, records.get(&Arc::as_ptr(staging)))
+            {
+                record.fill(upload.clone(), *data);
+            }
+        }
+    }
+    let refreshed = refreshed.into_iter().map(|r| r.map(|(upload, _)| upload));
     #[cfg(feature = "diagnostics")]
     drop(refreshing);
     #[cfg(feature = "diagnostics")]

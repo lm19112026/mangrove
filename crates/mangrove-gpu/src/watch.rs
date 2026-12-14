@@ -234,52 +234,18 @@ impl Drop for Changed {
 /// written after it took them, and those bytes: while shaders may be
 /// writing its copy of them, what it held before (`crate::shadow`'s
 /// copy-back of marked pages), with what the copy took of the page since
-/// laid over them ([`Tracked::refreshed`]).
+/// laid over them ([`Tracked::refreshed`]). The pages are armed by owner
+/// (`crate::pipeland::owners`: one owner unless `MANGROVE_PIPELAND=owners`).
 #[derive(Default)]
 struct Saved {
-    /// The armed pages as runs `[first, last)`, sorted, apart and not
-    /// touching (runs armed that meet merge): a root view declares its
-    /// copy from its address to the end, the world's 174 MB heap many
-    /// times a submission, and a set entry per page cost 30 microseconds a
-    /// declaration; descriptor tables arm many sub-ranges end to end, and
-    /// the write handler checks a page under the guards' lock.
-    armed: Vec<(usize, usize)>,
-    /// Pages of those runs that are not armed any more.
-    unarmed: BTreeSet<usize>,
+    arming: crate::pipeland::owners::Arming,
     bytes: std::collections::HashMap<usize, Box<[u8]>>,
 }
 
 impl Saved {
-    /// Whether page `page` is armed.
+    /// Whether page `page` is armed (by any owner).
     fn armed(&self, page: usize) -> bool {
-        // The first run ending after `page` is the only one that can hold it.
-        let i = self.armed.partition_point(|&(_, last)| last <= page);
-        self.armed.get(i).is_some_and(|&(first, _)| first <= page) && !self.unarmed.contains(&page)
-    }
-
-    /// Arms pages `[first, last)`.
-    fn arm(&mut self, first: usize, last: usize) {
-        if first >= last {
-            return;
-        }
-        if !self.unarmed.is_empty() {
-            let pages: Vec<usize> = self.unarmed.range(first..last).copied().collect();
-            for page in pages {
-                self.unarmed.remove(&page);
-            }
-        }
-        // Runs `[lo, hi)` overlap or touch the new one: it replaces them.
-        let lo = self.armed.partition_point(|&(_, b)| b < first);
-        let hi = self.armed.partition_point(|&(a, _)| a <= last);
-        if lo + 1 == hi && self.armed[lo].0 <= first && last <= self.armed[lo].1 {
-            return;
-        }
-        let run = if lo < hi {
-            (self.armed[lo].0.min(first), self.armed[hi - 1].1.max(last))
-        } else {
-            (first, last)
-        };
-        self.armed.splice(lo..hi, [run]);
+        self.arming.armed(page)
     }
 }
 
@@ -1829,32 +1795,61 @@ impl Tracked {
     /// Shaders may write the copy's bytes `[from, to)` until [`Tracked::disarm`]:
     /// pages there written next after they were taken have their bytes kept
     /// first ([`Tracked::saved`]).
+    #[cfg(test)]
     pub(crate) fn arm(&self, from: usize, to: usize) {
+        self.arm_for(from, to, crate::pipeland::owners::ALL);
+    }
+
+    /// [`Tracked::arm`] for `owner` (`crate::pipeland::owners`): until a
+    /// disarm of it or a later owner.
+    pub(crate) fn arm_for(&self, from: usize, to: usize, owner: u64) {
         let (from, to) = (from.max(self.start), to.min(self.end));
         if from < to {
             self.changed
                 .1
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .arm(from / PAGE, to.div_ceil(PAGE));
+                .arming
+                .arm(owner, from / PAGE, to.div_ceil(PAGE));
         }
     }
 
     /// Page `page` (a page number) needs no saving any more: its copy-back
     /// is under way.
+    #[cfg(test)]
     pub(crate) fn unarm(&self, page: usize) {
+        self.unarm_for(page, crate::pipeland::owners::ALL);
+    }
+
+    /// [`Tracked::unarm`] for the owners up to `upto`, whose copy-back it
+    /// is: an owner after them that armed the page keeps it armed.
+    pub(crate) fn unarm_for(&self, page: usize, upto: u64) {
         let mut saved = self.changed.1.lock().unwrap_or_else(|e| e.into_inner());
-        if saved.armed(page) {
-            saved.unarmed.insert(page);
-        }
+        saved.arming.unarm(page, upto);
     }
 
     /// No shader writes the copy any more: nothing is armed or kept.
+    #[cfg(test)]
     pub(crate) fn disarm(&self) {
+        self.disarm_upto(crate::pipeland::owners::ALL);
+    }
+
+    /// [`Tracked::disarm`] for the owners up to `upto` (landed): what later
+    /// owners armed stays armed, and the bytes kept of the pages they arm
+    /// stay kept (a page's bytes from before the title's first write since
+    /// it was taken, whoever armed it). With one owner ([`ALL`]) nothing is
+    /// left, as before.
+    ///
+    /// [`ALL`]: crate::pipeland::owners::ALL
+    pub(crate) fn disarm_upto(&self, upto: u64) {
         let mut saved = self.changed.1.lock().unwrap_or_else(|e| e.into_inner());
-        saved.armed.clear();
-        saved.unarmed.clear();
-        saved.bytes.clear();
+        saved.arming.disarm(upto);
+        if saved.arming.is_empty() {
+            saved.bytes.clear();
+        } else {
+            let Saved { arming, bytes } = &mut *saved;
+            bytes.retain(|&page, _| arming.armed(page));
+        }
     }
 
     /// The bytes page `page` (a page number) held when it was first written
@@ -2504,6 +2499,12 @@ fn changed(g: &mut Held, first: usize, last: usize, save: bool, why: Open) -> bo
     if !to_open.is_empty() && !matches!(why, Open::Remap | Open::Own(Own::CopyBack)) {
         note_opened(g, &to_open);
     }
+    // `MANGROVE_HEAPSYNC_COVER=1`: a write of ours (or a mapping) into a
+    // descriptor heap's memory, marked: the next preparations need a sync
+    // that takes it. The title's own stores are its lists' (`Open::Fault`).
+    if !matches!(why, Open::Fault) && crate::prep_overlap::skip_on() && meets_heaps(g, first, last) {
+        crate::prep_overlap::host_wrote_heaps(false);
+    }
     open_sorted_pages(g, &to_open);
     guarded
 }
@@ -2751,7 +2752,16 @@ pub(crate) fn notify_written_runs(runs: &[(usize, usize)]) {
         }
     }
     let mut g = guards();
+    // `MANGROVE_HEAPSYNC_COVER=1`: whether these writes reach a descriptor
+    // heap's memory; told once they are marked (below).
+    let heaps = crate::prep_overlap::skip_on()
+        && runs.iter().any(|&(at, len)| {
+            len != 0 && meets_heaps(&g, at / PAGE, at.saturating_add(len).div_ceil(PAGE))
+        });
     if g.holders.is_empty() && g.alias_of.is_empty() {
+        if heaps {
+            crate::prep_overlap::host_wrote_heaps(false);
+        }
         return;
     }
     let why = Open::Own(causes::own());
@@ -2845,11 +2855,43 @@ pub(crate) fn notify_written_runs(runs: &[(usize, usize)]) {
             others.clear();
         }
     }
+    if heaps {
+        crate::prep_overlap::host_wrote_heaps(false);
+    }
     if !to_open.is_empty() {
         to_open.sort_unstable();
         to_open.dedup();
         open_sorted_pages(&mut g, &to_open);
     }
+}
+
+/// `MANGROVE_HEAPSYNC_COVER=1`: whether pages `[first, last)`, or the pages
+/// showing the same memory elsewhere, hold a descriptor heap's memory: a
+/// heap's tracker holds one ([`track_heap`]), or the adopted view heap
+/// (`MANGROVE_DESCRIPTOR_STORES`, watched by no tracker) lies there.
+fn meets_heaps(g: &Guards, first: usize, last: usize) -> bool {
+    if first >= last {
+        return false;
+    }
+    let heap = |p: &usize| g.holders.get(p).is_some_and(|h| h.iter().any(|c| !c.3 && c.7));
+    let adopted = |first: usize, last: usize| {
+        #[cfg(windows)]
+        {
+            crate::port_descriptors::meets(first.saturating_mul(PAGE), last.saturating_mul(PAGE))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (first, last);
+            false
+        }
+    };
+    g.holders
+        .range(first..last)
+        .any(|(_, h)| h.iter().any(|c| !c.3 && c.7))
+        || adopted(first, last)
+        || g.alias_of
+            .range(first..last)
+            .any(|(_, others)| others.iter().any(|p| heap(p) || adopted(*p, *p + 1)))
 }
 
 /// Pages `[first, last)` were written where no guard sees it (by shaders):
@@ -4349,6 +4391,7 @@ pub(crate) mod tests {
     /// them stay unarmed until a range holding them is armed again.
     #[test]
     fn adjacent_and_overlapping_armed_runs_coalesce() {
+        use crate::pipeland::owners::Runs as Saved;
         let mut s = Saved::default();
         // Adjacent: [2k, 2k + 2) end to end, in order and out of it.
         for k in 0..200 {

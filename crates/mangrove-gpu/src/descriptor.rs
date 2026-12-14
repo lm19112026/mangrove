@@ -473,6 +473,15 @@ pub(crate) fn log_sync(frames: f64) {
         .map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
     let per = |n: u64| n as f64 / frames;
     let ms = |us: u64| us as f64 / 1e3 / frames;
+    #[cfg(windows)]
+    if let Some([had, took]) = host::take_kept_shared() {
+        tracing::info!(
+            "heap slots made from a template sharing its hold (MANGROVE_KEEP_SHARED=1) per frame: {:.0} held it \
+             already (no clone), {:.0} took a clone",
+            per(had),
+            per(took),
+        );
+    }
     tracing::info!(
         "heap views synced per frame: {:.1} syncs, {:.0} pages, {:.0} slots checked, {:.0} made again; ms: taking \
          written ranges {:.1}, reading pages {:.1}, checking slots {:.1} (of it making them {:.1})",
@@ -666,6 +675,9 @@ pub(crate) fn sync_heaps() {
 pub(crate) fn sync_heaps_held() {
     static HANG: crate::hang::Label = crate::hang::Label("a heap sync (descriptor::sync_heaps)");
     let _sync = crate::hang::within(&HANG);
+    // `MANGROVE_HEAPSYNC_COVER=1`: the sync's number, before it takes
+    // anything; noted done once it made all it took (`prep_overlap`).
+    let take = crate::prep_overlap::skip_on().then(crate::prep_overlap::take_begins);
     let _frame_piece = crate::slow_frames::timed(crate::slow_frames::Counter::HeapSync);
     if gpu::enabled() {
         crate::host::wait_until_head_drained();
@@ -1204,6 +1216,9 @@ pub(crate) fn sync_heaps_held() {
     // that wait for submissions).
     if records {
         crate::records::round_end();
+    }
+    if let Some(take) = take {
+        crate::prep_overlap::take_done(take);
     }
 }
 
@@ -2344,6 +2359,13 @@ pub(crate) fn forget(resource: usize) {
         }
         gone
     };
+    // `MANGROVE_HEAPSYNC_COVER=1`: slots left stale on these views are made
+    // null by the next sync to pass them; a preparation from now on needs a
+    // sync that began after this.
+    #[cfg(windows)]
+    if !gone.is_empty() {
+        crate::prep_overlap::host_wrote_heaps(true);
+    }
     let removed = !gone.is_empty();
     #[cfg(windows)]
     if removed {
@@ -4806,6 +4828,143 @@ pub(crate) mod tests {
                     ahead.join().unwrap()
                 });
                 assert!(ahead > 0, "syncs ran ahead");
+            }
+            drop(h);
+            crate::watch::tests::free(memory);
+        }
+
+        /// `MANGROVE_HEAPSYNC_COVER=1`: a submission whose lists were
+        /// released before a sync ahead began, and which that sync covered,
+        /// goes without the worker's own sync, and every slot the title wrote
+        /// before the release holds what a full sync at the preparation
+        /// makes of it. What the title writes after the release (for later
+        /// work, into other slots: it does not rewrite slots of submitted
+        /// work) is left to the next sync, which makes the same as the own
+        /// sync would have. Checked against a full sync over many rounds.
+        #[test]
+        fn a_covered_submission_sees_what_its_own_sync_would_make() {
+            let _serial = crate::prep_overlap::test_serial();
+            let _gate = crate::prep_overlap::test_gate();
+            let _going = crate::prep_overlap::test_keep_going();
+            struct Off;
+            impl Drop for Off {
+                fn drop(&mut self) {
+                    crate::prep_overlap::TEST_SKIP.store(false, Ordering::Release);
+                    crate::prep_overlap::set_takes_for_test(0, 0, 0);
+                }
+            }
+            crate::prep_overlap::TEST_SKIP.store(true, Ordering::Release);
+            let _off = Off;
+            const PAGES: usize = 2;
+            let memory = crate::watch::tests::pool(PAGES);
+            let count = (PAGES * crate::watch::PAGE / 16) as u32;
+            let h = owner(
+                HeapDesc {
+                    kind: SAMPLERS,
+                    count,
+                    flags: SHADER_VISIBLE,
+                    nodes: 1,
+                },
+                Placement {
+                    address: memory as u64,
+                    size: u64::from(count) * 16,
+                },
+            );
+            if let Some(host) = heap(h.0).host() {
+                let records = sampler_records();
+                let mut seed = 0x51f1_5eed_u64;
+                let mut next = move || {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as usize
+                };
+                let write = |i: u32, rec: &[u8; 16]| {
+                    // SAFETY: slot `i` of the heap's memory, ours; its page
+                    // is guarded (our handler opens it).
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            rec.as_ptr(),
+                            (memory + i as usize * 16) as *mut u8,
+                            16,
+                        );
+                    }
+                };
+                // Everything written before the test made once.
+                sync_heaps();
+                let (mut skipped, mut later_made) = (0, 0);
+                for round in 0..200 {
+                    // The submission's slots: the lower half of the heap
+                    // this round, the upper half the next (a ring).
+                    let half = count / 2;
+                    let (mine, later) = if round % 2 == 0 {
+                        (0..half, half..count)
+                    } else {
+                        (half..count, 0..half)
+                    };
+                    let mut wrote = std::collections::HashMap::new();
+                    for _ in 0..1 + next() % 96 {
+                        let i = mine.start + (next() % half as usize) as u32;
+                        let rec = &records[next() % records.len()];
+                        write(i, rec);
+                        wrote.insert(i, key(rec));
+                    }
+                    // `ExecuteCommandLists`: released now.
+                    let need = crate::prep_overlap::released_now();
+                    // `mangrove-prep-next`'s sync, begun after the release.
+                    assert!(crate::prep_overlap::as_ahead(crate::prep_overlap::sync_once));
+                    // The title goes on with the next frame's slots.
+                    let mut after = std::collections::HashMap::new();
+                    for _ in 0..next() % 64 {
+                        let i = later.start + (next() % half as usize) as u32;
+                        let rec = &records[next() % records.len()];
+                        write(i, rec);
+                        after.insert(i, key(rec));
+                    }
+                    // The preparation: covered, no sync of its own.
+                    assert!(
+                        crate::prep_overlap::skip_own_sync([need]),
+                        "round {round}: a finished sync covers the submission"
+                    );
+                    skipped += 1;
+                    let at_launch: Vec<(u32, Option<u64>)> =
+                        mine.clone().map(|i| (i, host.made_key(i))).collect();
+                    for (&i, &k) in &wrote {
+                        assert_eq!(
+                            host.made_key(i),
+                            Some(k),
+                            "round {round}: slot {i} made from the record written before the release"
+                        );
+                    }
+                    // The worker's own sync, as without the switch: it
+                    // changes none of the submission's slots.
+                    sync_heaps();
+                    for (i, k) in at_launch {
+                        assert_eq!(
+                            host.made_key(i),
+                            k,
+                            "round {round}: slot {i} as the own sync makes it"
+                        );
+                    }
+                    // What was written after the release is made by it.
+                    for (&i, &k) in &after {
+                        assert_eq!(host.made_key(i), Some(k), "round {round}: slot {i}");
+                        later_made += 1;
+                    }
+                }
+                assert_eq!(skipped, 200);
+                assert!(later_made > 0, "the title wrote after its releases");
+                // Our own write into heap memory after the last sync began:
+                // the next preparation syncs itself.
+                let need = crate::prep_overlap::released_now();
+                assert!(crate::prep_overlap::as_ahead(crate::prep_overlap::sync_once));
+                crate::prep_overlap::host_wrote_heaps(false);
+                assert!(!crate::prep_overlap::skip_own_sync([need]));
+                assert!(crate::prep_overlap::as_ahead(crate::prep_overlap::sync_once));
+                assert!(crate::prep_overlap::skip_own_sync([need]));
+                // A list released after the last sync began: its own sync.
+                let need = crate::prep_overlap::released_now();
+                assert!(!crate::prep_overlap::skip_own_sync([need]));
             }
             drop(h);
             crate::watch::tests::free(memory);

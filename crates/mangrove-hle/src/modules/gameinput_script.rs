@@ -408,6 +408,14 @@ impl Source for ScriptedSource {
             self.inner.rumble(slot, low, high);
         }
     }
+
+    fn rumbler(&self) -> super::gameinput::Rumbler {
+        if self.replay.is_none() {
+            self.inner.rumbler()
+        } else {
+            super::gameinput::Rumbler::Drop
+        }
+    }
 }
 
 fn parse_replay(

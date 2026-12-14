@@ -392,6 +392,11 @@ fn slots_in(from: u64, to: u64) -> u64 {
     (hi - start).div_ceil(SLOT) - (lo - start) / SLOT
 }
 
+/// Whether `[from, to)` holds a byte of the adopted heap (no lock taken).
+pub(crate) fn meets(from: usize, to: usize) -> bool {
+    from < to && slots_in(from as u64, to as u64) != 0
+}
+
 /// A write into title memory `[from, to)` the write tracking heard of
 /// (`crate::watch`'s pages marked changed, a kernel write, a mapping, a
 /// shader's write; `stores`: a title store's fault on a page some tracker

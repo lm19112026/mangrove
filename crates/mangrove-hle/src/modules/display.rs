@@ -59,25 +59,38 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done (see the presentation items in
-// `TODO.md`); report enabled, with the host display's luminance, once the
-// swap chain can present HDR.
+/// 2: disabled, the default: we present in SDR, so the title must render
+/// SDR. With `MANGROVE_PRESENT_HDR=pq` (or `auto` on an HDR display), 1:
+/// enabled, with the display's luminance (`mangrove_gpu::present_hdr`): the
+/// title renders HDR10 and its HDR plane is shown on a PQ layer.
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut HdrModeInfo) -> u32 {
-    tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
+    use mangrove_gpu::present_hdr::{Mode, mode, nits};
+    let hdr = mode() == Mode::Pq;
+    // An SDR display's range, chosen rather than measured: 0 to 100 nits
+    // (zeros would leave a title's tone mapping dividing by zero).
+    let [min, max, full] = if hdr { nits() } else { [0.0, 100.0, 100.0] };
+    if hdr {
+        tracing::info!(
+            preference,
+            min,
+            max,
+            full,
+            "HDR mode: enabled (HDR10 presentation)"
+        );
+    } else {
+        tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
+    }
     if !info.is_null() {
-        // An SDR display's range, chosen rather than measured: 0 to 100 nits
-        // (zeros would leave a title's tone mapping dividing by zero).
         // SAFETY: the title passes room for the structure or null.
         unsafe {
             info.write(HdrModeInfo {
-                min_tone_map_luminance: 0.0,
-                max_tone_map_luminance: 100.0,
-                max_full_frame_tone_map_luminance: 100.0,
+                min_tone_map_luminance: min,
+                max_tone_map_luminance: max,
+                max_full_frame_tone_map_luminance: full,
             });
         }
     }
-    2
+    if hdr { 1 } else { 2 }
 }
 
 /// `XDisplayHdrModeInfo`, in nits.

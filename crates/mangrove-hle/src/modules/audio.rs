@@ -884,7 +884,19 @@ impl State {
         }
         if self.messages.len() >= self.capacity {
             self.dropped = self.dropped.saturating_add(1);
-            tracing::debug!(kind, dropped = self.dropped, "coprocessor message dropped");
+            // A dropped completion is one the title may wait for: warned at
+            // the 1st, 2nd, 4th, ... drop of the process.
+            static DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = DROPS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(
+                    kind,
+                    queued = self.messages.len(),
+                    capacity = self.capacity,
+                    drops = n,
+                    "coprocessor message dropped: the title's message queue is full"
+                );
+            }
             return;
         }
         let mut message = Message {

@@ -657,7 +657,15 @@ impl<H: Clone + Eq + std::hash::Hash> Book<H> {
             if let Some(old) = self.stale.remove(&page) {
                 self.stale_tile.remove(&old);
             }
-            let fresh = !matches!(before, Some(Some(_)));
+            // Under `MANGROVE_DIRECT_FRESH_NO_HAZARD=1` (with exact release)
+            // only a page that never showed anything in this book is fresh:
+            // one that shows zeros after an unmap may still be read through
+            // its old tile by work in the air ([`fresh_no_hazard`]).
+            let fresh = if fresh_no_hazard() {
+                before.is_none()
+            } else {
+                !matches!(before, Some(Some(_)))
+            };
             if let Some(Some(old)) = self.shown.insert(page, next.clone()) {
                 gone.push(old);
             }
@@ -780,6 +788,44 @@ thread_local! {
 fn ready() -> bool {
     crate::alias::supported().is_some() && reserved_buffers() && zeros().is_some()
 }
+
+/// `MANGROVE_DIRECT_FRESH_NO_HAZARD=1` (off by default): with exact release
+/// (`MANGROVE_GPU_RELEASE_EXACT=1`, which takes `NO_HAZARD` off every arena
+/// mapping) runs over pages that never showed anything in the book are mapped
+/// `D3D12_TILE_MAPPING_FLAG_NO_HAZARD` again, so our D3D12 does not drain every
+/// command buffer committed so far before them (`MANGROVE_D3D12_TILES_CPU_WAIT=2`).
+/// Exact: no work in the air can read such a page through an old tile (there
+/// was none), and no object of ours retired in limbo names it (it was never
+/// mapped); the title's own work cannot read memory it has not committed yet.
+/// Pages that show zeros after an unmap are no longer fresh under it: work in
+/// the air may still read them through their old tile.
+pub(crate) fn fresh_no_hazard() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FRESH_NO_HAZARD.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MANGROVE_DIRECT_FRESH_NO_HAZARD");
+        if on {
+            tracing::info!(
+                "MANGROVE_DIRECT_FRESH_NO_HAZARD=1: arena runs over pages never shown before are mapped without a hazard (no drain of the work before them)"
+            );
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`fresh_no_hazard`] on this test's thread.
+    pub(crate) static TEST_FRESH_NO_HAZARD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Arena `UpdateTileMappings` groups since the last report: mapped
+/// `NO_HAZARD`, mapped behind the work before them (drained); ns of batches
+/// with only `NO_HAZARD` groups, ns of batches with a drained one.
+static FRESH_GROUPS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// The tile of zeros holes map (one heap of one tile, made once). Shaders
 /// writing into a hole (a title bug, or an unmap racing its work) write it:
@@ -1862,6 +1908,17 @@ pub(crate) fn log_frame(frames: f64) {
     }
     rezero();
     log_why(frames);
+    {
+        let [nh, dr, nh_ns, dr_ns] = FRESH_GROUPS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        tracing::info!(
+            "title memory arena mapping calls per frame (MANGROVE_DIRECT_FRESH_NO_HAZARD {}): without a hazard {:.2}, behind the work before them (drained) {:.2}; CPU ms per frame of batches with only hazard-free calls {:.2}, with a drained call {:.2}",
+            if fresh_no_hazard() { "on" } else { "off" },
+            nh as f64 / frames,
+            dr as f64 / frames,
+            nh_ns as f64 / 1e6 / frames,
+            dr_ns as f64 / 1e6 / frames,
+        );
+    }
     let lazy = with_state(|s| std::mem::take(&mut s.book.lazy_counts));
     let c = COUNTS
         .each_ref()
@@ -3026,7 +3083,7 @@ pub(crate) fn apply(queue: &ID3D12CommandQueue, batch: Batch) {
                     Some(flags.as_ptr()),
                     Some(offsets.as_ptr()),
                     Some(counts.as_ptr()),
-                    if *fresh && !crate::release_exact::enabled() {
+                    if *fresh && (!crate::release_exact::enabled() || fresh_no_hazard()) {
                         D3D12_TILE_MAPPING_FLAG_NO_HAZARD
                     } else {
                         D3D12_TILE_MAPPING_FLAG_NONE
@@ -3036,6 +3093,18 @@ pub(crate) fn apply(queue: &ID3D12CommandQueue, batch: Batch) {
         }
     }
     let took = started.elapsed();
+    {
+        // Calls with and without NO_HAZARD (`MANGROVE_DIRECT_FRESH_NO_HAZARD`):
+        // our D3D12 drains every committed command buffer before a call
+        // without it (`MANGROVE_D3D12_TILES_CPU_WAIT=2`).
+        let suppressed = crate::release_exact::enabled() && !fresh_no_hazard();
+        let no_hazard = groups.iter().filter(|g| g.2 && !g.3 && !suppressed).count() as u64;
+        let drained = groups.len() as u64 - no_hazard;
+        FRESH_GROUPS[0].fetch_add(no_hazard, Ordering::Relaxed);
+        FRESH_GROUPS[1].fetch_add(drained, Ordering::Relaxed);
+        let k = if drained > 0 { 3 } else { 2 };
+        FRESH_GROUPS[k].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+    }
     crate::slow_frames::add(
         crate::slow_frames::Counter::MapBatch,
         took.as_nanos() as u64,
@@ -3422,6 +3491,40 @@ mod tests {
         assert!(b.add_span(108, 4));
         assert_eq!(b.span_of(101, 3), Some((100, 8)));
         assert_eq!(b.span_of(106, 4), None, "across two spans");
+    }
+
+    #[test]
+    fn fresh_no_hazard_takes_only_pages_never_shown() {
+        let fresh_of = |runs: &[Run<u32>]| -> Vec<bool> {
+            runs.iter()
+                .filter_map(|r| match r {
+                    Run::Tiles { fresh, .. } => Some(*fresh),
+                    Run::Zeros { .. } => None,
+                })
+                .collect()
+        };
+        for on in [false, true] {
+            TEST_FRESH_NO_HAZARD.with(|c| c.set(Some(on)));
+            let mut b: Book<u32> = Book::default();
+            b.add_span(0, 8);
+            // Never shown: fresh either way.
+            b.show(0, &tiles(5, 1, 1));
+            assert_eq!(fresh_of(&b.take(None).0), vec![true], "switch {on}");
+            // Unmapped (zeros, not lazy), then mapped again onto another tile:
+            // work in the air may still read the old tile through the page.
+            b.show(0, &[None]);
+            assert_eq!(b.take(None).0, vec![Run::Zeros { page: 0, count: 1 }]);
+            b.show(0, &tiles(5, 2, 1));
+            assert_eq!(
+                fresh_of(&b.take(None).0),
+                vec![!on],
+                "a page that showed zeros is fresh only without the switch"
+            );
+            // A page showing a tile is never fresh.
+            b.show(0, &tiles(5, 3, 1));
+            assert_eq!(fresh_of(&b.take(None).0), vec![false], "switch {on}");
+        }
+        TEST_FRESH_NO_HAZARD.with(|c| c.set(None));
     }
 
     #[test]

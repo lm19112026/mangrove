@@ -247,6 +247,27 @@ wide_lists() {
 if [ "${1:-}" = run ]; then
     (cd "$ROOT" && wide_lists "$@")
 fi
+# MANGROVE_PAD_BRIDGE=1 (off by default) reads the pads through the native
+# helper tools/macos/padbridge (Apple's GameController) instead of Wine's
+# XInput: built here when missing or older than its source, started with this
+# script's PID (which becomes Wine's when it execs below; the helper ends with
+# it). The game reads the helper's file, a Mac path the variable then names.
+if [ "${1:-}" = run ] && [ -n "${MANGROVE_PAD_BRIDGE:-}" ] && [ "$MANGROVE_PAD_BRIDGE" != 0 ]; then
+    if [ "$MANGROVE_PAD_BRIDGE" = 1 ]; then
+        MANGROVE_PAD_BRIDGE="$HOME/Library/Caches/mangrove-padbridge/pads.bin"
+    fi
+    export MANGROVE_PAD_BRIDGE
+    helper="$ROOT/target/padbridge/padbridge"
+    source_file="$ROOT/tools/macos/padbridge/padbridge.m"
+    if [ ! -x "$helper" ] || [ "$source_file" -nt "$helper" ]; then
+        mkdir -p "$(dirname "$helper")"
+        /usr/bin/clang -O2 -fobjc-arc -arch arm64 -framework Foundation -framework GameController \
+            -o "$helper" "$source_file" || { echo "pad bridge: the helper did not build" >&2; exit 1; }
+    fi
+    mkdir -p "$(dirname "$MANGROVE_PAD_BRIDGE")"
+    "$helper" "$MANGROVE_PAD_BRIDGE" --watch-pid $$ 2>> "$(dirname "$MANGROVE_PAD_BRIDGE")/padbridge.log" &
+    echo "pad bridge: pads read by $helper into $MANGROVE_PAD_BRIDGE" >&2
+fi
 # Keep the Mac and its display awake while Mangrove runs. Runs left alone
 # stopped on the loading artwork at 0.8 fps, and a --cache pre-build paused
 # for about 16 minutes, while the same builds went on with someone at the Mac

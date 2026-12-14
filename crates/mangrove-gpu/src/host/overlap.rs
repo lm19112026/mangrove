@@ -499,6 +499,12 @@ pub(crate) fn gpu_wait_available(host: &Host) -> bool {
 /// [`gpu_wait_available`] said); true where it was, or the flight has landed.
 pub(crate) fn gpu_wait(host: &Host, queue: &ID3D12CommandQueue, value: u64) -> bool {
     let landed_already = GLOBAL.value() >= value;
+    // Step 1b (`MANGROVE_PIPELAND=mapwait`): announced before the wait can
+    // be committed, so a tile mapping that looks under the encoder lock
+    // sees every wait committed before it.
+    if !landed_already && crate::pipeland::config().mapwait {
+        super::mapwait::announce(value);
+    }
     let taken = GLOBAL.wait(host, queue, value);
     if landed_already && taken {
         add(Count::Landed, 1);
@@ -532,6 +538,7 @@ pub(crate) fn landed(value: u64, gpu_done: Instant) {
     if !GLOBAL.land(value) {
         return;
     }
+    super::mapwait::moved();
     add(Count::Landings, 1);
     add(Count::LandingUs, gpu_done.elapsed().as_micros() as u64);
 }
@@ -572,6 +579,7 @@ fn watchdog() {
                         last = (landed, Some(now));
                     }
                     if stuck(waited, landed, last.1, now) && GLOBAL.land(waited) {
+                        super::mapwait::moved();
                         add(Count::Forced, 1);
                         tracing::error!(
                             waited,
@@ -650,8 +658,7 @@ pub(crate) fn add_wait(waited: Duration) {
     add(Count::WouldUs, waited.as_micros() as u64);
 }
 
-/// Tests: the highest flight value a landing signalled.
-#[cfg(test)]
+/// The highest flight value a landing signalled (tests; `MANGROVE_PIPELAND`).
 pub(crate) fn landed_value() -> u64 {
     GLOBAL.value()
 }

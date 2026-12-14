@@ -31,6 +31,7 @@ macro_rules! assert_layout {
 }
 
 mod host;
+mod hostfs;
 pub mod modules;
 mod registry;
 pub mod runtime;

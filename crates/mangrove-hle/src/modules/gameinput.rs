@@ -22,6 +22,8 @@ use super::xasync::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+#[path = "gameinput_bridge.rs"]
+mod bridge;
 #[path = "gameinput_filter.rs"]
 mod filter;
 #[path = "gameinput_overlay.rs"]
@@ -150,6 +152,64 @@ pub(crate) trait Source: Send {
     }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// How [`Self::rumble`] reaches the host, for a rumble sent without
+    /// this source's lock (asked once, when the hub is made): a wrapper forwards
+    /// its inner source's answer, or [`Rumbler::Drop`] when it drops
+    /// rumbles itself.
+    fn rumbler(&self) -> Rumbler {
+        Rumbler::Locked
+    }
+}
+
+/// How a pad rumble reaches the host ([`Source::rumbler`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Rumbler {
+    /// Through [`Source::rumble`], under the source's lock.
+    Locked,
+    /// Not at all (the source drops rumbles).
+    Drop,
+    /// Through this host call, which needs no state of the source.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Host(HostRumble),
+}
+
+/// XInput's `wButtons` bits and the title's buttons they are.
+#[cfg_attr(not(windows), allow(dead_code))]
+const XINPUT_BUTTONS: [(u16, u32); 14] = [
+    (0x0010, MENU),           // START
+    (0x0020, VIEW),           // BACK
+    (0x1000, A),              // A
+    (0x2000, B),              // B
+    (0x4000, X),              // X
+    (0x8000, Y),              // Y
+    (0x0001, UP),             // DPAD_UP
+    (0x0002, DOWN),           // DPAD_DOWN
+    (0x0004, LEFT),           // DPAD_LEFT
+    (0x0008, RIGHT),          // DPAD_RIGHT
+    (0x0100, LEFT_SHOULDER),  // LEFT_SHOULDER
+    (0x0200, RIGHT_SHOULDER), // RIGHT_SHOULDER
+    (0x0040, LEFT_STICK),     // LEFT_THUMB
+    (0x0080, RIGHT_STICK),    // RIGHT_THUMB
+];
+
+/// A pad in XInput's terms (buttons, triggers 0-255, sticks left x, left
+/// y, right x, right y with up positive) as the title's pad state. Raw
+/// values, no dead zone: titles apply their own.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn xinput_pad(buttons: u16, left: u8, right: u8, sticks: [i16; 4]) -> PadState {
+    let stick = |v: i16| (f32::from(v) / 32767.0).max(-1.0);
+    PadState {
+        buttons: XINPUT_BUTTONS
+            .iter()
+            .filter(|(host, _)| buttons & host != 0)
+            .fold(0, |all, (_, bit)| all | bit),
+        left_trigger: f32::from(left) / 255.0,
+        right_trigger: f32::from(right) / 255.0,
+        left_x: stick(sticks[0]),
+        left_y: stick(sticks[1]),
+        right_x: stick(sticks[2]),
+        right_y: stick(sticks[3]),
+    }
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
@@ -406,12 +466,45 @@ struct State {
     filter: filter::InputFilter,
 }
 
+/// When the input poll in progress began, in [`START`] milliseconds (0:
+/// none in progress); the input watch reads it.
+static POLL_STARTED: AtomicU64 = AtomicU64::new(0);
+
+/// The input watch's look at the poll: a poll that began `started` and is
+/// still in the host at `now` (milliseconds) is warned once 3 s in, then
+/// at every doubling; the title is not held by it (its readings stay, its
+/// rumbles go on), but the pads read nothing new. In the boat-start freeze
+/// of 13 Dec Wine's xinput waited for good on its HID read. Returns the
+/// stuck time last warned (0 when the poll is not stuck).
+fn poll_stuck(started: u64, now: u64, warned: u64) -> u64 {
+    if started == 0 || now < started {
+        if warned != 0 {
+            tracing::warn!(warned_ms = warned, "the input poll is back from the host");
+        }
+        return 0;
+    }
+    let stuck = now - started;
+    if stuck >= 3000 && stuck >= warned.saturating_mul(2) {
+        tracing::warn!(
+            stuck_ms = stuck,
+            "the input poll is stuck in the host (XInput); the pads read nothing new"
+        );
+        return stuck;
+    }
+    warned
+}
+
 pub struct Hub {
     object: Object,
     devices: [Device; DEVICES],
     /// Apart from the state: XInput can be slow, and the title reads
     /// readings every frame.
     source: Mutex<Box<dyn Source>>,
+    /// How the source's rumbles reach the host, asked once when the hub is
+    /// made: a title thread's rumble never takes `source`, which the poll
+    /// thread holds across host calls that can block for good (Wine's
+    /// xinput waiting on its HID read; the boat-start freeze of 13 Dec).
+    rumbler: Rumbler,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -438,6 +531,7 @@ impl Hub {
                 hub: std::ptr::null(),
             },
             devices: std::array::from_fn(Device::new),
+            rumbler: source.rumbler(),
             source: Mutex::new(source),
             state: Mutex::new(State {
                 slots: Default::default(),
@@ -474,9 +568,23 @@ impl Hub {
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(POLL);
+                let started = START.elapsed().as_millis() as u64;
+                POLL_STARTED.store(started, Ordering::Release);
                 hub.poll();
+                POLL_STARTED.store(0, Ordering::Release);
             }
         });
+        let _ = std::thread::Builder::new()
+            .name("mangrove input watch".into())
+            .spawn(|| {
+                let mut warned = 0;
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                    let now = START.elapsed().as_millis() as u64;
+                    let started = POLL_STARTED.load(Ordering::Acquire);
+                    warned = poll_stuck(started, now, warned);
+                }
+            });
         hub
     }
 
@@ -634,7 +742,26 @@ impl State {
 
 #[cfg(windows)]
 fn host() -> Box<dyn Source> {
-    Box::new(host::Host::default())
+    let host = Box::new(host::Host::default());
+    let Some(path) = bridge::configured() else {
+        return host;
+    };
+    match bridge::Bridge::open(&path, host) {
+        Ok(b) => {
+            tracing::info!(
+                path,
+                "pads read from the pad bridge (MANGROVE_PAD_BRIDGE), not XInput"
+            );
+            Box::new(b)
+        }
+        Err(e) => {
+            tracing::warn!(
+                path,
+                "pad bridge not opened ({e}); pads read through XInput"
+            );
+            Box::new(host::Host::default())
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -648,6 +775,9 @@ fn host() -> Box<dyn Source> {
             Vec::new()
         }
         fn rumble(&mut self, _: usize, _: u16, _: u16) {}
+        fn rumbler(&self) -> Rumbler {
+            Rumbler::Drop
+        }
     }
     Box::new(Nothing)
 }
@@ -1072,7 +1202,333 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         unsafe { *params }
     };
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
-    lock(&device.hub().source).rumble(device.index, speed(low), speed(high));
+    let (low, high) = (speed(low), speed(high));
+    if !rumble_to_host() {
+        return;
+    }
+    let asked = std::time::Instant::now();
+    send_rumble(device.hub(), device.index, low, high);
+    note_rumble(asked.elapsed());
+}
+
+/// A title thread's rumble: the host call goes to the rumble thread
+/// ([`Rumbles`]) and this returns at once. It never takes the source's lock,
+/// which the input poll holds across host reads: in the boat-start freeze
+/// of 13 Dec the poll waited for good inside `XInputGetState` (Wine's
+/// xinput waiting on its HID read), and the title thread rumbling waited
+/// for the lock, holding a lock of the title's own. Only a source without
+/// a host call of its own ([`Rumbler::Locked`]: the tests' fakes) is
+/// rumbled under the lock.
+fn send_rumble(hub: &Hub, slot: usize, low: u16, high: u16) {
+    match hub.rumbler {
+        Rumbler::Drop => {}
+        Rumbler::Host(call) => match rumbles() {
+            Some(r) => r.post(slot, low, high, call),
+            None => {
+                call(slot, low, high);
+            }
+        },
+        Rumbler::Locked => lock(&hub.source).rumble(slot, low, high),
+    }
+}
+
+/// `MANGROVE_RUMBLE_HOST=0` (a diagnostic, off by default): the title's pad
+/// rumbles are dropped before the host call; the title is told nothing.
+fn rumble_to_host() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("MANGROVE_RUMBLE_HOST").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!("pad rumbles are not sent to the host (MANGROVE_RUMBLE_HOST=0)");
+        }
+        on
+    })
+}
+
+/// A host call for a pad's motors: slot, low, high. `false` when the host
+/// did not take it (XInput: no pad in the slot), so the next rumble of that
+/// slot is sent even when it asks for the same speeds.
+pub(crate) type HostRumble = fn(usize, u16, u16) -> bool;
+
+/// A rumble for the host: the motors' speeds (low, high) and the host call.
+pub(crate) type Rumble = (u16, u16, HostRumble);
+
+/// What the rumble thread knows of each slot.
+struct Slots {
+    /// Waiting to be sent, newest only.
+    pending: [Option<Rumble>; PADS],
+    /// Last handed to the host and taken by it.
+    sent: [Option<Rumble>; PADS],
+    /// When the last rumble of the slot was handed to the host.
+    sent_at: [Option<Instant>; PADS],
+    /// The thread is inside host calls.
+    busy: bool,
+    /// The process is ending: send what waits without the rate limit.
+    flush: bool,
+}
+
+/// What the rumble thread does next ([`Rumbles::next`]).
+#[derive(Debug, PartialEq)]
+enum Next {
+    /// Hand these to the host, in this order.
+    Send(Vec<(usize, Rumble)>),
+    /// Nothing to send before this long (`None`: until a rumble is posted).
+    Wait(Option<Duration>),
+}
+
+/// How the rumble thread treats what it sends ([`rumble_rules`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RumbleRules {
+    /// A rumble asking a slot for the speeds it already has is not sent.
+    pub(crate) dedupe: bool,
+    /// At most one host call per slot this often; a later rumble waits and
+    /// replaces what waits (the newest is always sent).
+    pub(crate) gap: Option<Duration>,
+}
+
+/// The rumbles waiting for the host, newest per pad slot: a later rumble of
+/// a slot replaces one not yet sent (each sets the motors' speeds, so the
+/// pad ends at the newest either way), and slots keep no order between
+/// them. A thread sends them ([`Rumbles::serve`]).
+pub(crate) struct Rumbles {
+    slots: Mutex<Slots>,
+    posted: Condvar,
+    /// Raised each time the thread is done with what it took.
+    idle: Condvar,
+}
+
+impl Rumbles {
+    pub(crate) const fn new() -> Rumbles {
+        Rumbles {
+            slots: Mutex::new(Slots {
+                pending: [None; PADS],
+                sent: [None; PADS],
+                sent_at: [None; PADS],
+                busy: false,
+                flush: false,
+            }),
+            posted: Condvar::new(),
+            idle: Condvar::new(),
+        }
+    }
+
+    /// Queues slot `slot`'s speeds for `call`, replacing one not yet sent.
+    pub(crate) fn post(&self, slot: usize, low: u16, high: u16, call: HostRumble) {
+        if slot >= PADS {
+            return;
+        }
+        lock(&self.slots).pending[slot] = Some((low, high, call));
+        self.posted.notify_one();
+    }
+
+    /// What to send now, under `rules`: a waiting rumble equal to the one
+    /// the slot has is dropped (`dedupe`); one within `gap` of the slot's
+    /// last host call waits. What is returned counts as sent.
+    fn next(slots: &mut Slots, now: Instant, rules: RumbleRules) -> Next {
+        let mut send = Vec::new();
+        let mut wait: Option<Duration> = None;
+        for slot in 0..PADS {
+            let Some(rumble @ (low, high, _)) = slots.pending[slot] else {
+                continue;
+            };
+            if rules.dedupe && slots.sent[slot].is_some_and(|(l, h, _)| (l, h) == (low, high)) {
+                slots.pending[slot] = None;
+                continue;
+            }
+            if let (Some(gap), Some(at), false) = (rules.gap, slots.sent_at[slot], slots.flush) {
+                let due = at + gap;
+                if now < due {
+                    let left = due - now;
+                    wait = Some(wait.map_or(left, |w| w.min(left)));
+                    continue;
+                }
+            }
+            slots.pending[slot] = None;
+            slots.sent[slot] = Some(rumble);
+            slots.sent_at[slot] = Some(now);
+            send.push((slot, rumble));
+        }
+        if send.is_empty() {
+            Next::Wait(wait)
+        } else {
+            Next::Send(send)
+        }
+    }
+
+    /// Sends what [`Self::next`] gives, without holding anything during the
+    /// host calls. A slot whose host call fails forgets what it has.
+    fn serve(&self, rules: RumbleRules) {
+        let mut slots = lock(&self.slots);
+        loop {
+            match Self::next(&mut slots, Instant::now(), rules) {
+                Next::Send(send) => {
+                    slots.busy = true;
+                    drop(slots);
+                    let failed: Vec<usize> = send
+                        .into_iter()
+                        .filter(|&(slot, (low, high, call))| !call(slot, low, high))
+                        .map(|(slot, _)| slot)
+                        .collect();
+                    slots = lock(&self.slots);
+                    for slot in failed {
+                        slots.sent[slot] = None;
+                    }
+                    slots.busy = false;
+                    self.idle.notify_all();
+                }
+                Next::Wait(wait) => {
+                    self.idle.notify_all();
+                    slots = match wait {
+                        Some(w) => {
+                            self.posted
+                                .wait_timeout(slots, w)
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .0
+                        }
+                        None => self
+                            .posted
+                            .wait(slots)
+                            .unwrap_or_else(PoisonError::into_inner),
+                    };
+                }
+            }
+        }
+    }
+
+    /// The process is ending: every slot whose motors run (or are about
+    /// to) gets speeds 0, past the rate limit, and this waits up to `limit`
+    /// for the host to take them. Over Bluetooth an Xbox pad keeps a
+    /// rumble running for minutes on its own (SDL asks it for 2.55 s, 235
+    /// times over, and stops it with a later report), so a process that
+    /// ends with its motors on leaves the pad shaking. How many slots were
+    /// stopped, and whether the host took every stop in time.
+    pub(crate) fn stop_all(&self, limit: Duration) -> (usize, bool) {
+        let mut slots = lock(&self.slots);
+        let mut stopped = 0;
+        for slot in 0..PADS {
+            let latest = slots.pending[slot].or(slots.sent[slot]);
+            if let Some((low, high, call)) = latest
+                && (low, high) != (0, 0)
+            {
+                slots.pending[slot] = Some((0, 0, call));
+                stopped += 1;
+            }
+        }
+        if stopped == 0 {
+            return (0, true);
+        }
+        slots.flush = true;
+        self.posted.notify_one();
+        let until = Instant::now() + limit;
+        while slots.busy || slots.pending.iter().any(Option::is_some) {
+            let now = Instant::now();
+            if now >= until {
+                return (stopped, false);
+            }
+            slots = self
+                .idle
+                .wait_timeout(slots, until - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        (stopped, true)
+    }
+}
+
+static RUMBLES: Rumbles = Rumbles::new();
+static RUMBLES_STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// The process's rumbles for the host; the first use starts their thread
+/// (`None` if it could not start: the caller then sends at once).
+fn rumbles() -> Option<&'static Rumbles> {
+    RUMBLES_STARTED
+        .get_or_init(|| {
+            let rules = rumble_rules();
+            std::thread::Builder::new()
+                .name("mangrove pad rumble".into())
+                .spawn(move || RUMBLES.serve(rules))
+                .is_ok()
+        })
+        .then_some(&RUMBLES)
+}
+
+/// `MANGROVE_RUMBLE_TIDY=0` turns off what is on by default: a rumble that
+/// asks a slot for the speeds it has is not sent (Wine's XInput drops it
+/// anyway, after taking the controller's lock its HID read can hold), and
+/// the motors are stopped when the process ends ([`stop_rumbles`]).
+/// `MANGROVE_RUMBLE_HZ=<n>` (off by default) sends at most n host calls a
+/// second per slot; a change waits up to 1/n s, the newest always goes.
+fn rumble_tidy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MANGROVE_RUMBLE_TIDY").is_none_or(|v| v != "0"))
+}
+
+fn rumble_rules() -> RumbleRules {
+    let hz = std::env::var("MANGROVE_RUMBLE_HZ")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|hz| hz.is_finite() && *hz > 0.0);
+    let rules = RumbleRules {
+        dedupe: rumble_tidy(),
+        gap: hz.map(|hz| Duration::from_secs_f64(1.0 / hz)),
+    };
+    tracing::info!(
+        dedupe = rules.dedupe,
+        gap_ms = rules.gap.map(|g| g.as_secs_f64() * 1e3),
+        "pad rumble thread"
+    );
+    rules
+}
+
+/// The process is ending (the title exits, or the quit file): stops the
+/// motors of every pad that rumbles, waiting at most 250 ms for the host
+/// (a host stuck in its pad lock must not hold the exit). Nothing if no
+/// rumble was sent through the rumble thread, or with
+/// `MANGROVE_RUMBLE_TIDY=0`.
+pub fn stop_rumbles() {
+    if RUMBLES_STARTED.get() != Some(&true) || !rumble_tidy() {
+        return;
+    }
+    let (stopped, taken) = RUMBLES.stop_all(Duration::from_millis(250));
+    if stopped != 0 {
+        if taken {
+            tracing::info!(pads = stopped, "process exit: pad motors stopped");
+        } else {
+            tracing::warn!(
+                pads = stopped,
+                "process exit: the host did not take the pad motors' stop within 250 ms"
+            );
+        }
+    }
+}
+
+/// Rumbles that held the input source's lock (every pad read waits on it)
+/// for more than 50 ms: the host's `XInputSetState` writes to the pad
+/// (Wine's HID stack, SDL, Bluetooth), which can block. Warned at the 1st,
+/// 2nd, 4th, ... one, with its time, so a play session that freezes when
+/// the pad starts to rumble (a boat's engine) says so.
+fn note_rumble(took: std::time::Duration) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static RUMBLES: AtomicU64 = AtomicU64::new(0);
+    static SLOW: AtomicU64 = AtomicU64::new(0);
+    let n = RUMBLES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 {
+        tracing::info!(
+            ms = took.as_secs_f64() * 1e3,
+            "first pad rumble sent to the host"
+        );
+    }
+    if took > std::time::Duration::from_millis(50) {
+        let slow = SLOW.fetch_add(1, Ordering::Relaxed) + 1;
+        if slow.is_power_of_two() {
+            tracing::warn!(
+                ms = took.as_secs_f64() * 1e3,
+                slow,
+                rumbles = n,
+                "a pad rumble held the input source (and every pad read) this long"
+            );
+        }
+    }
 }
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     tracing::warn!(
@@ -1832,43 +2288,55 @@ mod host {
     /// Asking XInput about an empty slot is slow; look again this often.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
 
-    const BUTTONS: [(u16, u32); 14] = [
-        (XINPUT_GAMEPAD_START, MENU),
-        (XINPUT_GAMEPAD_BACK, VIEW),
-        (XINPUT_GAMEPAD_A, A),
-        (XINPUT_GAMEPAD_B, B),
-        (XINPUT_GAMEPAD_X, X),
-        (XINPUT_GAMEPAD_Y, Y),
-        (XINPUT_GAMEPAD_DPAD_UP, UP),
-        (XINPUT_GAMEPAD_DPAD_DOWN, DOWN),
-        (XINPUT_GAMEPAD_DPAD_LEFT, LEFT),
-        (XINPUT_GAMEPAD_DPAD_RIGHT, RIGHT),
-        (XINPUT_GAMEPAD_LEFT_SHOULDER, LEFT_SHOULDER),
-        (XINPUT_GAMEPAD_RIGHT_SHOULDER, RIGHT_SHOULDER),
-        (XINPUT_GAMEPAD_LEFT_THUMB, LEFT_STICK),
-        (XINPUT_GAMEPAD_RIGHT_THUMB, RIGHT_STICK),
-    ];
+    // The shared table's bits are XInput's own.
+    const _: () = {
+        let xinput = [
+            XINPUT_GAMEPAD_START,
+            XINPUT_GAMEPAD_BACK,
+            XINPUT_GAMEPAD_A,
+            XINPUT_GAMEPAD_B,
+            XINPUT_GAMEPAD_X,
+            XINPUT_GAMEPAD_Y,
+            XINPUT_GAMEPAD_DPAD_UP,
+            XINPUT_GAMEPAD_DPAD_DOWN,
+            XINPUT_GAMEPAD_DPAD_LEFT,
+            XINPUT_GAMEPAD_DPAD_RIGHT,
+            XINPUT_GAMEPAD_LEFT_SHOULDER,
+            XINPUT_GAMEPAD_RIGHT_SHOULDER,
+            XINPUT_GAMEPAD_LEFT_THUMB,
+            XINPUT_GAMEPAD_RIGHT_THUMB,
+        ];
+        let mut i = 0;
+        while i < xinput.len() {
+            assert!(xinput[i] == XINPUT_BUTTONS[i].0);
+            i += 1;
+        }
+    };
 
     /// Raw values, no dead zone: titles apply their own.
     pub(super) fn convert(pad: &XINPUT_GAMEPAD) -> PadState {
-        let stick = |v: i16| (f32::from(v) / 32767.0).max(-1.0);
-        PadState {
-            buttons: BUTTONS
-                .iter()
-                .filter(|(host, _)| pad.wButtons & host != 0)
-                .fold(0, |all, (_, bit)| all | bit),
-            left_trigger: f32::from(pad.bLeftTrigger) / 255.0,
-            right_trigger: f32::from(pad.bRightTrigger) / 255.0,
-            left_x: stick(pad.sThumbLX),
-            left_y: stick(pad.sThumbLY),
-            right_x: stick(pad.sThumbRX),
-            right_y: stick(pad.sThumbRY),
-        }
+        xinput_pad(
+            pad.wButtons,
+            pad.bLeftTrigger,
+            pad.bRightTrigger,
+            [pad.sThumbLX, pad.sThumbLY, pad.sThumbRX, pad.sThumbRY],
+        )
     }
 
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+    }
+
+    /// Sets slot `slot`'s motor speeds through XInput; it needs no state.
+    /// `false` when XInput did not take them (no pad in the slot).
+    fn xinput_rumble(slot: usize, low: u16, high: u16) -> bool {
+        let speeds = XINPUT_VIBRATION {
+            wLeftMotorSpeed: low,
+            wRightMotorSpeed: high,
+        };
+        // SAFETY: a valid vibration; an empty slot just fails.
+        unsafe { XInputSetState(slot as u32, &speeds) == 0 }
     }
 
     fn key_state(vk: u8) -> KeyState {
@@ -1925,12 +2393,11 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            let speeds = XINPUT_VIBRATION {
-                wLeftMotorSpeed: low,
-                wRightMotorSpeed: high,
-            };
-            // SAFETY: a valid vibration; an empty slot just fails.
-            unsafe { XInputSetState(slot as u32, &speeds) };
+            xinput_rumble(slot, low, high);
+        }
+
+        fn rumbler(&self) -> Rumbler {
+            Rumbler::Host(xinput_rumble)
         }
     }
 
@@ -2447,6 +2914,255 @@ mod tests {
         assert_eq!(FROM_INSIDE.load(Ordering::SeqCst), 1);
         poller.join().unwrap();
         leave.join().unwrap();
+    }
+
+    const NO_RULES: RumbleRules = RumbleRules {
+        dedupe: false,
+        gap: None,
+    };
+
+    fn speeds(next: Next) -> Vec<(usize, u16, u16)> {
+        match next {
+            Next::Send(send) => send.into_iter().map(|(s, (l, h, _))| (s, l, h)).collect(),
+            Next::Wait(_) => Vec::new(),
+        }
+    }
+
+    /// A slot's newer rumble replaces one not
+    /// yet sent, slots stay apart, and a slot past the pads is ignored.
+    #[test]
+    fn queued_rumbles_keep_the_newest_per_slot() {
+        fn host(_: usize, _: u16, _: u16) -> bool {
+            true
+        }
+        let r = Rumbles::new();
+        r.post(0, 1, 2, host);
+        r.post(0, 3, 4, host);
+        r.post(2, 5, 6, host);
+        r.post(PADS, 7, 8, host);
+        let now = Instant::now();
+        let mut slots = r.slots.lock().unwrap();
+        let next = Rumbles::next(&mut slots, now, NO_RULES);
+        assert_eq!(speeds(next), vec![(0, 3, 4), (2, 5, 6)]);
+        // Taken means sent: nothing is left to send.
+        assert_eq!(Rumbles::next(&mut slots, now, NO_RULES), Next::Wait(None));
+        drop(slots);
+        r.post(1, 9, 9, host);
+        let next = Rumbles::next(&mut r.slots.lock().unwrap(), now, NO_RULES);
+        assert_eq!(speeds(next), vec![(1, 9, 9)]);
+    }
+
+    /// Dedupe: a rumble asking a slot for the speeds it has is not sent
+    /// (Wine's XInput drops it too), unless the host did not take the last
+    /// one (no pad in the slot then): that slot forgets what it had.
+    #[test]
+    fn a_rumble_the_slot_already_has_is_not_sent() {
+        fn host(_: usize, _: u16, _: u16) -> bool {
+            true
+        }
+        let rules = RumbleRules {
+            dedupe: true,
+            gap: None,
+        };
+        let r = Rumbles::new();
+        let now = Instant::now();
+        r.post(0, 5, 6, host);
+        assert_eq!(
+            speeds(Rumbles::next(&mut r.slots.lock().unwrap(), now, rules)),
+            vec![(0, 5, 6)]
+        );
+        r.post(0, 5, 6, host);
+        assert_eq!(
+            Rumbles::next(&mut r.slots.lock().unwrap(), now, rules),
+            Next::Wait(None)
+        );
+        // A change back and forth before the thread looks: the slot has
+        // what was asked last, nothing is sent.
+        r.post(0, 7, 7, host);
+        r.post(0, 5, 6, host);
+        assert_eq!(
+            Rumbles::next(&mut r.slots.lock().unwrap(), now, rules),
+            Next::Wait(None)
+        );
+        r.post(0, 0, 0, host);
+        assert_eq!(
+            speeds(Rumbles::next(&mut r.slots.lock().unwrap(), now, rules)),
+            vec![(0, 0, 0)]
+        );
+        // The host failed it: the same speeds go again.
+        r.slots.lock().unwrap().sent[0] = None;
+        r.post(0, 0, 0, host);
+        assert_eq!(
+            speeds(Rumbles::next(&mut r.slots.lock().unwrap(), now, rules)),
+            vec![(0, 0, 0)]
+        );
+    }
+
+    /// The rate limit: within the gap a change waits (the newest replaces
+    /// it) and goes once the gap has passed; other slots are not held.
+    #[test]
+    fn the_rate_limit_delays_and_keeps_the_newest() {
+        fn host(_: usize, _: u16, _: u16) -> bool {
+            true
+        }
+        let gap = Duration::from_millis(100);
+        let rules = RumbleRules {
+            dedupe: true,
+            gap: Some(gap),
+        };
+        let r = Rumbles::new();
+        let t0 = Instant::now();
+        r.post(0, 1, 1, host);
+        assert_eq!(
+            speeds(Rumbles::next(&mut r.slots.lock().unwrap(), t0, rules)),
+            vec![(0, 1, 1)]
+        );
+        r.post(0, 2, 2, host);
+        r.post(0, 3, 3, host);
+        r.post(1, 4, 4, host);
+        let t1 = t0 + Duration::from_millis(30);
+        assert_eq!(
+            speeds(Rumbles::next(&mut r.slots.lock().unwrap(), t1, rules)),
+            vec![(1, 4, 4)]
+        );
+        assert_eq!(
+            Rumbles::next(&mut r.slots.lock().unwrap(), t1, rules),
+            Next::Wait(Some(Duration::from_millis(70)))
+        );
+        let t2 = t0 + gap;
+        assert_eq!(
+            speeds(Rumbles::next(&mut r.slots.lock().unwrap(), t2, rules)),
+            vec![(0, 3, 3)]
+        );
+    }
+
+    /// The process ends: running motors get speeds 0 past the rate limit,
+    /// stopped ones nothing, and the stop waits for the host.
+    #[test]
+    fn the_exit_stops_running_motors() {
+        static SENT: Mutex<Vec<(usize, u16, u16)>> = Mutex::new(Vec::new());
+        fn host(slot: usize, low: u16, high: u16) -> bool {
+            SENT.lock().unwrap().push((slot, low, high));
+            true
+        }
+        static R: Rumbles = Rumbles::new();
+        let rules = RumbleRules {
+            dedupe: true,
+            gap: Some(Duration::from_secs(3600)),
+        };
+        std::thread::spawn(move || R.serve(rules));
+        R.post(0, 9, 9, host);
+        R.post(1, 0, 0, host);
+        R.post(2, 1, 1, host);
+        let until = Instant::now() + Duration::from_secs(5);
+        while SENT.lock().unwrap().len() < 3 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Slot 2 asked for a rumble the hour-long gap after its first one
+        // still holds back (a slot that never sent has no gap to wait).
+        R.post(2, 4, 4, host);
+        R.post(2, 5, 5, host);
+        let (stopped, taken) = R.stop_all(Duration::from_secs(5));
+        assert_eq!((stopped, taken), (2, true));
+        let mut sent = SENT.lock().unwrap().clone();
+        sent.sort();
+        assert_eq!(
+            sent,
+            vec![(0, 0, 0), (0, 9, 9), (1, 0, 0), (2, 0, 0), (2, 1, 1)]
+        );
+    }
+
+    /// A rumble whose host call blocks holds no lock a pad read needs: the
+    /// thread sends it while the queue takes newer ones.
+    #[test]
+    fn a_blocked_host_rumble_does_not_hold_the_queue() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        static SENT: Mutex<Vec<(usize, u16, u16)>> = Mutex::new(Vec::new());
+        fn blocking(slot: usize, low: u16, high: u16) -> bool {
+            while !RELEASE.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            SENT.lock().unwrap().push((slot, low, high));
+            true
+        }
+        static R: Rumbles = Rumbles::new();
+        std::thread::spawn(|| R.serve(NO_RULES));
+        R.post(0, 1, 1, blocking);
+        // Once the thread has taken it, it is in the blocked call; posting
+        // returns at once.
+        while R.slots.lock().unwrap().pending[0].is_some() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let asked = Instant::now();
+        R.post(0, 2, 2, blocking);
+        R.post(0, 3, 3, blocking);
+        assert!(asked.elapsed() < Duration::from_millis(100));
+        RELEASE.store(true, Ordering::Release);
+        let until = Instant::now() + Duration::from_secs(5);
+        while SENT.lock().unwrap().len() < 2 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The first, then only the newest of the two posted meanwhile.
+        assert_eq!(*SENT.lock().unwrap(), vec![(0, 1, 1), (0, 3, 3)]);
+    }
+
+    #[test]
+    fn a_stuck_poll_is_warned_at_3_s_then_at_doublings() {
+        assert_eq!(poll_stuck(0, 5000, 0), 0);
+        assert_eq!(poll_stuck(1000, 3000, 0), 0);
+        assert_eq!(poll_stuck(1000, 4000, 0), 3000);
+        assert_eq!(poll_stuck(1000, 5000, 3000), 3000);
+        assert_eq!(poll_stuck(1000, 7000, 3000), 6000);
+        // Back: the next stuck poll starts again.
+        assert_eq!(poll_stuck(0, 8000, 6000), 0);
+    }
+
+    /// The boat-start freeze of 13 Dec: the input poll held the source's
+    /// lock inside a host read that never returned, and a title thread's
+    /// rumble waited for that lock. A source with a host call of its own
+    /// is rumbled without the lock: the rumble returns while the lock is
+    /// held, and reaches the host through the rumble thread.
+    #[test]
+    fn a_rumble_does_not_wait_for_a_poll_stuck_in_the_host() {
+        static SENT: Mutex<Vec<(usize, u16, u16)>> = Mutex::new(Vec::new());
+        fn host_call(slot: usize, low: u16, high: u16) -> bool {
+            SENT.lock().unwrap().push((slot, low, high));
+            true
+        }
+        struct Stuck;
+        impl Source for Stuck {
+            fn pad(&mut self, _: usize) -> Option<PadState> {
+                None
+            }
+            fn keys(&mut self) -> Vec<KeyState> {
+                Vec::new()
+            }
+            fn rumble(&mut self, _: usize, _: u16, _: u16) {
+                panic!("a host rumble went through the locked source");
+            }
+            fn rumbler(&self) -> Rumbler {
+                Rumbler::Host(host_call)
+            }
+        }
+        let hub = Hub::new(Box::new(Stuck));
+        // The poll, stuck in a host read, holds the source's lock.
+        let held = lock(&hub.source);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            send_rumble(hub, 1, 7, 9);
+            done_tx.send(()).unwrap();
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the rumble waited for the source's lock"
+        );
+        let until = Instant::now() + Duration::from_secs(5);
+        while SENT.lock().unwrap().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(held);
+        assert_eq!(*SENT.lock().unwrap(), vec![(1, 7, 9)]);
     }
 
     #[test]

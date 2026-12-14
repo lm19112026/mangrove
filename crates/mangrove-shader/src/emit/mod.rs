@@ -312,17 +312,21 @@ mod memory_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod msc_tests;
 #[cfg(test)]
-mod real_programs;
-#[cfg(test)]
 mod records_tests;
 mod sampler;
 #[cfg(all(test, windows))]
 mod semantics_tests;
-mod shader;
+#[cfg(test)]
+mod real_programs;
 #[cfg(test)]
 mod shc_tests;
+mod shader;
 #[cfg(target_os = "macos")]
 pub(crate) use shader::BOUNDS_PROVEN;
+pub mod floatrules;
+pub mod intops;
+#[cfg(test)]
+mod intops_tests;
 pub mod shader_opt;
 #[cfg(all(test, windows))]
 mod stride_tests;
@@ -763,6 +767,133 @@ pub fn shader_wave() -> bool {
 /// `meet` or `1`.
 pub fn parse_shader_wave(value: Option<&str>) -> bool {
     matches!(value.map(str::trim), Some("meet" | "1"))
+}
+
+/// Redundant merges (`MANGROVE_SHADER_SPILL`, `bitcode::merges`): 0 off (the
+/// default), 1 the join merges whose chain already keeps the old value
+/// where the join's condition fails, 2 also the merges no observed lane
+/// needs. Exact on every observed lane at each level; the translation
+/// differs, so the shader cache keys on the level.
+pub fn shader_spill() -> u8 {
+    #[cfg(test)]
+    if let Some(level) = TEST_SPILL.with(|c| c.get()) {
+        return level;
+    }
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| parse_spill(std::env::var("MANGROVE_SHADER_SPILL").ok().as_deref()))
+}
+
+/// The level a `MANGROVE_SHADER_SPILL` value names: `1`, `2`, else 0.
+pub fn parse_spill(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SPILL: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`shader_spill`] as `level` on this thread.
+#[cfg(test)]
+pub(crate) fn with_spill<R>(level: u8, f: impl FnOnce() -> R) -> R {
+    let was = TEST_SPILL.with(|c| c.replace(Some(level)));
+    let r = f();
+    TEST_SPILL.with(|c| c.set(was));
+    r
+}
+
+/// Guarded runs as branches (`MANGROVE_SHADER_GUARDS`, `bitcode::branches`):
+/// unset or `0` off (the default); `n` turns each run of lane merges under
+/// one guard that moves at least `n` instructions into a real branch. Exact
+/// by construction; the translation differs, so the shader cache keys on it.
+pub fn shader_guards() -> usize {
+    #[cfg(test)]
+    if let Some(n) = TEST_GUARDS.with(|c| c.get()) {
+        return n;
+    }
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| parse_guards(std::env::var("MANGROVE_SHADER_GUARDS").ok().as_deref()))
+}
+
+/// The run size a `MANGROVE_SHADER_GUARDS` value names: a count up to 4096,
+/// else 0 (off).
+pub fn parse_guards(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n <= 4096)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_GUARDS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`shader_guards`] as `min` on this thread.
+#[cfg(test)]
+pub(crate) fn with_guards<R>(min: usize, f: impl FnOnce() -> R) -> R {
+    let was = TEST_GUARDS.with(|c| c.replace(Some(min)));
+    let r = f();
+    TEST_GUARDS.with(|c| c.set(was));
+    r
+}
+
+/// Register-pressure passes (`MANGROVE_SHADER_REGPRESS`), a bit mask: 0 off
+/// (the default); bit 1 sinks the reads of scalar memory loads (the
+/// console's `s_buffer_load`, hoisted to the program's start by its
+/// compiler) into the blocks that use them (`bitcode::sink`), bit 2 also
+/// into loops the read is outside of, bit 4 past texture stores. Bits 1
+/// and 2 are exact by construction; bit 4 assumes no title places a texture
+/// over a constant buffer it reads in the same dispatch. The translation
+/// differs, so the shader cache keys on the mask.
+pub fn shader_regpress() -> u8 {
+    #[cfg(test)]
+    if let Some(mask) = TEST_REGPRESS.with(|c| c.get()) {
+        return mask;
+    }
+    static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| parse_regpress(std::env::var("MANGROVE_SHADER_REGPRESS").ok().as_deref()))
+}
+
+/// The mask a `MANGROVE_SHADER_REGPRESS` value names: a number up to 255
+/// (decimal, or hexadecimal after `0x`), else 0 (off).
+pub fn parse_regpress(value: Option<&str>) -> u8 {
+    let Some(v) = value.map(str::trim) else {
+        return 0;
+    };
+    match v.strip_prefix("0x") {
+        Some(hex) => u8::from_str_radix(hex, 16).unwrap_or(0),
+        None => v.parse::<u8>().unwrap_or(0),
+    }
+}
+
+/// [`shader_regpress`] bit: sink scalar memory reads to their uses.
+pub const REGPRESS_SINK: u8 = 1;
+/// [`shader_regpress`] bit (with [`REGPRESS_SINK`]): also into loops the
+/// read is outside of (a load per iteration instead of a register).
+pub const REGPRESS_LOOPS: u8 = 2;
+/// [`shader_regpress`] bit (with [`REGPRESS_SINK`]): texture stores do not
+/// keep scalar reads in place (they write host textures, not the buffers
+/// the reads read; only a texture placed over a constant buffer read in the
+/// same dispatch would see a difference).
+pub const REGPRESS_TEXTURES: u8 = 4;
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_REGPRESS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`shader_regpress`] as `mask` on this thread.
+#[cfg(test)]
+pub(crate) fn with_regpress<R>(mask: u8, f: impl FnOnce() -> R) -> R {
+    let was = TEST_REGPRESS.with(|c| c.replace(Some(mask)));
+    let r = f();
+    TEST_REGPRESS.with(|c| c.set(was));
+    r
 }
 
 /// Whether heap indices go to their heaps unclamped (D2 step 3 (b) of the

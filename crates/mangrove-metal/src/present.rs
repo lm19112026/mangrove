@@ -34,6 +34,21 @@ pub mod color_space {
     pub const HDR_SCRGB: u64 = 0b101;
 }
 
+/// `WMTDisplayDescription`: a display's colorimetry (CIE xy, from its
+/// ColorSync profile; note the order red, blue, green) and its EDR range as
+/// `NSScreen` gives it (`maximum_potential_edr` above 1 for an HDR display).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DisplayDescription {
+    pub red: [f32; 2],
+    pub blue: [f32; 2],
+    pub green: [f32; 2],
+    pub white: [f32; 2],
+    pub maximum_edr: f32,
+    pub maximum_potential_edr: f32,
+    pub maximum_reference_edr: f32,
+}
+
 /// `WMTPixelFormat`s a `CAMetalLayer` takes that presentation uses.
 pub mod layer_format {
     pub const BGRA8_UNORM: u32 = 80;
@@ -67,6 +82,7 @@ pub struct CmdDispatchThreads {
 
 const _: () = {
     assert!(size_of::<LayerProps>() == 40);
+    assert!(size_of::<DisplayDescription>() == 44);
     assert!(size_of::<CmdSetTexture>() == 32);
     assert!(size_of::<CmdDispatchThreads>() == 40);
 };
@@ -85,6 +101,8 @@ pub struct Present {
     pub MetalLayer_nextDrawable: unsafe extern "C" fn(Handle) -> Handle,
     pub MetalLayer_setColorSpace: unsafe extern "C" fn(Handle, u64) -> bool,
     pub CGColorSpace_checkColorSpaceSupported: unsafe extern "C" fn(u64) -> bool,
+    pub WMTGetPrimaryDisplayId: unsafe extern "C" fn() -> u32,
+    pub WMTGetDisplayDescription: unsafe extern "C" fn(u32, *mut DisplayDescription),
     pub MetalDrawable_texture: unsafe extern "C" fn(Handle) -> Handle,
     pub MTLCommandBuffer_presentDrawable: unsafe extern "C" fn(Handle, Handle),
     pub MTLCommandBuffer_presentDrawableAfterMinimumDuration:
@@ -133,6 +151,8 @@ impl Present {
             MetalLayer_nextDrawable: export!(MetalLayer_nextDrawable),
             MetalLayer_setColorSpace: export!(MetalLayer_setColorSpace),
             CGColorSpace_checkColorSpaceSupported: export!(CGColorSpace_checkColorSpaceSupported),
+            WMTGetPrimaryDisplayId: export!(WMTGetPrimaryDisplayId),
+            WMTGetDisplayDescription: export!(WMTGetDisplayDescription),
             MetalDrawable_texture: export!(MetalDrawable_texture),
             MTLCommandBuffer_presentDrawable: export!(MTLCommandBuffer_presentDrawable),
             MTLCommandBuffer_presentDrawableAfterMinimumDuration: export!(
@@ -147,6 +167,18 @@ impl Present {
             MTLDevice_recommendedMaxWorkingSetSize: export!(MTLDevice_recommendedMaxWorkingSetSize),
             MTLDevice_currentAllocatedSize: export!(MTLDevice_currentAllocatedSize),
         })
+    }
+
+    /// The primary display's colorimetry and EDR range.
+    pub fn primary_display(&self) -> DisplayDescription {
+        let mut desc = DisplayDescription::default();
+        // SAFETY: winemetal calls; `desc` outlives them and has the layout
+        // of `WMTDisplayDescription` (v0.80).
+        unsafe {
+            let id = (self.WMTGetPrimaryDisplayId)();
+            (self.WMTGetDisplayDescription)(id, &mut desc);
+        }
+        desc
     }
 
     /// The device's name ("Apple M5 Max"), empty if it cannot be read.

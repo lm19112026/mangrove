@@ -273,6 +273,35 @@ static HANG_LAND: crate::hang::Label = crate::hang::Label("a flight's landing");
 /// `Host::submitted`, as the hang watchdog names it.
 pub(super) static HANG_SUBMITTED: crate::hang::Label =
     crate::hang::Label("Host::submitted (one submission at a time, its landings too)");
+/// `Host::land`, as the hang watchdog names it (step 1a.4).
+static HANG_LAND_LOCK: crate::hang::Label =
+    crate::hang::Label("Host::land (one landing at a time; a holder of Host::submitted waits for one under way)");
+
+thread_local! {
+    /// This thread holds `Host::land` ([`LandHeld`]): a landing path it
+    /// enters again from inside a landing (a spec preparation's landing
+    /// that lands ahead again, as before the lock) does not take it twice.
+    static HOLDS_LAND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread holds `Host::land` (step 1b's gate does not wait on
+/// such a thread: the landing it would wait for may need the lock).
+pub(super) fn holds_land() -> bool {
+    HOLDS_LAND.with(std::cell::Cell::get)
+}
+
+/// `Host::land` held by this thread (or by an outer frame of it).
+pub(super) struct LandHeld<'a> {
+    _guard: Option<crate::hang::Locked<'a, ()>>,
+}
+
+impl Drop for LandHeld<'_> {
+    fn drop(&mut self) {
+        if self._guard.is_some() {
+            HOLDS_LAND.with(|h| h.set(false));
+        }
+    }
+}
 
 /// The launch worker's and flights' state for the hang watchdog
 /// (`crate::hang`), read without waiting for a lock.
@@ -515,6 +544,13 @@ pub(crate) fn max_flights() -> usize {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(2)
             .clamp(2, super::MAX_FLIGHTS_CAP);
+        // Step 1c: above 2 only where the wait graph proves the window
+        // acyclic (`MANGROVE_PIPELAND=landlock,mapwait`).
+        let (n, why) = crate::pipeland::flights_allowed(n, crate::pipeland::config());
+        if let Some(why) = why {
+            tracing::warn!(max_flights = n, "MANGROVE_MAX_FLIGHTS {why}");
+            eprintln!("mangrove-gpu: MANGROVE_MAX_FLIGHTS {why}; window {n}");
+        }
         if n > 2 {
             tracing::info!(
                 max_flights = n,
@@ -644,14 +680,18 @@ impl Drop for ModeGuard {
 /// console both land, byte by byte). Armed, the first title write to such
 /// a page saves its bytes from before, and the copy-back keeps both. The
 /// copies armed, to disarm when it lands.
+///
+/// `flight`: its fence value, the owner of what it arms
+/// (`crate::pipeland::owners`).
 pub(super) fn arm_undeclared(
     segments: &[Arc<HostList>],
     heaps: &[Arc<crate::bindless::Viewed>],
+    flight: u64,
 ) -> Vec<Arc<crate::shadow::Shadow>> {
     let mut armed: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut arm = |copy: &Arc<crate::shadow::Shadow>, address: usize, len: usize| {
-        if copy.arm_undeclared(address, len) && seen.insert(Arc::as_ptr(copy) as usize) {
+        if copy.arm_undeclared(address, len, flight) && seen.insert(Arc::as_ptr(copy) as usize) {
             armed.push(copy.clone());
         }
     };
@@ -797,7 +837,97 @@ pub(super) struct FlightState {
     /// a synchronous submission's end) and nothing has been launched since:
     /// the start of the GPU's idle time before the next flight.
     free_since: Option<std::time::Instant>,
+    /// `MANGROVE_PIPELAND=visible` (step 1a.1): what the preparation's
+    /// decisions need of the flight that is landing, from when it is taken
+    /// from `flights` until it has signalled.
+    landing_view: Option<LandingView>,
 }
+
+/// What the preparation's decisions read of a flight ahead of it.
+pub(super) struct LandingView {
+    fence_value: u64,
+    slot: usize,
+    quiet: bool,
+    writes: Option<Writes>,
+    unknown: Option<Unknown>,
+    would_overlap: bool,
+    /// Its programs read heaps owing first reads (`InFlight::reads_heaps`).
+    reads_heaps: bool,
+    /// Its ledger had effects (step 1a.4: a preparation that queued them
+    /// waits on the GPU for its landing, as for a flight in the air).
+    ledger_queued: bool,
+    /// Its ledger stages textures (`Ledger::has_stages`).
+    ledger_stages: bool,
+    /// The title memory its ledger reads (`Ledger::sources`).
+    ledger_sources: Vec<(usize, usize)>,
+    /// The indirect-work budget words its lists own (`budget_in_air`).
+    budget_words: Vec<usize>,
+}
+
+/// A flight ahead of a preparation: one in the air, or the one landing.
+#[derive(Clone, Copy)]
+struct Ahead<'a> {
+    fence_value: u64,
+    quiet: bool,
+    writes: Option<&'a Writes>,
+    unknown: Option<Unknown>,
+    would_overlap: bool,
+}
+
+impl FlightState {
+    /// The flights ahead of a preparation, oldest first: the landing one
+    /// (with `MANGROVE_PIPELAND=visible`; each met is counted), then those
+    /// in the air.
+    fn ahead(&self) -> impl Iterator<Item = Ahead<'_>> {
+        let landing = self.landing_view.as_ref().map(|l| {
+            crate::pipeland::met_landing(crate::pipeland::Met::Ahead);
+            Ahead {
+                fence_value: l.fence_value,
+                quiet: l.quiet,
+                writes: l.writes.as_ref(),
+                unknown: l.unknown,
+                would_overlap: l.would_overlap,
+            }
+        });
+        landing
+            .into_iter()
+            .chain(self.flights.iter().map(|f| Ahead {
+                fence_value: f.fence_value,
+                quiet: f.quiet,
+                writes: f.writes.as_ref(),
+                unknown: f.unknown,
+                would_overlap: f.would_overlap,
+            }))
+    }
+
+    /// Whether a flight up to fence value `v` stages textures at its
+    /// landing: one in the air, or (step 1a.4) the one landing.
+    fn stages_upto(&self, v: u64) -> bool {
+        self.landing_view
+            .as_ref()
+            .is_some_and(|l| l.fence_value <= v && l.ledger_stages)
+            || self
+                .flights
+                .iter()
+                .any(|f| f.fence_value <= v && f.ledger.has_stages())
+    }
+
+    /// A ledger push finds no flight in the air: with one landing it would
+    /// have to wait for that landing (counted, step 1a.1).
+    fn note_push_without_newest(&self) {
+        if self.flights.is_empty() && self.landing_view.is_some() {
+            crate::pipeland::met_landing(crate::pipeland::Met::Push);
+        }
+    }
+}
+
+/// Step 1a.3: the slots of marks a landing found not run while it held no
+/// `Host::submitted`. `Host::lost` probes the queue (a submission of its
+/// own, a fence value) and may replace it, which only a holder of
+/// `Host::submitted` may do: the next one does it
+/// ([`Host::probe_lost_deferred`]) before it lands or launches anything.
+/// Empty while every landing holds `Host::submitted` (until step 1a.4).
+static LOST_DEFERRED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// Microseconds the flights launched since the last frame report spent in
 /// each step ([`take_flight_times`], in [`Step`]'s order).
@@ -1015,7 +1145,10 @@ enum TextureSpans {
     /// Lazy: `R` meets `spans`, or `A(R)` meets `lazy` or `pages` (the spans
     /// by whole pages), or `A(A(R))` meets `lazy` (`A`: the pages showing the
     /// same memory, links being symmetric).
-    Lazy { writes: Writes, pages: Vec<(usize, usize)> },
+    Lazy {
+        writes: Writes,
+        pages: Vec<(usize, usize)>,
+    },
 }
 
 impl TextureSpans {
@@ -1258,14 +1391,23 @@ impl Writes {
         } else {
             crate::watch::alias_spans_of(&w.spans)
         };
-        ELSEWHERE[4].fetch_add(alias_started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        ELSEWHERE[4].fetch_add(
+            alias_started.elapsed().as_micros() as u64,
+            Ordering::Relaxed,
+        );
         if !elsewhere.is_empty() {
-            let added: usize = elsewhere.iter().map(|&(a, b)| (b - a) / crate::watch::PAGE).sum();
+            let added: usize = elsewhere
+                .iter()
+                .map(|&(a, b)| (b - a) / crate::watch::PAGE)
+                .sum();
             ELSEWHERE[0].fetch_add(added as u64, Ordering::Relaxed);
             w.spans.extend(elsewhere);
             w.seal();
         }
-        ELSEWHERE[5].fetch_add(alias_started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        ELSEWHERE[5].fetch_add(
+            alias_started.elapsed().as_micros() as u64,
+            Ordering::Relaxed,
+        );
         ELSEWHERE[6].fetch_add(w.spans.len() as u64, Ordering::Relaxed);
         // A host copy lying over a page it writes (in place under the copy,
         // or through another address) is not written by its shaders: its
@@ -1283,7 +1425,10 @@ impl Writes {
         } else {
             None
         };
-        ELSEWHERE[3].fetch_add(shown_started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        ELSEWHERE[3].fetch_add(
+            shown_started.elapsed().as_micros() as u64,
+            Ordering::Relaxed,
+        );
         if let Some((copy, from, to)) = shown {
             w.unknown_for(Unknown::CopyShown);
             ELSEWHERE[1].fetch_add(1, Ordering::Relaxed);
@@ -1300,6 +1445,69 @@ impl Writes {
         }
         ELSEWHERE[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         w
+    }
+
+    /// PIPELAND2 (`MANGROVE_PIPELAND=shown`): every host copy
+    /// [`Self::copy_shown`] could name that is tracked, with the bytes of it
+    /// the flights' landings may write: the copy's range clipped to the
+    /// sealed spans where it meets them at its own addresses (with the alias
+    /// pages expanded these include the other addresses), its whole range
+    /// where it meets them only at another address (lazy alias pages). A
+    /// copy with no write tracking is left out: it is never clean, so no
+    /// preparation passes it by, and a refresh of it that meets what the
+    /// flights write is queued by `MANGROVE_REFRESH_BEHIND` as ever.
+    fn copies_shown(&self) -> Vec<ledger::RefreshWork> {
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut copies: Vec<(Arc<crate::shadow::Shadow>, (usize, usize))> =
+            crate::shadow::over_spans(&[(0, usize::MAX)])
+                .into_iter()
+                .filter(|(copy, _, _)| {
+                    let key = Arc::as_ptr(copy) as usize;
+                    !copy.is_aliased()
+                        && copy.dirty_bit().is_some()
+                        && !self.whole.contains(&key)
+                        && !self.written.contains(&key)
+                        && seen.insert(key)
+                })
+                .map(|(copy, _, _)| {
+                    let (start, size) = copy.range();
+                    let start = start as usize;
+                    (copy, (start, start.saturating_add(size as usize)))
+                })
+                .collect();
+        copies.sort_by_key(|c| c.1.0);
+        let mut out: Vec<ledger::RefreshWork> = Vec::new();
+        let mut rest: Vec<(Arc<crate::shadow::Shadow>, (usize, usize))> = Vec::new();
+        for (copy, (from, to)) in copies {
+            let mut ranges = crate::ranges::Ranges::default();
+            let first = self.spans.partition_point(|&(_, end)| end <= from);
+            for &(a, b) in self.spans[first..].iter().take_while(|&&(a, _)| a < to) {
+                let (a, b) = (a.max(from), b.min(to));
+                if a < b {
+                    ranges.insert(a, b, 0);
+                }
+            }
+            if ranges.as_slice().is_empty() {
+                rest.push((copy, (from, to)));
+            } else {
+                out.push((copy, ranges));
+            }
+        }
+        if self.lazy_mode && !self.lazy.is_empty() && !rest.is_empty() {
+            let queries: Vec<(usize, usize)> = rest.iter().map(|c| c.1).collect();
+            let mut at = 0;
+            while at < queries.len() {
+                let Some(i) = crate::watch::alias_first_meeting(&queries[at..], &self.lazy) else {
+                    break;
+                };
+                let (copy, (from, to)) = rest[at + i].clone();
+                let mut ranges = crate::ranges::Ranges::default();
+                ranges.insert(from, to, 0);
+                out.push((copy, ranges));
+                at += i + 1;
+            }
+        }
+        out
     }
 
     /// The first host copy, neither read in place nor written by the flight
@@ -1319,12 +1527,20 @@ impl Writes {
                     .filter(|(copy, _, _)| fits(copy))
                     .map(|(copy, _, _)| {
                         let (start, size) = copy.range();
-                        (copy, (start as usize, (start as usize).saturating_add(size as usize)))
+                        (
+                            copy,
+                            (
+                                start as usize,
+                                (start as usize).saturating_add(size as usize),
+                            ),
+                        )
                     })
                     .collect();
             copies.sort_by_key(|c| c.1.0);
             let ranges: Vec<(usize, usize)> = copies.iter().map(|c| c.1).collect();
-            let direct = ranges.iter().position(|&(a, b)| spans_overlap(&self.spans, a, b));
+            let direct = ranges
+                .iter()
+                .position(|&(a, b)| spans_overlap(&self.spans, a, b));
             let aliased = crate::watch::alias_first_meeting(&ranges, &self.lazy);
             let i = match (direct, aliased) {
                 (Some(d), Some(a)) => d.min(a),
@@ -1564,10 +1780,16 @@ fn budget_in_air(at: usize) -> bool {
     // the lock that keeps the host alive.
     let host = unsafe { &*host };
     let state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
+    // The landing flight's lists too (step 1a.4): its landing may be
+    // reading the word now; the caller lands it first, that is: waits.
     state
-        .flights
-        .iter()
-        .any(|f| f.segments.iter().any(|s| s.budget_word() == Some(at)))
+        .landing_view
+        .as_ref()
+        .is_some_and(|l| l.budget_words.contains(&at))
+        || state
+            .flights
+            .iter()
+            .any(|f| f.segments.iter().any(|s| s.budget_word() == Some(at)))
 }
 
 /// `MANGROVE_CPU_READS_BEHIND=1`: a title-memory read of this preparation
@@ -1604,6 +1826,7 @@ pub(crate) fn defer_cpu_read(
     let host = unsafe { &*host };
     let queued = {
         let mut state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
+        state.note_push_without_newest();
         match state.flights.back_mut() {
             Some(_) => {
                 let epoch = ledger::epoch_for(state.flights.len() - 1, state.landing);
@@ -1631,7 +1854,9 @@ pub(crate) fn defer_cpu_read(
 /// its copy-back; the new flight waits for that landing on the GPU. True
 /// where queued (the caller lands nothing); false where the flight is to be
 /// landed as ever.
-pub(crate) fn defer_declared_writes(writes: &mut Vec<ledger::DeclaredWrite>) -> bool {
+/// `owner`: the declaring preparation's (`super::preparing_owner`), whose
+/// writes the landing makes for it.
+pub(crate) fn defer_declared_writes(writes: &mut Vec<ledger::DeclaredWrite>, owner: u64) -> bool {
     if !ledger::active() || writes.is_empty() {
         return false;
     }
@@ -1641,11 +1866,12 @@ pub(crate) fn defer_declared_writes(writes: &mut Vec<ledger::DeclaredWrite>) -> 
     // SAFETY: as in `land_ahead`.
     let host = unsafe { &*host };
     let mut state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
+    state.note_push_without_newest();
     if state.flights.is_empty() {
         return false;
     }
     let epoch = ledger::epoch_for(state.flights.len() - 1, state.landing);
-    let effect = ledger::Effect::Writing(std::mem::take(writes));
+    let effect = ledger::Effect::Writing(owner, std::mem::take(writes));
     let probe = ledger::note_probe(&effect);
     if let Some(newest) = state.flights.back_mut() {
         newest.ledger.push(effect, epoch);
@@ -1681,7 +1907,8 @@ pub(crate) fn refresh_behind() -> bool {
 
 /// Tests: [`refresh_behind`] (0 as the environment says, 1 off, 2 on with the ledger).
 #[cfg(test)]
-pub(crate) static TEST_REFRESH_BEHIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub(crate) static TEST_REFRESH_BEHIND: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
 
 /// Preparations whose refreshes were queued on a landing (`defer_refreshes`),
 /// all told (tests check the branch ran).
@@ -1707,6 +1934,7 @@ pub(crate) fn defer_refreshes(work: &[ledger::RefreshWork]) -> bool {
     // SAFETY: as in `land_ahead`.
     let host = unsafe { &*host };
     let mut state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
+    state.note_push_without_newest();
     if state.flights.is_empty() {
         return false;
     }
@@ -1730,10 +1958,18 @@ fn queued_reads_overlap(from: usize, to: usize) -> bool {
     // SAFETY: as in `land_ahead`.
     let host = unsafe { &*host };
     let state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
-    state
-        .flights
-        .back()
-        .is_some_and(|f| f.ledger.reads_overlap(from, to))
+    // A read queued on the flight that is landing may be running now
+    // (step 1a.4): a write there waits for that landing (lands it first).
+    let landing = state.landing_view.as_ref().is_some_and(|l| {
+        l.ledger_sources
+            .iter()
+            .any(|&(at, len)| at < to && from < at.saturating_add(len))
+    });
+    landing
+        || state
+            .flights
+            .back()
+            .is_some_and(|f| f.ledger.reads_overlap(from, to))
 }
 
 /// Whether `[from, to)` shares a byte with sorted, non-overlapping `spans`.
@@ -1755,6 +1991,13 @@ pub(super) struct TextureUploads {
     /// ones queued for a landing (`MANGROVE_STAGING_BEHIND=1`); none where
     /// nothing was queued.
     pub(super) now: Option<Vec<crate::bindless::UploadItem>>,
+    /// `MANGROVE_STAGING_WRITTEN`: textures it stages although they are
+    /// queued on the landing too, each with where its upload is to be told
+    /// ([`staging_behind::PrepStaged`]).
+    pub(super) prep_staged: Vec<(
+        Arc<crate::texture::Staging>,
+        Arc<staging_behind::PrepStaged>,
+    )>,
 }
 
 impl TextureUploads {
@@ -1763,6 +2006,7 @@ impl TextureUploads {
             landed: true,
             checked: None,
             now: None,
+            prep_staged: Vec::new(),
         }
     }
 
@@ -1771,8 +2015,18 @@ impl TextureUploads {
             landed: false,
             checked: None,
             now: None,
+            prep_staged: Vec::new(),
         }
     }
+}
+
+/// `MANGROVE_STAGING_WRITTEN`: whether a texture a preparation would queue
+/// for the landing of the flight in the air is staged by the preparation
+/// instead (and queued for a look only): its own tracker says pages of it
+/// changed already. An untracked texture (compared at every refresh, never
+/// clean) stays queued as before.
+fn staged_by_prep(staging: &crate::texture::Staging) -> bool {
+    staging.clean_marks().is_some() && staging.maybe_changed()
 }
 
 /// Lands a flight before texture staging reads bytes that its copy-back can
@@ -1838,6 +2092,11 @@ pub(super) fn before_texture_uploads(
     };
     let mut now = None;
     let mut list_late: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let written = behind == staging_behind::Mode::On && staging_behind::written_only();
+    let mut prep_staged: Vec<(
+        Arc<crate::texture::Staging>,
+        Arc<staging_behind::PrepStaged>,
+    )> = Vec::new();
     if behind != staging_behind::Mode::Off {
         // The textures of this submission that meet what the flights write,
         // each once; those the title's CPU never uploads (`host_written`)
@@ -1868,10 +2127,28 @@ pub(super) fn before_texture_uploads(
             staging_behind::note_prep(&stagings, bound_only, changed);
         }
         if behind == staging_behind::Mode::On && !met.is_empty() {
-            let queued = defer_staging(&met, false);
+            let prep: Vec<Option<Arc<staging_behind::PrepStaged>>> = met
+                .iter()
+                .map(|(s, _)| {
+                    (written && staged_by_prep(s))
+                        .then(|| Arc::new(staging_behind::PrepStaged::default()))
+                })
+                .collect();
+            let queued = defer_staging(&met, false, &prep);
             if queued {
                 staging_behind::note_queued(met.len());
-                list_late = met.iter().map(|(s, _)| Arc::as_ptr(s) as usize).collect();
+                // Those the preparation stages stay in its own list.
+                list_late = met
+                    .iter()
+                    .zip(&prep)
+                    .filter(|(_, p)| p.is_none())
+                    .map(|((s, _), _)| Arc::as_ptr(s) as usize)
+                    .collect();
+                for ((s, _), p) in met.iter().zip(prep) {
+                    if let Some(p) = p {
+                        prep_staged.push((s.clone(), p));
+                    }
+                }
                 now = Some(
                     textures
                         .iter()
@@ -1901,6 +2178,7 @@ pub(super) fn before_texture_uploads(
             landed: false,
             checked: None,
             now,
+            prep_staged,
         };
     }
     // `MANGROVE_STAGING_BEHIND=1`: a texture a heap views that meets the
@@ -1914,7 +2192,7 @@ pub(super) fn before_texture_uploads(
         |address, len| expanded.meets(address, address.saturating_add(len)),
         queue_heaps.then_some(&mut heap_late),
     ) {
-        Ok(work) if !heap_late.is_empty() => {
+        Ok(mut work) if !heap_late.is_empty() => {
             // A texture the lists read as well is queued already.
             heap_late.retain(|(s, _)| !list_late.contains(&(Arc::as_ptr(s) as usize)));
             let met: Vec<&crate::bindless::UploadItem> = heap_late.iter().collect();
@@ -1933,6 +2211,16 @@ pub(super) fn before_texture_uploads(
             // is that one from now: nothing of the flights behind the
             // landing runs before it), as the normal upload leaves it.
             let unreadable = !met.iter().all(readable);
+            // `MANGROVE_STAGING_WRITTEN`: one already readable whose pages
+            // changed already is staged by the normal upload too (which
+            // leaves it readable, as found) and queued for a look only.
+            let prep: Vec<Option<Arc<staging_behind::PrepStaged>>> = met
+                .iter()
+                .map(|item| {
+                    (written && readable(item) && staged_by_prep(&item.0))
+                        .then(|| Arc::new(staging_behind::PrepStaged::default()))
+                })
+                .collect();
             if unreadable && !ledger::active() {
                 staging_behind::note_held(Held::Heaps);
                 cpu_reads::note_landed(cpu_reads::Kind::TextureHeaps);
@@ -1941,13 +2229,21 @@ pub(super) fn before_texture_uploads(
                     landed: true,
                     checked: None,
                     now,
+                    prep_staged,
                 }
-            } else if met.is_empty() || defer_staging(&met, unreadable) {
+            } else if met.is_empty() || defer_staging(&met, unreadable, &prep) {
                 staging_behind::note_queued(met.len());
+                for (item, p) in met.iter().zip(prep) {
+                    if let Some(p) = p {
+                        work.push((item.0.clone(), item.1.clone()));
+                        prep_staged.push((item.0.clone(), p));
+                    }
+                }
                 TextureUploads {
                     landed: false,
                     checked: Some(work),
                     now,
+                    prep_staged,
                 }
             } else {
                 staging_behind::note_held(Held::NoQueue);
@@ -1957,6 +2253,7 @@ pub(super) fn before_texture_uploads(
                     landed: true,
                     checked: None,
                     now,
+                    prep_staged,
                 }
             }
         }
@@ -1964,6 +2261,7 @@ pub(super) fn before_texture_uploads(
             landed: false,
             checked: Some(work),
             now,
+            prep_staged,
         },
         Err(()) => {
             cpu_reads::note(cpu_reads::Kind::TextureHeaps, None, "texture heap scan");
@@ -1976,6 +2274,7 @@ pub(super) fn before_texture_uploads(
                 landed: true,
                 checked: None,
                 now,
+                prep_staged,
             }
         }
     }
@@ -1986,7 +2285,14 @@ pub(super) fn before_texture_uploads(
 /// the air, whose landing stages them. True where it was queued; false where
 /// the flight is to be landed as ever (no flight to queue on, or no queue for
 /// the copies).
-fn defer_staging(met: &[&crate::bindless::UploadItem], to_readable: bool) -> bool {
+///
+/// `prep` (by `met`'s index, or empty): `MANGROVE_STAGING_WRITTEN`'s record of
+/// a texture the preparation stages too ([`staging_behind::Late::prep`]).
+fn defer_staging(
+    met: &[&crate::bindless::UploadItem],
+    to_readable: bool,
+    prep: &[Option<Arc<staging_behind::PrepStaged>>],
+) -> bool {
     let Some((host, _)) = PREPARING_AHEAD.with(std::cell::Cell::get) else {
         return false;
     };
@@ -2000,7 +2306,8 @@ fn defer_staging(met: &[&crate::bindless::UploadItem], to_readable: bool) -> boo
     };
     let late: Vec<staging_behind::Late> = met
         .iter()
-        .map(|(staging, copy)| {
+        .enumerate()
+        .map(|(i, (staging, copy))| {
             let rest = copy.state.load(Ordering::Relaxed);
             staging_behind::Late {
                 staging: staging.clone(),
@@ -2009,10 +2316,13 @@ fn defer_staging(met: &[&crate::bindless::UploadItem], to_readable: bool) -> boo
                 // flight's prelude moves it from.
                 rest,
                 after: if to_readable { readable(copy) } else { rest },
+                prep: prep.get(i).cloned().flatten(),
             }
         })
         .collect();
+    let staged_too = late.iter().filter(|l| l.prep.is_some()).count();
     let mut state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
+    state.note_push_without_newest();
     match state.flights.back_mut() {
         Some(_) => {
             let epoch = ledger::epoch_for(state.flights.len() - 1, state.landing);
@@ -2021,6 +2331,7 @@ fn defer_staging(met: &[&crate::bindless::UploadItem], to_readable: bool) -> boo
                     l.copy.state.store(l.after, Ordering::Relaxed);
                 }
             }
+            staging_behind::note_prep_staged(staged_too);
             if let Some(newest) = state.flights.back_mut() {
                 for l in late {
                     let effect = ledger::Effect::Stage(l);
@@ -2055,7 +2366,9 @@ pub(crate) fn land_ahead(why: Early) {
         PREPARING_AHEAD.with(|c| c.set(None));
         AHEAD_OF.with(|w| w.borrow_mut().take());
         let landing = std::time::Instant::now();
-        let prepared = PREP_AT.with(|c| c.get()).map(|at| landing.duration_since(at));
+        let prepared = PREP_AT
+            .with(|c| c.get())
+            .map(|at| landing.duration_since(at));
         {
             let _t = super::launchwaits::time(super::launchwaits::Site::LandAhead);
             let _by = super::launchwaits::time_caller(std::panic::Location::caller(), true);
@@ -2087,7 +2400,12 @@ type LandSite = (u32, Early, u64, u64, u64);
 /// preparation, landing time inside that), and those that stayed behind.
 static BEHIND_PREPS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
-fn note_land_site(site: u32, why: Early, prepared: std::time::Duration, landing: std::time::Duration) {
+fn note_land_site(
+    site: u32,
+    why: Early,
+    prepared: std::time::Duration,
+    landing: std::time::Duration,
+) {
     let mut sites = LAND_SITES.lock().unwrap_or_else(|e| e.into_inner());
     let (p, l) = (prepared.as_micros() as u64, landing.as_micros() as u64);
     match sites.iter_mut().find(|e| e.0 == site) {
@@ -2103,7 +2421,9 @@ fn note_land_site(site: u32, why: Early, prepared: std::time::Duration, landing:
 /// The per-site landing lines of the frame report.
 fn report_land_sites(frames: f64) {
     let mut sites = std::mem::take(&mut *LAND_SITES.lock().unwrap_or_else(|e| e.into_inner()));
-    let b = BEHIND_PREPS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let b = BEHIND_PREPS
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed));
     if sites.is_empty() && b[0] + b[3] == 0 {
         return;
     }
@@ -2203,6 +2523,135 @@ pub(crate) fn title_copied_ahead(dst: usize, len: usize) {
             w.hold(dst, dst.saturating_add(len));
         }
     });
+}
+
+/// Tests: PIPELAND2's negative control. The shown copies' bit leaves the
+/// footprint but no refresh is queued (nor looked for again): the flight
+/// behind must then read the copy without the landing's write.
+#[cfg(test)]
+pub(crate) static TEST_SHOWN_BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// PIPELAND2 (`MANGROVE_PIPELAND=shown`): the footprint of the flights a
+    /// preparation on this thread queued the shown copies' refresh behind
+    /// ([`shown_queue_at_start`]), for the look after its lists' steps
+    /// ([`shown_again`]).
+    static SHOWN_QUEUED: std::cell::RefCell<Option<Writes>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Pushes `work` (refreshes of host copies) on the ledger of the newest
+/// flight in the air, as [`defer_refreshes`] does: false (nothing queued)
+/// with no flight in the air (none, or only a landing one: its ledger went
+/// with it).
+fn push_refreshes(state: &mut FlightState, work: Vec<ledger::RefreshWork>) -> bool {
+    state.note_push_without_newest();
+    if state.flights.is_empty() {
+        return false;
+    }
+    let epoch = ledger::epoch_for(state.flights.len() - 1, state.landing);
+    REFRESHES_DEFERRED.fetch_add(1, Ordering::Relaxed);
+    let effect = ledger::Effect::Refresh(work);
+    let probe = ledger::note_probe(&effect);
+    if let Some(newest) = state.flights.back_mut() {
+        newest.ledger.push(effect, epoch);
+    }
+    ledger::note_queued_kind(probe);
+    true
+}
+
+/// PIPELAND2 (`MANGROVE_PIPELAND=shown`), at the start of a preparation
+/// behind the flights in the air whose footprint `all` (sealed, as
+/// [`Writes::behind`] made it) has a host copy showing what they write as
+/// its only unknown write ([`Unknown::CopyShown`]): every such copy's
+/// refresh over what they write goes on the newest flight's ledger, and
+/// the bit leaves `all`, so the preparation neither settles nor lands them.
+///
+/// Why exact: the copy's bytes there change only by those landings'
+/// copy-backs (its tracker hears of them then); the ledger runs at the
+/// newest flight's landing, after the copy-backs of every flight ahead
+/// (landings come in fence order, one at a time), and copies what its
+/// tracker took as changed ([`crate::shadow::Shadow::update_ranges`]), as
+/// the settle's asking again did after the landing. This flight's launch
+/// waits on the GPU for that landing (its ledger is not empty: the queued
+/// wait), so none of its shaders reads the copy before. Everything else of
+/// the footprint is known by address and kept off as behind any flight with
+/// known writes. A copy made, or passed by, after this look is taken by
+/// [`shown_again`]. Returns whether it queued.
+fn shown_queue_at_start(state: &mut FlightState, all: &mut Writes) -> bool {
+    let bit = 1u8 << Unknown::CopyShown as u8;
+    #[cfg(test)]
+    let broken = TEST_SHOWN_BROKEN.load(Ordering::Acquire);
+    #[cfg(not(test))]
+    let broken = false;
+    let config = crate::pipeland::config();
+    let started = std::time::Instant::now();
+    let mut copies = 0u64;
+    let queued = crate::pipeland::shown_queues(all.unknown, bit, config.shown, refresh_behind(), || {
+        let work = if broken { Vec::new() } else { all.copies_shown() };
+        copies = work.len() as u64;
+        // Nothing tracked shows their pages (a copy with no write tracking
+        // only): nothing can be passed by as clean.
+        work.is_empty() || push_refreshes(state, work)
+    });
+    if config.shown && all.unknown != 0 {
+        crate::pipeland::note_shown(crate::pipeland::ShownAt::FindUs, started.elapsed().as_micros() as u64);
+    }
+    if queued {
+        all.unknown &= !bit;
+        crate::pipeland::note_shown(crate::pipeland::ShownAt::Queued, 1);
+        crate::pipeland::note_shown(crate::pipeland::ShownAt::QueuedCopies, copies);
+        SHOWN_QUEUED.with(|c| *c.borrow_mut() = Some(all.clone()));
+    } else if config.shown && all.unknown == bit {
+        crate::pipeland::note_shown(crate::pipeland::ShownAt::Settled, 1);
+    }
+    queued
+}
+
+/// PIPELAND2 (`MANGROVE_PIPELAND=shown`), after the lists' steps of a
+/// preparation that queued the shown copies' refresh at its start
+/// ([`shown_queue_at_start`]): the copies showing what those flights write
+/// are looked for again, so that one made since (or one the start did not
+/// see) is not passed by as clean. Still in the air: their refresh is queued
+/// on the newest flight again (a refresh of a copy found clean then does
+/// nothing). Landed meanwhile (a land-ahead point of this preparation): the
+/// ledger refresh ran at that landing, and what is not clean now is copied
+/// here, as the settle asked again. Only a landing under way beside it
+/// (step 1a.4) is waited for first. Nothing without the part.
+pub(crate) fn shown_again() {
+    let Some(all) = SHOWN_QUEUED.with(|c| c.borrow_mut().take()) else {
+        return;
+    };
+    #[cfg(test)]
+    if TEST_SHOWN_BROKEN.load(Ordering::Acquire) {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let work = all.copies_shown();
+    crate::pipeland::note_shown(crate::pipeland::ShownAt::FindUs, started.elapsed().as_micros() as u64);
+    if work.is_empty() {
+        return;
+    }
+    let n = work.len() as u64;
+    if let Some((host, _)) = PREPARING_AHEAD.with(std::cell::Cell::get) {
+        // SAFETY: as in `land_ahead`.
+        let host = unsafe { &*host };
+        let pushed = {
+            let mut state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
+            push_refreshes(&mut state, work.clone())
+        };
+        if pushed {
+            crate::pipeland::note_shown(crate::pipeland::ShownAt::AgainQueued, n);
+            return;
+        }
+        // Only a landing flight ahead: its copy-back may be under way.
+        let waiting = std::time::Instant::now();
+        land_ahead(Early::Settle);
+        crate::pipeland::note_shown(crate::pipeland::ShownAt::WaitUs, waiting.elapsed().as_micros() as u64);
+    }
+    for (copy, ranges) in &work {
+        copy.update_ranges(ranges.as_slice());
+    }
+    crate::pipeland::note_shown(crate::pipeland::ShownAt::AgainNow, n);
 }
 
 /// The settle (`MANGROVE_SPEC_PREP=1`): the flights the lists' steps ran
@@ -3374,7 +3823,12 @@ const BIG_SLOTS: usize = Blocked::Unknown as usize + UNKNOWNS + Early::Settle as
 /// microseconds of those not launched behind.
 static BIG: [AtomicU64; BIG_SLOTS + 3] = [const { AtomicU64::new(0) }; BIG_SLOTS + 3];
 
-fn note_big(slot: usize, segments: usize, prep: std::time::Duration, landing_wait: std::time::Duration) {
+fn note_big(
+    slot: usize,
+    segments: usize,
+    prep: std::time::Duration,
+    landing_wait: std::time::Duration,
+) {
     if big_flight_threshold().is_none_or(|t| segments < t) {
         return;
     }
@@ -3443,6 +3897,24 @@ pub(crate) fn log_frame(frames: f64) {
     crate::slot_group::log(frames);
     super::held::log(frames);
     super::overlap::log(frames);
+    if let Some(l) = crate::pipeland::line(frames) {
+        tracing::info!("{l}");
+    }
+    if let Some(l) = crate::pipeland::visible_line(frames) {
+        tracing::info!("{l}");
+    }
+    if let Some(l) = crate::pipeland::owners::line(frames) {
+        tracing::info!("{l}");
+    }
+    if let Some(l) = crate::pipeland::landlock_line(frames) {
+        tracing::info!("{l}");
+    }
+    if let Some(l) = crate::pipeland::mapwait_line(frames) {
+        tracing::info!("{l}");
+    }
+    if let Some(l) = crate::pipeland::shown_line(frames) {
+        tracing::info!("{l}");
+    }
     super::launchwaits::log(frames);
     if let Some(l) = super::launchwaits::lock_line(frames, &LAND_NAMES) {
         tracing::info!("{l}");
@@ -3555,6 +4027,24 @@ pub(crate) fn log_frame(frames: f64) {
         ms(rest),
         ms(all_steps.saturating_sub(own_steps)),
     );
+    // One line a frame summary for any scene: how long the host GPU sat idle
+    // before the flights, and which part of the submit chain it waited on.
+    {
+        let idle = unasked + idle_preparing;
+        let part = |p: WorkerPart| ms(parts[p as usize]);
+        tracing::info!(
+            "GPU idle {idle:.1} ms/frame (host GPU idle before the flights), cause breakdown: the last flight's \
+             landing before the next preparation {landing:.1} ms of worker time, page mappings landing the flights \
+             first {:.1}, other queued actions landing first {:.1}; GPU idle while preparing {idle_preparing:.1}, \
+             with nothing to run {unasked:.1}; flights {:.1} per frame, launching {launching:.1} ms",
+            part(WorkerPart::MappingLanding),
+            part(WorkerPart::ActionLanding),
+            flights as f64 / frames,
+        );
+    }
+    if let Some(line) = crate::slice::line(frames) {
+        tracing::info!("{line}");
+    }
     let [early, early_us] = SYNCED_EARLY
         .each_ref()
         .map(|a| a.swap(0, Ordering::Relaxed));
@@ -3936,6 +4426,10 @@ struct InFlight {
     /// both): its landing runs them after its own writes
     /// ([`ledger::activate`]).
     ledger: ledger::Ledger,
+    /// `MANGROVE_PIPELAND=count`: the union of the binding reasons
+    /// (`crate::pipeland::BOP` ...) of the flights that wait on the GPU for
+    /// its landing; 0 where none does.
+    pipeland_waiters: u8,
     /// The span of its preparing, launch and flight, ended when it has
     /// landed (`MANGROVE_GPU_RELEASE_EXACT=1`, `release_exact`).
     _span: Option<crate::release_exact::Span>,
@@ -3995,6 +4489,30 @@ impl Host {
         None
     }
 
+    /// `MANGROVE_HEAPSYNC_COVER_CHAIN=1`: [`Self::in_air_bop_writer`]
+    /// asked without waiting for the flights' lock (from the title's
+    /// `ExecuteCommandLists` or Signal): `false` while another thread holds
+    /// it, so the waiting segment is left to a later walk.
+    pub(crate) fn in_air_bop_writes_now(&self, wait: &crate::hold::ValueWait) -> bool {
+        if !early_pump_enabled() {
+            return false;
+        }
+        let addr = wait.address as usize;
+        let need = usize::from(wait.bytes);
+        let state = match self.flight.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        // The newest flight that writes the address decides.
+        state
+            .flights
+            .iter()
+            .rev()
+            .find_map(|f| bop_write_satisfies(&f.bop_writes, addr, need, wait))
+            .unwrap_or(false)
+    }
+
     /// Runs `segments` with Flight-1 overlap when enabled: prepares and
     /// launches them on the host queue and returns while the GPU executes.
     /// Wait-Before-Prep: the flight in the air lands first, unless
@@ -4038,6 +4556,7 @@ impl Host {
             held
         };
         let _holding = Holding::enter();
+        self.probe_lost_deferred(&mut submitted);
         let ahead = prep_ahead_enabled();
         let limit = max_flights();
         let mut slot = 0usize;
@@ -4046,15 +4565,34 @@ impl Host {
             // ensure `slot` is free before reusing its upload/barrier/mark pool.
             loop {
                 let next_slot = ((*submitted + 1) as usize) % limit;
-                let front = {
+                let decided = {
                     let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
-                    let full = state.flights.len() >= limit;
-                    let slot_busy = state.flights.iter().any(|f| f.slot == next_slot);
-                    (full || slot_busy).then(|| state.flights[0].fence_value)
+                    let landing = state.landing_view.as_ref().map(|l| (l.slot, l.fence_value));
+                    let flights: Vec<(usize, u64)> = state
+                        .flights
+                        .iter()
+                        .map(|f| (f.slot, f.fence_value))
+                        .collect();
+                    if landing.is_some() {
+                        crate::pipeland::met_landing(crate::pipeland::Met::Window);
+                    }
+                    crate::pipeland::window(limit, next_slot, landing, &flights)
                 };
-                let Some(v) = front else {
-                    slot = next_slot;
-                    break;
+                let v = match decided {
+                    crate::pipeland::Window::Free => {
+                        slot = next_slot;
+                        break;
+                    }
+                    crate::pipeland::Window::LandFirst(v) => v,
+                    // Step 1a.4 (`MANGROVE_PIPELAND=landlock`): the flight
+                    // landing beside this preparation owns the slot or fills
+                    // the window: wait for its landing, then decide again.
+                    // (Without the landing lock no preparation runs during
+                    // a landing.)
+                    crate::pipeland::Window::AfterLanding(_) => {
+                        drop(self.take_land(crate::pipeland::Wait::Window));
+                        continue;
+                    }
                 };
                 let _t = super::launchwaits::time(super::launchwaits::Site::WindowFull);
                 self.finish_flight_locked(&mut submitted, Some(v), None);
@@ -4073,32 +4611,39 @@ impl Host {
         // have let this one be prepared behind them.
         let mut landed_wait = None;
         let mut would_overlap = false;
+        SHOWN_QUEUED.with(|c| c.borrow_mut().take());
         let (behind, ahead_of) = if ahead {
-            let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
             landed_wait = state
-                .flights
-                .iter()
-                .filter(|f| f.writes.as_ref().is_some_and(Writes::is_in_place))
+                .ahead()
+                .filter(|f| f.writes.is_some_and(Writes::is_in_place))
                 .map(|f| f.fence_value)
                 .max();
             would_overlap = super::overlap::check()
-                && state.flights.iter().any(|f| f.would_overlap)
+                && state.ahead().any(|f| f.would_overlap)
                 && state
-                    .flights
-                    .iter()
+                    .ahead()
                     .all(|f| f.quiet || f.writes.is_some() || f.would_overlap);
-            if state.flights.is_empty() {
+            if state.ahead().next().is_none() {
                 (false, None)
-            } else if state.flights.iter().all(|f| f.quiet) {
+            } else if state.ahead().all(|f| f.quiet) {
                 (true, None)
-            } else if state.flights.iter().all(|f| f.quiet || f.writes.is_some()) {
+            } else if state.ahead().all(|f| f.quiet || f.writes.is_some()) {
                 let mut combined = Writes::default();
-                for f in &state.flights {
-                    if let Some(w) = &f.writes {
+                for f in state.ahead() {
+                    if let Some(w) = f.writes {
                         combined.merge(w);
                     }
                 }
-                let all = combined.behind();
+                let mut all = combined.behind();
+                // PIPELAND2 (`MANGROVE_PIPELAND=shown`): where a host copy
+                // showing what they write is the only unknown, the copies'
+                // refresh goes on the newest flight's ledger (run at its
+                // landing, after every copy-back ahead) and this flight's
+                // launch waits for that landing on the GPU: nothing lands
+                // or settles here, and the preparation goes on behind them
+                // as behind flights whose writes are all known.
+                shown_queue_at_start(&mut state, &mut all);
                 // A host copy shows what they write and nothing settles
                 // (`Writes::behind`): they land first, as flights whose
                 // writes are not known.
@@ -4123,10 +4668,10 @@ impl Host {
             }
             let first_unknown = {
                 let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
-                if state.flights.is_empty() {
+                if state.ahead().next().is_none() {
                     None
                 } else {
-                    let first = state.flights.iter().find_map(|f| f.unknown);
+                    let first = state.ahead().find_map(|f| f.unknown);
                     let other = if shown {
                         Unknown::CopyShown
                     } else {
@@ -4163,6 +4708,9 @@ impl Host {
             }
         }
         let landed = std::time::Instant::now();
+        // `MANGROVE_CRITPATH=1`: the preparing phases so far, for this
+        // flight's share.
+        let phases_at_landed = crate::timeline::critpath_on().then(crate::hitch::prep_phases_now);
 
         let next = *submitted;
         if behind {
@@ -4296,16 +4844,31 @@ impl Host {
         // `MANGROVE_CPU_READS_BEHIND=1`: the newest flight in the air runs
         // reads this preparation queued at its landing: this one waits for
         // that landing too (as it lands first if it cannot).
-        let queued_wait = if behind {
+        let (queued_wait, queued_stages) = if behind {
             let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
-            state
-                .flights
-                .back()
-                .filter(|f| !f.ledger.is_empty())
-                .map(|f| f.fence_value)
+            match state.flights.back() {
+                Some(f) => (!f.ledger.is_empty())
+                    .then_some(f.fence_value)
+                    .map_or((None, false), |v| (Some(v), f.ledger.has_stages())),
+                // Step 1a.4: what this preparation queued on the newest
+                // flight is run by its landing, which may be under way
+                // beside it now (the ledger went with it, sealed).
+                None => state
+                    .landing_view
+                    .as_ref()
+                    .filter(|l| l.ledger_queued)
+                    .map_or((None, false), |l| (Some(l.fence_value), l.ledger_stages)),
+            }
         } else {
-            None
+            (None, false)
         };
+        // For the staging line: whether the landing's queued textures were
+        // the only reason to wait for it.
+        let queued_only = queued_stages
+            && landed_wait
+                .filter(|_| behind)
+                .is_none_or(|v| queued_wait.is_some_and(|q| q > v))
+            && marks_wait.is_none_or(|v| queued_wait.is_some_and(|q| q > v));
         // `MANGROVE_CUT_STAGING_WHOLE=1`: a flight to cut over both host
         // queues that waits on the GPU for a landing that stages textures
         // on the second lane is not cut: the wait would stand at the head
@@ -4321,9 +4884,7 @@ impl Host {
                     self.flight
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .flights
-                        .iter()
-                        .any(|f| f.fence_value <= v && f.ledger.has_stages())
+                        .stages_upto(v)
                 });
             if waits_for_stages {
                 super::overlap::add(super::overlap::Count::CutWithStages, 1);
@@ -4339,6 +4900,9 @@ impl Host {
             && (!crate::direct::active() || crate::host::async_compute_direct())
             && self.async_queue().is_some()
             && self.async_fence().is_some();
+        // `MANGROVE_PIPELAND=count`: the three reasons, before they are
+        // joined into the one value waited for.
+        let pipeland_parts = (landed_wait.filter(|_| behind), queued_wait, marks_wait);
         let mut landed_wait = landed_wait
             .filter(|_| behind)
             .max(queued_wait)
@@ -4357,9 +4921,7 @@ impl Host {
                 .flight
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .flights
-                .iter()
-                .any(|f| f.fence_value <= v && f.ledger.has_stages())
+                .stages_upto(v)
         {
             if async_here {
                 async_here = false;
@@ -4391,6 +4953,23 @@ impl Host {
                 landed_wait = None;
             } else if cut_waits {
                 super::overlap::add(super::overlap::Count::SplitWaits, 1);
+            }
+        }
+        if queued_stages && landed_wait.is_some() && landed_wait == queued_wait {
+            staging_behind::note_queued_wait(queued_only);
+        }
+        // `MANGROVE_PIPELAND=count`: why this launch waits for that landing,
+        // noted on the flight it waits for (its landing counts the time).
+        if crate::pipeland::config().count
+            && let Some(v) = landed_wait
+            && let Some((_, bind, present)) =
+                crate::pipeland::binding(pipeland_parts.0, pipeland_parts.1, pipeland_parts.2)
+        {
+            let met = super::overlap::landed_value() >= v;
+            crate::pipeland::note_wait(bind, present, met);
+            let mut state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(f) = state.flights.iter_mut().find(|f| f.fence_value == v) {
+                f.pipeland_waiters |= bind;
             }
         }
         PREPARING_AHEAD.with(|c| c.set(None));
@@ -4432,8 +5011,19 @@ impl Host {
         }
         let fence_value = *submitted + 1;
         let mark = self.mark_for_slot(slot);
-        // Split marks are shared: kept together behind a flight in the air.
-        if mark.is_none() || still_behind {
+        // Split marks are shared: kept together behind a flight in the air,
+        // and (step 1a.3, `MANGROVE_PIPELAND=visible`) behind the flight that
+        // is landing, which may be reading them (`saw`) now: armed again
+        // here, they would tell it a mark was lost. Never met while landings
+        // hold `Host::submitted`.
+        let behind_landing = !native_boundaries.is_empty() && {
+            let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+            state.landing_view.is_some()
+        };
+        if behind_landing {
+            crate::pipeland::met_landing(crate::pipeland::Met::Ahead);
+        }
+        if mark.is_none() || still_behind || behind_landing {
             let why = if mark.is_none() {
                 LeftOut::NoMark
             } else {
@@ -4494,22 +5084,31 @@ impl Host {
         let armed_late = late_arm.and_then(|v| {
             let sink = Arc::new(Mutex::new(Vec::new()));
             let mut state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+            state.note_push_without_newest();
             let epoch = ledger::epoch_for(state.flights.len().saturating_sub(1), state.landing);
             let newest = state.flights.back_mut().filter(|f| f.fence_value == v)?;
             let effect = ledger::Effect::Arm(ledger::ArmWork {
                 segments: segments.clone(),
                 heaps: prep.heaps.clone(),
                 sink: sink.clone(),
+                flight: fence_value,
             });
             let probe = ledger::note_probe(&effect);
             newest.ledger.push(effect, epoch);
             ledger::note_queued_kind(probe);
             Some(sink)
         });
+        // Step 1a.4: with no flight in the air to arm at the landing of, the
+        // flight waited for is landing beside this preparation, or has
+        // landed: armed now, after that landing (its copy-back first, as
+        // the arming at it would have it).
+        if late_arm.is_some() && armed_late.is_none() {
+            drop(self.take_land(crate::pipeland::Wait::LateArm));
+        }
         let armed = if holding || armed_late.is_some() {
             Vec::new()
         } else {
-            arm_undeclared(&segments, &prep.heaps)
+            arm_undeclared(&segments, &prep.heaps, fence_value)
         };
         let held = holding.then(|| Arc::new(super::held::HeldLaunch::default()));
         // Direct title memory's arena changes are in the host queue's
@@ -4688,6 +5287,10 @@ impl Host {
                 landed,
                 launched,
                 sent,
+                phases_at_landed.map(|before| {
+                    let after = crate::hitch::prep_phases_now();
+                    std::array::from_fn(|i| after[i].saturating_sub(before[i]))
+                }),
             );
         }
         FLIGHTS.fetch_add(1, Ordering::Relaxed);
@@ -4780,6 +5383,7 @@ impl Host {
             reads_heaps,
             would_overlap,
             ledger: ledger::Ledger::default(),
+            pipeland_waiters: 0,
             _span: prep.span,
         };
         if holding {
@@ -4900,15 +5504,25 @@ impl Host {
     ) -> Result<(), (Early, NotBehind)> {
         let indexes_owing = heaps.iter().any(|v| v.owes_any());
         let mut state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
-        let ahead_reads =
-            READS_LEFT.load(Ordering::Acquire) || state.flights.iter().any(|f| f.reads_heaps);
+        // `MANGROVE_PIPELAND=visible`: the flight that is landing counts as
+        // ahead. It may be taking the marks (reading and zeroing the words)
+        // right now, and is not told to peek once its landing has begun, so
+        // a marking flight never stays behind it (step 1a.2's peeking rule;
+        // never met while landings hold `Host::submitted`).
+        let landing = state.landing_view.as_ref().map(|l| {
+            crate::pipeland::met_landing(crate::pipeland::Met::Ahead);
+            l.reads_heaps
+        });
+        let ahead_reads = READS_LEFT.load(Ordering::Acquire)
+            || landing == Some(true)
+            || state.flights.iter().any(|f| f.reads_heaps);
         let why = if owing_blocks(indexes_owing, ahead_reads, owing_exact()) {
             Some(NotBehind::Owing)
         } else if !marks {
             None
         } else if let Err(why) = in_place {
             Some(why)
-        } else if !state.flights.iter().all(|f| f.in_place_marks) {
+        } else if landing.is_some() || !state.flights.iter().all(|f| f.in_place_marks) {
             Some(NotBehind::Ahead)
         } else if crate::shadow::forgets_pending() {
             Some(NotBehind::Forgets)
@@ -5016,6 +5630,10 @@ impl Host {
     /// would keep them back).
     fn may_hold(&self) -> bool {
         super::held::launch_held_enabled()
+            // A held flight is released by the landing of the flight ahead
+            // of it: one landing beside its preparation may have ended before
+            // it is in the air (step 1a.4).
+            && !crate::pipeland::config().landlock
             && async_launch_enabled()
             && !HOLDS_REFUSED.load(Ordering::Acquire)
             && HELD_IN_AIR.load(Ordering::Acquire) == 0
@@ -5055,16 +5673,17 @@ impl Host {
             return;
         };
         HELD_IN_AIR.fetch_sub(1, Ordering::AcqRel);
-        let armed = arm_undeclared(&segments, &heaps);
+        let armed = arm_undeclared(&segments, &heaps, value);
         {
-            // Nothing lands it meanwhile: landings hold `Host::submitted`.
+            // Nothing lands it meanwhile: landings hold `Host::land` (and
+            // with `MANGROVE_PIPELAND=landlock` no flight is launched held).
             let mut state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
             match state.flights.iter_mut().find(|f| f.fence_value == value) {
                 Some(f) => f.armed = armed,
                 None => {
                     debug_assert!(false, "a held flight landed before its release");
                     for copy in &armed {
-                        copy.disarm_undeclared();
+                        copy.disarm_undeclared(value);
                     }
                 }
             }
@@ -5194,6 +5813,9 @@ impl Host {
         }
         let mut submitted = crate::hang::lock(&self.submitted, &HANG_SUBMITTED);
         let _holding = Holding::enter();
+        // A landing under way beside (step 1a.4) does not hold
+        // `Host::submitted`: wait for it here.
+        drop(self.take_land(crate::pipeland::Wait::Through));
         let mut landed = false;
         while let (Some(v), _) = next() {
             landed |= self.finish_flight_locked(&mut submitted, Some(v), None);
@@ -5227,13 +5849,79 @@ impl Host {
         only_if_fence: Option<u64>,
         waited_at: Option<std::time::Instant>,
     ) -> bool {
-        let _by = super::launchwaits::time_caller(std::panic::Location::caller(), self.has_in_flight());
+        let _by =
+            super::launchwaits::time_caller(std::panic::Location::caller(), self.has_in_flight());
         self.finish_flight_locked_for(submitted, only_if_fence, waited_at, None)
     }
 
     fn finish_flight_locked_for(
         &self,
         submitted: &mut u64,
+        only_if_fence: Option<u64>,
+        waited_at: Option<std::time::Instant>,
+        reason: Option<Early>,
+    ) -> bool {
+        self.probe_lost_deferred(submitted);
+        // One landing at a time: a landing under way on `mangrove-flight`
+        // beside this holder of `Host::submitted` (step 1a.4) ends first.
+        let _land = self.take_land(crate::pipeland::Wait::Land);
+        self.land_loop(Some(submitted), only_if_fence, waited_at, reason)
+    }
+
+    /// Takes `Host::land` (lock order: `Host::submitted` first, if at all);
+    /// a wait for a landing under way is counted at `at`. Nothing where
+    /// this thread holds it already.
+    fn take_land(&self, at: crate::pipeland::Wait) -> LandHeld<'_> {
+        if HOLDS_LAND.with(std::cell::Cell::get) {
+            return LandHeld { _guard: None };
+        }
+        let busy = matches!(
+            self.land.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        );
+        let asked = busy.then(std::time::Instant::now);
+        let held = self.hold_land();
+        if let Some(t) = asked {
+            crate::pipeland::note_lock_wait(at, t.elapsed().as_micros() as u64);
+        }
+        held
+    }
+
+    /// Takes `Host::land`, uncounted; nothing where this thread holds it.
+    pub(super) fn hold_land(&self) -> LandHeld<'_> {
+        if HOLDS_LAND.with(std::cell::Cell::get) {
+            return LandHeld { _guard: None };
+        }
+        let guard = crate::hang::lock(&self.land, &HANG_LAND_LOCK);
+        HOLDS_LAND.with(|h| h.set(true));
+        LandHeld {
+            _guard: Some(guard),
+        }
+    }
+
+    /// `MANGROVE_PIPELAND=landlock` (step 1a.4), on `mangrove-flight`: lands
+    /// the oldest flight if its fence value is `v` under `Host::land` alone,
+    /// beside whatever holds `Host::submitted` (a preparation). A lost
+    /// mark's probe is left to the next holder of `Host::submitted`.
+    fn finish_flight_landing(&self, v: u64, waited_at: std::time::Instant) -> bool {
+        let _alone = super::LandsAlone::enter();
+        let _land = self.hold_land();
+        let preparing = super::submissions_held();
+        let landed = self.land_loop(None, Some(v), Some(waited_at), None);
+        if landed {
+            crate::pipeland::note_beside(crate::pipeland::Beside::Landing);
+            if preparing {
+                crate::pipeland::note_beside(crate::pipeland::Beside::WhilePreparing);
+            }
+        }
+        landed
+    }
+
+    /// The loop of [`Self::finish_flight_locked_for`], under `Host::land`:
+    /// `submitted` as in [`Self::land`].
+    fn land_loop(
+        &self,
+        mut submitted: Option<&mut u64>,
         only_if_fence: Option<u64>,
         waited_at: Option<std::time::Instant>,
         reason: Option<Early>,
@@ -5248,6 +5936,25 @@ impl Host {
                         if let Some(f) = &flight {
                             state.landing = true;
                             state.landing_signals = f.signals.clone();
+                            if crate::pipeland::config().visible {
+                                state.landing_view = Some(LandingView {
+                                    fence_value: f.fence_value,
+                                    slot: f.slot,
+                                    quiet: f.quiet,
+                                    writes: f.writes.clone(),
+                                    unknown: f.unknown,
+                                    would_overlap: f.would_overlap,
+                                    reads_heaps: f.reads_heaps,
+                                    ledger_queued: !f.ledger.is_empty(),
+                                    ledger_stages: f.ledger.has_stages(),
+                                    ledger_sources: f.ledger.sources(),
+                                    budget_words: f
+                                        .segments
+                                        .iter()
+                                        .filter_map(|s| s.budget_word())
+                                        .collect(),
+                                });
+                            }
                         }
                         flight
                     }
@@ -5257,9 +5964,15 @@ impl Host {
             let Some(flight) = flight else {
                 return landed_any;
             };
-            let gpu_done = self.land(submitted, flight, waited_at.filter(|_| !landed_any), reason);
+            let gpu_done = self.land(
+                submitted.as_deref_mut(),
+                flight,
+                waited_at.filter(|_| !landed_any),
+                reason,
+            );
             // A flight launched held behind it is released now, before
-            // anything waits for it (the loop's next landing among them).
+            // anything waits for it (the loop's next landing among them;
+            // nothing lands it meanwhile: this thread holds `Host::land`).
             self.release_held_front(gpu_done);
             landed_any = true;
             if only_if_fence.is_some() {
@@ -5268,11 +5981,26 @@ impl Host {
         }
     }
 
+    /// Step 1a.3: the probes of lost marks that landings holding no
+    /// `Host::submitted` left ([`LOST_DEFERRED`]), run by its holder before
+    /// it lands or launches anything.
+    pub(super) fn probe_lost_deferred(&self, submitted: &mut u64) {
+        let slots = std::mem::take(&mut *LOST_DEFERRED.lock().unwrap_or_else(|e| e.into_inner()));
+        for slot in slots {
+            if let Some(mark) = self.mark_for_slot(slot) {
+                self.lost(submitted, mark);
+            }
+        }
+    }
+
     /// Lands `flight`, taken from the front of `Host::flight`'s flights;
-    /// when the GPU was done with it.
+    /// when the GPU was done with it. `submitted`: the counter behind
+    /// `Host::submitted` if this thread holds it; else (a landing beside the
+    /// preparation, step 1a.4) the probe of a lost mark is left to its next
+    /// holder ([`Self::probe_lost_deferred`]).
     fn land(
         &self,
-        submitted: &mut u64,
+        submitted: Option<&mut u64>,
         mut flight: InFlight,
         waited_at: Option<std::time::Instant>,
         _reason: Option<Early>,
@@ -5282,6 +6010,17 @@ impl Host {
             "a held flight lands before its release"
         );
         let _landing = crate::hang::within(&HANG_LAND);
+        // Under `Host::land` alone (`mangrove-flight`, step 1a.4): its GPU
+        // waits are on `mangrove-flight`'s own event, not `Host::event`,
+        // which a preparation beside may be waiting on.
+        let alone = submitted.is_none();
+        let wait_queue = |is_async: bool, value: u64| {
+            if alone {
+                self.wait_for_queue_on_event(is_async, self.flight_event, value, 250);
+            } else {
+                self.wait_for_queue(is_async, value);
+            }
+        };
         let mut clock = LandClock::start();
         wait_until_launched(flight.fence_value);
         let gpu_done = if flight.waited {
@@ -5294,7 +6033,7 @@ impl Host {
             if unsafe { fence.GetCompletedValue() } < flight.queue_fence_value {
                 #[cfg(feature = "diagnostics")]
                 let started = _reason.map(|_| std::time::Instant::now());
-                self.wait_for_queue(flight.is_async, flight.queue_fence_value);
+                wait_queue(flight.is_async, flight.queue_fence_value);
                 let done = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 if let Some((reason, started)) = _reason.zip(started) {
@@ -5361,9 +6100,18 @@ impl Host {
                 ledger::activate(self, &flight.ledger);
                 flight.ledger.drop_stages();
                 super::overlap::landed(flight.fence_value, gpu_done);
-                self.wait_for_queue(is_async, v);
+                wait_queue(is_async, v);
             }
-            self.lost(submitted, mark);
+            match submitted {
+                Some(submitted) => self.lost(submitted, mark),
+                None => {
+                    crate::pipeland::note_beside(crate::pipeland::Beside::LostDeferred);
+                    LOST_DEFERRED
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(flight.slot);
+                }
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::resource::life::note(0, crate::resource::life::RAN, flight.fence_value, 0);
@@ -5376,6 +6124,16 @@ impl Host {
         // at the same point as the synchronous path.
         if let Some(u) = &flight.uploads {
             u.release_worker();
+        }
+        // Tests: a landing beside the preparation that takes its time, so
+        // preparations run while it is under way (step 1a.4).
+        #[cfg(test)]
+        if alone {
+            let delay = TEST_LANDING_DELAY_US.load(Ordering::Acquire);
+            if delay > 0 {
+                TEST_LANDINGS_DELAYED.fetch_add(1, Ordering::AcqRel);
+                std::thread::sleep(std::time::Duration::from_micros(delay));
+            }
         }
 
         clock.lap(LandPhase::Setup);
@@ -5405,13 +6163,16 @@ impl Host {
         }
 
         clock.lap(LandPhase::PostGpu);
+        let pipeland_post = crate::pipeland::config()
+            .count
+            .then(|| (std::time::Instant::now(), flight.ledger.kind_counts()));
         // Its copy-back is done: what it armed is as anything else again.
         for copy in &flight.armed {
-            copy.disarm_undeclared();
+            copy.disarm_undeclared(flight.fence_value);
         }
         if let Some(late) = &flight.armed_late {
             for copy in late.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                copy.disarm_undeclared();
+                copy.disarm_undeclared(flight.fence_value);
             }
         }
         // Reads the preparation of a flight behind it queued: its writes are
@@ -5426,6 +6187,15 @@ impl Host {
         // this landing run (`MANGROVE_FLIGHTS_OVERLAP=1`).
         super::overlap::landed(done, gpu_done);
         clock.lap(LandPhase::Signal);
+        if let Some((post, kinds)) = pipeland_post {
+            let now = std::time::Instant::now();
+            crate::pipeland::note_landing(
+                flight.pipeland_waiters,
+                post.saturating_duration_since(gpu_done).as_micros() as u64,
+                now.saturating_duration_since(post).as_micros() as u64,
+                kinds,
+            );
+        }
 
         let (probe, land_why) = (prep_ahead_enabled(), crate::land_why::on());
         if probe || land_why {
@@ -5476,10 +6246,21 @@ impl Host {
         // (`MANGROVE_MWAITX_WAKE=1`).
         crate::fence::moved();
         state.landing = false;
+        state.landing_view = None;
         ledger::landed();
         drop(state);
         crate::back_split::landing_done(gpu_done);
         clock.lap(LandPhase::Tail);
+        if crate::timeline::critpath_on() {
+            crate::timeline::landing(
+                done,
+                FINISHER.with(std::cell::Cell::get),
+                clock.started,
+                gpu_done,
+                clock.at[LandPhase::PostGpu as usize],
+                clock.at[LandPhase::Signal as usize],
+            );
+        }
         clock.done();
         gpu_done
     }
@@ -5530,6 +6311,8 @@ struct LandClock {
     last: std::time::Instant,
     started: std::time::Instant,
     us: [u64; LAND_PHASES],
+    /// When each phase last ended (`MANGROVE_CRITPATH=1`'s landing record).
+    at: [std::time::Instant; LAND_PHASES],
 }
 
 impl LandClock {
@@ -5539,6 +6322,7 @@ impl LandClock {
             last: now,
             started: now,
             us: [0; LAND_PHASES],
+            at: [now; LAND_PHASES],
         }
     }
 
@@ -5546,6 +6330,7 @@ impl LandClock {
         let now = std::time::Instant::now();
         super::launchwaits::lock_phase(phase as usize, self.last, now);
         self.us[phase as usize] += now.duration_since(self.last).as_micros() as u64;
+        self.at[phase as usize] = now;
         self.last = now;
     }
 
@@ -5633,6 +6418,13 @@ pub(super) static TEST_RELEASE_DELAY_US: AtomicU64 = AtomicU64::new(0);
 pub(super) static TEST_PAUSE_LANDING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Tests: microseconds a landing under `Host::land` alone sleeps inside,
+/// after its flight left the list (step 1a.4), and how many did.
+#[cfg(test)]
+pub(super) static TEST_LANDING_DELAY_US: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+pub(super) static TEST_LANDINGS_DELAYED: AtomicU64 = AtomicU64::new(0);
+
 fn spawn_flight_worker() {
     let _ = std::thread::Builder::new()
         .name("mangrove-flight".into())
@@ -5685,7 +6477,10 @@ fn spawn_flight_worker() {
                 if !still_mine {
                     continue;
                 }
-                let landed = {
+                let landed = if crate::pipeland::config().landlock {
+                    // Step 1a.4: beside the preparation, under `Host::land`.
+                    host.finish_flight_landing(fence_value, gpu_done)
+                } else {
                     let mut submitted = crate::hang::lock(&host.submitted, &HANG_SUBMITTED);
                     let _holding = Holding::enter();
                     host.finish_flight_locked(&mut submitted, Some(fence_value), Some(gpu_done))
@@ -6553,6 +7348,107 @@ void main(uint3 id : SV_DispatchThreadID) {
         host.finish_flight_now();
     }
 
+    /// `MANGROVE_HEAPSYNC_COVER_CHAIN=1`: with a flight in the air whose
+    /// bottom-of-pipe write meets a wait, [`Host::in_air_bop_writes_now`]
+    /// says so (and not for a value it does not meet, nor while another
+    /// holder has the flights' lock); the chained release walk over real
+    /// host lists releases a segment behind a held writer (on its own queue
+    /// or another), the one behind it, and one behind the flight in the air,
+    /// but not one behind a value nothing writes. The plain walk releases
+    /// only the writer.
+    #[test]
+    fn chained_release_walk_sees_segments_behind_released_gpu_writes() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        let (out, _out_ptr) = host.mapped_buffer(64, true).expect("out");
+        let (src, src_ptr) = host.upload_buffer(64).expect("upload");
+        // SAFETY: mapped 64-byte upload buffer.
+        unsafe { src_ptr.cast::<u32>().write_volatile(1) };
+        // Labels nothing writes from the CPU; they outlive every list here.
+        let mut labels = [0u64; 4];
+        let base = labels.as_mut_ptr() as u64;
+        let at = move |i: usize| base + 8 * i as u64;
+        let ask = |i: usize, reference: u64| crate::hold::ValueWait {
+            address: at(i),
+            bytes: 8,
+            comparison: crate::hold::GREATER_EQUAL,
+            reference,
+            mask: u64::MAX,
+        };
+        let air = Arc::new(host.new_list().expect("air"));
+        air.copy_buffer(&out, 0, &src, 0, 4);
+        air.keep(&src);
+        air.keep(&out);
+        air.defer_write(at(0) as *mut u8, Written::Value(7), 8);
+        air.close();
+        TEST_PAUSE_LANDING.store(true, Ordering::Release);
+        with_early_pump(true, || host.execute_flight1_on(vec![air], vec![], false, &[]));
+        let asked = with_early_pump(true, || {
+            let met = host.in_air_bop_writes_now(&ask(0, 7));
+            let short = host.in_air_bop_writes_now(&ask(0, 8));
+            let busy = {
+                let _lock = host.flight.lock().unwrap();
+                host.in_air_bop_writes_now(&ask(0, 7))
+            };
+            (met, short, busy)
+        });
+        assert_eq!(asked, (true, false, false), "met, a value too high, the lock busy");
+        let list = |write: Option<usize>, wait: Option<(usize, u64)>| {
+            let l = Arc::new(host.new_list().expect("list"));
+            if let Some(i) = write {
+                l.defer_write(at(i) as *mut u8, Written::Value(1), 8);
+            }
+            if let Some((i, v)) = wait {
+                l.defer_wait(ask(i, v));
+            }
+            l.close();
+            l.submitted_for_sync();
+            l
+        };
+        let walk = |chained: bool| {
+            // Queue 1: c waits for p's write (queue 2, walked after it), d
+            // behind c; queue 3: e waits for the flight in the air; queue 4:
+            // f waits for a label nothing writes.
+            let (c, d, p) = (list(None, Some((1, 1))), list(None, None), list(Some(1), None));
+            let (e, f) = (list(None, Some((0, 7))), list(None, Some((2, 1))));
+            let mut held: crate::hold::Held<Arc<HostList>> = crate::hold::Held::new();
+            held.push(1, crate::hold::Item::Segment(c.clone(), c.waits()));
+            held.push(1, crate::hold::Item::Segment(d.clone(), d.waits()));
+            held.push(2, crate::hold::Item::Segment(p.clone(), p.waits()));
+            held.push(3, crate::hold::Item::Segment(e.clone(), e.waits()));
+            held.push(4, crate::hold::Item::Segment(f.clone(), f.waits()));
+            let visited = with_early_pump(true, || {
+                if chained {
+                    crate::queue::note_released_chained(&held, &|w| host.in_air_bop_writes_now(w))
+                } else {
+                    // SAFETY: every wait here names one of `labels`.
+                    let read = |a: u64, _| Some(unsafe { (a as *const u64).read_volatile() });
+                    let left = held.visit_released(
+                        &read,
+                        &|_| 0,
+                        &|s| s.seen_released(),
+                        &mut |s| s.note_released(crate::prep_overlap::released_now()),
+                    );
+                    crate::hold::Visited { left, ..Default::default() }
+                }
+            });
+            ([&c, &d, &p, &e, &f].map(|l| l.seen_released()), visited)
+        };
+        let (plain, _) = walk(false);
+        assert_eq!(plain, [false, false, true, false, false], "plain: the writer only");
+        let (chained, visited) = walk(true);
+        assert_eq!(chained, [true, true, true, true, false], "chained");
+        assert_eq!((visited.left, visited.via_held, visited.via_elsewhere), (true, 1, 1));
+        TEST_PAUSE_LANDING.store(false, Ordering::Release);
+        host.finish_flight_now();
+        // SAFETY: `at(0)` is `labels[0]`, alive here.
+        let landed = unsafe { (at(0) as *const u64).read_volatile() };
+        assert_eq!(landed, 7, "the flight's write landed");
+        let _ = &mut labels;
+    }
+
     /// `MANGROVE_EARLY_PUMP=1` (D3 step 0): the next flight is asked while
     /// one is still in the air. A piece taken for a flight in the air waits
     /// on that flight's fence at its head, on the GPU, before its lists run:
@@ -6796,13 +7692,20 @@ void main(uint3 id : SV_DispatchThreadID) {
             for _ in 0..40 {
                 let at = bases[next(3)] + next(24) * page + next(page);
                 let to = at + 1 + next(2 * page);
-                assert_eq!(lazy.overlaps(at, to), expanded.overlaps(at, to), "overlaps {at:#x}..{to:#x}");
+                assert_eq!(
+                    lazy.overlaps(at, to),
+                    expanded.overlaps(at, to),
+                    "overlaps {at:#x}..{to:#x}"
+                );
                 let want = tex_expanded.meets(at, to);
                 assert_eq!(tex_lazy.meets(at, to), want, "texture {at:#x}..{to:#x}");
                 if want { met += 1 } else { missed += 1 }
             }
         }
-        assert!(met > 100 && missed > 100, "both answers must be seen: {met}/{missed}");
+        assert!(
+            met > 100 && missed > 100,
+            "both answers must be seen: {met}/{missed}"
+        );
     }
 
     #[test]
@@ -6839,15 +7742,27 @@ void main(uint3 id : SV_DispatchThreadID) {
         for (copy, from, to) in &found {
             // The span reported is one the copy holds a byte of.
             assert!(spans.contains(&(*from, *to)));
-            assert!(crate::shadow::over(*from, *to).iter().any(|c| key(c) == key(copy)));
+            assert!(
+                crate::shadow::over(*from, *to)
+                    .iter()
+                    .any(|c| key(c) == key(copy))
+            );
         }
         // What `over` finds is what `over_spans` has to find.
-        assert!(crate::shadow::over(a + 8, a + 16).iter().any(|c| key(c) == key(&shadow_a)));
+        assert!(
+            crate::shadow::over(a + 8, a + 16)
+                .iter()
+                .any(|c| key(c) == key(&shadow_a))
+        );
         // Each copy is reported with the first of the spans it meets.
         let has = |s: &Arc<crate::shadow::Shadow>| found.iter().any(|(c, _, _)| key(c) == key(s));
         assert!(has(&shadow_a) && has(&shadow_b));
         // Memory no copy holds finds nothing.
-        assert!(crate::shadow::over_spans(&[(page, page + 8)]).iter().all(|(_, f, _)| *f != page));
+        assert!(
+            crate::shadow::over_spans(&[(page, page + 8)])
+                .iter()
+                .all(|(_, f, _)| *f != page)
+        );
         assert!(crate::shadow::over_spans(&[]).is_empty());
     }
 
@@ -8634,5 +9549,244 @@ void main() {
             in_air && beside >= 1
         });
         sync_lands::TEST_SYNC_LANDS.store(0, Ordering::Release);
+    }
+
+    /// `MANGROVE_PIPELAND=landlock` for a test (with `visible` and
+    /// `owners`), landings under `Host::land` alone sleeping `delay_us`
+    /// inside; both back off when dropped (before the test's `ModeGuard`,
+    /// which lands what is left).
+    struct LandlockOn;
+    impl LandlockOn {
+        fn new(delay_us: u64) -> Self {
+            crate::pipeland::TEST_CONFIG.store(1 + 15, Ordering::Release);
+            TEST_LANDING_DELAY_US.store(delay_us, Ordering::Release);
+            LandlockOn
+        }
+    }
+    impl Drop for LandlockOn {
+        fn drop(&mut self) {
+            TEST_LANDING_DELAY_US.store(0, Ordering::Release);
+            crate::pipeland::TEST_CONFIG.store(0, Ordering::Release);
+        }
+    }
+
+    /// A flight whose shaders write `value` into the title word at `at`
+    /// (through `shadow`; its landing copies it back), and `bop` at the
+    /// bottom of the pipe.
+    fn writes_word_back(
+        host: &Host,
+        shadow: &Arc<crate::shadow::Shadow>,
+        at: u64,
+        value: u32,
+        bop: *mut u64,
+    ) -> Arc<HostList> {
+        let (src, src_ptr) = host.upload_buffer(64).expect("upload buffer");
+        // SAFETY: mapped 64-byte upload buffer.
+        unsafe { src_ptr.cast::<u32>().write_volatile(value) };
+        let seg = Arc::new(host.new_list().expect("host list"));
+        seg.copy_buffer(&shadow.buffer, shadow.offset(at), &src, 0, 4);
+        seg.keep(&src);
+        shadow.gpu_writes(&seg, at, 4, false);
+        seg.defer_write(bop.cast(), Written::Value(u64::from(value)), 8);
+        seg
+    }
+
+    /// Waits up to 5 s for a landing under `Host::land` alone to have begun
+    /// after `delayed` of them; whether one did.
+    fn landing_began(delayed: u64) -> bool {
+        let start = Instant::now();
+        while TEST_LANDINGS_DELAYED.load(Ordering::Acquire) <= delayed {
+            if start.elapsed() > Duration::from_secs(5) {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
+    }
+
+    /// Step 1a.4: flight 1's landing (a copy-back of a title word) runs on
+    /// `mangrove-flight` under `Host::land` alone and takes 40 ms. Flight 2
+    /// is prepared meanwhile on this thread, holding `Host::submitted`: it
+    /// meets the landing flight in the window, refreshes the word flight 1
+    /// writes (so waits for that landing), and copies it out. It reads what
+    /// the copy-back wrote, the fences and bottom-of-pipe words are right,
+    /// and nothing is left in the air.
+    #[test]
+    fn pipeland_landlock_prepares_beside_a_landing_and_waits_where_it_must() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        let _on = LandlockOn::new(40_000);
+        until_taken(|| {
+            crate::resource::evict_unused();
+            let mut title = vec![0u32; 1024];
+            let at = title.as_mut_ptr() as u64;
+            let shadow = crate::shadow::find(at, 64).expect("shadow");
+            let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+            let (_q, f) = make_queue_and_fence();
+            let mut bop: u64 = 0;
+            let value = 0x1a4a_0001;
+
+            let delayed = TEST_LANDINGS_DELAYED.load(Ordering::Acquire);
+            let seg1 = writes_word_back(host, &shadow, at, value, &raw mut bop);
+            seg1.close();
+            host.execute_flight1(vec![seg1], vec![]);
+            if !host.attach_signal(f, 1, false) {
+                crate::fence::set(f, 1);
+            }
+            let began = landing_began(delayed);
+            let met = crate::pipeland::met_counts();
+            let waits = crate::pipeland::lock_waits(crate::pipeland::Wait::Land);
+
+            let seg2 = Arc::new(host.new_list().expect("seg2"));
+            shadow.refresh(&seg2, at, 64);
+            seg2.copy_buffer(&out, 0, &shadow.buffer, shadow.offset(at), 4);
+            seg2.keep(&out);
+            seg2.close();
+            host.execute_flight1(vec![seg2], vec![]);
+            let met_window = crate::pipeland::met_counts()[0].saturating_sub(met[0]);
+            let waited = crate::pipeland::lock_waits(crate::pipeland::Wait::Land).saturating_sub(waits);
+            host.finish_flight_now();
+
+            assert!(wait_fence(f, 1, Duration::from_secs(5)), "flight 1's signal");
+            assert!(!host.has_in_flight(), "a flight left in the air");
+            // SAFETY: both flights landed; `title` and `bop` outlive them.
+            unsafe {
+                assert_eq!((&raw const bop).read_volatile(), u64::from(value));
+                assert_eq!(out_ptr.cast::<u32>().read_volatile(), value, "flight 2 read before the copy-back");
+            }
+            assert_eq!(title[0], value, "the copy-back");
+            drop(shadow);
+            began && met_window >= 1 && waited >= 1
+        });
+    }
+
+    /// Step 1a.4 under stress: 64 flights back to back, each writing its
+    /// value into one of eight title words a page apart (copied back at its
+    /// landing) and reading another (a refresh, copied out): every fourth
+    /// the one the flight just before it writes, the others one written
+    /// seven flights before; with a title fence signal each; landings under
+    /// `Host::land` alone sleep 0, 0.5 or 2 ms inside (the preparation
+    /// after a 2 ms one starts once it began); another thread lands
+    /// everything now and then. Every read sees the copy-back before it, the
+    /// fence never goes backwards and ends at the last value, every
+    /// bottom-of-pipe word arrived, nothing is left in the air, and
+    /// landings were made beside preparations.
+    #[test]
+    fn pipeland_landlock_stress_reads_every_copy_back_in_order() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        let _on = LandlockOn::new(0);
+        const FLIGHTS: usize = 64;
+        const WORDS: usize = 8;
+        const PAGE_WORDS: usize = 1024;
+        crate::resource::evict_unused();
+        let mut title = vec![0u32; WORDS * PAGE_WORDS];
+        let base = title.as_mut_ptr() as u64;
+        let word = |k: usize| base + (k * PAGE_WORDS * 4) as u64;
+        let shadow = crate::shadow::find(base, (WORDS * PAGE_WORDS * 4) as u64).expect("shadow");
+        let outs: Vec<_> = (0..FLIGHTS)
+            .map(|_| host.mapped_buffer(64, true).expect("out"))
+            .collect();
+        let mut bops = vec![0u64; FLIGHTS];
+        let (_q, fence) = make_queue_and_fence();
+        let beside = crate::pipeland::beside(crate::pipeland::Beside::Landing);
+        let done = Arc::new(AtomicBool::new(false));
+        let backwards = Arc::new(AtomicU64::new(0));
+        let monitor = {
+            let (done, backwards) = (done.clone(), backwards.clone());
+            let fence = fence as usize;
+            std::thread::spawn(move || {
+                let mut last = 0;
+                while !done.load(Ordering::Acquire) {
+                    let v = crate::fence::value(fence as This);
+                    if v < last {
+                        backwards.fetch_add(1, Ordering::Relaxed);
+                    }
+                    last = v;
+                    std::thread::yield_now();
+                }
+            })
+        };
+        let lander = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let host = super::super::host().expect("host");
+                let mut n = 0u64;
+                while !done.load(Ordering::Acquire) {
+                    if n.is_multiple_of(11) {
+                        host.finish_flight_now();
+                    }
+                    n += 1;
+                    std::thread::sleep(Duration::from_micros(300));
+                }
+            })
+        };
+        let value = |i: usize| 0x5100_0000 + i as u32;
+        // Every fourth flight reads the word the flight before it writes (in
+        // the air or landing: it waits for that landing); the others one the
+        // flight seven before wrote.
+        let read_of = |i: usize| if i.is_multiple_of(4) { (i + WORDS - 1) % WORDS } else { (i + 1) % WORDS };
+        for i in 0..FLIGHTS {
+            TEST_LANDING_DELAY_US.store([0, 500, 2000][i % 3], Ordering::Release);
+            let seg = writes_word_back(host, &shadow, word(i % WORDS), value(i), &raw mut bops[i]);
+            let read = word(read_of(i));
+            shadow.refresh(&seg, read, 64);
+            seg.copy_buffer(&outs[i].0, 0, &shadow.buffer, shadow.offset(read), 4);
+            seg.keep(&outs[i].0);
+            seg.close();
+            let delayed = TEST_LANDINGS_DELAYED.load(Ordering::Acquire);
+            host.execute_flight1(vec![seg], vec![]);
+            let v = i as u64 + 1;
+            if !host.attach_signal(fence, v, false) {
+                crate::fence::set(fence, v);
+            }
+            // Every third (its landing sleeps 2 ms): the next preparation
+            // starts once `mangrove-flight` is landing it, when it does
+            // (another thread, or the next preparation, may land it first).
+            if i % 3 == 2 {
+                let start = Instant::now();
+                while TEST_LANDINGS_DELAYED.load(Ordering::Acquire) <= delayed
+                    && host.has_in_flight()
+                    && start.elapsed() < Duration::from_millis(50)
+                {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        host.finish_flight_now();
+        let start = Instant::now();
+        while crate::fence::value(fence) < FLIGHTS as u64 {
+            assert!(start.elapsed() < Duration::from_secs(20), "the last signal did not arrive");
+            std::thread::yield_now();
+        }
+        done.store(true, Ordering::Release);
+        monitor.join().unwrap();
+        lander.join().unwrap();
+        assert_eq!(backwards.load(Ordering::Relaxed), 0, "a fence value went backwards");
+        assert!(!host.has_in_flight());
+        for i in 0..FLIGHTS {
+            // The word flight i reads was last written by the latest flight
+            // before it that writes that word.
+            let want = (0..i).rev().find(|j| j % WORDS == read_of(i)).map_or(0, value);
+            // SAFETY: landed; mapped read-back buffers and `bops` outlive the flights.
+            let (got, bop) = unsafe {
+                (outs[i].1.cast::<u32>().read_volatile(), (&raw const bops[i]).read_volatile())
+            };
+            assert_eq!(got, want, "flight {i} read word {}", read_of(i));
+            assert_eq!(bop, u64::from(value(i)), "flight {i}'s bottom-of-pipe word");
+        }
+        for k in 0..WORDS {
+            let last = (0..FLIGHTS).rev().find(|i| i % WORDS == k).expect("a writer");
+            assert_eq!(title[k * PAGE_WORDS], value(last), "word {k}");
+        }
+        assert!(
+            crate::pipeland::beside(crate::pipeland::Beside::Landing) > beside,
+            "no landing was made under the landing lock alone"
+        );
+        drop(shadow);
     }
 }

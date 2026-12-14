@@ -1,0 +1,187 @@
+ntdll: defer a SIGUSR1 that arrives while the thread blocks it.
+
+Wine blocks the server signals around every server request. Under Rosetta
+a SIGUSR1 (a suspend, or the system APC of an async I/O completion such as
+a mount manager ioctl or a HID read) was seen delivered inside that
+section, on top of server_call_unlocked. usr1_handler's wait_suspend then
+sent a select request in the middle of the outer request and the thread
+waited for good, holding whatever it held (controller->crit in xinput,
+virtual_mutex in an irp completion).
+
+server_block_signals/server_restore_signals count the sections. A SIGUSR1
+that arrives inside one, or with SIGUSR1 in its interrupted mask, only
+records itself; the end of the section raises it again once nothing
+blocks it, which is where a blocked signal is delivered anyway.
+
+--- a/dlls/ntdll/unix/unix_private.h	2026-07-15 12:37:33
++++ b/dlls/ntdll/unix/unix_private.h	2026-12-13 21:18:13
+@@ -116,6 +116,8 @@
+     PRTL_THREAD_START_ROUTINE start;         /* thread entry point */
+     void                     *param;         /* thread entry point parameter */
+     void                     *jmp_buf;       /* setjmp buffer for exception handling */
++    int                       usr1_masked;   /* depth of server_block_signals sections */
++    int                       usr1_deferred; /* a SIGUSR1 arrived inside one; raise it at the end */
+ };
+ 
+ C_ASSERT( sizeof(struct ntdll_thread_data) <= sizeof(((TEB *)0)->GdiTebBatch) );
+@@ -225,6 +227,8 @@
+ extern void start_server( BOOL debug );
+ 
+ extern unsigned int server_call_unlocked( void *req_ptr );
++extern void server_block_signals( sigset_t *old_set );
++extern void server_restore_signals( const sigset_t *old_set );
+ extern void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
+ extern void server_leave_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
+ extern unsigned int server_select( const union select_op *select_op, data_size_t size, UINT flags,
+--- a/dlls/ntdll/unix/server.c	2026-07-15 12:37:33
++++ b/dlls/ntdll/unix/server.c	2026-12-13 21:18:13
+@@ -292,6 +292,44 @@
+ 
+     if ((ret = send_request( req ))) return ret;
+     return wait_reply( req );
++}
++
++
++/***********************************************************************
++ *           server_block_signals
++ *
++ * Block the server signals and count the section. Under Rosetta a SIGUSR1
++ * was seen delivered inside such a section (on top of server_call_unlocked);
++ * its handler then nested a select request in the middle of the outer
++ * request and the thread waited for good. usr1_handler leaves a SIGUSR1
++ * that arrives inside a counted section for server_restore_signals.
++ */
++void server_block_signals( sigset_t *old_set )
++{
++    pthread_sigmask( SIG_BLOCK, &server_block_set, old_set );
++    ntdll_get_thread_data()->usr1_masked++;
++}
++
++
++/***********************************************************************
++ *           server_restore_signals
++ *
++ * End a server_block_signals section. A SIGUSR1 deferred inside it is
++ * raised again once nothing blocks it any more, which is where a blocked
++ * signal is delivered anyway.
++ */
++void server_restore_signals( const sigset_t *old_set )
++{
++    struct ntdll_thread_data *data = ntdll_get_thread_data();
++
++    if (--data->usr1_masked > 0 || !data->usr1_deferred || sigismember( old_set, SIGUSR1 ))
++    {
++        pthread_sigmask( SIG_SETMASK, old_set, NULL );
++        return;
++    }
++    data->usr1_deferred = 0;
++    pthread_sigmask( SIG_SETMASK, old_set, NULL );
++    pthread_kill( pthread_self(), SIGUSR1 );
+ }
+ 
+ 
+@@ -305,9 +343,9 @@
+     sigset_t old_set;
+     unsigned int ret;
+ 
+-    pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
++    server_block_signals( &old_set );
+     ret = server_call_unlocked( req_ptr );
+-    pthread_sigmask( SIG_SETMASK, &old_set, NULL );
++    server_restore_signals( &old_set );
+     return ret;
+ }
+ 
+@@ -328,7 +366,7 @@
+  */
+ void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset )
+ {
+-    pthread_sigmask( SIG_BLOCK, &server_block_set, sigset );
++    server_block_signals( sigset );
+     mutex_lock( mutex );
+ }
+ 
+@@ -339,7 +377,7 @@
+ void server_leave_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset )
+ {
+     mutex_unlock( mutex );
+-    pthread_sigmask( SIG_SETMASK, sigset, NULL );
++    server_restore_signals( sigset );
+ }
+ 
+ 
+@@ -737,7 +775,7 @@
+ 
+     do
+     {
+-        pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
++        server_block_signals( &old_set );
+         for (;;)
+         {
+             SERVER_START_REQ( select )
+@@ -771,7 +809,7 @@
+             if (size >= sizeof(select_op->signal_and_wait) && select_op->op == SELECT_SIGNAL_AND_WAIT)
+                 size = offsetof( union select_op, signal_and_wait.signal );
+         }
+-        pthread_sigmask( SIG_SETMASK, &old_set, NULL );
++        server_restore_signals( &old_set );
+         if (signaled) break;
+ 
+         ret = wait_select_reply( &cookie );
+--- a/dlls/ntdll/unix/thread.c	2026-07-15 12:37:33
++++ b/dlls/ntdll/unix/thread.c	2026-12-13 21:18:13
+@@ -1426,7 +1426,7 @@
+         return status;
+     }
+ 
+-    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
++    server_block_signals( &sigset );
+ 
+     if ((status = virtual_alloc_teb( &teb ))) goto done;
+ 
+@@ -1466,7 +1466,7 @@
+     pthread_attr_destroy( &pthread_attr );
+ 
+ done:
+-    pthread_sigmask( SIG_SETMASK, &sigset, NULL );
++    server_restore_signals( &sigset );
+     if (status)
+     {
+         NtClose( *handle );
+@@ -1583,7 +1583,7 @@
+ 
+     if (!peb->BeingDebugged) return 0;  /* no debugger present */
+ 
+-    pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
++    server_block_signals( &old_set );
+ 
+     for (i = 0; i < min( rec->NumberParameters, EXCEPTION_MAXIMUM_PARAMETERS ); i++)
+         params[i] = rec->ExceptionInformation[i];
+@@ -1623,7 +1623,7 @@
+         if (NT_SUCCESS(ret)) contexts_from_server( context, server_contexts );
+     }
+ 
+-    pthread_sigmask( SIG_SETMASK, &old_set, NULL );
++    server_restore_signals( &old_set );
+     return ret;
+ }
+ 
+--- a/dlls/ntdll/unix/signal_x86_64.c	2026-07-15 12:37:33
++++ b/dlls/ntdll/unix/signal_x86_64.c	2026-12-13 21:18:13
+@@ -2732,6 +2732,16 @@
+ static void usr1_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+ {
+     ucontext_t *ucontext = init_handler( sigcontext );
++    struct ntdll_thread_data *thread_data = ntdll_get_thread_data();
++
++    /* Delivered while the thread blocks it (seen under Rosetta, on top of a
++     * server call): a select from here would nest inside that request.
++     * server_restore_signals raises it again at the end of the section. */
++    if (thread_data->usr1_masked || sigismember( &ucontext->uc_sigmask, SIGUSR1 ))
++    {
++        thread_data->usr1_deferred = 1;
++        return;
++    }
+ 
+     if (is_inside_syscall( RSP_sig(ucontext) ))
+     {

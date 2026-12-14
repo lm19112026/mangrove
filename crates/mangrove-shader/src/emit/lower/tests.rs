@@ -3416,6 +3416,12 @@ fn wide_loads(l: &Lowered) -> Vec<(Option<i64>, Option<i64>)> {
 /// to what is left.
 #[test]
 fn scalar_buffer_loads_read_four_dwords_a_load() {
+    // The load layout as lowered: sinking (`MANGROVE_SHADER_REGPRESS`)
+    // copies loads into the blocks that use them.
+    crate::emit::with_regpress(0, scalar_buffer_loads_as_lowered);
+}
+
+fn scalar_buffer_loads_as_lowered() {
     let four = |at: i64, n: i64| {
         (0..n)
             .map(|k| (Some(at + 16 * k), Some(15)))

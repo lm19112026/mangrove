@@ -171,6 +171,133 @@ fn wait_trampoline(wait: u64, site: u64, at: u64) -> Option<Vec<u8>> {
     Some(c)
 }
 
+/// The patched fence waits of each title thread, for the hang watchdog
+/// (`MANGROVE_HANG_DUMP=1`; nothing is noted otherwise): which fence word a
+/// thread waits on, for what value, since when and when it last asked. A
+/// wait for a fence value nothing signals shows here as one thread asking
+/// for the same value for seconds (the freeze of 13 Dec: every title thread
+/// in a kernel wait, one of them in this wait's `RtlWaitOnAddress`).
+pub struct WaitBook {
+    slots: [WaitSlot; WAIT_SLOTS],
+}
+
+const WAIT_SLOTS: usize = 64;
+
+struct WaitSlot {
+    tid: std::sync::atomic::AtomicU32,
+    line: std::sync::atomic::AtomicU64,
+    target: std::sync::atomic::AtomicU64,
+    first_ms: std::sync::atomic::AtomicU64,
+    last_ms: std::sync::atomic::AtomicU64,
+}
+
+/// A wait the book holds: the thread, the fence word and the value it
+/// waits for, and for how long it has asked for that value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FenceWait {
+    pub tid: u32,
+    pub line: u64,
+    pub target: u64,
+    pub waited_ms: u64,
+}
+
+impl Default for WaitBook {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WaitBook {
+    pub const fn new() -> WaitBook {
+        use std::sync::atomic::{AtomicU32, AtomicU64};
+        WaitBook {
+            slots: [const {
+                WaitSlot {
+                    tid: AtomicU32::new(0),
+                    line: AtomicU64::new(0),
+                    target: AtomicU64::new(0),
+                    first_ms: AtomicU64::new(0),
+                    last_ms: AtomicU64::new(0),
+                }
+            }; WAIT_SLOTS],
+        }
+    }
+
+    /// Thread `tid` (not 0) waits on `line` for `target` at `now_ms`: the
+    /// same wait as its last keeps its start. Lock-free; a thread finds its
+    /// slot, or takes a free one (none left: not noted).
+    pub fn note(&self, tid: u32, line: u64, target: u64, now_ms: u64) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+        let slot = self
+            .slots
+            .iter()
+            .find(|s| s.tid.load(Acquire) == tid)
+            .or_else(|| {
+                self.slots
+                    .iter()
+                    .find(|s| s.tid.compare_exchange(0, tid, AcqRel, Acquire).is_ok())
+            });
+        let Some(slot) = slot else {
+            return;
+        };
+        // Only `tid` writes its slot from here on.
+        if slot.line.load(Relaxed) != line || slot.target.load(Relaxed) != target {
+            slot.line.store(line, Relaxed);
+            slot.target.store(target, Relaxed);
+            slot.first_ms.store(now_ms, Relaxed);
+        }
+        slot.last_ms.store(now_ms, Release);
+    }
+
+    /// The waits asked for within `recent_ms` of `now_ms`, longest first.
+    pub fn waiting(&self, now_ms: u64, recent_ms: u64) -> Vec<FenceWait> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        let mut out: Vec<FenceWait> = self
+            .slots
+            .iter()
+            .filter_map(|s| {
+                let tid = s.tid.load(Acquire);
+                let last = s.last_ms.load(Acquire);
+                (tid != 0 && now_ms.saturating_sub(last) <= recent_ms).then(|| FenceWait {
+                    tid,
+                    line: s.line.load(Relaxed),
+                    target: s.target.load(Relaxed),
+                    waited_ms: now_ms.saturating_sub(s.first_ms.load(Relaxed)),
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| b.waited_ms.cmp(&a.waited_ms).then(a.tid.cmp(&b.tid)));
+        out
+    }
+}
+
+/// The process's book of patched fence waits ([`WaitBook`]).
+static WAIT_BOOK: WaitBook = WaitBook::new();
+
+/// Whether the waits are noted (`MANGROVE_HANG_DUMP=1`).
+#[cfg(windows)]
+fn book_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MANGROVE_HANG_DUMP").is_some_and(|v| v == "1"))
+}
+
+/// Milliseconds since the first call (the book's clock).
+fn book_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// The patched fence waits asked for in the last half second, longest
+/// first (`MANGROVE_HANG_DUMP=1`; else none). Without
+/// `MANGROVE_MWAITX_WAKE=1` the title's target is not known: what is noted
+/// is the value the thread saw, which it waits to change.
+pub fn fence_waits_now() -> Vec<FenceWait> {
+    WAIT_BOOK.waiting(book_ms(), 500)
+}
+
 /// Waits made, nanoseconds in them, and those the fence's value ended.
 #[cfg(windows)]
 static WAITED: [std::sync::atomic::AtomicU64; 3] =
@@ -227,6 +354,13 @@ extern "system" fn wait(line: *const u64) {
         )
     });
     let started = std::time::Instant::now();
+    if book_on() {
+        // SAFETY: plain query of this thread's id.
+        let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        // SAFETY: the title's fence, which it reads right before and after.
+        let seen = unsafe { line.read_volatile() };
+        WAIT_BOOK.note(tid, line as u64, seen, book_ms());
+    }
     let mut woken = 0;
     if let Some((delay, hundred_ns)) = sleep {
         // SAFETY: a relative timeout of ours.
@@ -339,6 +473,11 @@ fn wake_wait(line: *const u64, target: u64) {
     });
     let started = std::time::Instant::now();
     let reached = |v: u64| v.wrapping_sub(target) & (1 << 55) == 0;
+    if book_on() {
+        // SAFETY: plain query of this thread's id.
+        let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        WAIT_BOOK.note(tid, line as u64, target, book_ms());
+    }
     FENCE_WAITERS.fetch_add(1, SeqCst);
     let epoch = FENCE_EPOCH.load(SeqCst);
     // SAFETY: the title's fence, which it reads right before and after.
@@ -1160,5 +1299,55 @@ mod tests {
                 assert_eq!(t.to_bits(), 0x5555_aaaa_5555_aaaa);
             }
         }
+    }
+
+    #[test]
+    fn the_wait_book_keeps_a_waits_start_while_it_asks_for_the_same_value() {
+        let book = WaitBook::new();
+        book.note(7, 0x1000, 5, 100);
+        book.note(7, 0x1000, 5, 900);
+        book.note(9, 0x2000, 3, 950);
+        assert_eq!(
+            book.waiting(1000, 500),
+            vec![
+                FenceWait {
+                    tid: 7,
+                    line: 0x1000,
+                    target: 5,
+                    waited_ms: 900
+                },
+                FenceWait {
+                    tid: 9,
+                    line: 0x2000,
+                    target: 3,
+                    waited_ms: 50
+                },
+            ]
+        );
+        // Another value starts a new wait in the thread's own slot.
+        book.note(7, 0x1000, 6, 1000);
+        let w = book.waiting(1000, 500);
+        assert_eq!(w.len(), 2);
+        assert!(w.contains(&FenceWait {
+            tid: 7,
+            line: 0x1000,
+            target: 6,
+            waited_ms: 0
+        }));
+        // A thread that stopped asking drops out of the recent ones.
+        assert_eq!(
+            book.waiting(1600, 500),
+            Vec::<FenceWait>::new(),
+            "nothing asked within 500 ms of 1600"
+        );
+    }
+
+    #[test]
+    fn the_wait_book_notes_no_more_threads_than_it_has_slots() {
+        let book = WaitBook::new();
+        for tid in 1..=(WAIT_SLOTS as u32 + 5) {
+            book.note(tid, 0x10, 1, 10);
+        }
+        assert_eq!(book.waiting(10, 0).len(), WAIT_SLOTS);
     }
 }

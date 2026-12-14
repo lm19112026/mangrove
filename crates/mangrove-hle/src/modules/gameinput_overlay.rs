@@ -112,6 +112,10 @@ impl Source for Overlay {
     fn rumble(&mut self, slot: usize, low: u16, high: u16) {
         self.inner.rumble(slot, low, high);
     }
+
+    fn rumbler(&self) -> super::Rumbler {
+        self.inner.rumbler()
+    }
 }
 
 #[cfg(test)]

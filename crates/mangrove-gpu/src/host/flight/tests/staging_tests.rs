@@ -879,3 +879,448 @@ fn a_cut_flight_behind_a_landing_with_stages_flies_whole_with_the_switch() {
     }
     assert_eq!(forced(), before, "the watchdog let go of a wait");
 }
+
+/// `MANGROVE_STAGING_WRITTEN` for the test's life (as [`StagingMode`] does
+/// for the mode), and the landing's detiling again left out where `skip`.
+struct WrittenMode(u8, bool);
+
+impl WrittenMode {
+    fn new(on: bool, skip: bool) -> WrittenMode {
+        let prev = staging_behind::TEST_WRITTEN.swap(if on { 2 } else { 1 }, Ordering::AcqRel);
+        let prev_skip = staging_behind::TEST_SKIP_REDETILE.swap(skip, Ordering::AcqRel);
+        WrittenMode(prev, prev_skip)
+    }
+}
+
+impl Drop for WrittenMode {
+    fn drop(&mut self) {
+        staging_behind::TEST_WRITTEN.store(self.0, Ordering::Release);
+        staging_behind::TEST_SKIP_REDETILE.store(self.1, Ordering::Release);
+    }
+}
+
+/// What the flight in the air does to a texture whose pages the title
+/// changed before the preparation behind it (`MANGROVE_STAGING_WRITTEN`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Again {
+    /// Its landing writes the texture's first word (a new value).
+    Changes,
+    /// Its landing writes the texture's first word with the value already
+    /// there (the page is written, no byte changes).
+    Same,
+}
+
+/// `MANGROVE_STAGING_WRITTEN=1`: a texture in tracked memory (a write-watched
+/// pool, as the title's) that the title changed before the preparation, and
+/// that the flight in the air writes at its landing (paused). The preparation
+/// stages it in its own upload list and queues it for the landing's look
+/// only; the flight behind waits for the landing on the GPU. Returns whether
+/// the flights were as wanted, else None where the texture is not tracked
+/// here (nothing to test). What the GPU read is checked against the memory
+/// as it is after the landing every time.
+fn once_written(host: &Host, shape: Shape, via: Via, again: Again) -> Option<bool> {
+    crate::resource::evict_unused();
+    let page = crate::watch::tests::pool(1);
+    let size = crate::watch::PAGE;
+    // SAFETY: the pool's page, ours.
+    unsafe {
+        let bytes = std::slice::from_raw_parts_mut(page as *mut u8, size);
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i % 251) as u8 ^ 0xA5;
+        }
+    }
+    let fixture = Fixture::new(host, page, shape).expect("texture");
+    if fixture.staging.clean_marks().is_none() {
+        eprintln!("the texture's memory is not tracked here: skipped");
+        fixture.release();
+        return None;
+    }
+    if via == Via::Heap {
+        fixture.to_shader_resource(host);
+    }
+    // Brought up: clean, then changed by the title (a word of the first
+    // row, not the one the landing writes).
+    fixture.upload_now(host);
+    assert!(!fixture.staging.maybe_changed(), "clean once brought up");
+    // SAFETY: the pool's page, ours; a store as the title's.
+    unsafe { ((page + 8) as *mut u32).write_volatile(0x5EED_0001) };
+    assert!(
+        fixture.staging.maybe_changed(),
+        "the title's store marks the texture changed"
+    );
+    let (out, out_ptr) = host
+        .readback_buffer(fixture.staging.size_bytes())
+        .expect("out");
+    // SAFETY: our mapped buffer.
+    unsafe { out_ptr.write_bytes(0, fixture.staging.size_bytes() as usize) };
+    let value = match again {
+        Again::Changes => 0xC0DE_0002_u32,
+        // SAFETY: the pool's page, ours.
+        Again::Same => unsafe { (page as *const u32).read_volatile() },
+    };
+    let before = staging_behind::written_counts();
+    TEST_PAUSE_LANDING.store(true, Ordering::Release);
+    let a = Arc::new(host.new_list().expect("a list"));
+    a.defer_write(page as *mut u8, Written::Value(u64::from(value)), 4);
+    a.close();
+    host.execute_flight1(vec![a.clone()], vec![]);
+    let first = flights_in_air(host) == 1;
+    let b = fixture.reader_via(host, &out, via);
+    let by_preparing = super::super::landed_by_preparing();
+    host.execute_flight1(vec![b], vec![]);
+    let by_preparing = super::super::landed_by_preparing() - by_preparing;
+    let in_air = flights_in_air(host);
+    let queued = host
+        .flight
+        .lock()
+        .unwrap()
+        .flights
+        .front()
+        .map_or(0, |f| f.ledger.stages());
+    let staged_by_prep = staging_behind::written_counts()[0] - before[0];
+    let taken = first && in_air == 2 && staging_behind::available(host);
+    if taken {
+        assert_eq!(
+            by_preparing, 0,
+            "the preparation landed the flight in the air ({via:?})"
+        );
+        assert_eq!(
+            queued, 1,
+            "the texture is queued on the flight in the air for a look"
+        );
+        assert_eq!(
+            staged_by_prep, 1,
+            "staged by the preparation, queued for a look only"
+        );
+        // The landing is paused: the flight behind waits for it on the GPU.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            fixture.texels(out_ptr).iter().all(|&b| b == 0),
+            "the flight behind ran before the landing ({via:?}, {again:?})"
+        );
+        TEST_PAUSE_LANDING.store(false, Ordering::Release);
+        assert!(
+            until(Duration::from_secs(5), || !host.has_in_flight()),
+            "the finisher landed both"
+        );
+        let after = staging_behind::written_counts();
+        assert_eq!(
+            after[1] - before[1],
+            1,
+            "changed again by the landing's write"
+        );
+        assert_eq!(after[3], before[3], "no detiling again failed");
+        if again == Again::Same && !staging_behind::TEST_SKIP_REDETILE.load(Ordering::Acquire) {
+            assert_eq!(
+                after[2], before[2],
+                "no byte changed: nothing detiled again"
+            );
+        }
+    } else {
+        TEST_PAUSE_LANDING.store(false, Ordering::Release);
+        host.finish_flight_now();
+    }
+    let got = fixture.texels(out_ptr);
+    fixture.staging.invalidate();
+    fixture.upload_now(host);
+    // SAFETY: our mapped buffer.
+    unsafe { out_ptr.write_bytes(0, fixture.staging.size_bytes() as usize) };
+    let oracle = fixture.reader(host, &out);
+    host.execute(&[&*oracle]);
+    let want = fixture.texels(out_ptr);
+    assert!(
+        got == want,
+        "the GPU read texels other than a staging after the landing gives ({via:?}, {again:?}, {shape:?}, taken \
+         {taken}): first difference at {:?}, got {:02x?} want {:02x?}",
+        got.iter().zip(&want).position(|(a, b)| a != b),
+        &got[..8],
+        &want[..8]
+    );
+    drop(out);
+    fixture.release();
+    a.reset();
+    Some(taken)
+}
+
+fn run_written(shape: Shape, via: Via, again: Again, ledger: bool, skip: bool) {
+    let Some(host) = host() else {
+        return;
+    };
+    if !crate::needs_metal("staging copies at a landing: the software adapter removes the device") {
+        return;
+    }
+    struct Ledger(u8);
+    impl Drop for Ledger {
+        fn drop(&mut self) {
+            crate::host::flight::ledger::TEST_MODE.store(self.0, Ordering::Release);
+        }
+    }
+    let _ledger = ledger.then(|| {
+        Ledger(crate::host::flight::ledger::TEST_MODE.swap(
+            1 + crate::host::flight::ledger::Mode::On as u8,
+            Ordering::AcqRel,
+        ))
+    });
+    let _mode = StagingMode::new(Mode::On);
+    let _written = WrittenMode::new(true, skip);
+    if needs_gpu_wait(host) {
+        let mut tracked = true;
+        until_taken(|| match once_written(host, shape, via, again) {
+            Some(taken) => taken,
+            None => {
+                tracked = false;
+                true
+            }
+        });
+        if !tracked {
+            assert!(
+                std::env::var_os("MANGROVE_TEST_NO_SKIP").is_none_or(|v| v == "0"),
+                "SKIPPED GPU TEST: the pool's memory is not tracked"
+            );
+        }
+    }
+}
+
+#[test]
+fn written_a_changed_texture_the_landing_writes_again_is_detiled_again_for_the_list() {
+    run_written(TEXTURE_2D, Via::List, Again::Changes, false, false);
+}
+
+#[test]
+fn written_a_changed_heap_texture_the_landing_writes_again_is_detiled_again_for_the_list() {
+    run_written(TEXTURE_2D, Via::Heap, Again::Changes, false, false);
+}
+
+#[test]
+fn written_ledger_a_changed_heap_3d_texture_the_landing_writes_again_is_exact() {
+    run_written(TEXTURE_3D, Via::Heap, Again::Changes, true, false);
+}
+
+#[test]
+fn written_ledger_a_changed_2d_array_the_landing_writes_again_is_exact() {
+    run_written(TEXTURE_2D_ARRAY, Via::List, Again::Changes, true, false);
+}
+
+#[test]
+fn written_a_landing_write_that_changes_no_byte_detiles_nothing_again() {
+    run_written(TEXTURE_2D, Via::Heap, Again::Same, true, false);
+}
+
+/// The negative control: without the landing's detiling again the list
+/// copies the bytes from before the landing over the landing's own upload,
+/// and the texels read differ from the memory's (the test above would miss
+/// nothing else). Run on its own, `--ignored`.
+#[test]
+#[ignore = "negative control: fails by design"]
+fn written_without_detiling_again_the_list_copies_stale_bytes() {
+    run_written(TEXTURE_2D, Via::List, Again::Changes, true, true);
+}
+
+/// `MANGROVE_PIPELAND=mapwait` (with `landlock`) for a test; off again when
+/// dropped.
+struct MapwaitOn;
+impl MapwaitOn {
+    fn new() -> Self {
+        crate::pipeland::TEST_CONFIG.store(1 + 31, Ordering::Release);
+        MapwaitOn
+    }
+}
+impl Drop for MapwaitOn {
+    fn drop(&mut self) {
+        crate::pipeland::TEST_CONFIG.store(0, Ordering::Release);
+    }
+}
+
+/// A reserved buffer of two 64 KiB tiles and a CPU-visible heap of two
+/// tiles (our D3D12 with `MANGROVE_D3D12_TILES=1`); `None` elsewhere.
+fn reserved_and_heap(host: &Host) -> Option<(ID3D12Resource, crate::alias::PhysicalHeap)> {
+    const TILE: u64 = 64 * 1024;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 2 * TILE,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut reserved: Option<ID3D12Resource> = None;
+    // SAFETY: a plain creation on our device; the output is ours.
+    unsafe {
+        host.device
+            .CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut reserved)
+            .ok()?;
+    }
+    let heap = crate::alias::PhysicalHeap::new(&host.device, 2 * TILE as usize).ok()?;
+    Some((reserved?, heap))
+}
+
+/// Maps tile 0 of `reserved` onto tile `heap_tile` of `heap`, on `queue`.
+fn map_tile(
+    queue: &ID3D12CommandQueue,
+    reserved: &ID3D12Resource,
+    heap: &crate::alias::PhysicalHeap,
+    heap_tile: u32,
+) {
+    let start = D3D12_TILED_RESOURCE_COORDINATE::default();
+    let size = D3D12_TILE_REGION_SIZE {
+        NumTiles: 1,
+        ..Default::default()
+    };
+    let flags = [D3D12_TILE_RANGE_FLAG_NONE];
+    // SAFETY: one range of one tile of the live heap, our live buffer.
+    unsafe {
+        queue.UpdateTileMappings(
+            reserved,
+            1,
+            Some(&start),
+            Some(&size),
+            &heap._heap,
+            1,
+            Some(flags.as_ptr()),
+            Some(&heap_tile),
+            Some(&1),
+            D3D12_TILE_MAPPING_FLAG_NONE,
+        );
+    }
+}
+
+/// Step 1b (`MANGROVE_PIPELAND=mapwait`), the wait graph's hand-off at a
+/// window of three: flight 0 writes a page at its landing; flight 1 reads
+/// that page as a texture (its staging queued on flight 0's landing, the
+/// copies on a queue of our own, the second lane with
+/// `MANGROVE_ASYNC_QUEUE=1`) and waits on the GPU for that landing; the
+/// landings are paused, so both are in the air. A tile mapping on the host
+/// queue (behind flight 1, ordered on the GPU) is then asked for; landings
+/// go on 150 ms later from another thread. The mapping waits on the CPU
+/// until landing 0 has signalled, and only then is committed; a third
+/// flight reads the newly mapped tile. Everything lands, the watchdog lets
+/// no wait go (no cycle, not even one it ended), flight 1 read the texels a
+/// landing first gives. Without 1b this is the cross-lane cycle (never run
+/// on the GPU: `pipeland::waits`).
+#[test]
+fn pipeland_mapwait_a_tile_mapping_behind_a_waiting_flight_waits_for_its_landing() {
+    let Some(host) = host() else {
+        return;
+    };
+    if !crate::needs_metal("staging copies at a landing: the software adapter removes the device") {
+        return;
+    }
+    let _mode = StagingMode::new(Mode::On);
+    if !needs_gpu_wait(host) || !staging_behind::available(host) {
+        return;
+    }
+    let Some((reserved, heap)) = reserved_and_heap(host) else {
+        assert!(
+            std::env::var_os("MANGROVE_TEST_NO_SKIP").is_none_or(|v| v == "0"),
+            "SKIPPED GPU TEST: no reserved buffers (MANGROVE_D3D12_TILES=1)"
+        );
+        eprintln!("SKIPPED GPU TEST: no reserved buffers (MANGROVE_D3D12_TILES=1)");
+        return;
+    };
+    const MARK: u32 = 0x1b1b_0001;
+    // SAFETY: inside the heap's CPU view; no GPU work uses it yet.
+    unsafe { ((heap.cpu_address() + 64 * 1024) as *mut u32).write_volatile(MARK) };
+    let _on = MapwaitOn::new();
+    let forced = || overlap::counts()[overlap::Count::Forced as usize];
+    let forced_before = forced();
+    let ok = with_max_flights(3, || {
+        (0..20).any(|attempt| {
+            crate::resource::evict_unused();
+            let pages: Vec<Pages> = (0..2).map(|_| Pages::new(crate::watch::PAGE)).collect();
+            for p in &pages {
+                // SAFETY: the page is ours, mapped.
+                unsafe {
+                    let bytes = std::slice::from_raw_parts_mut(p.0 as *mut u8, crate::watch::PAGE);
+                    for (i, b) in bytes.iter_mut().enumerate() {
+                        *b = (i % 251) as u8 ^ 0x5c;
+                    }
+                }
+            }
+            let fixture = Fixture::new(host, pages[0].0, TEXTURE_2D).expect("texture");
+            let (out1, out1_ptr) = host.readback_buffer(fixture.staging.size_bytes()).expect("out");
+            // SAFETY: our mapped buffer.
+            unsafe { out1_ptr.write_bytes(0, fixture.staging.size_bytes() as usize) };
+            let (out2, out2_ptr) = host.readback_buffer(256).expect("out");
+            // SAFETY: our mapped buffer.
+            unsafe { out2_ptr.cast::<u32>().write_volatile(0) };
+            fixture.to_shader_resource(host);
+            // The tile the mapping replaces: heap tile 0 (zeros).
+            map_tile(&host.queue(), &reserved, &heap, 0);
+            TEST_PAUSE_LANDING.store(true, Ordering::Release);
+            let first = Arc::new(host.new_list().expect("first list"));
+            first.defer_write(pages[0].0 as *mut u8, Written::Value(0x1000_0001), 4);
+            first.close();
+            host.execute_flight1(vec![first.clone()], vec![]);
+            let v0 = crate::host::submissions_begun();
+            let list = fixture.reader_writing(host, &out1, Via::List, Some((pages[1].0, 0x1000_0002)));
+            host.execute_flight1(vec![list], vec![]);
+            let in_air = flights_in_air(host);
+            let queued: usize = host.flight.lock().unwrap().flights.iter().map(|f| f.ledger.stages()).sum();
+            let taken = in_air == 2 && queued == 1 && overlap::landed_value() < v0;
+            if taken {
+                assert!(
+                    crate::host::mapwait::registered(),
+                    "our D3D12 has no mapping gate (MangroveSetMappingGate)"
+                );
+                let waited = crate::pipeland::mappings(crate::pipeland::Mapping::Waited);
+                let go = std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(150));
+                    TEST_PAUSE_LANDING.store(false, Ordering::Release);
+                });
+                let asked = Instant::now();
+                map_tile(&host.queue(), &reserved, &heap, 1);
+                let took = asked.elapsed();
+                let landed_then = overlap::landed_value();
+                go.join().unwrap();
+                assert!(landed_then >= v0, "the mapping went before landing {v0} ({landed_then})");
+                assert!(took >= Duration::from_millis(100), "the mapping did not wait ({took:?})");
+                assert!(
+                    crate::pipeland::mappings(crate::pipeland::Mapping::Waited) > waited,
+                    "the gate counted no wait"
+                );
+                // A flight behind the mapping reads the new tile.
+                let reader = Arc::new(host.new_list().expect("reader"));
+                reader.copy_buffer(&out2, 0, &reserved, 0, 4);
+                reader.keep(&out2);
+                reader.close();
+                host.execute_flight1(vec![reader], vec![]);
+            } else {
+                eprintln!("attempt {attempt}: in the air {in_air}, staging queued {queued}: again");
+                TEST_PAUSE_LANDING.store(false, Ordering::Release);
+            }
+            assert!(
+                until(Duration::from_secs(10), || {
+                    host.finish_flight_now();
+                    !host.has_in_flight()
+                }),
+                "every flight landed"
+            );
+            if taken {
+                // SAFETY: landed; our mapped buffer.
+                assert_eq!(unsafe { out2_ptr.cast::<u32>().read_volatile() }, MARK, "the new tile");
+                let got = fixture.texels(out1_ptr);
+                fixture.staging.invalidate();
+                fixture.upload_now(host);
+                // SAFETY: our mapped buffer.
+                unsafe { out1_ptr.write_bytes(0, fixture.staging.size_bytes() as usize) };
+                let oracle = fixture.reader(host, &out1);
+                host.execute(&[&*oracle]);
+                assert!(
+                    got == fixture.texels(out1_ptr),
+                    "flight 1 read texels other than a staging after the landing gives"
+                );
+            }
+            drop((out1, out2));
+            fixture.release();
+            first.reset();
+            taken
+        })
+    });
+    assert!(ok, "the two flights were never both in the air with the staging queued");
+    assert_eq!(forced(), forced_before, "the watchdog let go of a wait (a cycle it ended)");
+}

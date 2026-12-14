@@ -327,3 +327,122 @@ fn hdr_alternate_views_are_presented_without_blending() {
     // SAFETY: the swap chain has been released and we own the window.
     unsafe { DestroyWindow(hwnd) }.unwrap();
 }
+
+/// `MANGROVE_PRESENT_HDR=pq`: the HDR10 plane is shown (not its SDR copy for
+/// game DVR), unblended, in its own format, and the swap chain is set to its
+/// colour space; an SDR plane after it sets the swap chain back to SDR.
+#[test]
+#[ignore = "requires a real D3D12 device and windowed swap-chain readback"]
+fn hdr_presentation_shows_the_hdr10_plane_in_its_colour_space() {
+    const CHILD: &str = "MANGROVE_TEST_PRESENT_PQ_CHILD";
+    if std::env::var(CHILD).is_err() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "host::present_probe::hdr_presentation_shows_the_hdr10_plane_in_its_colour_space",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("MANGROVE_PRESENT_HDR", "pq")
+            .env("MANGROVE_PRESENT_COMPOSITE", "1")
+            .env("MANGROVE_PRESENT_QUEUED", "0")
+            .env_remove("MANGROVE_PRESENT_PLANE")
+            .env_remove("MANGROVE_PRESENT_MAX")
+            .env_remove("MANGROVE_PRESENT_TEST")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&result.stdout);
+        let err = String::from_utf8_lossy(&result.stderr);
+        eprintln!("pq child exited with {}\n{out}{err}", result.status);
+        assert!(result.status.success() && out.contains("1 passed"));
+        return;
+    }
+    assert_eq!(crate::present_hdr::mode(), crate::present_hdr::Mode::Pq);
+    let host = host().expect("a real D3D12 device is required to verify queue presentation");
+    let rgba8 = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let rgb10 = DXGI_FORMAT_R10G10B10A2_UNORM;
+    let hdr = Texture::new(host, rgb10, [1., 0., 0., 1.], true);
+    let sdr = Texture::new(host, rgba8, [0., 1., 1., 1.], true);
+    let mixed = Texture::new(host, rgba8, [0., 1., 1., 1.], false);
+    let red = (1023_u32 | (3 << 30)).to_le_bytes();
+    let cyan = [0, 255, 255, 255];
+    // SAFETY: this test owns a small hidden Win32 window on the current thread.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!("Mangrove synthetic HDR10 planes"),
+            WS_POPUP,
+            0,
+            0,
+            SIZE as i32,
+            SIZE as i32,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .expect("a hidden DXGI window");
+    let presenter = host
+        .presenter_for_window(&host.queue(), hwnd, SIZE, SIZE, rgba8)
+        .unwrap();
+    host.presenter.lock().unwrap().presenter = Some(presenter);
+    ARMED.store(true, Ordering::Release);
+    const SDR: u64 = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709.0 as u64;
+    const HDR: u64 = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020.0 as u64;
+    let check = |label, resources: &[This], spaces: &[u64], format: DXGI_FORMAT, want, space| {
+        PIXELS.lock().unwrap().clear();
+        crate::queue::present_planes_for_test(resources, spaces, false, true);
+        let (found, shown_space, supported) = {
+            let p = host.presenter.lock().unwrap();
+            let p = p.presenter.as_ref().unwrap();
+            // What SetColorSpace1 asks before it sets the layer's.
+            // SAFETY: a plain query on our swap chain.
+            let supported = unsafe {
+                p.swap_chain
+                    .CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE(p.space))
+            }
+            .is_ok_and(|f| f & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 != 0);
+            (p.format, p.space, supported)
+        };
+        let actual = PIXELS.lock().unwrap();
+        let wrong = actual.iter().filter(|&&p| p != want).count();
+        eprintln!(
+            "pq {label}: format {} expected {}, space {shown_space} expected {space} (supported {supported}), wrong {wrong}/{}",
+            found.0,
+            format.0,
+            actual.len()
+        );
+        actual.len() == (SIZE * SIZE) as usize
+            && supported
+            && found == format
+            && wrong == 0
+            && shown_space == space
+    };
+    let mut ok = check("single HDR10", &[hdr.title], &[HDR], rgb10, red, 12);
+    ok &= check("SDR", &[sdr.title], &[SDR], rgba8, cyan, 0);
+    ok &= check(
+        "HDR10 with its SDR copy",
+        &[hdr.title, sdr.title],
+        &[HDR, SDR],
+        rgb10,
+        red,
+        12,
+    );
+    ok &= check("SDR again", &[sdr.title], &[SDR], rgba8, cyan, 0);
+    ok &= check(
+        "HDR10 with a same-size UI plane: not blended",
+        &[hdr.title, mixed.title],
+        &[HDR, SDR],
+        rgb10,
+        red,
+        12,
+    );
+    ARMED.store(false, Ordering::Release);
+    host.presenter.lock().unwrap().presenter.take();
+    // SAFETY: the swap chain has been released and we own the window.
+    unsafe { DestroyWindow(hwnd) }.unwrap();
+    assert!(ok, "HDR presentation cases failed");
+}

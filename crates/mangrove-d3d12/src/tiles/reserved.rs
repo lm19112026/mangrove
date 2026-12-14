@@ -1001,10 +1001,44 @@ fn residency_hold() -> bool {
 /// that did not wait for the work before them (`NO_HAZARD`).
 pub(crate) static MAPPINGS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// mangrove-gpu's gate for tile mappings (`MANGROVE_PIPELAND=mapwait`,
+/// its `host::mapwait`): 0 none, else an `extern "system" fn(u32) -> u32`.
+static GATE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `MangroveSetMappingGate` sets it (none takes it back).
+pub(crate) fn set_gate(gate: Option<unsafe extern "system" fn(u32) -> u32>) {
+    GATE.store(gate.map_or(0, |g| g as usize), Ordering::Release);
+}
+
+/// Asks mangrove-gpu's gate whether a mapping may be committed: with
+/// `wait`, before the encoder lock is taken, it returns once it may (it
+/// waits on the CPU for the landings of the flights in the air that a
+/// flight waits for on the GPU); without, under the encoder lock, it only
+/// looks. True without a gate.
+fn gate(wait: bool) -> bool {
+    let g = GATE.load(Ordering::Acquire);
+    if g == 0 {
+        return true;
+    }
+    // SAFETY: set by `MangroveSetMappingGate` to a function of that type,
+    // which lives as long as the process.
+    let gate = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(u32) -> u32>(g) };
+    // SAFETY: the gate takes any value.
+    unsafe { gate(u32::from(wait)) != 0 }
+}
+
 /// Submits the tiles of `r` that `changes` names (computed under the
 /// encoder lock, from the tiles of reserved buffers as the mappings before
 /// left them) as a submission of its own on `queue` (module docs): behind
 /// the work before it unless `no_hazard`.
+///
+/// With mangrove-gpu's gate ([`gate`], `MANGROVE_PIPELAND=mapwait`), a
+/// mapping behind the work before it first waits, holding none of our
+/// locks, until no committed work waits on the GPU for a landing still to
+/// come, and looks again under the encoder lock: a mapping ordered behind
+/// such work would wait for that landing, which may need this lock or run
+/// copies on the second lane behind the mapping (a cycle). A `NO_HAZARD`
+/// mapping waits for nothing before it and does not ask.
 fn mapped(
     queue: usize,
     r: &Reserved,
@@ -1012,10 +1046,22 @@ fn mapped(
     changes: impl FnOnce() -> Vec<(u32, Option<Mapped>)>,
 ) {
     let Some(gpu) = gpu() else { return };
-    let _one = debug::serial();
-    residency::flush(gpu);
-    let_go(r.api, gpu.queue);
-    let mut batch = submit::Batch::new(gpu, queue, 0);
+    let (_one, mut batch) = loop {
+        if !no_hazard {
+            gate(true);
+        }
+        let one = debug::serial();
+        residency::flush(gpu);
+        let_go(r.api, gpu.queue);
+        let batch = submit::Batch::new(gpu, queue, 0);
+        if no_hazard || gate(false) {
+            break (one, batch);
+        }
+        // A launch announced a wait meanwhile: nothing was encoded; the
+        // lock goes with the batch.
+        drop(batch);
+        drop(one);
+    };
     // The encoder lock is held from here on: the tables, the values and
     // the command buffer go in the order of submissions.
     let changes = changes();

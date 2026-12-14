@@ -355,10 +355,8 @@ pub(super) fn host_options(exchange: u8) -> super::Options {
 #[ignore = "offline census over title programs, outside the repository"]
 fn halves_exchange_census() {
     use std::fmt::Write as _;
-    let (Some(dirs), Some(out)) = (
-        std::env::var_os("SHC_PROGRAMS"),
-        std::env::var_os("SHC_OUT"),
-    ) else {
+    let (Some(dirs), Some(out)) = (std::env::var_os("SHC_PROGRAMS"), std::env::var_os("SHC_OUT"))
+    else {
         return;
     };
     let out = std::path::PathBuf::from(out);
@@ -397,11 +395,7 @@ fn halves_exchange_census() {
                 for n in per.values() {
                     *hist.entry(*n).or_default() += 1;
                 }
-                eprintln!(
-                    "EXCHANGES {name} total {} ir_blocks {} per-block histogram {hist:?}",
-                    log.len(),
-                    per.len()
-                );
+                eprintln!("EXCHANGES {name} total {} ir_blocks {} per-block histogram {hist:?}", log.len(), per.len());
             }
             match made {
                 Ok(Ok(h)) => {
@@ -426,7 +420,10 @@ fn halves_exchange_census() {
                     if let Some(t) = threads {
                         std::fs::write(
                             dir.join(format!("{digest}.json")),
-                            format!("{{\"state\":{{\"tg_size\":[{},{},{}]}}}}", t[0], t[1], t[2]),
+                            format!(
+                                "{{\"state\":{{\"tg_size\":[{},{},{}]}}}}",
+                                t[0], t[1], t[2]
+                            ),
                         )
                         .unwrap();
                     }
@@ -441,11 +438,7 @@ fn halves_exchange_census() {
                 }
                 Ok(Err(e)) => {
                     let why = e.to_string().replace(['\t', '\n'], " ");
-                    writeln!(
-                        table,
-                        "{name}\t-\t-\tv{variant}\trefused: {why}\t0\t0\t0\t-"
-                    )
-                    .unwrap();
+                    writeln!(table, "{name}\t-\t-\tv{variant}\trefused: {why}\t0\t0\t0\t-").unwrap();
                 }
                 Err(_) => {
                     writeln!(table, "{name}\t-\t-\tv{variant}\tPANIC\t0\t0\t0\t-").unwrap();
@@ -480,9 +473,18 @@ fn game_options_translation() {
     };
     let out = std::path::PathBuf::from(out);
     std::fs::create_dir_all(&out).unwrap();
+    // Measurement only (EFFICIENCY): `SHC_NO_VIEW_MARKS=1` translates
+    // without read and write marks, `SHC_WRITE_MARKS=heap|none` with fewer
+    // write marks; the price of the marks on captured inputs, never a
+    // program the game runs.
+    let write_marks = match std::env::var("SHC_WRITE_MARKS").as_deref() {
+        Ok("heap") => super::WriteMarks::HeapOnly,
+        Ok("none") => super::WriteMarks::None,
+        _ => super::WriteMarks::All,
+    };
     let game = super::Options {
-        view_marks: true,
-        write_marks: super::WriteMarks::All,
+        view_marks: std::env::var_os("SHC_NO_VIEW_MARKS").is_none(),
+        write_marks,
         atomic_locks: true,
         atomic_lock_rounds: true,
         bias_as_gradients: true,
@@ -599,6 +601,14 @@ fn game_options_translation() {
                 &chosen.dxil,
             )
             .unwrap();
+            // The base translation too (the game's pixel and vertex stages
+            // use it where the handle variant is only for compute).
+            std::fs::write(out.join(format!("{}.in", digest(&base.dxil))), &base.dxil).unwrap();
+            // What scalar-read sinking did (`MANGROVE_SHADER_REGPRESS` bit 1).
+            if super::shader_regpress() & super::REGPRESS_SINK != 0 {
+                let sink = super::lower::LAST_SINK.with(|c| c.borrow().clone());
+                eprintln!("SINK {name} {sink:?}");
+            }
             // How the last lowering mapped the console wave (`lower::LAST_WAVE`).
             let wave = super::lower::LAST_WAVE.with(|c| c.borrow().clone());
             eprintln!("WAVE {name} {wave}");
@@ -661,6 +671,7 @@ fn in_a_loop(body: &[u32], result: u32, count: Count) -> Vec<u32> {
     w
 }
 
+
 use super::bitcode::eval::{Env, Group, GroupRun, run_group};
 
 /// The lowered program run on a group of `threads` (one row) in host waves of
@@ -705,19 +716,11 @@ fn halves_exchange_variants_compute_what_the_established_lowering_computes() {
             let n = native(&words, true, threads, 0);
             let base = lowered_variant(&n, 0).unwrap_or_else(|e| panic!("{name}: {e}"));
             let want = run(&base, threads, 1).unwrap_or_else(|e| panic!("{name} {threads}: {e}"));
-            assert!(
-                want.races.is_empty(),
-                "{name} {threads} base: {:?}",
-                want.races
-            );
+            assert!(want.races.is_empty(), "{name} {threads} base: {:?}", want.races);
             assert!(!want.out.is_empty(), "{name} {threads}: nothing stored");
             for variant in [1u8, 2, 3, 4, 5, 7, 8, 16, 20, 31] {
-                let l = lowered_variant(&n, variant)
-                    .unwrap_or_else(|e| panic!("{name} v{variant}: {e}"));
-                assert!(
-                    l.barriers <= base.barriers,
-                    "{name} {threads} v{variant}: more barriers"
-                );
+                let l = lowered_variant(&n, variant).unwrap_or_else(|e| panic!("{name} v{variant}: {e}"));
+                assert!(l.barriers <= base.barriers, "{name} {threads} v{variant}: more barriers");
                 for seed in 0..6u64 {
                     let got = run(&l, threads, seed)
                         .unwrap_or_else(|e| panic!("{name} {threads} v{variant} seed {seed}: {e}"));
@@ -983,17 +986,12 @@ fn halves_exchange_variants_give_the_console_values() {
     for threads in [64u32, 96, 128] {
         for variant in [0u8, 1, 2, 3, 4, 7] {
             let at = |words: &[u32]| {
-                let l =
-                    lowered_variant(&native(words, true, threads, 0), variant).expect("lowered");
+                let l = lowered_variant(&native(words, true, threads, 0), variant).expect("lowered");
                 let r = run(&l, threads, 3).expect("run");
                 assert!(r.races.is_empty(), "{:?}", r.races);
                 r
             };
-            let waves = |t: u32| {
-                (0..t)
-                    .map(|l| (l & !63, l & 63, threads.min((l & !63) + 64)))
-                    .collect::<Vec<_>>()
-            };
+            let waves = |t: u32| (0..t).map(|l| (l & !63, l & 63, threads.min((l & !63) + 64))).collect::<Vec<_>>();
             // Sum of the thread ids of the console wave, as a float.
             let sum = at(&reduction(V_ADD_F32, 0x80, 0x7E06_0D00));
             let prefix = at(&exclusive_prefix());
@@ -1003,49 +1001,17 @@ fn halves_exchange_variants_give_the_console_values() {
             for (l, (base, lane, end)) in waves(threads).into_iter().enumerate() {
                 let l = l as u32;
                 let total: u32 = (base..end).sum();
-                assert_eq!(
-                    f32::from_bits(dword(&sum, l, 0).unwrap()),
-                    total as f32,
-                    "sum {threads} v{variant} l{l}"
-                );
+                assert_eq!(f32::from_bits(dword(&sum, l, 0).unwrap()), total as f32, "sum {threads} v{variant} l{l}");
                 let before: u32 = (base..base + lane).sum();
-                assert_eq!(
-                    dword(&prefix, l, 0),
-                    Some(before),
-                    "prefix {threads} v{variant} l{l}"
-                );
+                assert_eq!(dword(&prefix, l, 0), Some(before), "prefix {threads} v{variant} l{l}");
                 let count = 40u32.min(threads).min(base + 64).saturating_sub(base);
-                assert_eq!(
-                    dword(&below, l, 0),
-                    Some(count),
-                    "ballot count {threads} v{variant} l{l}"
-                );
+                assert_eq!(dword(&below, l, 0), Some(count), "ballot count {threads} v{variant} l{l}");
                 let high = count.saturating_sub(32);
-                let high_mask = if high == 32 {
-                    u32::MAX
-                } else {
-                    (1 << high) - 1
-                };
-                assert_eq!(
-                    dword(&below, l, 1),
-                    Some(high_mask),
-                    "ballot high {threads} v{variant} l{l}"
-                );
-                assert_eq!(
-                    dword(&reads, l, 0),
-                    Some(base + 3),
-                    "readlane 3 {threads} v{variant} l{l}"
-                );
-                assert_eq!(
-                    dword(&reads, l, 1),
-                    Some(base + 5),
-                    "readlane 5 {threads} v{variant} l{l}"
-                );
-                assert_eq!(
-                    dword(&first, l, 0),
-                    Some(0),
-                    "first lane {threads} v{variant} l{l}"
-                );
+                let high_mask = if high == 32 { u32::MAX } else { (1 << high) - 1 };
+                assert_eq!(dword(&below, l, 1), Some(high_mask), "ballot high {threads} v{variant} l{l}");
+                assert_eq!(dword(&reads, l, 0), Some(base + 3), "readlane 3 {threads} v{variant} l{l}");
+                assert_eq!(dword(&reads, l, 1), Some(base + 5), "readlane 5 {threads} v{variant} l{l}");
+                assert_eq!(dword(&first, l, 0), Some(0), "first lane {threads} v{variant} l{l}");
             }
         }
     }
@@ -1063,10 +1029,7 @@ fn halves_exchange_variants_take_barriers_out() {
             .iter()
             .map(|&v| lowered_variant(&n, v).expect("lowered").barriers)
             .collect();
-        assert!(
-            b[1..].iter().all(|&x| x <= b[0]) && b[4] <= b[3],
-            "{name}: {b:?}"
-        );
+        assert!(b[1..].iter().all(|&x| x <= b[0]) && b[4] <= b[3], "{name}: {b:?}");
         println!("{name}: barriers {b:?}");
     }
     // The ticket is one barrier of a program with no exchange.
@@ -1094,10 +1057,7 @@ fn the_interpreter_finds_the_races_missing_barriers_leave() {
             },
         )
         .expect("runs without barriers");
-        assert!(
-            !r.races.is_empty(),
-            "v{variant}: no race found without barriers"
-        );
+        assert!(!r.races.is_empty(), "v{variant}: no race found without barriers");
     }
 }
 
@@ -1119,11 +1079,7 @@ fn exchanges_in_a_loop_alternate_between_two_copies() {
                 let l = lowered_variant(&n, variant).expect("variant");
                 for seed in 0..8u64 {
                     let got = run(&l, threads, seed).expect("variant runs");
-                    assert!(
-                        got.races.is_empty(),
-                        "{threads} v{variant} seed {seed}: {:?}",
-                        got.races
-                    );
+                    assert!(got.races.is_empty(), "{threads} v{variant} seed {seed}: {:?}", got.races);
                     assert_eq!(got.out, want.out, "{threads} v{variant} seed {seed}");
                 }
             }
@@ -1138,8 +1094,9 @@ fn exchanges_in_a_loop_alternate_between_two_copies() {
             lower::BREAK_EPOCH.with(|b| b.set(true));
             let broken = lowered_variant(&n, 4).expect("broken epoch");
             lower::BREAK_EPOCH.with(|b| b.set(false));
-            let found = (0..8u64)
-                .any(|seed| run(&broken, threads, seed).is_ok_and(|r| !r.races.is_empty()));
+            let found = (0..8u64).any(|seed| {
+                run(&broken, threads, seed).is_ok_and(|r| !r.races.is_empty())
+            });
             assert!(found, "{threads}: the broken alternation raced nowhere");
         }
     }
@@ -1156,11 +1113,7 @@ fn the_legacy_compare_is_the_exponent_test() {
         let exponent_zero = bits & 0x7F80_0000 == 0;
         assert_eq!(x.abs() < f32::MIN_POSITIVE, exponent_zero, "{bits:#x}");
         let flushed = if exponent_zero { 0.0f32 } else { x };
-        assert_eq!(
-            flushed.abs() < f32::MIN_POSITIVE,
-            exponent_zero,
-            "flushed {bits:#x}"
-        );
+        assert_eq!(flushed.abs() < f32::MIN_POSITIVE, exponent_zero, "flushed {bits:#x}");
     }
 }
 
@@ -1186,33 +1139,106 @@ fn legacy_products() -> Vec<u32> {
 fn the_legacy_variant_multiplies_as_the_established_lowering_does() {
     let rule = |a: u32, b: u32| {
         let zero = |x: u32| x & 0x7F80_0000 == 0;
-        if zero(a) || zero(b) {
-            0.0f32
-        } else {
-            f32::from_bits(a) * f32::from_bits(b)
-        }
+        if zero(a) || zero(b) { 0.0f32 } else { f32::from_bits(a) * f32::from_bits(b) }
     };
     let words = legacy_products();
     for threads in [64u32, 128, 192] {
         let n = native(&words, true, threads, 0);
         let base = lowered_variant(&n, 0).expect("base");
         let alt = lowered_variant(&n, 8).expect("legacy");
-        let (want, got) = (
-            run(&base, threads, 1).expect("base run"),
-            run(&alt, threads, 1).expect("alt run"),
-        );
+        let (want, got) = (run(&base, threads, 1).expect("base run"), run(&alt, threads, 1).expect("alt run"));
         assert_eq!(want.out, got.out, "{threads}");
         for l in 0..threads {
             let (a, b) = (l << 20, l << 24);
-            assert_eq!(
-                dword(&got, l, 0),
-                Some(rule(a, b).to_bits()),
-                "{threads} l{l}"
-            );
-            assert_eq!(
-                dword(&got, l, 1),
-                Some(rule(a, a).to_bits()),
-                "{threads} l{l} square"
+            assert_eq!(dword(&got, l, 0), Some(rule(a, b).to_bits()), "{threads} l{l}");
+            assert_eq!(dword(&got, l, 1), Some(rule(a, a).to_bits()), "{threads} l{l} square");
+        }
+    }
+}
+
+/// EFFICIENCY census (measurement only): per console program in
+/// `SHC_PROGRAMS`, its stage, wave size, VGPR count and instruction counts by
+/// class (scalar memory, buffer, image, LDS, flat/global, exports, VALU,
+/// SALU, selects, first-lane reads, legacy multiplies), one TSV line each to
+/// stdout. Compared with the AIR of the translation, it says which memory
+/// operations and registers the translation adds.
+#[test]
+#[ignore = "census of title programs, outside the repository"]
+fn efficiency_program_census() {
+    use crate::gfx10::Encoding as E;
+    let Some(dir) = std::env::var_os("SHC_PROGRAMS") else {
+        return;
+    };
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .expect("programs folder")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "bin"))
+        .collect();
+    files.sort();
+    println!(
+        "CENSUS\tprogram\tstage\twave64\tvgprs\tinsts\tsmem\tbuffer\timage\timage_store\tds\tglobal\texport\tvalu\tsalu\tcndmask\treadfirstlane\tmul_legacy\tsgpr_max"
+    );
+    for path in files {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let bytes = std::fs::read(&path).expect("program");
+        let Ok(c) = crate::Container::parse(&bytes) else {
+            continue;
+        };
+        let Some(part) = c.part(crate::FourCC::DXIL).or(c.part(crate::FourCC::ACCC)) else {
+            continue;
+        };
+        let Ok(programs) = crate::native_programs(part.data) else {
+            continue;
+        };
+        for np in programs {
+            let Ok(insts) = crate::gfx10::decode(&np.code) else {
+                continue;
+            };
+            let mut n = [0usize; 12];
+            let mut sgpr_max = 0u32;
+            for i in &insts {
+                let nm = i.name().unwrap_or("");
+                match i.encoding {
+                    E::Smem => n[0] += 1,
+                    E::Mubuf | E::Mtbuf => n[1] += 1,
+                    E::Mimg => {
+                        n[2] += 1;
+                        if nm.contains("store") || nm.contains("atomic") {
+                            n[3] += 1;
+                        }
+                    }
+                    E::Ds => n[4] += 1,
+                    E::Flat | E::Global | E::Scratch => n[5] += 1,
+                    E::Exp => n[6] += 1,
+                    E::Vop1 | E::Vop2 | E::Vop3 | E::Vop3p | E::Vopc | E::Vintrp => n[7] += 1,
+                    E::Sop1 | E::Sop2 | E::Sopk | E::Sopc | E::Sopp => n[8] += 1,
+                }
+                if nm.starts_with("v_cndmask") {
+                    n[9] += 1;
+                }
+                if nm.starts_with("v_readfirstlane") || nm.starts_with("v_readlane") {
+                    n[10] += 1;
+                }
+                if nm.contains("legacy") && nm.contains("mul") || nm.contains("fma_legacy") || nm.contains("mac_legacy") {
+                    n[11] += 1;
+                }
+                // SALU destination SGPR (bits 16..22 of SOP1/SOP2/SOPK).
+                if matches!(i.encoding, E::Sop1 | E::Sop2 | E::Sopk) {
+                    let d = (i.words[0] >> 16) & 0x7f;
+                    if d < 106 {
+                        sgpr_max = sgpr_max.max(d);
+                    }
+                }
+            }
+            let line: Vec<String> = n.iter().map(|v| v.to_string()).collect();
+            println!(
+                "CENSUS\t{name}\t{:?}\t{}\t{}\t{}\t{}\t{sgpr_max}",
+                np.stage,
+                np.wave64,
+                np.vgprs,
+                insts.len(),
+                line.join("\t")
             );
         }
     }

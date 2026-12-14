@@ -11,6 +11,7 @@
 pub mod apu;
 pub mod audio;
 pub mod bink;
+pub mod rt_metal;
 #[cfg(windows)]
 pub mod crt;
 pub mod d3d12x;

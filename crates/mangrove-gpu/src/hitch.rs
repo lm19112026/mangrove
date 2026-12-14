@@ -225,6 +225,13 @@ pub(crate) fn phase(phase: usize, ns: u64) {
     }
 }
 
+/// The submit worker's preparing phases so far, nanoseconds in
+/// `host::Phase`'s order (`MANGROVE_CRITPATH=1` takes a flight's share as
+/// the difference around its preparation; zeros with the switch off).
+pub(crate) fn prep_phases_now() -> [u64; 8] {
+    std::array::from_fn(|i| COUNT[C::PrepEvicting as usize + i].load(Relaxed))
+}
+
 /// One of `slow_frames`' named pieces (`Counter` as a number) took `ns`.
 #[inline]
 pub(crate) fn piece(counter: usize, ns: u64) {

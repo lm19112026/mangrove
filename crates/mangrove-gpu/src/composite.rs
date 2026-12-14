@@ -32,6 +32,47 @@ fn fit_picture((width, height): (u32, u32), limit: (u32, u32)) -> (u32, u32) {
     }
 }
 
+/// `MANGROVE_PRESENT_SCALE=<n>` (1 to 4; unset: 1, as before): pixels per
+/// unit of the window's client size. Wine without its Retina mode gives the
+/// client size in points, so on a Retina display (2) a canvas of the client
+/// size is shown at half the display's resolution and enlarged by macOS; at
+/// 2 it is shown pixel for pixel.
+pub(crate) fn present_scale() -> u32 {
+    static SCALE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        let Ok(value) = std::env::var("MANGROVE_PRESENT_SCALE") else {
+            return 1;
+        };
+        match parse_scale(&value) {
+            Some(n) => {
+                if n != 1 {
+                    tracing::info!(
+                        scale = n,
+                        "the presented canvas is the window's client size times this (MANGROVE_PRESENT_SCALE)"
+                    );
+                }
+                n
+            }
+            None => {
+                tracing::warn!(%value, "invalid MANGROVE_PRESENT_SCALE (expected 1 to 4); using 1");
+                1
+            }
+        }
+    })
+}
+
+fn parse_scale(value: &str) -> Option<u32> {
+    value.trim().parse().ok().filter(|n| (1..=4).contains(n))
+}
+
+/// The canvas for a client area of `client` at `scale` pixels per unit.
+pub(crate) fn scaled_target(client: (u32, u32), scale: u32) -> (u32, u32) {
+    (
+        client.0.saturating_mul(scale),
+        client.1.saturating_mul(scale),
+    )
+}
+
 /// Use the client dimensions so DXGI can present the composed image 1:1.
 pub(crate) fn output_size_for_target(source: (u32, u32), target: (u32, u32)) -> (u32, u32) {
     static LIMIT: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
@@ -867,6 +908,23 @@ mod tests {
         );
         keep.push(upload);
         texture
+    }
+
+    #[test]
+    fn the_present_scale_multiplies_the_client_size() {
+        assert_eq!(parse_scale("2"), Some(2));
+        assert_eq!(parse_scale(" 1 "), Some(1));
+        assert_eq!(parse_scale("0"), None);
+        assert_eq!(parse_scale("5"), None);
+        assert_eq!(parse_scale("1.5"), None);
+        assert_eq!(scaled_target((1720, 938), 1), (1720, 938));
+        assert_eq!(scaled_target((1720, 938), 2), (3440, 1876));
+        // A 4K picture in a 1720x938-point window on a Retina display: fitted
+        // into 3440x1876 pixels, not 1720x938.
+        assert_eq!(
+            size_for_target((3840, 2160), scaled_target((1720, 938), 2), None),
+            (3440, 1876)
+        );
     }
 
     #[test]

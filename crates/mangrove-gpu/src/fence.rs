@@ -59,7 +59,73 @@ pub(crate) extern "system" fn create(
         flags,
         waiters: Mutex::new(Vec::new()),
     });
-    object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
+    let hr = object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out);
+    if hr == S_OK && !out.is_null() {
+        // SAFETY: `hand_out` wrote the new fence on success.
+        let made = unsafe { *out };
+        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.get_or_insert_with(Default::default)
+            .insert((&raw const self::fence(made).value) as usize, made as usize);
+    }
+    hr
+}
+
+/// The title's fences alive, by the address of their value (what
+/// [`gpu_address`] hands out and the title's fence waits poll): the hang
+/// watchdog names the fence a title thread waits on ([`describe_word`]).
+static LIVE: Mutex<Option<std::collections::HashMap<usize, usize>>> = Mutex::new(None);
+
+/// For the hang watchdog: the title fence whose value is at `word` (a
+/// title thread's patched fence wait polls it) and what may move it: its
+/// value now (against `target`, the value the title waits for, if known), the events waiting on it, the highest value a signal queued
+/// behind the flights in the air sets, and what the queues hold that names
+/// it. A word that is no live fence says so. Takes no lock another thread
+/// holds for long (the queues' and the events' are only tried).
+pub fn describe_word(word: u64, target: Option<u64>) -> String {
+    // The fence is read with the table held: a release frees it only after
+    // taking it out ([`release`]).
+    let (this, value, events) = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(&this) = live.as_ref().and_then(|l| l.get(&(word as usize))) else {
+            // A word of title memory (a value the GPU writes, a label):
+            // its value, for what a list or a copy-back should have written.
+            #[cfg(windows)]
+            let now = {
+                let mut v = [0u8; 8];
+                if crate::host::read_into(word as *const u8, &mut v) {
+                    format!("now {:#x}", u64::from_le_bytes(v))
+                } else {
+                    "unreadable".to_string()
+                }
+            };
+            #[cfg(not(windows))]
+            let now = String::new();
+            return format!("the word {word:#x} is no live title fence (title memory, {now})");
+        };
+        let f = fence(this as This);
+        let events = match f.waiters.try_lock() {
+            Ok(w) => format!("{} events wait on it", w.len()),
+            Err(_) => "its events' lock is held".to_string(),
+        };
+        (this, f.value.load(Ordering::Acquire), events)
+    };
+    #[cfg(windows)]
+    let queued = match crate::host::host().and_then(|h| h.queued_signal(this)) {
+        Some(v) => format!("a signal queued behind the flights in the air sets {v}"),
+        None => "no signal queued behind the flights in the air".to_string(),
+    };
+    #[cfg(not(windows))]
+    let queued = String::new();
+    #[cfg(windows)]
+    let held = crate::queue::held_mentions(this);
+    #[cfg(not(windows))]
+    let held = String::new();
+    let wanted = match target {
+        Some(t) if value.wrapping_sub(t) & (1 << 55) == 0 => format!(" (wanted {t}, reached)"),
+        Some(t) => format!(" (wanted {t}, not reached)"),
+        None => String::new(),
+    };
+    format!("fence {this:#x}: value {value}{wanted}, {events}; {queued}; {held}")
 }
 
 /// `MANGROVE_WAIT_SITES` is set: the events handed to `SetEventOnCompletion`
@@ -115,7 +181,17 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Fence>(this)
+    let word = (&raw const fence(this).value) as usize;
+    // Held across the release: [`describe_word`] never reads a fence freed
+    // under it.
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let left = object::release_boxed::<Fence>(this);
+    if left == 0
+        && let Some(live) = live.as_mut()
+    {
+        live.remove(&word);
+    }
+    left
 }
 extern "system" fn completed(this: This) -> u64 {
     // A title polling for a value: held work that may run now does first.
@@ -149,6 +225,9 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 /// may run now (`crate::hold`).
 extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let hr = set(this, value);
+    // `MANGROVE_HEAPSYNC_COVER=1`: what it lets go is released now.
+    #[cfg(windows)]
+    crate::queue::note_released_after_signal();
     crate::queue::pump_held(crate::queue::Why::Fence);
     hr
 }

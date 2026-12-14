@@ -502,10 +502,18 @@ fn big_flight_stats_count_big_flights_by_reason() {
     TEST_BIG.store(32, Ordering::Release);
     let us = std::time::Duration::from_micros;
     note_big(Blocked::Behind as usize, 3, us(500), us(0));
-    note_big(Blocked::Unknown as usize + Unknown::TextureBacks as usize, 65, us(40_000), us(10_000));
+    note_big(
+        Blocked::Unknown as usize + Unknown::TextureBacks as usize,
+        65,
+        us(40_000),
+        us(10_000),
+    );
     note_big(Blocked::Behind as usize, 65, us(2_000), us(0));
     let line = big_flight_line(2.0).expect("a line");
-    assert!(line.contains("per frame 1.00, preparing 16.00 ms (of it 15.00 ms"), "{line}");
+    assert!(
+        line.contains("per frame 1.00, preparing 16.00 ms (of it 15.00 ms"),
+        "{line}"
+    );
     assert!(line.contains("behind one in the air 0.50"), "{line}");
     assert!(line.contains("texture read-backs 0.50"), "{line}");
     let started = std::time::Instant::now();

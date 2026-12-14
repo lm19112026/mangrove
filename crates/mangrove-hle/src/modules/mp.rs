@@ -807,6 +807,35 @@ fn pad_to_state(pad: &mangrove_mp_api::MpPad) -> PadState {
     }
 }
 
+/// Slot `slot`'s pad: MM's when it set one (`mm`), else the inner
+/// source's. With `read_host`, the inner source's pad is read even when
+/// MM's is served (and dropped), as the title's own reads of a real pad do.
+fn serve_pad(
+    inner: &mut dyn Source,
+    slot: usize,
+    mm: Option<mangrove_mp_api::MpPad>,
+    read_host: bool,
+) -> Option<PadState> {
+    match mm {
+        Some(pad) => {
+            if read_host {
+                let _ = inner.pad(slot);
+            }
+            Some(pad_to_state(&pad))
+        }
+        None => inner.pad(slot),
+    }
+}
+
+/// `MANGROVE_MP_READ_HOST_PAD=1` (a diagnostic, off by default): while MM
+/// serves slot 0's pad (the autopilot), the host pad in that slot is still
+/// read every poll, as in a session with a real pad; the boat-start freeze
+/// of 13 Dec came only with a real pad read while it rumbled.
+fn read_host_pad() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MANGROVE_MP_READ_HOST_PAD").is_some_and(|v| v == "1"))
+}
+
 struct MmWrap {
     inner: Box<dyn Source>,
 }
@@ -814,12 +843,8 @@ struct MmWrap {
 impl Source for MmWrap {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
         tick_once();
-        if slot == 0
-            && let Some(pad) = mm_pad()
-        {
-            return Some(pad_to_state(&pad));
-        }
-        self.inner.pad(slot)
+        let mm = if slot == 0 { mm_pad() } else { None };
+        serve_pad(&mut *self.inner, slot, mm, read_host_pad())
     }
 
     fn keys(&mut self) -> Vec<KeyState> {
@@ -833,6 +858,10 @@ impl Source for MmWrap {
 
     fn rumble(&mut self, slot: usize, low: u16, high: u16) {
         self.inner.rumble(slot, low, high)
+    }
+
+    fn rumbler(&self) -> super::gameinput::Rumbler {
+        self.inner.rumbler()
     }
 }
 
@@ -930,6 +959,46 @@ mod tests {
         assert_eq!(wrapped.pad(0).map(|p| p.buttons), Some(7));
         assert!(wrapped.keys().is_empty());
         wrapped.rumble(0, 1, 2);
+    }
+
+    /// `MANGROVE_MP_READ_HOST_PAD=1`: MM's pad is served either way; the
+    /// host pad is read beside it only with the switch.
+    #[test]
+    fn the_host_pad_is_read_beside_mms_only_when_asked() {
+        struct Counting(u32);
+        impl Source for Counting {
+            fn pad(&mut self, _slot: usize) -> Option<PadState> {
+                self.0 += 1;
+                Some(PadState {
+                    buttons: 7,
+                    ..Default::default()
+                })
+            }
+            fn keys(&mut self) -> Vec<KeyState> {
+                Vec::new()
+            }
+            fn rumble(&mut self, _slot: usize, _low: u16, _high: u16) {}
+        }
+        let mm = mangrove_mp_api::MpPad {
+            buttons: 3,
+            ..Default::default()
+        };
+        let mut host = Counting(0);
+        assert_eq!(
+            serve_pad(&mut host, 0, Some(mm), false).map(|p| p.buttons),
+            Some(3)
+        );
+        assert_eq!(host.0, 0);
+        assert_eq!(
+            serve_pad(&mut host, 0, Some(mm), true).map(|p| p.buttons),
+            Some(3)
+        );
+        assert_eq!(host.0, 1);
+        assert_eq!(
+            serve_pad(&mut host, 0, None, false).map(|p| p.buttons),
+            Some(7)
+        );
+        assert_eq!(host.0, 2);
     }
 
     /// The decommit repair: a page the title releases while a copy runs

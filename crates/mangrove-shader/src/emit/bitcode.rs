@@ -10,6 +10,10 @@ use std::collections::HashMap;
 use crate::structure::Map;
 #[cfg(test)]
 pub(crate) mod eval;
+mod no_denormal;
+pub(crate) mod branches;
+pub(crate) mod sink;
+pub(crate) mod merges;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -249,6 +253,10 @@ pub(crate) struct Module {
     /// condition (`lower::records`, a view's dwords past its end).
     /// [`Module::extract`] chooses.
     pub zeroed: Map<V, [Option<V>; 4]>,
+    /// Read-only calls that load what the console's scalar memory loads
+    /// (`s_buffer_load`, `s_load`) read, by instruction: `bitcode::sink`
+    /// moves them to their uses (`MANGROVE_SHADER_REGPRESS`).
+    pub scalar_reads: crate::structure::Set<u32>,
 }
 
 impl Module {
@@ -414,6 +422,23 @@ impl Module {
     }
 
     /// How many blocks the function has so far.
+    /// The number of instructions made so far.
+    pub(crate) fn inst_count(&self) -> usize {
+        self.insts.len()
+    }
+
+    /// Tags the read-only calls made since instruction `first` as scalar
+    /// memory reads ([`Module::scalar_reads`]).
+    pub(crate) fn tag_scalar_reads(&mut self, first: usize) {
+        for i in first..self.insts.len() {
+            if let Op::Call(f, _) = self.insts[i].op
+                && self.funcs[f as usize].attr == Some(Attr::ReadOnly)
+            {
+                self.scalar_reads.insert(i as u32);
+            }
+        }
+    }
+
     pub fn block_count(&self) -> usize {
         self.blocks.len()
     }
@@ -1498,7 +1523,7 @@ impl Module {
                 let inst = &self.insts[i as usize];
                 let rel = |v: V| {
                     let a = abs(v);
-                    assert!(a < inst_id, "forward reference outside a phi");
+                    assert!(a < inst_id, "forward reference outside a phi: {i} {:?} reads {v:?} {:?}", inst.op, match v { V::Inst(o) => Some(&self.insts[o as usize].op), _ => None });
                     u64::from(inst_id - a)
                 };
                 match &inst.op {

@@ -122,7 +122,10 @@ fn piece_hash(bytes: &[u8]) -> u64 {
 }
 mod negative;
 mod snapshot;
-use snapshot::Snapshot;
+use snapshot::Befores;
+#[cfg(test)]
+use crate::pipeland::owners::ALL;
+use crate::pipeland::owners::{Pending, owner};
 
 /// Merges GPU writes (`host` != `old`) into `title` and pulls non-GPU title
 /// updates into `host`, returning the tight `[first, last)` byte span where
@@ -337,11 +340,13 @@ pub(crate) struct Shadow {
     /// the runtime's, copied whole each time).
     tracked: Option<crate::watch::Tracked>,
     /// Ranges shaders of a submission not yet copied back may be writing:
-    /// title memory there is older than the copy.
-    pending: Mutex<std::collections::HashSet<(usize, usize)>>,
+    /// title memory there is older than the copy. Each with its owner
+    /// (`crate::pipeland::owners`: one unless `MANGROVE_PIPELAND=owners`).
+    pending: Mutex<Pending>,
     /// The copy's bytes before the submission ran where its shaders write:
-    /// what the GPU wrote differs. Overlapping declarations share their captured bytes.
-    before: Mutex<Snapshot>,
+    /// what the GPU wrote differs. Overlapping declarations of one owner
+    /// share their captured bytes; each owner has its own.
+    before: Mutex<Befores>,
     /// Its first bit in the buffer views' written-pages bitmap, one per
     /// 64 KiB title page it touches (tracked memory only): writes through
     /// views of it are marked there ([`Shadow::mark_entry`]).
@@ -728,6 +733,27 @@ impl Shadow {
             self.has_widened.store(false, Ordering::Release);
         }
         live
+    }
+
+    /// The live widened views, to keep them alive (none without any).
+    pub(crate) fn widened_arcs(&self) -> Vec<Arc<Widened>> {
+        if !self.has_widened.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.live_widened()
+    }
+
+    /// Refreshes the widened views over `[address, address + len)` from the
+    /// copy (`MANGROVE_INPLACE_KEEP_EXACT=2`).
+    pub(crate) fn refresh_widened_range(&self, address: usize, len: usize) {
+        if !self.has_widened.load(Ordering::Acquire) {
+            return;
+        }
+        let _source = self
+            .widened_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.refresh_widened(address, address + len);
     }
 
     fn refresh_widened(&self, from: usize, to: usize) {
@@ -1152,27 +1178,34 @@ impl Shadow {
     /// before it, so that [`Shadow::copy_back_marked`] keeps both writers'
     /// bytes, as for a declared marked write ([`Shadow::writing`]), instead
     /// of the title's page whole. Returns `true` when tracked pages were armed.
-    pub(crate) fn arm_undeclared(&self, address: usize, len: usize) -> bool {
+    ///
+    /// `flight`: the fence value of the flight whose shaders write them (its
+    /// owner, `crate::pipeland::owners`).
+    pub(crate) fn arm_undeclared(&self, address: usize, len: usize, flight: u64) -> bool {
         if let Some(t) = &self.tracked {
-            t.arm(address, address.saturating_add(len));
+            t.arm_for(address, address.saturating_add(len), owner(flight));
             true
         } else {
             false
         }
     }
 
-    /// The flight that armed the copy ([`Shadow::arm_undeclared`]) has been
-    /// copied back: nothing stays armed or saved, unless a submitted list
-    /// still declares writes there (its own copy-back disarms it then).
-    pub(crate) fn disarm_undeclared(&self) {
+    /// The flight of fence value `flight` that armed the copy
+    /// ([`Shadow::arm_undeclared`]) has been copied back: nothing it or a
+    /// flight before it armed stays armed or saved, unless a submitted list
+    /// of theirs still declares writes there (its own copy-back disarms it
+    /// then). What flights after it armed stays (with
+    /// `MANGROVE_PIPELAND=owners`; without it, one owner: nothing stays).
+    pub(crate) fn disarm_undeclared(&self, flight: u64) {
+        let upto = owner(flight);
         if let Some(t) = &self.tracked
             && self
                 .pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .is_empty()
+                .none_upto(upto)
         {
-            t.disarm();
+            t.disarm_upto(upto);
         }
     }
 
@@ -1187,16 +1220,25 @@ impl Shadow {
     /// With `marked`, nothing is kept: the pages are armed instead, so that
     /// a title write there before the copy-back keeps the page's bytes from
     /// before it ([`crate::watch::Tracked::arm`]).
+    #[cfg(test)]
     pub(crate) fn writing(&self, address: usize, len: usize, marked: bool) {
+        self.writing_for(address, len, marked, ALL);
+    }
+
+    /// [`Shadow::writing`] by the flight of fence value `flight` (or a value
+    /// above every flight launched before it and at most its own): its
+    /// owner (`crate::pipeland::owners`).
+    pub(crate) fn writing_for(&self, address: usize, len: usize, marked: bool, flight: u64) {
         if self.aliased {
             return;
         }
+        let o = owner(flight);
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((address, address + len));
+            .insert(address, address + len, o);
         if marked && let Some(t) = &self.tracked {
-            t.arm(address, address + len);
+            t.arm_for(address, address + len, o);
             return;
         }
         let (from, to) = self.inside(address, len);
@@ -1208,7 +1250,7 @@ impl Shadow {
         let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::SnapshotUs);
         // SAFETY: inside the mapping.
         let host = unsafe { std::slice::from_raw_parts(self.data.add(from), to - from) };
-        let copied = before.capture(from, host);
+        let copied = before.of(o).capture(from, host);
         #[cfg(feature = "diagnostics")]
         if copied != 0 {
             crate::copystat::add(crate::copystat::C::SnapshotBytes, copied as u64);
@@ -1242,18 +1284,35 @@ impl Shadow {
     /// putting back the copy's older bytes there broke the title's own
     /// records (a fence list read as -1, title+0x4e9b54a). Returns the bytes
     /// written.
+    #[cfg(test)]
     pub(crate) fn copy_back(&self, address: usize, len: usize) -> usize {
-        self.copy_back_or_not(address, len, true)
+        self.copy_back_or_not(address, len, true, ALL)
+    }
+
+    /// [`Shadow::copy_back`] at the landing of the flight of fence value
+    /// `flight`: the range it declared ([`Shadow::writing_for`]).
+    pub(crate) fn copy_back_for(&self, address: usize, len: usize, flight: u64) -> usize {
+        self.copy_back_or_not(address, len, true, owner(flight))
     }
 
     /// After the submission ran: what its shaders wrote in the range stays
     /// in the copy and does not go into title memory (they computed it
     /// from memory with no copy, `crate::memory`).
+    #[cfg(test)]
     pub(crate) fn keep_writes(&self, address: usize, len: usize) {
-        self.copy_back_or_not(address, len, false);
+        self.copy_back_or_not(address, len, false, ALL);
     }
 
-    fn copy_back_or_not(&self, address: usize, len: usize, back: bool) -> usize {
+    /// [`Shadow::keep_writes`] at the landing of the flight of fence value
+    /// `flight`.
+    pub(crate) fn keep_writes_for(&self, address: usize, len: usize, flight: u64) {
+        self.copy_back_or_not(address, len, false, owner(flight));
+    }
+
+    /// `o`: the landing's fence value as an owner
+    /// (`crate::pipeland::owners::owner`): the range is its own declaration,
+    /// made under an owner `<= o` (`crate::host::preparing_owner`).
+    fn copy_back_or_not(&self, address: usize, len: usize, back: bool, o: u64) -> usize {
         if self.aliased {
             let (from, to) = self.inside(address, len);
             if from < to {
@@ -1274,11 +1333,11 @@ impl Shadow {
             .widened_source
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        let mut befores = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let mut written = 0;
         let (from, to) = self.inside(address, len);
         let start = self.start as usize;
-        if back && from < to && snapshot.covers(from, to) {
+        if back && from < to && befores.covering(o, from, to).is_some() {
             #[cfg(feature = "diagnostics")]
             let _timed =
                 crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::CompareUs);
@@ -1299,6 +1358,7 @@ impl Shadow {
                 // A whole piece is compared once per submission, whichever
                 // declared ranges overlap it: then what the GPU wrote there
                 // went back.
+                let snapshot = befores.covering(o, from, to).expect("covered above");
                 if n == PIECE && !snapshot.compared.insert(start + at) {
                     at += n;
                     continue;
@@ -1343,8 +1403,8 @@ impl Shadow {
                     self.sync_sums_from_host(start + at, start + at + n);
                     // The copy took the title's other bytes too, even when no
                     // write was needed. A later partial overlap must not take
-                    // those merged bytes for new GPU writes.
-                    snapshot.refresh(at, host);
+                    // those merged bytes for new GPU writes (of any owner).
+                    befores.refresh(at, host);
                     synced.push((start + at) / PAGE);
                 }
                 if self.has_widened.load(Ordering::Acquire) {
@@ -1374,14 +1434,14 @@ impl Shadow {
         if !back && from < to && self.has_widened.load(Ordering::Acquire) {
             self.refresh_widened(start + from, start + to);
         }
-        // Every submitted step that declared the range is done with it (one
-        // submission runs at a time), and the snapshot with the last range.
+        // Every submitted step of this landing that declared the range is
+        // done with it, and the landing's snapshots and armed pages with its
+        // last range (with one owner: the copy's last range, as ever).
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        pending.remove(&(address, address + len));
-        if pending.is_empty() {
-            snapshot.clear();
+        if pending.remove(address, address + len, o) {
+            befores.clear_upto(o);
             if let Some(t) = &self.tracked {
-                t.disarm();
+                t.disarm_upto(o);
             }
         }
         written
@@ -1430,7 +1490,16 @@ impl Shadow {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn copy_back_marked(&self, pages: &[usize]) -> usize {
+        self.copy_back_marked_upto(pages, ALL)
+    }
+
+    /// [`Shadow::copy_back_marked`] at the landing of fence value `landing`,
+    /// which takes the marks of every flight up to it: their armed pages
+    /// are unarmed, a later flight's stay armed.
+    pub(crate) fn copy_back_marked_upto(&self, pages: &[usize], landing: u64) -> usize {
+        let upto = owner(landing);
         if self.aliased {
             let mut runs = Vec::new();
             self.collect_aliased_marked_runs(pages, &mut runs);
@@ -1463,7 +1532,7 @@ impl Shadow {
                 continue;
             }
             // Our own write below must not save the page for this copy again.
-            t.unarm(page / PAGE);
+            t.unarm_for(page / PAGE, upto);
             let saved = t.saved(page / PAGE);
             if saved.is_none() && (t.changed(page / PAGE) || t.is_untracked(page / PAGE)) {
                 #[cfg(feature = "diagnostics")]
@@ -1639,8 +1708,7 @@ impl Shadow {
                             .pending
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .iter()
-                            .any(|&(a, e)| a < to && e > from)
+                            .overlaps(from, to)
                 })
                 .collect();
             return self.update_tracked_ranges(&clipped, &busy, copied);
@@ -1653,10 +1721,7 @@ impl Shadow {
                 .pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .copied()
-                .filter(|&(a, e)| a < to && e > from)
-                .collect();
+                .overlapping(from, to);
             copied[i] = if busy.is_empty() {
                 let _t = time_in_refresh(Part::Copy);
                 count_in_refresh(Count::Runs, 1);
@@ -1879,7 +1944,7 @@ impl Shadow {
         self.sync_snapshot_in(&mut before, a, b);
     }
 
-    fn sync_snapshot_in(&self, before: &mut Snapshot, a: usize, b: usize) {
+    fn sync_snapshot_in(&self, before: &mut Befores, a: usize, b: usize) {
         let start = self.start as usize;
         let (a, b) = (a - start, b - start);
         // SAFETY: the caller refreshed these bytes inside the mapped shadow.
@@ -2168,8 +2233,10 @@ impl Drop for Widened {
     fn drop(&mut self) {
         // A widened view has no run of its own and was released the instant
         // its last owner went, with no `bury_lag` as a copy has
-        // (`MANGROVE_GPU_RELEASE_EXACT=1`): its buffer now waits like theirs.
-        if crate::release_exact::enabled() {
+        // (`MANGROVE_GPU_RELEASE_EXACT=1`, and `MANGROVE_INPLACE_KEEP_EXACT`
+        // for in-place copies left to their marks, whose views flights in
+        // the air may still read): its buffer now waits like theirs.
+        if crate::release_exact::enabled() || crate::host::inplace_keep_exact() > 0 {
             crate::host::retire(self.buffer.clone());
         }
     }
@@ -2830,7 +2897,7 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_w
 /// the trackers of the pages set of memory read in place with no widened
 /// views, the only memory the flights then in the air mark (no bytes move
 /// for those). A host copy's page is left to the landing that takes the
-/// bits ([`copy_back_marks_for`]), which tells every page again and counts
+/// bits ([`copy_back_marks_upto`]), which tells every page again and counts
 /// each mark once. What a peek tells is a superset of what its flight
 /// wrote: its own bits, all set once the GPU was done with it, and what
 /// the later flight marked so far. Returns the pages told.
@@ -2889,14 +2956,27 @@ pub(crate) fn peek_marks() -> Vec<usize> {
 }
 
 /// Tests: the pages every take of the view-write marks found marked
-/// ([`copy_back_marks_for`]), in order.
+/// ([`copy_back_marks_upto`]), in order.
 #[cfg(test)]
 pub(crate) static TAKEN_MARKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
+#[cfg(test)]
 pub(crate) fn copy_back_marks_for(
     withheld: &[(Arc<Shadow>, usize, usize)],
     memory_withheld: bool,
     scan_memory: bool,
+) {
+    copy_back_marks_upto(withheld, memory_withheld, scan_memory, ALL);
+}
+
+/// [`copy_back_marks_for`] at the landing of fence value `landing` (the last
+/// lander of the flights whose marks these are): what later flights armed
+/// stays armed (`crate::pipeland::owners`).
+pub(crate) fn copy_back_marks_upto(
+    withheld: &[(Arc<Shadow>, usize, usize)],
+    memory_withheld: bool,
+    scan_memory: bool,
+    landing: u64,
 ) {
     const {
         assert!(cfg!(target_endian = "little"));
@@ -3040,7 +3120,7 @@ pub(crate) fn copy_back_marks_for(
             let total_written = std::sync::atomic::AtomicUsize::new(0);
             crate::texture::in_parallel(shadow_by_copy.len(), |i| {
                 let (copy, list) = &shadow_by_copy[i];
-                let written = copy.copy_back_marked(list);
+                let written = copy.copy_back_marked_upto(list, landing);
                 total_written.fetch_add(written, Ordering::Relaxed);
             });
             #[cfg(feature = "diagnostics")]
@@ -3055,7 +3135,7 @@ pub(crate) fn copy_back_marks_for(
             let _ = (total_pages, total_written);
         } else {
             for (copy, list) in shadow_by_copy {
-                let written = copy.copy_back_marked(&list);
+                let written = copy.copy_back_marked_upto(&list, landing);
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::copystat::add(crate::copystat::C::MarkedPages, list.len() as u64);
@@ -5330,6 +5410,81 @@ pub(crate) mod tests {
                 "the title's later write stays"
             );
         }
+        unregister(p, p as u64);
+    }
+
+    /// `MANGROVE_PIPELAND=owners` (step 1a.2): two flights declare the same
+    /// range of one copy, the later one before the earlier has landed. The
+    /// earlier landing's copy-back ends only its own range and snapshot:
+    /// the later flight's shader write still goes back at its landing (with
+    /// one owner the two declarations were one pending entry, and the first
+    /// copy-back cleared the snapshot the second needed), and the title's
+    /// writes between them stay.
+    #[test]
+    fn pipeland_owners_a_landing_ends_only_its_own_declarations() {
+        let _on = crate::pipeland::owners::OwnersOn::new();
+        let p = crate::watch::tests::pool(1);
+        let len = PAGE;
+        register(p, p as u64, len as u64);
+        let Some(copy) = find(p as u64, len as u64) else {
+            unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        let title = |at: usize| (p + at) as *mut u8;
+        copy.update(p, len);
+        copy.writing_for(p, len, false, 5);
+        // Flight 5's shaders run.
+        copy.write_host((p + 10) as u64, &[0xaa]);
+        // Flight 6 is prepared behind it, over the same range.
+        copy.writing_for(p, len, false, 6);
+        assert_eq!(copy.copy_back_for(p, len, 5), PAGE, "flight 5's write goes back");
+        // SAFETY: (all title reads and writes below) bytes of our pool.
+        unsafe { title(30).write_volatile(0x33) };
+        // Flight 6's shaders run.
+        copy.write_host((p + 20) as u64, &[0xbb]);
+        assert!(copy.copy_back_for(p, len, 6) > 0, "flight 6's write goes back");
+        // SAFETY: bytes of our pool.
+        unsafe {
+            assert_eq!(title(10).read_volatile(), 0xaa);
+            assert_eq!(title(20).read_volatile(), 0xbb, "the later flight's write");
+            assert_eq!(title(30).read_volatile(), 0x33, "the title's write stays");
+        }
+        assert!(copy.pending.lock().unwrap().is_empty());
+        assert_eq!(copy.before.lock().unwrap().len(), 0, "both snapshots cleared");
+        unregister(p, p as u64);
+    }
+
+    /// `MANGROVE_PIPELAND=owners`: two flights arm the same page for writes
+    /// no list declared. The earlier one's landing disarms only what it
+    /// armed: a title write after it still saves the page's bytes for the
+    /// later flight's marked copy-back, until that one lands too.
+    #[test]
+    fn pipeland_owners_a_landing_leaves_a_later_flights_arming() {
+        let _on = crate::pipeland::owners::OwnersOn::new();
+        let p = crate::watch::tests::pool(2);
+        let len = 2 * PAGE;
+        register(p, p as u64, len as u64);
+        let Some(copy) = find(p as u64, len as u64) else {
+            unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        let Some(t) = copy.tracked.as_ref() else {
+            unregister(p, p as u64);
+            return; // not tracked here
+        };
+        let page = (p + PAGE) / PAGE;
+        copy.update(p, len);
+        assert!(copy.arm_undeclared(p + PAGE, PAGE, 5));
+        assert!(copy.arm_undeclared(p + PAGE, PAGE, 6));
+        copy.disarm_undeclared(5);
+        // SAFETY: a byte of our pool; the guarded page faults and is saved.
+        unsafe { ((p + PAGE + 8) as *mut u8).write_volatile(0x44) };
+        assert!(t.saved(page).is_some(), "still armed for flight 6");
+        copy.update(p, len);
+        copy.disarm_undeclared(6);
+        // SAFETY: as above.
+        unsafe { ((p + PAGE + 8) as *mut u8).write_volatile(0x45) };
+        assert!(t.saved(page).is_none(), "disarmed at flight 6's landing");
         unregister(p, p as u64);
     }
 
@@ -7675,6 +7830,11 @@ void main(uint3 id : SV_DispatchThreadID) {
             [(p_alias, p_alias + PAGE)]
         );
 
+        // Held as a submission holds the bitmaps (as the marks tests above):
+        // another test's landing takes every mark set (with
+        // `MANGROVE_PIPELAND=landlock` one on `mangrove-flight` too, which
+        // `Host::quiet` keeps out by holding `Host::land`).
+        let _quiet = host.quiet();
         assert!(mark_written_for_test(&shadow, p_shadow as u64));
         assert!(mark_written_for_test(&aliased, p_alias as u64));
         let (mem_bit, _) = mem_shadow.mark_entry(p_mem as u64).expect("mem mark bit");

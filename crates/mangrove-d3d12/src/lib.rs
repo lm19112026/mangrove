@@ -894,6 +894,19 @@ pub unsafe extern "system" fn MangroveQueueWaitCpu(
     }
 }
 
+/// `MangroveSetMappingGate`: mangrove-gpu's gate for tile mappings
+/// (`MANGROVE_PIPELAND=mapwait`, `tiles::reserved`): called with 1 before a
+/// mapping takes the encoder lock (returns once it may go), with 0 under it
+/// (only looks: 0 lets the lock go and asks again). None takes it back.
+/// Returns 1.
+#[unsafe(no_mangle)]
+pub extern "system" fn MangroveSetMappingGate(
+    gate: Option<unsafe extern "system" fn(u32) -> u32>,
+) -> u32 {
+    tiles::reserved::set_gate(gate);
+    1
+}
+
 /// `MangroveHangReport`: prints what our D3D12 holds and waits for now (the
 /// encoder lock, a hold, each lane's work in flight, the stall report):
 /// mangrove-gpu's hang watchdog (`MANGROVE_HANG_DUMP=1`) calls it.
