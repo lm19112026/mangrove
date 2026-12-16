@@ -495,6 +495,8 @@ unsafe fn map_own_view(section: HANDLE, offset: u64, size: usize) -> MEMORY_MAPP
         let mut parameter = MEM_EXTENDED_PARAMETER::default();
         parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
         parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        // `TARPON_PROTECT_PROBE=2`: counts the map call in progress.
+        let _probe = tarpon_metal::protprobe::xmem_call();
         // SAFETY: caller owns `section`; `parameter` points at `requirements`,
         // which outlives the call.
         let view = unsafe {
@@ -989,6 +991,11 @@ struct Shown {
     pages: HashMap<(usize, usize), Vec<usize>>,
     /// Views longer than [`SHORT`] pages: `(base, len, section_ptr, first_index)`.
     long: Vec<(usize, usize, usize, usize)>,
+    /// The same views by address: their length and first slice. What the
+    /// copy-back's second view looks up ([`write_aside`]), under this lock
+    /// alone (never [`PHYSICAL`], which the title's mapping calls hold
+    /// across host calls).
+    by_address: BTreeMap<usize, (usize, Slice)>,
 }
 
 /// Views up to this many pages record each page in [`Shown::pages`]; larger
@@ -1013,6 +1020,7 @@ impl Shown {
     fn note(&mut self, base: usize, len: usize, slice: &Slice) -> Vec<(usize, Vec<usize>)> {
         let section = Arc::as_ptr(&slice.section) as usize;
         let count = len / PAGE;
+        self.by_address.insert(base, (len, slice.clone()));
         let mut aliased = Vec::new();
         for k in 0..count {
             let mut existing = Vec::new();
@@ -1035,6 +1043,9 @@ impl Shown {
     }
 
     fn forget(&mut self, base: usize, len: usize, slice: &Slice) {
+        if self.by_address.get(&base).is_some_and(|(l, _)| *l == len) {
+            self.by_address.remove(&base);
+        }
         if len / PAGE > SHORT {
             self.long.retain(|view| view.0 != base);
             return;
@@ -1258,7 +1269,69 @@ fn shown() -> RwLockReadGuard<'static, Shown> {
 }
 
 fn shown_mut() -> RwLockWriteGuard<'static, Shown> {
+    // The first view noted: the GPU side may write through them.
+    alias_hooks();
     SHOWN.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Writes `len` bytes from `src` to title memory at `at` through the pages'
+/// own read-write view (the section's whole view, which no guard protects):
+/// the title's view of them keeps its guard (`TARPON_COPY_BACK_ALIAS`, the
+/// GPU side's [`tarpon_gpu::AliasHooks`]). All or nothing: false, nothing
+/// written, if a page of the range is not shown by a view or the soft table
+/// (heap memory, a hole), or the view could not be had. The view table is
+/// held for the copy, so a page is not unmapped (and shown elsewhere) under
+/// it.
+fn write_aside(at: usize, src: *const u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    let shown = shown();
+    // Every page's view first, so that nothing is written if one is missing.
+    let mut pieces: Vec<(usize, usize, Slice)> = Vec::new();
+    let mut page = at - at % PAGE;
+    while page < end {
+        let Some((base, (size, first))) = shown.by_address.range(..=page).next_back() else {
+            return false;
+        };
+        if page >= base + size {
+            return false;
+        }
+        let slice = Slice {
+            index: first.index + (page - base) / PAGE,
+            section: first.section.clone(),
+        };
+        let (lo, hi) = (at.max(page), end.min(page + PAGE));
+        pieces.push((lo, hi - lo, slice));
+        page += PAGE;
+    }
+    let mut views = Vec::with_capacity(pieces.len());
+    for (lo, n, slice) in &pieces {
+        let Some(view) = View::map(slice, 1) else {
+            return false;
+        };
+        views.push((*lo, *n, view));
+    }
+    for (lo, n, mut view) in views {
+        let within = lo % PAGE;
+        // SAFETY: the view holds the page's `PAGE` committed read-write
+        // bytes, `within + n <= PAGE`; `src` holds the caller's `len` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.add(lo - at), view.bytes().as_mut_ptr().add(within), n);
+        }
+    }
+    true
+}
+
+/// Gives the GPU side the second view ([`write_aside`]).
+pub(crate) fn alias_hooks() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tarpon_gpu::use_alias_writes(tarpon_gpu::AliasHooks { write: write_aside });
+    });
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
@@ -1868,6 +1941,8 @@ fn try_map_placeholder(
     let map_view = || {
         #[cfg(test)]
         vm_op(tests::VM_MAPS);
+        // `TARPON_PROTECT_PROBE=2`: counts the map call in progress.
+        let _probe = tarpon_metal::protprobe::xmem_call();
         // SAFETY: maps the section over a placeholder of `len` bytes, or
         // fails harmlessly if `[base, base + len)` is not one placeholder.
         map_count::timed(map_count::T_MAP_VIEW, || unsafe {
@@ -1950,6 +2025,8 @@ fn finish_map_now(
     if !mapped {
         #[cfg(test)]
         vm_op(tests::VM_UNMAPS);
+        // `TARPON_PROTECT_PROBE=2`: counts the unmap call in progress.
+        let _probe = tarpon_metal::protprobe::xmem_call();
         // SAFETY: the view just mapped, back to a placeholder.
         let gone = unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         if gone != 0 {
@@ -2208,6 +2285,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         }
         #[cfg(test)]
         vm_op(tests::VM_UNMAPS);
+        // `TARPON_PROTECT_PROBE=2`: counts the unmap call in progress.
+        let _probe = tarpon_metal::protprobe::xmem_call();
         // SAFETY: a view we mapped; it becomes a placeholder again.
         let gone = map_count::timed(map_count::T_UNMAP_VIEW, || unsafe {
             UnmapViewOfFile2(
@@ -2247,6 +2326,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
 fn unmap_view(physical: &mut Physical, at: usize, size: usize) {
     #[cfg(test)]
     vm_op(tests::VM_UNMAPS);
+    // `TARPON_PROTECT_PROBE=2`: counts the unmap call in progress.
+    let _probe = tarpon_metal::protprobe::xmem_call();
     // SAFETY: a view we mapped; it becomes a placeholder again.
     let gone = unsafe {
         UnmapViewOfFile2(

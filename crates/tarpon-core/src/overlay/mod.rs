@@ -127,6 +127,23 @@ pub fn note_resolution(render: (u32, u32), output: (u32, u32)) {
     o.output.store(pack(output), Ordering::Relaxed);
 }
 
+/// The size the title renders at and the size it is upscaled to, as the
+/// last upscaler dispatch noted them (`None` before one ran).
+#[allow(clippy::type_complexity)]
+pub fn resolution() -> (Option<(u32, u32)>, Option<(u32, u32)>) {
+    let o = overlay();
+    let unpack = |v: u64| (v != 0).then_some(((v >> 32) as u32, v as u32));
+    (
+        unpack(o.render.load(Ordering::Relaxed)),
+        unpack(o.output.load(Ordering::Relaxed)),
+    )
+}
+
+/// The upscaler named by [`set_upscaler`], if one was.
+pub fn upscaler() -> Option<String> {
+    lock(overlay()).upscaler.clone()
+}
+
 /// Names the upscaler in use (`MetalFX temporal`, `FidelityFX`, ...).
 pub fn set_upscaler(name: &str) {
     let o = overlay();
@@ -245,7 +262,14 @@ pub fn input(held: &Held) -> bool {
                 hide = true;
             }
             Event::CycleHud => {
-                o.registry.step(Id::Hud, 1);
+                // F9: full, minimal, off, full ...
+                let on = o.registry.get(Id::Hud) != 0;
+                let full = o.registry.get(Id::HudDetail) == 0;
+                let (on, full) = crate::hud_facts::cycle_view(on, full);
+                o.registry.set(Id::Hud, i64::from(on));
+                if on {
+                    o.registry.set(Id::HudDetail, i64::from(!full));
+                }
             }
             Event::ToggleConsole => {
                 o.registry.step(Id::ConsoleShow, 1);

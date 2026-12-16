@@ -23,18 +23,27 @@ mod ambient;
 #[cfg(windows)]
 mod ambient_estimate;
 #[cfg(windows)]
+mod alias_write;
 mod back_split;
+#[cfg(windows)]
+mod gap_prof;
+mod gap_trace;
 #[cfg(windows)]
 mod backend;
 pub mod bench;
+mod blank_probe;
 mod mem_census;
 // Plain std (with Windows exports for our D3D12's epochs), so its tests run everywhere.
 mod filter_local;
+// Sampler filtering the title's settings had no field for (`TARPON_ANISO`, `TARPON_MIP_BIAS`); plain std.
+mod sampler_quality;
 #[cfg(windows)]
 mod memline;
 #[cfg(windows)]
 mod memtel;
 mod refresh_cost;
+#[cfg(windows)]
+mod protect_probe;
 mod refresh_split;
 #[cfg(any(windows, test))]
 mod release_exact;
@@ -57,6 +66,8 @@ mod slot_set;
 mod capture;
 #[cfg(windows)]
 pub mod frame_note;
+#[cfg(windows)]
+mod hud_info;
 #[cfg(windows)]
 pub mod hud_native;
 #[cfg(any(windows, test))]
@@ -121,6 +132,7 @@ mod heap_fit;
 #[cfg(windows)]
 mod heap_worker;
 pub use hang::add_reporter as add_hang_reporter;
+pub use hang::add_stack_reporter as add_hang_stack_reporter;
 #[cfg(any(windows, test))]
 mod hdr_probe;
 // HDR presentation (`TARPON_PRESENT_HDR`); the display module of
@@ -136,9 +148,14 @@ pub(crate) mod metal;
 pub mod present_hdr;
 #[cfg(any(windows, test))]
 mod slice;
+#[cfg(windows)]
+pub(crate) mod drain_prep;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod land_why;
+// `TARPON_LANDFIRST_WHY=1`: why each land-first happens, ranked (plain std core, so its tests run everywhere).
+#[cfg(any(windows, test))]
+pub mod landfirst;
 pub mod list;
 // Pipelined landing (`TARPON_PIPELAND`): decisions and counters are plain std, so their tests run everywhere.
 #[cfg(all(windows, test))]
@@ -213,7 +230,11 @@ mod soft;
 mod tiled;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
+mod pending_landing;
+mod refresh_verify;
+mod warm;
 mod spec_prep;
+mod ab;
 mod switch;
 // `TARPON_SYNC_PARALLEL=<n>`: a heap sync's slots made on several threads.
 #[cfg(windows)]
@@ -230,6 +251,8 @@ mod timing_cuts;
 // Counting only (TARPON_TITLE_SPLIT=1); its hooks are in Windows-only code.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod title_split;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod title_waits;
 // The title's threads on the fast cores (TARPON_TITLE_PRIORITY=n, D5
 // step 3); its hooks are in title_split and the queue's execute. Its own
 // `#![allow(dead_code)]` covers the Mac too (a second one here repeated
@@ -309,6 +332,8 @@ pub use shadow::on_physical_runs;
 pub use shadow::title_memory_committed;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use shadow::{PhysicalCopyExtent, on_physical_copy_extents};
+#[cfg(windows)]
+pub use alias_write::{AliasHooks, use_alias_writes};
 #[cfg(windows)]
 pub use soft::line as soft_line;
 #[cfg(windows)]

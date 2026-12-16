@@ -619,6 +619,16 @@ impl Shadow {
         (self.start, self.len)
     }
 
+    /// The GPU address of the copy's first byte.
+    pub(crate) fn rt_gpu(&self) -> u64 {
+        self.gpu
+    }
+
+    /// The D3D12 buffer the copy lives in.
+    pub(crate) fn rt_buffer(&self) -> &ID3D12Resource {
+        &self.buffer
+    }
+
     /// A widened copy of `len` bytes at `address` for a three-channel
     /// 32-bit typed SRV. The source stays in its normal 12-byte layout;
     /// this copy has 16-byte elements with the requested `w` bits.
@@ -1410,6 +1420,12 @@ impl Shadow {
                 }
                 at += n;
             }
+            if !writes.is_empty()
+                && crate::alias_write::enabled()
+                    && let Some(t) = &self.tracked
+                {
+                    writes = self.write_aside(t, start, &writes);
+                }
             if !writes.is_empty() {
                 // SAFETY: every span lies inside `[start, start + len)`.
                 unsafe { flush_writeback_spans(start, self.data, &writes) };
@@ -1493,6 +1509,43 @@ impl Shadow {
         self.copy_back_marked_upto(pages, ALL)
     }
 
+    /// `TARPON_COPY_BACK_ALIAS=1`: writes the spans `[from, to)` (ascending,
+    /// inside the copy, bytes of the copy's memory) from the host copy into
+    /// title memory through a second, read-write view of its pages. The
+    /// title's view keeps its guard: no opening, no re-guarding. The other
+    /// trackers holding the pages are told ([`Tracked::written_aside`]),
+    /// before the write (armed ones keep the bytes) and after it. Returns the
+    /// spans the runtime has no second view for: the caller writes those the
+    /// opening way.
+    fn write_aside(&self, t: &crate::watch::Tracked, start: usize, spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        {
+            let _timed = crate::back_split::time(crate::back_split::Part::Guard);
+            let runs: Vec<(usize, usize)> = spans.iter().map(|&(a, b)| (a, b - a)).collect();
+            t.written_aside(&runs, true);
+        }
+        let mut done: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+        let mut failed = Vec::new();
+        {
+            let _own = crate::watch::own_write(crate::watch::Own::CopyBack);
+            let _timed = crate::back_split::time(crate::back_split::Part::Write);
+            for &(span_from, span_to) in spans {
+                // SAFETY: the span lies inside the copy, which `start` begins.
+                let src = unsafe { self.data.add(span_from - start) };
+                crate::back_split::count(crate::back_split::Count::WriteCalls, 1);
+                if crate::alias_write::write(span_from, src, span_to - span_from) {
+                    crate::back_split::count(crate::back_split::Count::AliasSpans, 1);
+                    done.push((span_from, span_to - span_from));
+                } else {
+                    crate::back_split::count(crate::back_split::Count::AliasFallbacks, 1);
+                    failed.push((span_from, span_to));
+                }
+            }
+        }
+        let _timed = crate::back_split::time(crate::back_split::Part::Guard);
+        t.written_aside(&done, false);
+        failed
+    }
+
     /// [`Shadow::copy_back_marked`] at the landing of fence value `landing`,
     /// which takes the marks of every flight up to it: their armed pages
     /// are unarmed, a later flight's stay armed.
@@ -1520,6 +1573,11 @@ impl Shadow {
         // opening and guarding is a Wine call and a guard-lock round trip,
         // ~1,000 pages a frame in #50's world).
         let mut writes: crate::watch::Runs = Vec::new();
+        // The spans of pages the title wrote none of since the copy took
+        // them (nothing saved): through the second view first, if on.
+        let aside_on = crate::alias_write::enabled();
+        let mut aside: crate::watch::Runs = Vec::new();
+        let mut taken_aside = Vec::new();
         let mut taken = Vec::new();
         let mut title = Vec::new();
         let mut written = 0usize;
@@ -1530,8 +1588,10 @@ impl Shadow {
                 continue;
             }
             // Our own write below must not save the page for this copy again.
+            let book = crate::back_split::time(crate::back_split::Part::MarkedBook);
             t.unarm_for(page / PAGE, upto);
             let saved = t.saved(page / PAGE);
+            drop(book);
             if saved.is_none() && (t.changed(page / PAGE) || t.is_untracked(page / PAGE)) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::MarkedKept, 1);
@@ -1570,28 +1630,58 @@ impl Shadow {
                 crate::back_split::count(crate::back_split::Count::Written, 1);
                 crate::back_split::count(crate::back_split::Count::BytesWritten, (hi - lo) as u64);
                 let (span_from, span_to) = (from + lo, from + hi);
-                match writes.last_mut() {
+                let into = if aside_on && saved.is_none() {
+                    &mut aside
+                } else {
+                    &mut writes
+                };
+                match into.last_mut() {
                     Some((_, end)) if *end == span_from => *end = span_to,
-                    _ => writes.push((span_from, span_to)),
+                    _ => into.push((span_from, span_to)),
                 }
+                let _sums = crate::back_split::time(crate::back_split::Part::MarkedSums);
                 self.sync_sums_from_host(from, to);
                 written += n;
             } else if saved.is_some() {
+                let _sums = crate::back_split::time(crate::back_split::Part::MarkedSums);
                 self.sync_sums_from_host(from, to);
             }
             if self.has_widened.load(Ordering::Acquire) {
+                let _widened = crate::back_split::time(crate::back_split::Part::MarkedWidened);
                 self.refresh_widened(from, to);
             }
             // The declared copy-backs follow this marked one. They must compare
             // with the merged bytes, or replay them over a newer title write.
             // A title-only change updates the shadow even when nothing goes back.
+            let snapshot = crate::back_split::time(crate::back_split::Part::MarkedSnapshot);
             self.sync_snapshot_in(&mut before, from, to);
+            drop(snapshot);
             // Equal to title memory now: taken, unless it holds the page in part.
             if from == page && to == page + PAGE {
-                taken.push(page / PAGE);
+                if aside_on && saved.is_none() {
+                    taken_aside.push(page / PAGE);
+                } else {
+                    taken.push(page / PAGE);
+                }
             }
         }
         drop(before);
+        if !aside.is_empty() {
+            let failed = self.write_aside(t, start, &aside);
+            if !failed.is_empty() {
+                // No second view there: written the opening way, and its
+                // pages taken as before.
+                let mut pages: std::collections::HashSet<usize> = std::collections::HashSet::new();
+                for &(a, b) in &failed {
+                    pages.extend(a / PAGE..=(b - 1) / PAGE);
+                }
+                taken.extend(taken_aside.iter().copied().filter(|p| pages.contains(p)));
+                writes.extend(failed);
+                writes.sort_unstable();
+            }
+        }
+        // A clean, guarded page the title did not write stays so: what was
+        // written through the second view needs no taking.
         if !writes.is_empty() {
             // SAFETY: every span lies inside `[start, end)`.
             unsafe { flush_writeback_spans(start, self.data, &writes) };
@@ -1649,6 +1739,72 @@ impl Shadow {
         let mut copied = vec![0; ranges.len()];
         self.update_ranges_into(ranges, &mut copied);
         copied
+    }
+
+    /// `TARPON_REFRESH_VERIFY=1`: compares `ranges` of the host copy with title
+    /// memory, page by page: `(bytes compared, bytes that differ in pages
+    /// the write tracking says changed since the copy took them (a title
+    /// thread wrote meanwhile: explained), bytes that differ in pages it
+    /// says are unchanged (nothing explains them: a lost write or a copy
+    /// that did not happen), the first of those)`. Ranges shaders are
+    /// writing (pending) and copies read in place or widened are left out.
+    pub(crate) fn verify_ranges(
+        &self,
+        ranges: &[(usize, usize)],
+    ) -> (usize, usize, usize, Option<usize>) {
+        if self.aliased || self.has_widened.load(Ordering::Acquire) {
+            return (0, 0, 0, None);
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let page = crate::watch::PAGE;
+        let (mut checked, mut explained, mut unexplained, mut first) = (0usize, 0usize, 0usize, None);
+        for &(from, to) in ranges {
+            let (from, to) = (from.max(start), to.min(end));
+            if from >= to {
+                continue;
+            }
+            if self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .overlaps(from, to)
+            {
+                continue;
+            }
+            let mut at = from;
+            while at < to {
+                let next = ((at / page + 1) * page).min(to);
+                // SAFETY: inside the mapping of the copy.
+                let host =
+                    unsafe { std::slice::from_raw_parts(self.data.add(at - start), next - at) };
+                // Title memory is read as the copies read it (`copy_mapped`:
+                // the kernel reports an unmapped page, and the soft page
+                // table is looked at): a plain read of a page reserved and
+                // never committed, or a soft page not mapped, faults. The
+                // scratch starts as the host bytes, so a page that cannot
+                // be read compares equal.
+                let mut title = host.to_vec();
+                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, next - at, false);
+                let (n, rel) = crate::refresh_verify::differences(host, &title);
+                checked += next - at;
+                if n > 0 {
+                    let changed = self
+                        .tracked
+                        .as_ref()
+                        .is_some_and(|t| t.changed(at / page));
+                    if changed {
+                        explained += n;
+                    } else {
+                        unexplained += n;
+                        if first.is_none() {
+                            first = rel.map(|i| at + i);
+                        }
+                    }
+                }
+                at = next;
+            }
+        }
+        (checked, explained, unexplained, first)
     }
 
     /// [`Shadow::update_ranges`], the counts left in `copied` (one a range,
@@ -2736,6 +2892,19 @@ pub(crate) fn forget_reads(slots: &[u32]) {
 // another both wrote through views goes back unless the withheld list
 // declared it.
 pub(crate) const PARALLEL_REFRESH_MIN_BYTES: usize = 512 << 10;
+
+/// `TARPON_REFRESH_PARALLEL_MIN_KB=<n>` (default 512): the bytes a refresh
+/// batch needs before its copies run on several threads. Smaller values
+/// parallelise the many small batches too (same code path, same bytes).
+pub(crate) fn parallel_refresh_min_bytes() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("TARPON_REFRESH_PARALLEL_MIN_KB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(PARALLEL_REFRESH_MIN_BYTES, |kb| (kb << 10).max(1))
+    })
+}
 pub(crate) const PARALLEL_COPY_BACK_MIN_BYTES: usize = 64 << 10;
 
 fn parallel_copies_enabled_value(value: Option<&std::ffi::OsStr>) -> bool {
@@ -3173,6 +3342,14 @@ static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// The generation of [`all`]: read it before calling that.
 pub(crate) fn generation() -> u64 {
     GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// `TARPON_RT_PREENCODE`'s guard: what the encoding of a piece of
+/// ray-tracing work reads of title memory (`external::rt_memory`: the copies,
+/// by [`generation`]) and of how addresses resolve (the lookup epoch). The
+/// piece's early command buffer stands only if this is the same at the launch.
+pub(crate) fn rt_guard() -> u64 {
+    generation().wrapping_mul(0x1_0000_0001) ^ LOOKUP_EPOCH.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Epoch for [`find`]'s per-thread lookup cache; bumped on every change to
@@ -3742,6 +3919,8 @@ pub fn title_memory_committed(at: usize, len: usize) {
         return;
     }
     negative::invalidate_memory(at as u64, (at as u64).saturating_add(len as u64));
+    // Trackers that took the pages as unmapped see them mapped (`TARPON_COMMIT_SEEN`).
+    crate::watch::title_memory_committed_seen(at, len);
     // Plain memory now: no view of the runtime's (`TARPON_HITCH_FIX=3`).
     crate::views::title_view_gone(at, len);
 }
@@ -4703,7 +4882,7 @@ fn physical_layout(at: usize, len: usize) -> String {
 /// type (private: `XMemVirtualAlloc`, which zero-copy aliasing remaps;
 /// mapped: a section view, as physical pages are shown), protection, and
 /// the region of its allocation it lies in.
-fn memory_kind(at: usize) -> String {
+pub(crate) fn memory_kind(at: usize) -> String {
     use windows_sys::Win32::System::Memory::{
         MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };

@@ -16,8 +16,11 @@ pub(crate) fn texture(
     desc: &D3D12_RESOURCE_DESC,
 ) -> windows_core::Result<(Handle, u64, u32, u32)> {
     let (mut info, mips, slices) = describe(desc)?;
-    // SAFETY: a winemetal call; `info` outlives it.
-    let t = unsafe { (gpu.wm.MTLDevice_newTexture)(gpu.device, &mut info) };
+    let t = match plain_texture(gpu, &mut info) {
+        Some(t) => t,
+        // SAFETY: a winemetal call; `info` outlives it.
+        None => unsafe { (gpu.wm.MTLDevice_newTexture)(gpu.device, &mut info) },
+    };
     if t == 0 {
         return Err(E_OUTOFMEMORY.into());
     }
@@ -30,6 +33,87 @@ pub(crate) fn texture(
         );
     }
     Ok((t, info.gpu_resource_id, mips, slices))
+}
+
+/// `TARPON_DEPTH_PLAIN=1` (off by default): depth and depth-stencil
+/// textures are made with `allowGPUOptimizedContents = NO`, through
+/// tarponmsc (winemetal cannot ask for it). Only the memory layout
+/// changes: every value read, written, tested, cleared or copied is the
+/// same. Measured on the M5 Max (GPUMEM, 13 Dec 2026): a depth texture's
+/// optimized layout makes scattered reads slow whatever its usage bits or
+/// storage mode; the title's 634a9e3a, which reads the scene depth 22 times
+/// a pixel at spiral offsets, takes 2.64 ms a dispatch with the depth as
+/// made by default and 1.55 ms plain, with the same outputs bit for bit
+/// (replay of its capture). Reads at a pixel's own texel cost the same.
+/// A tarponmsc without the call leaves every texture as before and says
+/// so once. Textures made here bypass the VA ledger's texture log
+/// (`TARPON_VA_LEDGER`).
+pub(crate) fn depth_plain() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("TARPON_DEPTH_PLAIN").is_ok_and(|v| v == "1");
+        if on {
+            let line = "tarpon-d3d12: depth textures made without GPU-optimized contents \
+                        (TARPON_DEPTH_PLAIN=1)";
+            eprintln!("{line}");
+            tracing::info!("{line}");
+        }
+        on
+    })
+}
+
+/// Whether a texture of Metal format `metal` is made plain when the switch
+/// says `on`: depth formats only (their reads are what the optimized
+/// layout slows; colour textures keep theirs).
+pub(crate) fn wants_plain(on: bool, metal: u32) -> bool {
+    on && formats::is_depth(metal)
+}
+
+/// The texture `info` describes made plain by tarponmsc, where
+/// [`depth_plain`] wants it ([`wants_plain`]) and tarponmsc can; `None`
+/// for winemetal's usual texture. Metal's refusal falls back too (told
+/// once).
+fn plain_texture(gpu: &Gpu, info: &mut TextureInfo) -> Option<Handle> {
+    if !wants_plain(depth_plain(), info.pixel_format) {
+        return None;
+    }
+    static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    let Some(msc) = gpu.msc.filter(|m| m.has_plain_texture()) else {
+        TOLD.call_once(|| {
+            let line = "tarpon-d3d12: TARPON_DEPTH_PLAIN=1, but this tarponmsc makes no plain \
+                        textures (tools/macos/build-tarponmsc.sh): depth textures made as before";
+            eprintln!("{line}");
+            tracing::warn!("{line}");
+        });
+        return None;
+    };
+    // SAFETY: tarponmsc's call on our live device; `info` outlives it.
+    match unsafe { msc.plain_texture(gpu.device, info) } {
+        Ok(t) => {
+            let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n == 1 || n.is_power_of_two() && n >= 64 {
+                let line = format!(
+                    "tarpon-d3d12: depth textures made plain: {n} (format {}, {}x{})",
+                    info.pixel_format, info.width, info.height
+                );
+                eprintln!("{line}");
+                tracing::info!("{line}");
+            }
+            Some(t)
+        }
+        Err(why) => {
+            static REFUSED: std::sync::Once = std::sync::Once::new();
+            REFUSED.call_once(|| {
+                let line = format!(
+                    "tarpon-d3d12: a plain depth texture was refused ({why}): made as before"
+                );
+                eprintln!("{line}");
+                tracing::warn!("{line}");
+            });
+            None
+        }
+    }
 }
 
 /// The full chain of a volume whose level count was left unspecified.
@@ -173,6 +257,23 @@ pub(crate) fn usage_tight() -> Tight {
     )
 }
 
+/// `TARPON_ALIAS_SHARE_E5=1` (startup switch, off by default; `tarpon-gpu`
+/// reads it too): a texture the title writes as `R32_UINT` (with the UAV
+/// flag) or reads as `R9G9B9E5_SHAREDEXP` is viewed as the other one, so it
+/// keeps `PIXEL_FORMAT_VIEW` under every usage level.
+pub(crate) fn e5_share() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TARPON_ALIAS_SHARE_E5").is_ok_and(|v| v != "0"))
+}
+
+/// Whether `desc` is one side of the pair [`e5_share`] bridges.
+fn e5_pair(desc: &D3D12_RESOURCE_DESC) -> bool {
+    e5_share()
+        && (desc.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP
+            || (desc.Format == DXGI_FORMAT_R32_UINT
+                && desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0))
+}
+
 /// Whether a typed view of another format comes for a texture of `desc` in
 /// Metal format `metal`: a typeless resource's typed views name their own
 /// formats ([`formats::of`]), and a depth-stencil texture's stencil plane is
@@ -228,7 +329,9 @@ pub(crate) fn tight_usage(
     if tight == Tight::Off {
         return (usage, None);
     }
-    let audit = if typed_views_come(desc, metal) {
+    let audit = if e5_pair(desc) {
+        Audit::Keep("TARPON_ALIAS_SHARE_E5: viewed as R32_UINT or R9G9B9E5")
+    } else if typed_views_come(desc, metal) {
         Audit::Keep(if metal == formats::DEPTH32_STENCIL8 {
             "its stencil plane is a view of X32_Stencil8"
         } else {
@@ -328,12 +431,139 @@ pub(crate) fn usage_exact() -> Exact {
     })
 }
 
+/// Whether `format` has an sRGB twin (UNORM and UNORM_SRGB of one layout):
+/// copies and resolves between the two are legal in D3D12, and
+/// [`as_format`] makes a view of the texture in the other format for them
+/// (the title does: RGBA8 sRGB 4K targets viewed as RGBA8 UNORM). Such a
+/// texture keeps PixelFormatView under exact usage, so no view of another
+/// format is made of a compressed texture (this faulted before: day/texclass
+/// 82bf0842a).
+fn srgb_twin(format: DXGI_FORMAT) -> bool {
+    matches!(
+        format,
+        DXGI_FORMAT_R8G8B8A8_UNORM
+            | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            | DXGI_FORMAT_B8G8R8A8_UNORM
+            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            | DXGI_FORMAT_B8G8R8X8_UNORM
+            | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
+            | DXGI_FORMAT_BC1_UNORM
+            | DXGI_FORMAT_BC1_UNORM_SRGB
+            | DXGI_FORMAT_BC2_UNORM
+            | DXGI_FORMAT_BC2_UNORM_SRGB
+            | DXGI_FORMAT_BC3_UNORM
+            | DXGI_FORMAT_BC3_UNORM_SRGB
+            | DXGI_FORMAT_BC7_UNORM
+            | DXGI_FORMAT_BC7_UNORM_SRGB
+    )
+}
+
+/// What identifies a kind of texture in the view list: DXGI format, width,
+/// height, flags, mips, slices.
+type PfvKey = (i32, u64, u32, i32, u16, u16);
+
+fn pfv_key(desc: &D3D12_RESOURCE_DESC) -> PfvKey {
+    (
+        desc.Format.0,
+        desc.Width,
+        desc.Height,
+        desc.Flags.0,
+        desc.MipLevels,
+        desc.DepthOrArraySize,
+    )
+}
+
+/// `TARPON_TEXTURE_PFV_LIST=<file>`: one `format width height flags mips slices`
+/// per line (decimal): textures of these kinds keep PixelFormatView under
+/// exact usage, because a run with `TARPON_TEXTURE_USAGE_EXACT=check` and
+/// `TARPON_TEXTURE_PFV_RECORD=<file>` saw a view of another format made of
+/// one. Decided per texture kind from what the title really does.
+fn pfv_list() -> &'static std::collections::HashSet<PfvKey> {
+    static LIST: OnceLock<std::collections::HashSet<PfvKey>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        let mut set = std::collections::HashSet::new();
+        if let Ok(path) = std::env::var("TARPON_TEXTURE_PFV_LIST") {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    for line in text.lines() {
+                        let n: Vec<i64> = line
+                            .split_whitespace()
+                            .filter_map(|w| w.parse().ok())
+                            .collect();
+                        if n.len() == 6 {
+                            set.insert((
+                                n[0] as i32,
+                                n[1] as u64,
+                                n[2] as u32,
+                                n[3] as i32,
+                                n[4] as u16,
+                                n[5] as u16,
+                            ));
+                        }
+                    }
+                    let line = format!(
+                        "tarpon-d3d12: texture view list {path}: {} kinds keep PixelFormatView \
+                         under exact usage (TARPON_TEXTURE_PFV_LIST)",
+                        set.len()
+                    );
+                    eprintln!("{line}");
+                    tracing::info!("{line}");
+                }
+                Err(e) => eprintln!("tarpon-d3d12: TARPON_TEXTURE_PFV_LIST {path}: {e}"),
+            }
+        }
+        set
+    })
+}
+
+fn pfv_listed(desc: &D3D12_RESOURCE_DESC) -> bool {
+    pfv_list().contains(&pfv_key(desc))
+}
+
+/// `TARPON_TEXTURE_PFV_RECORD=<file>` (with `TARPON_TEXTURE_USAGE_EXACT=check`):
+/// appends the kind of every texture a view of another format was made of
+/// that level 2 would have made without PixelFormatView, once per kind.
+fn pfv_record(desc: &D3D12_RESOURCE_DESC) {
+    use std::io::Write;
+    static SEEN: Mutex<Option<std::collections::HashSet<PfvKey>>> = Mutex::new(None);
+    let Ok(path) = std::env::var("TARPON_TEXTURE_PFV_RECORD") else {
+        return;
+    };
+    let key = pfv_key(desc);
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.get_or_insert_with(Default::default).insert(key) {
+            return;
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(
+            f,
+            "{} {} {} {} {} {}",
+            key.0, key.1, key.2, key.3, key.4, key.5
+        );
+    }
+}
+
 /// Why a texture of `desc` in Metal format `metal` needs
 /// `PIXEL_FORMAT_VIEW` under exact usage level `level` (1 or 2), `None`
 /// where it does not.
 fn exact_needs_pfv(desc: &D3D12_RESOURCE_DESC, metal: u32, level: u8) -> Option<&'static str> {
+    if e5_pair(desc) {
+        return Some("TARPON_ALIAS_SHARE_E5: the R32_UINT / R9G9B9E5 pair is viewed as the other format");
+    }
     if typed_views_come(desc, metal) {
         return Some("typeless format or stencil plane: typed views of other formats");
+    }
+    if srgb_twin(desc.Format) {
+        return Some("sRGB twin: copies and render targets are viewed as the other format");
+    }
+    if pfv_listed(desc) {
+        return Some("listed (TARPON_TEXTURE_PFV_LIST): a view of another format was seen");
     }
     if level == 1 && desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 {
         return Some("UAV flag: a typed UAV may cast the format");
@@ -448,6 +678,9 @@ fn exact_view_check(path: &str, r: &Resource, format: DXGI_FORMAT, metal: u32) {
     for (i, level) in [1u8, 2].into_iter().enumerate() {
         if !broken(level) {
             continue;
+        }
+        if level == 2 {
+            pfv_record(&r.desc);
         }
         let n = EXACT_VIOLATIONS[i].fetch_add(1, Relaxed) + 1;
         let active = matches!((mode, level), (Exact::On, 1) | (Exact::All, 2));
@@ -1547,6 +1780,83 @@ fn subresource_depth(desc: &D3D12_RESOURCE_DESC, level: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn srgb_twins_keep_pixel_format_view_under_exact_usage() {
+        let rt = |format| D3D12_RESOURCE_DESC {
+            Format: format,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            MipLevels: 1,
+            ..Default::default()
+        };
+        // Metal 71: RGBA8Unorm_sRGB, 70: RGBA8Unorm, 115: RGBA16Float.
+        for level in [1, 2] {
+            assert!(exact_needs_pfv(&rt(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), 71, level).is_some());
+            assert!(exact_needs_pfv(&rt(DXGI_FORMAT_R8G8B8A8_UNORM), 70, level).is_some());
+            assert!(exact_needs_pfv(&rt(DXGI_FORMAT_R16G16B16A16_FLOAT), 115, level).is_none());
+        }
+    }
+
+    #[test]
+    fn the_view_list_key_tells_texture_kinds_apart() {
+        let a = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            Width: 3840,
+            Height: 2160,
+            MipLevels: 1,
+            DepthOrArraySize: 1,
+            ..Default::default()
+        };
+        let mut b = a;
+        b.Width = 2560;
+        assert_ne!(pfv_key(&a), pfv_key(&b));
+        assert_eq!(pfv_key(&a), pfv_key(&a));
+        assert!(!pfv_listed(&a), "no list set");
+    }
+
+    #[test]
+    fn only_depth_formats_are_made_plain_and_only_with_the_switch() {
+        // Depth32Float_Stencil8 (the title's D32_FLOAT_S8X24 and D24S8),
+        // Depth32Float and Depth16Unorm.
+        for depth in [formats::DEPTH32_STENCIL8, 252, 250] {
+            assert!(wants_plain(true, depth), "{depth}");
+            assert!(!wants_plain(false, depth), "{depth}");
+        }
+        // Colour formats keep the optimized layout: R32Float, RGBA8,
+        // RGBA16Float, R32Uint, BC7, and the stencil view format.
+        for colour in [55, 70, 115, 53, 152, formats::X32_STENCIL8] {
+            assert!(!wants_plain(true, colour), "{colour}");
+        }
+    }
+
+    #[test]
+    fn the_title_depth_desc_is_a_depth_format_the_switch_takes() {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 2560,
+            Height: 1440,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32G8X24_TYPELESS,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ..Default::default()
+        };
+        let (info, _, _) = describe(&desc).unwrap();
+        assert_eq!(info.pixel_format, formats::DEPTH32_STENCIL8);
+        assert!(wants_plain(true, info.pixel_format));
+        // The plain request carries the same description and usage.
+        let p = tarpon_metal::PlainTextureParams::of(7, &info);
+        assert_eq!(
+            (p.pixel_format, p.width, p.height, p.plain),
+            (260, 2560, 1440, 1)
+        );
+        assert_eq!(p.usage, info.bits >> 24);
+        assert_eq!(p.options, info.options);
+    }
 
     #[test]
     fn rg32_uint_uavs_are_made_without_atomics() {

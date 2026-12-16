@@ -4,6 +4,21 @@ use std::{env, path::PathBuf, process::Command};
 // so the DXC path is not built or tested there: it is checked by hand with the
 // ignored test `hardware_uses_precompiled_clamp` (see docs/macos.md).
 fn main() {
+    // The commit this is built from, for the native HUD's build row.
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    };
+    if let Some(commit) = git(&["rev-parse", "--short=9", "HEAD"]) {
+        println!("cargo:rustc-env=TARPON_COMMIT={commit}");
+    }
+    if let Some(head) = git(&["rev-parse", "--git-path", "HEAD"]) {
+        println!("cargo:rerun-if-changed={head}");
+    }
     println!("cargo:rustc-check-cfg=cfg(tarpon_dxc_clamp)");
     println!("cargo:rerun-if-env-changed=TARPON_HELPER_DXC");
     println!("cargo:rerun-if-env-changed=DXC_EXE");

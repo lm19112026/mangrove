@@ -147,6 +147,8 @@ mod mach {
     /// aligned and owned by the caller.
     pub unsafe fn remap_shared(target: u64, src: u64, size: u64, flags: i32) -> Remapped {
         let _guard = REMAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // `TARPON_PROTECT_PROBE=2`: counts our Mach VM call in progress.
+        let _probe = crate::protect_probe::mach();
         let task = task_self();
         let reply = reply_port();
         let mut msg = [0u8; size_of::<RemapReply>()];

@@ -83,7 +83,10 @@ pub fn of(format: DXGI_FORMAT) -> Option<Format> {
         DXGI_FORMAT_B5G5R5A1_UNORM => f(43, 2), // BGR5A1Unorm, alpha in bit 15
         DXGI_FORMAT_B4G4R4A4_UNORM => f(42, 2),
         DXGI_FORMAT_D32_FLOAT => f(252, 4),
-        DXGI_FORMAT_D16_UNORM => f(250, 2),
+        DXGI_FORMAT_D16_UNORM => {
+            let (metal, bytes) = tarpon_metal::depth16_format(depth16_as_32());
+            f(metal, bytes)
+        }
         // Apple GPUs have no 24-bit depth: 32-bit depth with stencil.
         DXGI_FORMAT_D24_UNORM_S8_UINT
         | DXGI_FORMAT_R24G8_TYPELESS
@@ -107,6 +110,22 @@ pub fn of(format: DXGI_FORMAT) -> Option<Format> {
     }
 }
 
+/// `TARPON_DEPTH16_AS_32=1` (off by default): 16-bit depth textures are
+/// made as 32-bit float depth ([`tarpon_metal::depth16_format`]). Values
+/// are exact (a 16-bit unorm is representable); the memory doubles.
+pub fn depth16_as_32() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("TARPON_DEPTH16_AS_32").is_ok_and(|v| v == "1");
+        if on {
+            let line = "tarpon-d3d12: 16-bit depth textures made as 32-bit float (TARPON_DEPTH16_AS_32=1)";
+            eprintln!("{line}");
+            tracing::info!("{line}");
+        }
+        on
+    })
+}
+
 /// `MTLPixelFormatDepth32Float_Stencil8`.
 pub const DEPTH32_STENCIL8: u32 = 260;
 
@@ -119,7 +138,9 @@ pub const X32_STENCIL8: u32 = 261;
 pub fn depth(format: DXGI_FORMAT) -> Option<u32> {
     match format {
         DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_FLOAT => Some(252),
-        DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_R16_UNORM => Some(250),
+        DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_R16_UNORM => {
+            Some(tarpon_metal::depth16_format(depth16_as_32()).0)
+        }
         DXGI_FORMAT_D24_UNORM_S8_UINT
         | DXGI_FORMAT_R24G8_TYPELESS
         | DXGI_FORMAT_R24_UNORM_X8_TYPELESS

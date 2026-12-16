@@ -297,6 +297,42 @@ pub(crate) fn dump(quiet: Duration) {
     for report in reporters {
         report();
     }
+    let stacks = STACK_REPORTERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if stacks.is_empty() {
+        return;
+    }
+    // Cold compiles under way (a shader set that changed: every shader is cold, the
+    // pool makes them for seconds): the quiet is the title waiting for them, not a
+    // freeze, and suspending the pool's threads to read their stacks once left
+    // pipeline making stuck for good (the g1-all run of 15 Dec). The next dump,
+    // after [`AGAIN`], looks again; it unwinds once the pool makes nothing for a
+    // while.
+    #[cfg(windows)]
+    if let Some(queued) = crate::pipeline::being_made() {
+        let text = format!(
+            "hang watchdog: no host submission and no present for {:.1} s while {queued} pipelines are being made (cold compiles under way); no thread stacks this time",
+            quiet.as_secs_f64()
+        );
+        tracing::warn!("{text}");
+        eprintln!("{text}");
+        return;
+    }
+    for report in stacks {
+        report();
+    }
+}
+
+/// What a dump runs after the reporters, unless pipelines are being made (the
+/// thread stacks: they suspend threads).
+static STACK_REPORTERS: std::sync::Mutex<Vec<fn()>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds `report` to what a hang dump runs when no pipelines are being made
+/// (a reporter that suspends threads to read them).
+pub fn add_stack_reporter(report: fn()) {
+    STACK_REPORTERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(report);
 }
 
 /// What every dump runs after its own lines: other crates' reports, such

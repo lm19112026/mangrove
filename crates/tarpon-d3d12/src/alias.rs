@@ -139,6 +139,9 @@ mod mach {
         reply: &mut Rep,
     ) -> Result<(), String> {
         let _one = CALL.lock().unwrap_or_else(|e| e.into_inner());
+        // `TARPON_PROTECT_PROBE=2`: counts our Mach VM call in progress.
+        #[cfg(windows)]
+        let _probe = tarpon_metal::protprobe::mach_call();
         let task = task_self();
         let port = reply_port();
         // Room for the request, the reply and the trailer.

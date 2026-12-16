@@ -81,6 +81,9 @@ pub(crate) struct Staging {
     in_place: bool,
     /// True once real readable title memory has been uploaded at least once.
     uploaded_once: std::sync::atomic::AtomicBool,
+    /// Whether the last upload of a plane-like texture (`crate::blank_probe`)
+    /// read all zeros (`TARPON_BLANK_PROBE=1`; false otherwise).
+    blank: std::sync::atomic::AtomicBool,
     /// Forces a refresh on the next pass even when a tracker reports clean
     /// (e.g. a pre-staged worker upload was discarded before reaching the GPU).
     /// Shared with the heaps' cached walk ([`Staging::clean_marks`]), which
@@ -558,6 +561,33 @@ pub(crate) fn flags_title_written(flags: u32) -> bool {
 /// Copies [`alias_copy`] recorded since the last frame-rate line.
 pub(crate) static ALIAS_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// `TARPON_ALIAS_SHARE_WHY=1` (diagnostics, off by default): why each alias
+/// copy had to be made, counted by reason (the [`MemoryKey`] fields that
+/// differ), said once per reason with the values of its first pair and again
+/// as its count passes a power of two.
+fn alias_census(from: This, to: This, width: u64, height: u32, subresources: u32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch::on("TARPON_ALIAS_SHARE_WHY")) {
+        return;
+    }
+    static SEEN: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+    let (why, values) = crate::resource::alias_why(from, to);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let count = match seen.iter_mut().find(|(w, _)| *w == why) {
+        Some(e) => {
+            e.1 += 1;
+            e.1
+        }
+        None => {
+            seen.push((why.clone(), 1));
+            1
+        }
+    };
+    if count.is_power_of_two() {
+        tracing::info!(count, size = format_args!("{width}x{height}"), subresources, "alias copy census: {why} [{values}]");
+    }
+}
+
 /// Records, once per list, the copy of `from`'s host texture into `to`'s:
 /// two title textures at one memory that cannot share a host texture
 /// (`resource::alias_source`: block-compressed against plain formats of
@@ -667,6 +697,7 @@ pub(crate) fn alias_copy(list: &HostList, from: This, to: This) -> bool {
         list.copy_texture_region(&sub(&b, i), 0, 0, 0, &place(&buffer, fb[i as usize]), None);
     }
     ALIAS_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    alias_census(from, to, da.Width, da.Height, n);
     static LOGGED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
     let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
     if logged.len() < 64 && !logged.contains(&(from as usize, to as usize)) {
@@ -1120,6 +1151,33 @@ pub(crate) fn refresh_all(
 pub(crate) fn refresh_all_spaced(
     work: &[(Arc<Staging>, Arc<crate::resource::HostTexture>)],
 ) -> Vec<Option<(Upload, usize)>> {
+    refresh_all_spaced_timed(work, None)
+}
+
+/// [`refresh_all`] that also gives the microseconds each refresh took on its
+/// thread (0 for one not run), for `TARPON_STAGING_DIRTY_WHY`.
+pub(crate) fn refresh_all_timed(
+    work: &[(Arc<Staging>, Arc<crate::resource::HostTexture>)],
+) -> (Vec<Option<Upload>>, Vec<u64>) {
+    let times: Vec<std::sync::atomic::AtomicU64> = work
+        .iter()
+        .map(|_| std::sync::atomic::AtomicU64::new(0))
+        .collect();
+    let out = refresh_all_spaced_timed(work, Some(&times))
+        .into_iter()
+        .map(|r| r.map(|(upload, _)| upload))
+        .collect();
+    let us = times
+        .iter()
+        .map(|t| t.load(std::sync::atomic::Ordering::Relaxed))
+        .collect();
+    (out, us)
+}
+
+fn refresh_all_spaced_timed(
+    work: &[(Arc<Staging>, Arc<crate::resource::HostTexture>)],
+    times: Option<&[std::sync::atomic::AtomicU64]>,
+) -> Vec<Option<(Upload, usize)>> {
     // Most find nothing changed (their trackers' clean bits say so): those
     // are not handed to threads.
     let changed: Vec<usize> = (0..work.len())
@@ -1145,7 +1203,14 @@ pub(crate) fn refresh_all_spaced(
     let dispatch = crate::refresh_cost::dispatched(changed.len());
     in_parallel_on(pool, changed.len(), |k| {
         dispatch.job_started();
+        let began = times.map(|_| std::time::Instant::now());
         *results[k].lock().unwrap_or_else(|e| e.into_inner()) = work[changed[k]].0.refresh();
+        if let (Some(times), Some(began)) = (times, began) {
+            times[changed[k]].store(
+                began.elapsed().as_micros() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
     });
     drop(dispatch);
     let mut out: Vec<Option<(Upload, usize)>> = vec![None; work.len()];
@@ -1181,6 +1246,14 @@ impl Staging {
         t.whole_changed(start, end, out);
     }
 
+    /// `TARPON_STAGING_DIRTY_WHY`: what marked its tracker since it was last
+    /// clean (cleared by the read; an untracked texture: unknown).
+    pub(crate) fn dirty_why(&self) -> crate::watch::Why {
+        self.tracked
+            .as_ref()
+            .map_or(crate::watch::Why::Unknown, |t| t.why_take())
+    }
+
     /// The title memory read to prepare this texture, before detiling.
     pub(crate) fn memory_range(&self) -> (usize, usize) {
         (self.memory as usize, self.layout.size as usize)
@@ -1202,6 +1275,26 @@ impl Staging {
     #[cfg(test)]
     pub(crate) fn rows_of(&self, i: usize) -> u32 {
         self.rows[i]
+    }
+
+    /// `TARPON_GPUSTAGE_CENSUS`: storage (0 tracked pages, 1 untracked read in
+    /// place, 2 untracked other), swizzle mode, element bytes.
+    pub(crate) fn census_facts(&self) -> (u8, u32, u32) {
+        let storage = if self.tracked.is_some() {
+            0
+        } else if crate::shadow::in_place_covers(
+            self.memory as u64,
+            self.memory as u64 + self.layout.size,
+        ) {
+            1
+        } else {
+            2
+        };
+        (
+            storage,
+            self.layout.desc.swizzle.0,
+            self.layout.desc.element_bytes,
+        )
     }
 
     /// What kind of texture this is, for reports: 1, 2 or 3 for its
@@ -1599,6 +1692,9 @@ impl Staging {
             .force_refresh
             .swap(false, std::sync::atomic::Ordering::AcqRel);
         drop(coming_t);
+        // `TARPON_BLANK_PROBE=1`: a plane that was blank at its last upload
+        // is looked at though its tracker is clean.
+        let forced = forced || self.blank_has_content(start);
         if let Some(t) = &self.tracked {
             let last = &mut *guard;
             let take_t = crate::refresh_cost::time(crate::refresh_cost::Phase::Take);
@@ -1788,6 +1884,7 @@ impl Staging {
             if fresh.is_empty() {
                 return (bytes, None);
             }
+            self.note_blank(read, &fresh);
             let buffer = detile(self, read, &fresh);
             if buffer.is_none() {
                 let taken: Vec<(usize, usize)> = copy.iter().chain(&zero).copied().collect();
@@ -1915,6 +2012,71 @@ impl Staging {
     /// own (made new, about 4 ms under Wine), a texture over 32 MB a buffer of
     /// its own (old line, run mt167: the "detiling" of 0.7 MB of rows cost
     /// 21 ms a frame, where the detile itself runs at about 20 GB/s).
+    /// Whether this texture may be a video plane at all (and the probe is
+    /// on): one byte an element, big enough, tracked.
+    fn plane_like(&self) -> bool {
+        crate::blank_probe::on()
+            && self.tracked.is_some()
+            && crate::blank_probe::candidate(
+                self.layout.desc.element_bytes,
+                self.layout.desc.block,
+                self.layout.size,
+            )
+    }
+
+    /// Notes whether what `read` holds of the subresources `fresh` (about
+    /// to be uploaded) is all zeros, for [`Staging::blank_has_content`].
+    fn note_blank(&self, read: &[u8], fresh: &[Sub]) {
+        if !self.plane_like() {
+            return;
+        }
+        let size = self.layout.size as usize;
+        let blank = fresh.iter().all(|&(i, _)| {
+            let (a, b) = self.spans.get(i as usize).copied().unwrap_or((0, size));
+            crate::blank_probe::all_zero(&read[a.min(size)..b.min(size)])
+        });
+        // A part that is not zero ends it; a blank part keeps a blank whole
+        // blank only when every subresource was uploaded now.
+        let whole = fresh.len() == self.footprints.len();
+        let was = self.blank.load(std::sync::atomic::Ordering::Relaxed);
+        self.blank.store(
+            blank && (whole || was),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Whether this plane, blank at its last upload, now holds a non-zero
+    /// piece in memory its tracker did not report (`TARPON_BLANK_PROBE=1`).
+    /// Logged, with the first few of them.
+    fn blank_has_content(&self, start: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.plane_like() || !self.blank.load(Relaxed) {
+            return false;
+        }
+        if !self.tracked.as_ref().is_some_and(|t| t.clean()) {
+            return false;
+        }
+        let size = self.layout.size as usize;
+        let mut piece = [0u8; crate::blank_probe::PIECE];
+        let found = crate::blank_probe::points(0, size).into_iter().any(|at| {
+            crate::host::read_into(start.wrapping_add(at) as *const u8, &mut piece)
+                && !crate::blank_probe::all_zero(&piece)
+        });
+        if found {
+            self.blank.store(false, Relaxed);
+            static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SEEN.fetch_add(1, Relaxed) < 32 {
+                tracing::warn!(
+                    memory = ?self.memory,
+                    width = self.layout.desc.width,
+                    height = self.layout.desc.height,
+                    "TARPON_BLANK_PROBE: a plane blank at its upload holds content its tracker did not report; refreshing it"
+                );
+            }
+        }
+        found
+    }
+
     fn placement(&self, subresources: &[Sub]) -> Placement {
         if let Some(band) = self.packed_band(subresources) {
             return Placement::Band(band);
@@ -2525,6 +2687,7 @@ pub(crate) fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<St
         tracked,
         in_place,
         uploaded_once: std::sync::atomic::AtomicBool::new(false),
+        blank: std::sync::atomic::AtomicBool::new(false),
         force_refresh: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         checked_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
         spans,

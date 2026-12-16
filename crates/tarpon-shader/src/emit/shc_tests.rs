@@ -318,6 +318,8 @@ pub(super) fn lowered_variant(
         halves_wide_meet: false,
         halves_free_flow: false,
         halves_exchange: variant,
+        depth_bounds: false,
+        halves_paired: false,
         bounds_proof: crate::emit::BoundsProof::Off,
         host_wave32: true,
     };
@@ -340,6 +342,7 @@ pub(super) fn host_options(exchange: u8) -> super::Options {
         halves_reduce_meet: true,
         halves_wide_meet: true,
         halves_exchange: exchange,
+        depth_bounds: false,
         ..Default::default()
     }
 }
@@ -586,6 +589,7 @@ fn game_options_translation() {
                 .unwrap_or(0);
             let remat = super::Options {
                 halves_exchange: super::halves_exchange::REMAT_HANDLES | extra,
+                depth_bounds: false,
                 ..*o
             };
             let made = std::panic::catch_unwind(|| super::translate_with(&bytes, remat));
@@ -789,6 +793,8 @@ fn lowered_meeting(
         halves_wide_meet: true,
         halves_free_flow: free,
         halves_exchange: 0,
+        depth_bounds: false,
+        halves_paired: false,
         bounds_proof: crate::emit::BoundsProof::Off,
         host_wave32: true,
     };

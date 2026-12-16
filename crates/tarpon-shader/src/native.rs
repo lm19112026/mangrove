@@ -191,6 +191,10 @@ impl NativeProgram {
                 }
             }
         }
+        // Wide ray-tracing work-list records (`TARPON_RT_ENTRY_WIDE`).
+        if self.stage == HwStage::Cs && crate::rt_entry::rt_entry_wide() {
+            crate::rt_entry::patch(&mut code, self.wave64);
+        }
         code
     }
 }

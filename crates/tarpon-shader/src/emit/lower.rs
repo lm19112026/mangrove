@@ -27,6 +27,8 @@ mod back_edges;
 mod barriers;
 mod bounds;
 mod bvh;
+mod candidates;
+mod depth_bounds;
 mod descriptor_records;
 mod ds;
 mod f64;
@@ -46,12 +48,14 @@ pub(super) mod narrow;
 mod overflow;
 mod packed;
 mod pages;
+mod pair;
 mod predicate;
 pub(super) mod records;
 mod retry;
 mod root_views;
 mod round_mode;
 mod thread_limits;
+mod tlas_slots;
 mod typed_raw;
 mod wave_shape;
 use super::bitcode::Rmw;
@@ -176,6 +180,9 @@ std::thread_local! {
     /// What the program last lowered on this thread holds: barriers written
     /// and exchange sites with words of their own, for the offline census.
     /// Test-only: the IR block of every exchange the last lowering made.
+    /// Test-only: the rendezvous waits between halves the last lowering made
+    /// ([`Lower::pair_payload`]).
+    pub(crate) static PAIR_WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static EXCHANGE_LOG: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Test-only: for every exchange the last lowering made, its IR block and
     /// instruction and the first instruction of the batch it could join (an
@@ -348,10 +355,14 @@ pub(crate) struct Parts<'a> {
     /// With [`Lower::halves_rendezvous`]: sites downstream of a region's
     /// cycles meet too ([`Options::halves_wide_meet`](super::Options)).
     pub halves_wide_meet: bool,
+    /// [`Options::halves_paired`](super::Options).
+    pub halves_paired: bool,
     /// No lockstep predication in halves ([`Options::halves_free_flow`](super::Options)).
     pub halves_free_flow: bool,
     /// [`Options::halves_exchange`](super::Options).
     pub halves_exchange: u8,
+    /// [`Options::depth_bounds`](super::Options).
+    pub depth_bounds: bool,
     /// See [`Options::narrow_waves`](super::Options).
     pub narrow_waves: bool,
     /// A size query on a writable image asks for level 0, not an undefined
@@ -605,6 +616,14 @@ struct Lower<'a> {
     /// and the per-host-wave count of exchanges that picks the copy.
     epoch_mode: Option<bool>,
     half_epoch: Option<V>,
+    /// Each console wave's two halves wait for each other on group-shared
+    /// words where the group's waves are not together ([`Lower::pair_here`]).
+    pair_on: bool,
+    /// Per IR block, whether every console wave of the group runs it
+    /// together (a vote over one wave is not the same in all of them).
+    group_step: Vec<bool>,
+    /// The words of that rendezvous, once made ([`Lower::pair_prologue`]).
+    pair_words: Option<pair::PairWords>,
     /// Group-shared dwords the exchange sites of their own hold so far, and
     /// how many there are ([`Lower::site_words`]).
     site_dwords: u32,
@@ -997,7 +1016,8 @@ impl<'a> Lower<'a> {
         let root_memory = x.res.scalar.iter().any(|&((b, i), a)| {
             matches!(a.param, MEMORY | USER_DATA)
                 || scalar_root_load(x.native, a, p.blocks[b].insts[i].name())
-        }) || insts().any(|i| i.name().starts_with("image_bvh"));
+        }) || insts()
+            .any(|i| i.name().starts_with("image_bvh") || i.name().starts_with("rt_q_"));
         let mut console_lanes = false;
         let (mut halves, mut halves_refused) = (false, None);
         let mut saveexec_scc = Set::default();
@@ -1246,6 +1266,12 @@ impl<'a> Lower<'a> {
         }
         let (step, cap_escaped, group_scalars) = step_and_cap(p, x.st, halves);
         let one_host_wave = s.threads.is_some_and(|t| t.iter().product::<u32>() <= 32);
+        // Several console waves in whole-wave halves: each wave's halves
+        // wait for each other, since a group barrier needs every wave.
+        let pair_on = halves
+            && x.st.literal
+            && x.halves_paired
+            && s.threads.is_some_and(|t| t.iter().product::<u32>() > 64);
         let meet = (halves && !one_host_wave && x.halves_rendezvous)
             .then(|| meet::meet_regions(p, x.st, &step, x.halves_first_meet, x.halves_wide_meet));
         let mut l = Lower {
@@ -1338,6 +1364,13 @@ impl<'a> Lower<'a> {
             block_ir: Vec::new(),
             epoch_mode: None,
             half_epoch: None,
+            pair_on,
+            group_step: if pair_on {
+                barriers::group_step(p, x.st)
+            } else {
+                Vec::new()
+            },
+            pair_words: None,
             site_dwords: 0,
             sites: 0,
             meet,
@@ -1933,7 +1966,9 @@ impl<'a> Lower<'a> {
         }
         self.find_sections();
         self.inputs()?;
+        self.depth_bounds_prologue()?;
         self.meet_prologue();
+        self.pair_prologue();
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
@@ -2545,6 +2580,9 @@ impl<'a> Lower<'a> {
             let val = self.user(param, dword);
             self.vals.insert(v, val);
             return Ok(val);
+        }
+        if std::env::var_os("TARPON_RT_DEBUG").is_some() {
+            eprintln!("value {} used before defined (block {})", v.0, self.cur);
         }
         Err("a value defined after its use")
     }
@@ -3604,6 +3642,8 @@ impl<'a> Lower<'a> {
                 }
                 let bit = self.boolean(bit, at)?;
                 let (lo, hi) = self.ballot_across_halves(bit, at)?;
+                // A wait for the other half moved the lowering on.
+                let at = if at == self.level { self.cur } else { at };
                 let bits = self.s.m.bin(at, Bin::Or, lo, hi);
                 let zero = self.s.m.i32(0);
                 Ok(self.s.m.cmp(at, pred::NE, bits, zero))
@@ -11778,6 +11818,24 @@ impl<'a> Lower<'a> {
                     (None, Some(&Val::I32(word))) if number => self.lane_bit(qb, word, None),
                     (None, _)
                         if !self.uniform_join(b) && self.no_mask_lane_on_edge(b, &phi.args, n) =>
+                    {
+                        self.s.m.bool(false)
+                    }
+                    // A register that is a lane mask on some edges and a number on this one (a constant, a
+                    // descriptor word the compiler reused the register for), in a join the lanes leave by
+                    // different edges: the lane that takes this edge reads its own bit of the number, as the
+                    // console's wave does while this path is the one that wrote the register (a lane on another
+                    // edge reads that edge's mask; the compiler never reads a register a path of the wave has
+                    // overwritten).
+                    (None, Some(&Val::I32(word)))
+                        if self.console_lanes && !self.x.native.wave64 =>
+                    {
+                        self.lane_bit(qb, word, None)
+                    }
+                    // A descriptor word (a loaded resource constant) the register was reused for: the compiler never
+                    // reads it as a lane mask, so no lane's bit of it is read.
+                    (None, Some(&Val::Missing(_)))
+                        if self.console_lanes && !self.x.native.wave64 =>
                     {
                         self.s.m.bool(false)
                     }

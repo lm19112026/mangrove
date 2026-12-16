@@ -219,6 +219,14 @@ impl Ledger {
         !self.staged.is_empty()
     }
 
+    /// Whether an effect other than a texture staging is queued (a read, an
+    /// arming, declared writes, a refresh).
+    pub(crate) fn has_others(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|e| !matches!(e.effect, Effect::Stage(_)))
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -321,6 +329,11 @@ enum C {
     /// `=check`: reads repeated, and those whose bytes differed.
     Rechecked,
     Differences,
+    /// `TARPON_LEDGER_OVERLAP=1`: landings whose refreshes ran beside the
+    /// staging, and microseconds the landing waited for them after its
+    /// staging.
+    OverlapRuns,
+    OverlapWaitUs,
     /// Preparations that queued an effect (counted at queueing).
     Queued,
 }
@@ -503,35 +516,48 @@ pub(super) fn activate(host: &super::Host, ledger: &Ledger) {
             }
         }
     }
+    // `TARPON_LEDGER_OVERLAP=1`: the refreshes below run on the ledger
+    // helper while this thread stages the textures; both are done before the
+    // declared writes and armings, as without it ([`overlap`]).
+    let beside = if !stages.is_empty() && overlap() {
+        let work: Vec<Vec<RefreshWork>> = ledger
+            .entries
+            .iter()
+            .filter_map(|e| match &e.effect {
+                Effect::Refresh(work) => Some(work.clone()),
+                _ => None,
+            })
+            .collect();
+        (!work.is_empty()).then(|| helper_run(move || run_refreshes(work.iter(), on)))
+    } else {
+        None
+    };
     if !stages.is_empty() {
-        let owned: Vec<staging_behind::Late> = stages.into_iter().cloned().collect();
+        let count = stages.len();
         time(Kind::TextureStage, &mut || {
-            staging_behind::run(host, &owned)
+            staging_behind::run(host, &stages)
         });
         if on {
-            BY_KIND[Kind::TextureStage as usize][0]
-                .fetch_add(owned.len() as u64, Ordering::Relaxed);
+            BY_KIND[Kind::TextureStage as usize][0].fetch_add(count as u64, Ordering::Relaxed);
         }
     }
     // The refreshes of host copies over what this landing wrote
     // (`TARPON_REFRESH_BEHIND=1`): copied from title memory now, after the
     // copy-back, before the declared writes of the flights behind it.
-    let mut refreshes = 0u64;
-    for e in &ledger.entries {
-        if let Effect::Refresh(work) = &e.effect {
-            let t = std::time::Instant::now();
-            for (shadow, ranges) in work {
-                shadow.update_ranges(ranges.as_slice());
-            }
-            refreshes += 1;
-            if on {
-                BY_KIND[Kind::Refresh as usize][1]
-                    .fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
-            }
+    match beside {
+        Some(done) => {
+            add(C::OverlapRuns, 1);
+            let waiting = std::time::Instant::now();
+            done.wait();
+            add(C::OverlapWaitUs, waiting.elapsed().as_micros() as u64);
         }
-    }
-    if on && refreshes > 0 {
-        BY_KIND[Kind::Refresh as usize][0].fetch_add(refreshes, Ordering::Relaxed);
+        None => run_refreshes(
+            ledger.entries.iter().filter_map(|e| match &e.effect {
+                Effect::Refresh(work) => Some(work),
+                _ => None,
+            }),
+            on,
+        ),
     }
     // The declared writes of flights waiting for this landing: the bytes
     // kept or pages armed now, after the copy-back of this flight.
@@ -541,6 +567,15 @@ pub(super) fn activate(host: &super::Host, ledger: &Ledger) {
             let t = std::time::Instant::now();
             for (shadow, address, len, marked) in list {
                 shadow.writing_for(*address, *len, *marked, *owner);
+            }
+            if crate::refresh_verify::on()
+                && let Some((shadow, address, _, _)) = list.first()
+            {
+                crate::refresh_verify::note_ran(crate::refresh_verify::key_of(
+                    std::sync::Arc::as_ptr(shadow) as usize ^ 0x5752,
+                    *address,
+                    list.len(),
+                ));
             }
             writings += 1;
             if on {
@@ -575,6 +610,159 @@ pub(super) fn activate(host: &super::Host, ledger: &Ledger) {
         add(C::Effects, ledger.len() as u64);
         add(C::Bytes, bytes);
         add(C::Us, started.elapsed().as_micros() as u64);
+    }
+}
+
+/// The refreshes of host copies queued for a landing, in order, each timed
+/// and counted when `on`.
+fn run_refreshes<'a>(work: impl Iterator<Item = &'a Vec<RefreshWork>>, on: bool) {
+    let mut refreshes = 0u64;
+    for work in work {
+        let t = std::time::Instant::now();
+        for (shadow, ranges) in work {
+            shadow.update_ranges(ranges.as_slice());
+            crate::pending_landing::remove(
+                std::sync::Arc::as_ptr(shadow) as usize,
+                ranges.as_slice(),
+            );
+            if crate::refresh_verify::on() {
+                let (checked, explained, unexplained, first) =
+                    shadow.verify_ranges(ranges.as_slice());
+                if unexplained > 0 {
+                    crate::refresh_verify::tell(&format!(
+                        "DIFFERS: after its landing copied them, the copy {:#x} differs from title memory in {unexplained} bytes of pages the write tracking says are unchanged ({explained} more in pages changed since; {checked} bytes checked), first at {:#x}",
+                        std::sync::Arc::as_ptr(shadow) as usize,
+                        first.unwrap_or(0)
+                    ));
+                } else if explained > 0 {
+                    crate::refresh_verify::note_explained(explained as u64);
+                }
+            }
+        }
+        if crate::refresh_verify::on()
+            && let Some((shadow, ranges)) = work.first()
+        {
+            crate::refresh_verify::note_ran(crate::refresh_verify::key_of(
+                std::sync::Arc::as_ptr(shadow) as usize,
+                ranges.as_slice().first().map_or(0, |r| r.0),
+                work.len(),
+            ));
+        }
+        refreshes += 1;
+        if on {
+            BY_KIND[Kind::Refresh as usize][1]
+                .fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+    if on && refreshes > 0 {
+        BY_KIND[Kind::Refresh as usize][0].fetch_add(refreshes, Ordering::Relaxed);
+    }
+}
+
+/// `TARPON_LEDGER_OVERLAP=1` (off by default; in-run A/B switch, read per
+/// landing): at a landing whose ledger holds both texture staging and
+/// refreshes of host copies, the refreshes run on a helper thread of their
+/// own while the landing thread stages the textures, and the landing waits
+/// for both before the declared writes, the armings and its signal (a
+/// flight behind waits on the GPU for that signal).
+///
+/// Exact: both only read title memory (after this landing's copy-back, done
+/// before either starts, and with `TARPON_COPY_BACK_ALIAS` its marks too)
+/// and write disjoint objects: the staging writes the textures' staging
+/// space and records their copies on the staging queue, the refreshes write
+/// the host copies' bytes and clear `TARPON_REFRESH_BEHIND`'s pending
+/// ranges (`pending_landing`, a lock of its own). Each takes its own
+/// tracker's changed pages, and the page guards they share are made for
+/// concurrent takes (title threads and the refresh pool fault and take
+/// beside them). Nothing that runs after them starts before both are done.
+static LEDGER_OVERLAP: crate::ab::Switch = crate::ab::Switch::new("TARPON_LEDGER_OVERLAP");
+
+/// [`LEDGER_OVERLAP`] now.
+pub(crate) fn overlap() -> bool {
+    LEDGER_OVERLAP.on()
+}
+
+/// A job handed to the ledger helper: done once [`Done::wait`] returns.
+pub(crate) struct Done(std::sync::Arc<DoneState>);
+
+#[derive(Default)]
+struct DoneState {
+    /// `Some` once the job ended: its panic, if it panicked.
+    ended: std::sync::Mutex<Option<Option<Box<dyn std::any::Any + Send>>>>,
+    cv: std::sync::Condvar,
+}
+
+impl Done {
+    /// Waits for the job; a panic in it is raised again here.
+    pub(crate) fn wait(self) {
+        static HANG: crate::hang::Label =
+            crate::hang::Label("a landing's refreshes on the ledger helper");
+        let _waits = crate::hang::within(&HANG);
+        let mut ended = self.0.ended.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(result) = ended.take() {
+                if let Some(panic) = result {
+                    std::panic::resume_unwind(panic);
+                }
+                return;
+            }
+            ended = self.0.cv.wait(ended).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Runs `job` on the ledger helper thread (started on first use); on this
+/// thread, before returning, where there is none.
+fn helper_run(job: impl FnOnce() + Send + 'static) -> Done {
+    static HELPER: OnceLock<Option<std::sync::Mutex<std::sync::mpsc::Sender<Job>>>> =
+        OnceLock::new();
+    let helper = HELPER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        match std::thread::Builder::new()
+            .name("tarpon-ledger".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            }) {
+            Ok(_) => Some(std::sync::Mutex::new(tx)),
+            Err(error) => {
+                tracing::warn!(%error, "TARPON_LEDGER_OVERLAP: no ledger helper thread; refreshes stay on the landing");
+                None
+            }
+        }
+    });
+    let state = std::sync::Arc::new(DoneState::default());
+    let mine = state.clone();
+    let wrapped: Job = Box::new(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).err();
+        *mine.ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+        mine.cv.notify_all();
+    });
+    let sent = match helper {
+        Some(tx) => tx.lock().unwrap_or_else(|e| e.into_inner()).send(wrapped),
+        None => Err(std::sync::mpsc::SendError(wrapped)),
+    };
+    if let Err(std::sync::mpsc::SendError(job)) = sent {
+        // No helper: run here, in order.
+        job();
+    }
+    Done(state)
+}
+
+/// Runs `beside` on the helper while `first` runs here, then waits for it
+/// (`overlap` false: `first`, then `beside` here).
+#[cfg(test)]
+fn run_beside(overlap: bool, beside: impl FnOnce() + Send + 'static, first: impl FnOnce()) {
+    if overlap {
+        let done = helper_run(beside);
+        first();
+        done.wait();
+    } else {
+        first();
+        beside();
     }
 }
 
@@ -651,6 +839,14 @@ pub(super) fn log(frames: f64, landed_by_preparing: f64) {
             named_backs.join(", ")
         },
     );
+    if LEDGER_OVERLAP.requested() {
+        tracing::info!(
+            "TARPON_LEDGER_OVERLAP: landings whose refreshes ran beside the texture staging {:.1} per frame, the \
+             landing waiting for them after its staging {:.3} ms per frame",
+            per(counts[C::OverlapRuns as usize]),
+            counts[C::OverlapWaitUs as usize] as f64 / 1e3 / frames.max(f64::MIN_POSITIVE),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -665,6 +861,80 @@ mod unit {
         assert_eq!(parse(Some("check")), Mode::Check);
         assert_eq!(parse(Some(" check ")), Mode::Check);
         assert_eq!(parse(Some("1")), Mode::On);
+    }
+
+    #[test]
+    fn the_helper_runs_jobs_and_raises_their_panics() {
+        let ran = std::sync::Arc::new(AtomicU64::new(0));
+        let r = ran.clone();
+        helper_run(move || {
+            r.fetch_add(1, Ordering::AcqRel);
+        })
+        .wait();
+        assert_eq!(ran.load(Ordering::Acquire), 1);
+        let caught = std::panic::catch_unwind(|| {
+            helper_run(|| panic!("a refresh failed")).wait();
+        });
+        assert!(caught.is_err());
+        // The helper lives on after a panicking job.
+        let r = ran.clone();
+        helper_run(move || {
+            r.fetch_add(1, Ordering::AcqRel);
+        })
+        .wait();
+        assert_eq!(ran.load(Ordering::Acquire), 2);
+    }
+
+    /// With the overlap both run at once (each sees the other started),
+    /// and both are done when it returns; without, the staging first, then
+    /// the refreshes, never together.
+    #[test]
+    fn the_overlap_runs_both_together_and_ends_both_before_it_returns() {
+        for overlap in [true, false] {
+            let started = std::sync::Arc::new(AtomicU64::new(0));
+            let done = std::sync::Arc::new(AtomicU64::new(0));
+            let saw_other = std::sync::Arc::new(AtomicU64::new(0));
+            let job = |name: u64| {
+                let (started, done, saw_other) = (started.clone(), done.clone(), saw_other.clone());
+                move || {
+                    started.fetch_add(1, Ordering::AcqRel);
+                    let until = std::time::Instant::now() + std::time::Duration::from_millis(150);
+                    while std::time::Instant::now() < until && started.load(Ordering::Acquire) < 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    if started.load(Ordering::Acquire) == 2 {
+                        saw_other.fetch_add(name, Ordering::AcqRel);
+                    }
+                    done.fetch_add(1, Ordering::AcqRel);
+                }
+            };
+            run_beside(overlap, job(1), job(10));
+            assert_eq!(done.load(Ordering::Acquire), 2, "both done (overlap {overlap})");
+            let seen = saw_other.load(Ordering::Acquire);
+            if overlap {
+                assert_eq!(seen, 11, "each saw the other running");
+            } else {
+                // The first ran alone (and timed out); the second saw it done.
+                assert_eq!(seen, 1, "run one after the other");
+            }
+        }
+    }
+
+    #[test]
+    fn a_panic_in_the_refreshes_beside_the_staging_is_raised_after_the_staging_ran() {
+        let staged = std::sync::Arc::new(AtomicU64::new(0));
+        let s = staged.clone();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_beside(
+                true,
+                || panic!("a refresh failed"),
+                move || {
+                    s.fetch_add(1, Ordering::AcqRel);
+                },
+            );
+        }));
+        assert!(caught.is_err());
+        assert_eq!(staged.load(Ordering::Acquire), 1);
     }
 
     #[test]

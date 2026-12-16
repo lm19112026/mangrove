@@ -608,6 +608,10 @@ static WAITS: [[AtomicU64; 3]; MASKS] = [const { [const { AtomicU64::new(0) }; 3
 static LANDINGS: [[AtomicU64; 3 + KINDS]; MASKS] =
     [const { [const { AtomicU64::new(0) }; 3 + KINDS] }; MASKS];
 
+/// Per binding mask of the FIRST launch that waited for a landing (the one that bound it first), landings counted
+/// (`TARPON_PIPELAND=count`): which reason makes a landing necessary, where several launches waited for it.
+static FIRST_BIND: [AtomicU64; MASKS] = [const { AtomicU64::new(0) }; MASKS];
+
 /// Landings no flight waits for: count and microseconds GPU done -> signal.
 static UNWAITED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -654,9 +658,12 @@ pub(crate) fn note_wait(bind: u8, present: u8, met: bool) {
 /// flights that registered a wait for it (0: none), the microseconds from
 /// the GPU done to the end of its post-GPU work and from there to its
 /// signal, and its ledger's effects.
-pub(crate) fn note_landing(waiters: u8, to_post_us: u64, after_post_us: u64, kinds: LedgerKinds) {
+pub(crate) fn note_landing(waiters: u8, first: u8, to_post_us: u64, after_post_us: u64, kinds: LedgerKinds) {
     if !config().count {
         return;
+    }
+    if waiters != 0 {
+        FIRST_BIND[usize::from(first & 7)].fetch_add(1, Ordering::Relaxed);
     }
     if waiters == 0 {
         UNWAITED[0].fetch_add(1, Ordering::Relaxed);
@@ -705,6 +712,7 @@ pub(crate) fn line(frames: f64) -> Option<String> {
         .map(|r| r.each_ref().map(|c| c.swap(0, Ordering::Relaxed)))
         .collect();
     let unwaited = UNWAITED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let first: Vec<u64> = FIRST_BIND.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
     let total: u64 = waits.iter().map(|w| w[0]).sum();
     let mut w_parts = Vec::new();
     for (m, w) in waits.iter().enumerate() {
@@ -747,7 +755,8 @@ pub(crate) fn line(frames: f64) -> Option<String> {
     }
     Some(format!(
         "pipelined landing per frame (TARPON_PIPELAND=count): GPU waits for a landing {:.2}, by the reasons \
-         that set the value: {}; landings waited for, by their waiters' reasons: {}; landings no flight waited \
+         that set the value: {}; landings waited for, by their waiters' reasons: {}; the reason that bound each \
+         landing first (the first launch to wait for it): {}; landings no flight waited \
          for {:.2}/frame, {:.2} ms per frame GPU done -> signal",
         total as f64 / f,
         if w_parts.is_empty() {
@@ -759,6 +768,15 @@ pub(crate) fn line(frames: f64) -> Option<String> {
             "none".into()
         } else {
             l_parts.join("; ")
+        },
+        {
+            let parts: Vec<String> = first
+                .iter()
+                .enumerate()
+                .filter(|&(_, &n)| n > 0)
+                .map(|(m, &n)| format!("{} {:.2}", mask_name(m), n as f64 / f))
+                .collect();
+            if parts.is_empty() { "none".to_string() } else { parts.join(", ") }
         },
         unwaited[0] as f64 / f,
         unwaited[1] as f64 / 1e3 / f,
@@ -1055,7 +1073,7 @@ mod tests {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         TEST_CONFIG.store(1, Ordering::Release);
         note_wait(BOP, BOP, false);
-        note_landing(BOP, 100, 200, LedgerKinds::default());
+        note_landing(BOP, BOP, 100, 200, LedgerKinds::default());
         assert_eq!(line(1.0), None);
         TEST_CONFIG.store(0, Ordering::Release);
     }
@@ -1068,6 +1086,7 @@ mod tests {
         note_wait(QUEUED, QUEUED, false);
         note_landing(
             BOP,
+            BOP | QUEUED,
             1000,
             3000,
             LedgerKinds {
@@ -1075,7 +1094,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        note_landing(0, 500, 500, LedgerKinds::default());
+        note_landing(0, 0, 500, 500, LedgerKinds::default());
         let l = line(2.0).expect("a line");
         assert!(l.contains("GPU waits for a landing 1.50"), "{l}");
         assert!(
@@ -1090,11 +1109,71 @@ mod tests {
             "{l}"
         );
         assert!(l.contains("armings 1.0"), "{l}");
+        assert!(l.contains("(the first launch to wait for it): bop+queued 0.50"), "{l}");
         assert!(
             l.contains("landings no flight waited for 0.50/frame, 0.50 ms"),
             "{l}"
         );
         // The counters start again.
         assert_eq!(line(1.0), None);
+    }
+}
+
+/// The newest flight in the air with effects queued on its landing, as
+/// `(fence value, queued textures)`; flights are given oldest first.
+pub(crate) fn queued_landing(
+    flights: impl DoubleEndedIterator<Item = (u64, bool, bool)>,
+) -> Option<(u64, bool)> {
+    flights
+        .rev()
+        .find(|&(_, queued, _)| queued)
+        .map(|(v, _, stages)| (v, stages))
+}
+
+#[cfg(test)]
+mod queued_landing_tests {
+    use super::queued_landing;
+
+    #[test]
+    fn an_effect_queued_on_an_older_flight_is_waited_for_by_a_flight_behind_a_newer_one() {
+        // F1 holds a queued refresh (run at its landing); F2, behind it,
+        // queued nothing of its own. A flight prepared behind both reads
+        // what that refresh makes visible: it waits for F1's landing, not
+        // for none (the newest flight's ledger alone said none).
+        let air = [(10u64, true, true), (11, false, false)];
+        assert_eq!(queued_landing(air.into_iter()), Some((10, true)));
+        // The newest with effects wins.
+        let air = [(10u64, true, false), (11, true, false), (12, false, false)];
+        assert_eq!(queued_landing(air.into_iter()), Some((11, false)));
+        // None queued: no wait.
+        let air = [(10u64, false, false), (11, false, false)];
+        assert_eq!(queued_landing(air.into_iter()), None);
+        assert_eq!(queued_landing(std::iter::empty()), None);
+    }
+}
+
+/// `TARPON_REFRESH_BEHIND_PARTS` (diagnostic): which of the two things
+/// `TARPON_REFRESH_BEHIND=1` does run: `defer` (conflicting refreshes
+/// queued on the landing), `shown` (the shown copies' refresh queued, with
+/// `TARPON_PIPELAND=shown`), unset or anything else both. Returns
+/// `(defer, shown)`.
+pub(crate) fn refresh_behind_parts(value: Option<&str>) -> (bool, bool) {
+    match value.map(str::trim) {
+        Some("defer") => (true, false),
+        Some("shown") => (false, true),
+        _ => (true, true),
+    }
+}
+
+#[cfg(test)]
+mod refresh_behind_parts_tests {
+    use super::refresh_behind_parts;
+
+    #[test]
+    fn the_parts_switch_picks_one_half_or_both() {
+        assert_eq!(refresh_behind_parts(None), (true, true));
+        assert_eq!(refresh_behind_parts(Some("defer")), (true, false));
+        assert_eq!(refresh_behind_parts(Some(" shown ")), (false, true));
+        assert_eq!(refresh_behind_parts(Some("both")), (true, true));
     }
 }

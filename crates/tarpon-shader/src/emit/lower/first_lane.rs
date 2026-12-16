@@ -41,8 +41,9 @@
 use std::collections::{HashMap, HashSet};
 
 use super::Parts;
-use crate::gfx10::{Fields, Operand};
+use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Inst, Reg, VCC, Value};
+use crate::structure::Atom;
 
 /// The results (the SGPR value written) of the `v_readfirstlane_b32` reads
 /// of a wave64 program each host half can make by itself (module notes).
@@ -77,18 +78,24 @@ pub(super) fn read_alone(x: &Parts) -> HashSet<Value> {
         phi_def,
         uses,
         phi_uses,
-        params: x.res.params.iter().map(|&(v, _, _)| v).collect(),
+        params: x
+            .res
+            .params
+            .iter()
+            .map(|&(v, _, _)| v)
+            .chain(group_inputs(x))
+            .collect(),
     };
     let mut out = HashSet::new();
     for (b, block) in p.blocks.iter().enumerate() {
-        for inst in &block.insts {
+        for (i, inst) in block.insts.iter().enumerate() {
             if inst.name() != "v_readfirstlane_b32" {
                 continue;
             }
             let Some(&(_, result)) = inst.writes.first() else {
                 continue;
             };
-            if a.alone(b, inst) {
+            if a.alone(b, i, inst) {
                 out.insert(result);
             }
         }
@@ -112,6 +119,24 @@ struct Analysis<'a, 'p> {
     params: HashSet<Value>,
 }
 
+/// The system SGPRs a compute program starts with that are one value in
+/// the whole group (its group ids): each host half gets the same. Not the
+/// thread-group size register, whose wave id differs between waves.
+fn group_inputs(x: &Parts) -> Vec<Value> {
+    let crate::native::StageIo::Cs(cs) = &x.native.io else {
+        return Vec::new();
+    };
+    // COMPUTE_PGM_RSRC2.TG_SIZE_EN.
+    if cs.rsrc2 >> 10 & 1 != 0 {
+        return Vec::new();
+    }
+    x.p.inputs
+        .iter()
+        .filter(|(r, _)| matches!(r, Reg::S(k) if *k < 100))
+        .map(|&(_, v)| v)
+        .collect()
+}
+
 /// Lane masks and other registers a value of the first condition may not be
 /// made from or go to: VCC, M0, EXEC (and what lies past them).
 fn special(code: u8) -> bool {
@@ -123,7 +148,7 @@ impl Analysis<'_, '_> {
         &self.x.p.blocks[at.0].insts[at.1]
     }
 
-    fn alone(&self, b: usize, read: &Inst) -> bool {
+    fn alone(&self, b: usize, i: usize, read: &Inst) -> bool {
         let Fields::Valu(v) = &read.fields else {
             return false;
         };
@@ -136,9 +161,180 @@ impl Analysis<'_, '_> {
         let Some(&(_, result)) = read.writes.first() else {
             return false;
         };
-        !self.on_cycle(b)
-            && self.active_alike(src, exec, &mut HashMap::new())
-            && self.seen_only_inside(result, exec)
+        self.scalar_copy(src, exec)
+            || self.single_thread(b, i)
+            || !self.on_cycle(b)
+                && self.active_alike(src, exec, &mut HashMap::new())
+                && self.seen_only_inside(result, exec)
+    }
+
+    /// Condition 3 (whole, no other): the vector `src` holds, in every lane,
+    /// a scalar each host half computes alike, or a constant: a copy
+    /// (`v_mov_b32 v, s`) made under the read's own EXEC, or one of several
+    /// such copies chosen by branches on scalar tests alone (a phi where
+    /// no lane-dependent branch splits the lanes, [`Analysis::uniform_join`]).
+    /// The read gives that scalar whichever lane it reads, in a host wave
+    /// that runs it at all, so there is no value for a lane outside EXEC to
+    /// see wrong and nothing to check of the result's readers. (The console
+    /// compiler moves a scalar through a VGPR and back to keep it out of a
+    /// register it needs, and selects between such copies.)
+    fn scalar_copy(&self, src: Value, exec: (Value, Value)) -> bool {
+        self.scalar_valued(src, exec, &mut HashMap::new())
+    }
+
+    fn scalar_valued(&self, v: Value, exec: (Value, Value), memo: &mut Memo) -> bool {
+        match memo.get(&v) {
+            Some(&r) => return r.unwrap_or(false),
+            None => memo.insert(v, None),
+        };
+        let r = self.scalar_valued_of(v, exec, memo);
+        memo.insert(v, Some(r));
+        r
+    }
+
+    fn scalar_valued_of(&self, v: Value, exec: (Value, Value), memo: &mut Memo) -> bool {
+        if let Some(&(b, k)) = self.phi_def.get(&v) {
+            let phi = &self.x.p.blocks[b].phis[k];
+            return matches!(phi.reg, Reg::V(_))
+                && self.uniform_join(b)
+                && phi.args.iter().all(|&a| self.scalar_valued(a, exec, memo));
+        }
+        let Some(&at) = self.def.get(&v) else {
+            return false;
+        };
+        let inst = self.inst(at);
+        let Fields::Valu(f) = &inst.fields else {
+            return false;
+        };
+        if inst.name() != "v_mov_b32"
+            || f.dpp.is_some()
+            || f.sdwa.is_some()
+            || f.opsel != 0
+            || f.src.len() != 1
+            || !self.producer_covers_exec(at, exec)
+        {
+            return false;
+        }
+        match f.src[0] {
+            Operand::Const(c) => crate::resource::inline(c).is_some(),
+            Operand::Literal(_) => true,
+            Operand::Scalar { code, dwords: 1 } => {
+                code != NULL
+                    && !special(code)
+                    && inst
+                        .read(Reg::S(code))
+                        .is_some_and(|s| self.scalar_ok(s, &mut HashMap::new()))
+            }
+            // A copy of another such vector.
+            Operand::Vector { reg, dwords: 1 } => inst
+                .read(Reg::V(reg))
+                .is_some_and(|y| self.scalar_valued(y, exec, memo)),
+            _ => false,
+        }
+    }
+
+    /// Whether every lane that reaches the join block `j` came along the
+    /// same edge: no branch whose condition is not made of scalar tests of
+    /// scalars each host half computes alike splits the lanes among `j`'s
+    /// predecessors (one the lanes reach by a back edge counts as split).
+    fn uniform_join(&self, j: usize) -> bool {
+        let (p, st) = (self.x.p, self.x.st);
+        let order = crate::ir::reverse_postorder(&p.blocks);
+        let mut rpo = vec![usize::MAX; p.blocks.len()];
+        for (r, &b) in order.iter().enumerate() {
+            rpo[b] = r;
+        }
+        if p.blocks[j].preds.iter().any(|&q| rpo[q] >= rpo[j]) {
+            return false;
+        }
+        let Some(regions) = super::halves::branch_regions(p, st) else {
+            return false;
+        };
+        regions.iter().all(|(d, region)| {
+            if region[j] || !p.blocks[j].preds.iter().any(|&q| region[q]) {
+                return true;
+            }
+            let crate::structure::LaneExit::Branch { when, .. } = st.exits[*d] else {
+                return true;
+            };
+            st.bools.support(when).iter().all(|a| match *a {
+                Atom::Uniform(scc) => self.def.get(&scc).is_some_and(|&at| {
+                    self.inst(at).reads.iter().all(|&(r, rv)| match r {
+                        Reg::S(code) => !special(code) && self.scalar_ok(rv, &mut HashMap::new()),
+                        Reg::V(_) | Reg::Scc => false,
+                    })
+                }),
+                _ => false,
+            })
+        })
+    }
+
+    /// Condition 4 (whole, no other): the instruction runs in at most one
+    /// thread of the group: its lanes' conditions (the block's, and its
+    /// own guard) hold only where the thread id of a one-row group (`v0`)
+    /// equals a constant. Only the host wave that holds that thread runs
+    /// the block at all, and reads the first lane it has: that thread's.
+    fn single_thread(&self, b: usize, i: usize) -> bool {
+        let st = self.x.st;
+        let crate::native::StageIo::Cs(cs) = &self.x.native.io else {
+            return false;
+        };
+        if cs.threads[1] != 1 || cs.threads[2] != 1 {
+            return false;
+        }
+        let Some(&(_, tid)) = self.x.p.inputs.iter().find(|(r, _)| *r == Reg::V(0)) else {
+            return false;
+        };
+        let (Some(&reach), Some(guard)) = (
+            st.reach.get(b),
+            st.guards.get(b).and_then(|g| g.get(i)).copied(),
+        ) else {
+            return false;
+        };
+        let mut facts = vec![(reach, true)];
+        let mut atoms = st.bools.support(reach);
+        if let Some(g) = guard {
+            facts.push((g, true));
+            atoms.extend(st.bools.support(g));
+        }
+        atoms.into_iter().any(|a| {
+            matches!(a, Atom::Lane(w) if self.compares_thread_id(w, tid))
+                && st.bools.decides(&facts, a) == Some(true)
+        })
+    }
+
+    /// Whether the lane mask `w` is `v_cmp_eq` of the thread id `tid` and a
+    /// constant.
+    fn compares_thread_id(&self, w: Value, tid: Value) -> bool {
+        let Some(&at) = self.def.get(&w) else {
+            return false;
+        };
+        let inst = self.inst(at);
+        let Fields::Valu(f) = &inst.fields else {
+            return false;
+        };
+        let name = inst.name();
+        if !(name.starts_with("v_cmp_eq_") || name.starts_with("v_cmpx_eq_"))
+            || !(name.ends_with("_u32") || name.ends_with("_i32"))
+            || f.dpp.is_some()
+            || f.sdwa.is_some()
+            || f.opsel != 0
+        {
+            return false;
+        }
+        let constant = |op: &Operand| match *op {
+            Operand::Const(c) => crate::resource::inline(c).is_some(),
+            Operand::Literal(_) => true,
+            _ => false,
+        };
+        let id = |op: &Operand| match *op {
+            Operand::Vector { reg, dwords: 1 } => inst.read(Reg::V(reg)) == Some(tid),
+            _ => false,
+        };
+        match f.src.as_slice() {
+            [a, b] => constant(a) && id(b) || id(a) && constant(b),
+            _ => false,
+        }
     }
 
     /// The EXEC value (both dwords) a vector instruction runs under.
@@ -297,17 +493,13 @@ impl Analysis<'_, '_> {
         };
         match &inst.fields {
             Fields::Sop { .. } => {
+                // Counts and finds of a 32-bit number are plain arithmetic;
+                // the 64-bit forms count lanes of a mask.
                 let banned = [
                     "exec",
                     "pc",
                     "getreg",
                     "setreg",
-                    "bcnt",
-                    "ff0",
-                    "ff1",
-                    "flbit",
-                    "wqm",
-                    "quadmask",
                     "movrel",
                     "cbranch",
                     "sendmsg",
@@ -315,7 +507,12 @@ impl Analysis<'_, '_> {
                     "memrealtime",
                     "ttrace",
                 ];
-                !banned.iter().any(|n| name.contains(n)) && reads_ok(memo)
+                let mask_forms = ["bcnt", "ff0", "ff1", "flbit", "wqm", "quadmask"];
+                !mask_forms
+                    .iter()
+                    .any(|n| name.contains(n) && !name.ends_with("_b32"))
+                    && !banned.iter().any(|n| name.contains(n))
+                    && reads_ok(memo)
             }
             Fields::Smem { .. } => {
                 (name.starts_with("s_load_") || name.starts_with("s_buffer_load_"))

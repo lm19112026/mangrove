@@ -43,6 +43,8 @@ struct Shared {
     /// every flight it has in the air and says how many were left (0: none
     /// registered).
     land: AtomicUsize,
+    /// Features the GPU guard dropped (bits of `gpu_guard::feature`).
+    degraded: AtomicU32,
 }
 
 /// The process's gate: the section named after the process, mapped once
@@ -53,6 +55,7 @@ fn shared() -> &'static Shared {
         active: AtomicU32::new(0),
         closing: AtomicU32::new(0),
         land: AtomicUsize::new(0),
+        degraded: AtomicU32::new(0),
     };
     #[cfg(windows)]
     {
@@ -100,6 +103,16 @@ fn map_shared() -> usize {
         }
         MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, size_of::<Shared>()).Value as usize
     }
+}
+
+/// Drops `features` (process-wide); true if one was not dropped before.
+pub(crate) fn degrade(features: u32) -> bool {
+    shared().degraded.fetch_or(features, Ordering::SeqCst) & features != features
+}
+
+/// The features dropped so far.
+pub(crate) fn degraded_mask() -> u32 {
+    shared().degraded.load(Ordering::Relaxed)
 }
 
 std::thread_local! {

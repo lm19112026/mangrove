@@ -13,7 +13,8 @@
 //! that is logged once too.
 //!
 //! One export lookup per process; per frame a few relaxed stores in the
-//! callee and one relaxed load.
+//! callee and one relaxed load; twice a second the picture rows
+//! (`hud_info`).
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -27,6 +28,8 @@ const PATIENCE: Duration = Duration::from_secs(20);
 type Facts = unsafe extern "system" fn(u32, u64, u32, u32);
 type Status = unsafe extern "system" fn() -> u32;
 type Options = unsafe extern "system" fn(u32, u32);
+/// `TarponHudInfo(text, len)`: the picture rows' text.
+type Info = unsafe extern "system" fn(*const u8, u32);
 
 struct Exports {
     facts: Facts,
@@ -35,6 +38,11 @@ struct Exports {
     /// and detail.
     options: Option<Options>,
     why: Option<Status>,
+    /// Absent from an older D3D12: the panel has no picture rows.
+    info: Option<Info>,
+    /// Absent from an older D3D12: its HUD cannot tell generated presents
+    /// from rendered ones.
+    next_generated: Option<unsafe extern "system" fn()>,
 }
 
 fn exports() -> Option<&'static Exports> {
@@ -54,15 +62,31 @@ fn exports() -> Option<&'static Exports> {
                 let status = GetProcAddress(module, c"TarponHudStatus".as_ptr().cast())?;
                 let options = GetProcAddress(module, c"TarponHudOptions".as_ptr().cast());
                 let why = GetProcAddress(module, c"TarponHudWhy".as_ptr().cast());
+                let info = GetProcAddress(module, c"TarponHudInfo".as_ptr().cast());
+                let next_generated =
+                    GetProcAddress(module, c"TarponNextPresentGenerated".as_ptr().cast());
                 Some(Exports {
                     facts: std::mem::transmute::<Raw, Facts>(facts),
                     status: std::mem::transmute::<Raw, Status>(status),
                     options: options.map(|f| std::mem::transmute::<Raw, Options>(f)),
                     why: why.map(|f| std::mem::transmute::<Raw, Status>(f)),
+                    info: info.map(|f| std::mem::transmute::<Raw, Info>(f)),
+                    next_generated: next_generated
+                        .map(|f| std::mem::transmute::<Raw, unsafe extern "system" fn()>(f)),
                 })
             }
         })
         .as_ref()
+}
+
+/// The next swap chain present is one of frame generation's in-between
+/// pictures, not a rendered frame: the HUD counts it apart. Call right
+/// before that `Present`.
+pub fn next_present_generated() {
+    if let Some(f) = exports().and_then(|e| e.next_generated) {
+        // SAFETY: our D3D12's export: one relaxed store.
+        unsafe { f() };
+    }
 }
 
 /// What became of the panel, for the log: `Some(reason)` once it is known
@@ -126,6 +150,11 @@ pub fn frame(generated: u64, fg_mode: &str, fg_per_frame: u32) {
     }
     if !wanted {
         return;
+    }
+    // The picture rows, twice a second at most.
+    if let (Some(info), Some(rows)) = (e.info, crate::hud_info::rows_if_due()) {
+        // SAFETY: our D3D12's export: copies `len` bytes.
+        unsafe { info(rows.as_ptr(), rows.len() as u32) };
     }
     // SAFETY: our D3D12's export: one relaxed load.
     match unsafe { (e.status)() } {

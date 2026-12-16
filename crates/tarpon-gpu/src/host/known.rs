@@ -177,6 +177,11 @@ impl HostList {
                         start as usize,
                         (start + len) as usize,
                     );
+                    w.tag(
+                        start as usize,
+                        (start + len) as usize,
+                        crate::landfirst::tag::COPY_BACK_WHOLE,
+                    );
                 });
             }
         }
@@ -192,9 +197,13 @@ impl HostList {
             let known = d.texture_backs.iter().all(|b| {
                 let (from, to) = b.range();
                 match Self::known_landing_write(holds.as_deref_mut(), from, to, w, back_in_place) {
-                    Ok(None) => true,
+                    Ok(None) => {
+                        w.tag(from, to, crate::landfirst::tag::TEXTURE_BACK);
+                        true
+                    }
                     Ok(Some(_)) => {
                         w.in_place();
+                        w.tag(from, to, crate::landfirst::tag::TEXTURE_BACK);
                         true
                     }
                     Err(why) => {
@@ -212,6 +221,7 @@ impl HostList {
         }
         if !d.footprint_backs.is_empty() {
             let known = d.footprint_backs.iter().all(|&(from, to)| {
+                w.tag(from, to, crate::landfirst::tag::FOOTPRINT_BACK);
                 Self::known_landing_write(holds.as_deref_mut(), from, to, w, false).is_ok()
             });
             if !known {
@@ -223,11 +233,12 @@ impl HostList {
             let to = at.saturating_add(bytes);
             if bottom_of_pipe {
                 match Self::known_landing_write(holds.as_deref_mut(), at, to, w, in_place) {
-                    Ok(None) => {}
+                    Ok(None) => w.tag(at, to, crate::landfirst::tag::BOP_VALUE),
                     Ok(Some(why)) => {
                         // Read in place, taken as known: the flight behind
                         // waits for this landing on the GPU.
                         w.in_place();
+                        w.tag(at, to, crate::landfirst::tag::BOP_IN_PLACE);
                         if !dry {
                             super::overlap::note_in_place(at, bytes, what, why);
                         }
@@ -236,6 +247,7 @@ impl HostList {
                         if !dry {
                             super::overlap::note_in_place(at, bytes, what, why);
                         }
+                        w.tag(at, to, crate::landfirst::tag::BOP_VALUE);
                         unknown(Unknown::BottomOfPipe, w)?;
                         w.span(at, to);
                     }
@@ -255,14 +267,42 @@ impl HostList {
                     (std::sync::Arc::as_ptr(shadow) as usize, shadow.range());
                 if shadow.is_aliased() && !shadow.has_widened() {
                     if *marked {
-                        w.span(start as usize, (start + size) as usize);
+                        w.span_tag(
+                            start as usize,
+                            (start + size) as usize,
+                            super::flight::gpustage_census::TAG_INPLACE_MARKED,
+                        );
+                        w.tag(
+                            start as usize,
+                            (start + size) as usize,
+                            crate::landfirst::tag::MARKED_COPY,
+                        );
                     } else {
-                        w.span(*address, address.saturating_add(*len));
+                        w.span_tag(
+                            *address,
+                            address.saturating_add(*len),
+                            super::flight::gpustage_census::TAG_INPLACE_DECLARED,
+                        );
+                        w.tag(
+                            *address,
+                            address.saturating_add(*len),
+                            crate::landfirst::tag::DECLARED,
+                        );
                     }
                 } else if *marked {
                     w.whole(copy, start as usize, (start + size) as usize);
+                    w.tag(
+                        start as usize,
+                        (start + size) as usize,
+                        crate::landfirst::tag::MARKED_COPY,
+                    );
                 } else {
                     w.declared(copy, *address, address.saturating_add(*len));
+                    w.tag(
+                        *address,
+                        address.saturating_add(*len),
+                        crate::landfirst::tag::DECLARED,
+                    );
                 }
             }
         }

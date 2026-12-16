@@ -24,6 +24,12 @@ impl Lower<'_> {
             return Err("an image access with tfe or lwe");
         }
         let name = inst.name();
+        if crate::rtcand::is_candidate_op(name) {
+            return self.candidate_op(inst, b, i);
+        }
+        if crate::rtlower::is_query(name) {
+            return self.bvh_query(inst, b, i);
+        }
         if name.starts_with("image_bvh") {
             return self.bvh(inst, b, i);
         }

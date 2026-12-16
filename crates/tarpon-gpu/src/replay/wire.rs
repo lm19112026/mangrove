@@ -338,6 +338,36 @@ wire_enum! {
     }
 }
 
+wire_struct! {
+    /// One geometry description of a bottom-level build (`D3D12_RAYTRACING_GEOMETRY_DESC`, as its fields).
+    RtGeometry {
+        kind: u32,
+        flags: u32,
+        transform: u64,
+        index_format: u32,
+        vertex_format: u32,
+        index_count: u32,
+        vertex_count: u32,
+        index_va: u64,
+        vertex_va: u64,
+        stride: u64,
+    }
+}
+
+wire_struct! {
+    /// A builder call: bottom level (`top` false: `geometries` named) or top level (`count` instances at `descs`).
+    RtBuild {
+        top: bool,
+        update: bool,
+        dest: u64,
+        source: u64,
+        flags: u32,
+        count: u32,
+        descs: u64,
+        geometries: Vec<RtGeometry>,
+    }
+}
+
 wire_enum! {
     /// A command of a list, objects by id, views by what they hold.
     Cmd {
@@ -374,12 +404,15 @@ wire_enum! {
         31 Indirect { signature: u32, most: u32, args: u32, at: u64, count: u32, count_at: u64 },
         32 WriteImmediate { all: Vec<(Va, u32, i32)> },
         33 DepthBounds { min: f32, max: f32 },
+        /// A call into the title's acceleration-structure builder (not a D3D12 call: `TARPON_RT_METAL`'s recorder
+        /// notes it where the title made it, for the replay's Metal builds).
+        34 RtBuild { build: RtBuild },
     }
 }
 
 /// The highest kind number of [`Cmd`].
 #[cfg(test)]
-const LAST_CMD: u8 = 33;
+const LAST_CMD: u8 = 34;
 
 impl Cmd {
     /// The commands of a list's bytes.
@@ -830,6 +863,29 @@ pub(crate) mod tests {
             Cmd::DepthBounds {
                 min: 0.25,
                 max: 0.75,
+            },
+            Cmd::RtBuild {
+                build: RtBuild {
+                    top: false,
+                    update: true,
+                    dest: 0x1000,
+                    source: 0x1000,
+                    flags: 0x2b,
+                    count: 1,
+                    descs: 0x2000,
+                    geometries: vec![RtGeometry {
+                        kind: 0,
+                        flags: 1,
+                        transform: 0,
+                        index_format: 57,
+                        vertex_format: 6,
+                        index_count: 6,
+                        vertex_count: 4,
+                        index_va: 0x3000,
+                        vertex_va: 0x4000,
+                        stride: 12,
+                    }],
+                },
             },
         ]
     }

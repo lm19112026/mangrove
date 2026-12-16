@@ -198,6 +198,8 @@ pub fn timed(c: C) -> Option<Timed> {
 
 impl Drop for Timed {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        crate::gap_trace::span(crate::gap_trace::Label::C(self.0), self.1, Instant::now());
         COUNT[self.0 as usize].fetch_add(self.1.elapsed().as_nanos() as u64, Relaxed);
     }
 }
@@ -212,15 +214,35 @@ pub fn now() -> Option<Instant> {
 #[inline]
 pub fn since(c: C, since: Option<Instant>) {
     if let Some(t) = since {
+        #[cfg(windows)]
+        crate::gap_trace::span(crate::gap_trace::Label::C(c), t, Instant::now());
         COUNT[c as usize].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
     }
 }
+
+/// `host::Phase`'s names, for the gap trace.
+#[cfg(windows)]
+const PHASE_NAMES: [&str; 8] = [
+    "prep: evicting",
+    "prep: heap sync",
+    "prep: uploads",
+    "prep: list steps",
+    "prep: preludes",
+    "prep: refreshes",
+    "prep: landing early",
+    "prep: other",
+];
 
 /// The submit worker's preparing phase `phase` (`host::Phase` as a number)
 /// took `ns`.
 #[inline]
 pub(crate) fn phase(phase: usize, ns: u64) {
     if prof_on() && phase < 8 {
+        #[cfg(windows)]
+        crate::gap_trace::lately(
+            crate::gap_trace::Label::S(PHASE_NAMES[phase]),
+            std::time::Duration::from_nanos(ns),
+        );
         COUNT[C::PrepEvicting as usize + phase].fetch_add(ns, Relaxed);
     }
 }

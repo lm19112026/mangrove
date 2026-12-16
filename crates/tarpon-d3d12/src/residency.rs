@@ -46,6 +46,20 @@ struct State {
     lane_set: Handle,
     lane_pending: Vec<Handle>,
     lane_failed: bool,
+    /// The same for the staging lane (`lanes::STAGING`).
+    stage_set: Handle,
+    stage_pending: Vec<Handle>,
+    stage_failed: bool,
+}
+
+/// A lane's own set, what it still lacks and whether it failed
+/// (`lane` 1: the second lane's; the staging lane's otherwise).
+fn lane_fields(s: &mut State, lane: usize) -> (&mut Handle, &mut Vec<Handle>, &mut bool) {
+    if lane == crate::lanes::STAGING {
+        (&mut s.stage_set, &mut s.stage_pending, &mut s.stage_failed)
+    } else {
+        (&mut s.lane_set, &mut s.lane_pending, &mut s.lane_failed)
+    }
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -60,10 +74,45 @@ static STATE: Mutex<State> = Mutex::new(State {
     lane_set: 0,
     lane_pending: Vec::new(),
     lane_failed: false,
+    stage_set: 0,
+    stage_pending: Vec::new(),
+    stage_failed: false,
 });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One line on what the residency sets hold and lack, for the report of a
+/// failed command buffer: per set (the one and the tiles'), the additions
+/// that wait for the next flush, what the second lane's set lacks yet
+/// (`lane_pending`), whether that set is made, and what is let go and not
+/// out of the set yet. A set another thread holds (a commit takes 100 ms or
+/// more with thousands of additions) is told as busy, never waited for.
+pub(crate) fn summary() -> String {
+    fn one(name: &str, m: &Mutex<State>) -> String {
+        match m.try_lock() {
+            Ok(s) => describe(name, &s),
+            Err(std::sync::TryLockError::Poisoned(e)) => describe(name, &e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                format!("{name} set busy (a commit or a flush holds it)")
+            }
+        }
+    }
+    format!("residency: {}; {}", one("the", &STATE), one("tiles'", &TILES))
+}
+
+fn describe(name: &str, s: &State) -> String {
+    format!(
+        "{name} set {}: {} additions pending, {} let go and kept, {} in limbo; second lane's set {}, lacking {}{}",
+        if s.set == 0 { "not made" } else { "made" },
+        s.pending.len(),
+        s.retired.len(),
+        s.limbo.len(),
+        if s.lane_set == 0 { "not made" } else { "made" },
+        s.lane_pending.len(),
+        if s.lane_failed { " (failed)" } else { "" },
+    )
 }
 
 /// The lane's residency set (`State::set`, or the second lane's own):
@@ -71,7 +120,11 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 /// is made (residency off, or the lane has no set yet).
 pub(crate) fn set_of(lane: usize) -> Handle {
     let s = state();
-    if lane == 1 { s.lane_set } else { s.set }
+    match lane {
+        crate::lanes::STAGING => s.stage_set,
+        1 => s.lane_set,
+        _ => s.set,
+    }
 }
 
 /// The tiles' set ([`TILES`]): what the placement heaps and the sparse
@@ -133,6 +186,9 @@ static TILES: Mutex<State> = Mutex::new(State {
     lane_set: 0,
     lane_pending: Vec::new(),
     lane_failed: false,
+    stage_set: 0,
+    stage_pending: Vec::new(),
+    stage_failed: false,
 });
 
 fn tiles() -> std::sync::MutexGuard<'static, State> {
@@ -193,8 +249,13 @@ pub(crate) fn leave_tiles(gpu: &Gpu, h: Handle) {
             }
             match submit::ticket() {
                 // Still pending: no work reached it (every mapping and
-                // submission adds what is pending first).
-                Some(ticket) if !was_pending => {
+                // submission adds what is pending first), unless
+                // `TARPON_D3D12_RELEASE_GATE=1` says it may have, as in
+                // [`release`].
+                Some(ticket) if !was_pending || crate::pool_gate::on() => {
+                    if was_pending {
+                        crate::pool_gate::PENDING_DEFERRED.fetch_add(1, Ordering::Relaxed);
+                    }
                     // SAFETY: our live object; [`flush`] drops this
                     // reference.
                     unsafe { (gpu.wm.NSObject_retain)(h) };
@@ -248,10 +309,53 @@ fn flush_tiles(gpu: &Gpu, done: u64, promoting: Option<Promotion>) {
     }
 }
 
+/// Whether a value of a diagnostic switch asks for it (`1`).
+fn asks(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// `TARPON_RESIDENCY_EAGER=1` (diagnostic, off by default): every addition
+/// is committed to both lanes' sets at once, so nothing is ever "added but
+/// not yet committed" when a list that reaches it is committed. If a fault
+/// goes away with it, the cause is the timing of residency commits, and the
+/// real fix is the order, not this.
+fn eager() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = asks(std::env::var("TARPON_RESIDENCY_EAGER").ok().as_deref());
+        if on {
+            eprintln!("tarpon-d3d12: every addition to the residency sets is committed at once (TARPON_RESIDENCY_EAGER=1)");
+        }
+        on
+    })
+}
+
+/// `TARPON_RESIDENCY_COMMIT_WAIT=1` (diagnostic, off by default): before a
+/// command buffer is committed, both sets are flushed whether or not
+/// anything is pending, both lanes' sets are brought up to date, and a
+/// commit in progress on either set is waited for.
+fn commit_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = asks(std::env::var("TARPON_RESIDENCY_COMMIT_WAIT").ok().as_deref());
+        if on {
+            eprintln!("tarpon-d3d12: a command buffer waits for every residency commit and brings both lanes' sets up to date (TARPON_RESIDENCY_COMMIT_WAIT=1)");
+        }
+        on
+    })
+}
+
 /// `h` joins the set at the next submission.
 pub(crate) fn add(h: Handle) {
     if h != 0 {
         state().pending.push(h);
+        if eager()
+            && let Some(g) = gpu()
+        {
+            flush(g);
+            flush_lane(g, 1);
+            flush_lane(g, crate::lanes::STAGING);
+        }
     }
 }
 
@@ -292,6 +396,15 @@ pub(crate) fn release(gpu: &Gpu, h: Handle) {
     }
     match ticket {
         Some(t) if !(was_pending && active) => s.retired.push((h, in_set, t)),
+        // `TARPON_D3D12_RELEASE_GATE=1`: pending is no proof that no work
+        // reached it. A submission adds what is pending when it is executed,
+        // but is encoded after that: a view or other object made while it
+        // was encoded is pending in the work it commits, until the next
+        // submission's flush. It waits for that work as any other.
+        Some(t) if crate::pool_gate::on() => {
+            crate::pool_gate::PENDING_DEFERRED.fetch_add(1, Ordering::Relaxed);
+            s.retired.push((h, false, t));
+        }
         _ => {
             if in_set {
                 apply(gpu, &mut s, &[h], true);
@@ -312,6 +425,9 @@ pub(crate) fn leave(gpu: &Gpu, h: Handle) {
     if h == 0 {
         return;
     }
+    // An allocation early command buffers of ray-tracing work may name goes
+    // (`preencode`).
+    crate::preencode::moved();
     // SAFETY: our live object; `release` drops this reference.
     unsafe { (gpu.wm.NSObject_retain)(h) };
     release(gpu, h);
@@ -339,6 +455,36 @@ pub(crate) fn release_alias(at: usize, len: usize) {
 /// per-submission residency-set commits on the hot submit path.
 pub(crate) fn flush(gpu: &Gpu) {
     flush_inner(gpu, false);
+}
+
+/// Whether additions wait for a flush: what a command buffer about to be
+/// committed must not leave behind ([`flush_before_commit`]).
+pub(crate) fn needs_flush_before_commit() -> bool {
+    pending_len() != 0
+}
+
+/// The residency sets take in what was made since the last flush, for a
+/// command buffer of lane `lane` that is about to be committed: its
+/// encoding made allocations (argument chunks) after the flush at the head
+/// of its submission. The second lane's set gets them too.
+pub(crate) fn flush_before_commit(gpu: &Gpu, lane: usize) {
+    if !active() {
+        return;
+    }
+    if commit_wait() {
+        // Both sets' commits in progress finish first (their locks), then
+        // everything pending joins, on both lanes.
+        drop(tiles());
+        drop(state());
+        flush(gpu);
+        flush_lane(gpu, 1);
+        flush_lane(gpu, crate::lanes::STAGING);
+        return;
+    }
+    if needs_flush_before_commit() {
+        flush(gpu);
+    }
+    flush_lane(gpu, lane);
 }
 
 /// Drains all retired allocations and aliases whose GPU work has completed,
@@ -550,30 +696,33 @@ fn mirror(
     for h in remove {
         members.remove(h);
     }
-    if s.lane_set == 0 || s.lane_failed {
-        return;
-    }
-    s.lane_pending.extend_from_slice(add);
-    let mut gone = Vec::new();
-    for &h in remove {
-        match s.lane_pending.iter().position(|&p| p == h) {
-            Some(i) => {
-                s.lane_pending.swap_remove(i);
-            }
-            None => gone.push(h),
+    for lane in [1, crate::lanes::STAGING] {
+        let (set, pending, failed) = lane_fields(s, lane);
+        if *set == 0 || *failed {
+            continue;
         }
-    }
-    if gone.is_empty() {
-        return;
-    }
-    let queue = crate::lanes::metal_queue(gpu, 1);
-    // SAFETY: our device, the lane's queue and set; the allocations are
-    // live (a removal comes before its release).
-    if let Err(why) = unsafe { msc.residency(gpu.device, queue, &mut s.lane_set, &[], &gone) } {
-        eprintln!(
-            "tarpon-d3d12: {which} residency set of the second Metal queue failed a removal ({why})"
-        );
-        s.lane_failed = true;
+        pending.extend_from_slice(add);
+        let mut gone = Vec::new();
+        for &h in remove {
+            match pending.iter().position(|&p| p == h) {
+                Some(i) => {
+                    pending.swap_remove(i);
+                }
+                None => gone.push(h),
+            }
+        }
+        if gone.is_empty() {
+            continue;
+        }
+        let queue = crate::lanes::metal_queue(gpu, lane);
+        // SAFETY: our device, the lane's queue and set; the allocations are
+        // live (a removal comes before its release).
+        if let Err(why) = unsafe { msc.residency(gpu.device, queue, set, &[], &gone) } {
+            eprintln!(
+                "tarpon-d3d12: {which} residency set of a second Metal queue failed a removal ({why})"
+            );
+            *failed = true;
+        }
     }
 }
 
@@ -581,32 +730,47 @@ fn mirror(
 /// what the first lane's hold and they lack yet (made with all of it, and
 /// added to the lane's queue, the first time).
 pub(crate) fn flush_lane(gpu: &Gpu, lane: usize) {
-    if lane == 0 || !crate::lanes::active() {
+    flush_lane_one(gpu, lane);
+    // `TARPON_STAGING_LANE_EAGER=1`: the staging lane's sets are made with
+    // the compute lane's, before any staging copy.
+    if lane == 1 && crate::lanes::staging_eager() && crate::lanes::staging_active() {
+        flush_lane_one(gpu, crate::lanes::STAGING);
+    }
+}
+
+fn flush_lane_one(gpu: &Gpu, lane: usize) {
+    if lane == 0 || !crate::lanes::active() || (lane == crate::lanes::STAGING && !crate::lanes::staging_active()) {
         return;
     }
     let Some(msc) = gpu.msc else { return };
     let queue = crate::lanes::metal_queue(gpu, lane);
     for (state, which) in [(&STATE, "the"), (&TILES, "the tiles'")] {
         let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.set == 0 || s.failed || s.lane_failed {
+        if s.set == 0 || s.failed {
             continue;
         }
-        let add: Vec<Handle> = if s.lane_set == 0 {
-            s.lane_pending.clear();
-            s.members
-                .as_ref()
-                .map(|m| m.iter().copied().collect())
-                .unwrap_or_default()
-        } else if s.lane_pending.is_empty() {
+        let members: Vec<Handle> = s
+            .members
+            .as_ref()
+            .map(|m| m.iter().copied().collect())
+            .unwrap_or_default();
+        let (set, pending, failed) = lane_fields(&mut s, lane);
+        if *failed {
+            continue;
+        }
+        let add: Vec<Handle> = if *set == 0 {
+            pending.clear();
+            members
+        } else if pending.is_empty() {
             continue;
         } else {
-            std::mem::take(&mut s.lane_pending)
+            std::mem::take(pending)
         };
-        let first = s.lane_set == 0;
+        let first = *set == 0;
         let started = std::time::Instant::now();
         // SAFETY: our device, the lane's queue and set; the allocations are
         // live (removals reach this set before their release).
-        let done = unsafe { msc.residency(gpu.device, queue, &mut s.lane_set, &add, &[]) };
+        let done = unsafe { msc.residency(gpu.device, queue, set, &add, &[]) };
         let took = started.elapsed();
         match done {
             Ok(()) if first => eprintln!(
@@ -624,8 +788,76 @@ pub(crate) fn flush_lane(gpu: &Gpu, lane: usize) {
                 eprintln!(
                     "tarpon-d3d12: no {which} residency set for the second Metal queue ({why})"
                 );
-                s.lane_failed = true;
+                *failed = true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_lane_has_its_own_set_fields() {
+        let mut s = State::default();
+        *lane_fields(&mut s, 1).0 = 7;
+        *lane_fields(&mut s, crate::lanes::STAGING).0 = 9;
+        lane_fields(&mut s, 1).1.push(1);
+        assert_eq!((s.lane_set, s.stage_set), (7, 9));
+        assert_eq!((s.lane_pending.len(), s.stage_pending.len()), (1, 0));
+        assert!(!s.lane_failed && !s.stage_failed);
+    }
+
+    #[test]
+    fn describe_tells_what_a_set_lacks() {
+        let mut s = State::default();
+        assert_eq!(
+            describe("the", &s),
+            "the set not made: 0 additions pending, 0 let go and kept, 0 in limbo; second lane's set not made, lacking 0"
+        );
+        s.set = 7;
+        s.lane_set = 9;
+        s.pending = vec![1, 2, 3];
+        s.lane_pending = vec![4, 5];
+        s.lane_failed = true;
+        assert_eq!(
+            describe("tiles'", &s),
+            "tiles' set made: 3 additions pending, 0 let go and kept, 0 in limbo; second lane's set made, lacking 2 (failed)"
+        );
+    }
+
+    #[test]
+    fn an_addition_waits_for_the_flush_a_commit_makes() {
+        // Nothing waits where nothing was added; an addition (a chunk made
+        // while a command buffer was encoded) asks for the flush.
+        let before = pending_len();
+        add(0x7f00_0000_1000);
+        assert!(needs_flush_before_commit());
+        assert_eq!(pending_len(), before + 1);
+        let mut s = state();
+        let i = s.pending.iter().position(|&h| h == 0x7f00_0000_1000).unwrap();
+        s.pending.swap_remove(i);
+    }
+
+    #[test]
+    fn the_diagnostic_switches_ask_for_exactly_one() {
+        assert!(asks(Some("1")));
+        assert!(asks(Some(" 1 ")));
+        assert!(!asks(Some("0")));
+        assert!(!asks(Some("")));
+        assert!(!asks(None));
+    }
+
+    #[test]
+    fn summary_does_not_wait_for_a_set_another_thread_holds() {
+        // A commit holds the set for 100 ms and more: a report of a failed
+        // command buffer, made on the completion thread, must not queue
+        // behind it.
+        let held = TILES.lock().unwrap_or_else(|e| e.into_inner());
+        let text = summary();
+        drop(held);
+        assert!(text.contains("tiles' set busy"), "{text}");
+        assert!(text.starts_with("residency: the set"), "{text}");
     }
 }

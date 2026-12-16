@@ -27,7 +27,7 @@ impl Rect {
 }
 
 /// The panel's width at scale 1.
-pub const WIDTH: f64 = 340.0;
+pub const WIDTH: f64 = 400.0;
 /// The corner radius at scale 1.
 pub const RADIUS: f64 = 8.0;
 /// The gap between the panel and the window's edge at scale 1.
@@ -52,6 +52,8 @@ pub struct Geometry {
 fn line_height(id: Id) -> f64 {
     match id {
         Id::Slowest => 28.0,
+        // The picture rows may take two lines.
+        Id::Picture | Id::Present | Id::Hdr | Id::Edr | Id::Rt | Id::Rays | Id::Light => 28.0,
         Id::Machine => 12.0,
         _ => 14.0,
     }

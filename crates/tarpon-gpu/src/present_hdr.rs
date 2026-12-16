@@ -184,6 +184,21 @@ pub(crate) fn plane_space(word: u64) -> i32 {
     }
 }
 
+/// Diagnostics, `TARPON_PRESENT_HDR_LAYER=sdr` (default `pq`): the title
+/// still renders HDR10 (it is told HDR is on) but the layer is left SDR, with
+/// no EDR, so what the display path adds to the GPU time can be told from what
+/// the title's HDR output costs. The picture is wrong (PQ codes shown as sRGB).
+pub fn layer_keeps_edr() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        layer_keeps_edr_for(std::env::var("TARPON_PRESENT_HDR_LAYER").ok().as_deref())
+    })
+}
+
+fn layer_keeps_edr_for(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("sdr" | "off" | "0"))
+}
+
 /// The colour space the swap chain is set to for a picture of swap `format`
 /// whose plane is in `plane_space`: the plane's own where the format can
 /// carry it (HDR10 in 10 or 16 bits, scRGB in 16), else SDR. A 10-bit plane
@@ -222,6 +237,14 @@ mod tests {
         assert_eq!(resolve(Request::Auto, || None), Mode::Off);
         assert_eq!(resolve(Request::Pq, || None), Mode::Pq);
         assert_eq!(resolve(Request::Off, || Some(16.0)), Mode::Off);
+    }
+
+    #[test]
+    fn the_layer_keeps_edr_unless_diagnostics_say_sdr() {
+        assert!(layer_keeps_edr_for(None));
+        assert!(layer_keeps_edr_for(Some("pq")));
+        assert!(!layer_keeps_edr_for(Some("sdr")));
+        assert!(!layer_keeps_edr_for(Some(" off ")));
     }
 
     #[test]

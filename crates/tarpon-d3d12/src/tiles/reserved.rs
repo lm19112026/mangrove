@@ -255,6 +255,9 @@ pub(crate) fn signal_for_exit(gpu: &Gpu) -> usize {
     if let Some(l) = crate::lanes::second() {
         queues.push(l.queue);
     }
+    if let Some(l) = crate::lanes::third() {
+        queues.push(l.queue);
+    }
     let mut n = 0;
     for q in queues {
         // SAFETY: our live queue; the event is its tiles event.
@@ -345,6 +348,13 @@ impl Drop for Reserved {
             residency::leave_tiles(g, self.sparse.buffer);
             self.api.buffer_release(g, &self.sparse);
         }
+        super::alias::reserved_dropped(
+            self.map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .map(Mapped::key),
+        );
         // The heaps its tiles hold go after the buffer (the fields drop
         // after this).
     }
@@ -1104,8 +1114,17 @@ fn mapped(
             // Behind everything before it, what is held too
             // (`TarponExecuteHeld`): done before the pages change.
             let started = std::time::Instant::now();
-            submit::wait_for_release();
-            submit::wait_idle();
+            submit::wait_for_release_mapping();
+            // Bounded: work that waits on the GPU for a landing that waits
+            // for this encoder lock must not stall the machine (a GPU wait
+            // held a presentable surface until WindowServer's watchdog,
+            // 2026-12-15). Not a normal run: told loudly.
+            let left = submit::wait_idle_for(std::time::Duration::from_secs(5));
+            if left != 0 {
+                eprintln!(
+                    "tarpon-d3d12: a tile mapping waited 5 s on the CPU for the work before it ({left} command buffers still in flight): it goes on (a landing that the work waits for is stuck)"
+                );
+            }
             behind = started.elapsed();
         }
         // An event boundary's signal of an earlier value comes first
@@ -1150,7 +1169,7 @@ fn mapped(
     // done, waited for here before `after`), and the other lane's later work
     // behind the mapping (it waits for the tiles event to reach `signal`).
     let others = if !on_cpu && !no_hazard && crate::lanes::active() {
-        crate::lanes::mark_others(gpu, 0)
+        crate::lanes::mark_for_mapping(gpu, 0, GATE.load(Ordering::Acquire) != 0)
     } else {
         Vec::new()
     };
@@ -1203,7 +1222,13 @@ fn mapped(
         && crate::lanes::active()
         && let Some(event) = api.event(gpu.queue)
     {
-        crate::lanes::others_wait(gpu, 0, event, signal);
+        crate::lanes::wait_for_mapping(
+            gpu,
+            0,
+            GATE.load(Ordering::Acquire) != 0,
+            event,
+            signal,
+        );
     }
     let number = MAPPINGS[0].fetch_add(1, Ordering::Relaxed) + 1;
     MAPPINGS[1].fetch_add(changed.len() as u64, Ordering::Relaxed);
@@ -1234,10 +1259,12 @@ fn mapped(
     MAPPINGS[2].fetch_add(u64::from(no_hazard), Ordering::Relaxed);
     let mut old = Vec::new();
     for (tile, to) in changed {
+        let now = to.as_ref().map(Mapped::key);
         let was = match to {
             Some(m) => table.insert(tile, m),
             None => table.remove(&tile),
         };
+        super::alias::map_changed(was.as_ref().map(Mapped::key), now);
         old.extend(was.map(|m| m._heap));
     }
     drop(table);
@@ -1291,17 +1318,100 @@ pub(crate) fn prime_zeros(gpu: &'static Gpu, queue: Handle) {
     api.buffer_release(gpu, &sparse);
 }
 
-/// Whether `ID3D12CommandQueue::Wait` puts an event boundary on the GPU
-/// (`TARPON_D3D12_WAIT_BOUNDARY=1`, off by default; [`boundary`]).
-pub(crate) fn wait_boundary() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+/// What `TARPON_D3D12_WAIT_BOUNDARY` says.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BoundaryMode {
+    Off,
+    /// `1`: at every `Wait`.
+    Always,
+    /// `cond`: at a `Wait` of the title's only while some heap tile has two
+    /// addresses ([`super::alias`]) and work was submitted since the last
+    /// boundary on that lane. The direct memory's waits for writers of pages
+    /// shown twice (`TARPON_DIRECT_ALIASES`) do not call `Wait` in this mode:
+    /// they stay CPU waits (`tarpon-gpu`'s `direct::apply`).
+    Cond,
+}
+
+pub(crate) fn boundary_mode() -> BoundaryMode {
+    static ON: OnceLock<BoundaryMode> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("TARPON_D3D12_WAIT_BOUNDARY").is_ok_and(|v| v == "1");
-        if on {
-            eprintln!("tarpon-d3d12: a queue's Wait puts an event boundary between the work before and after it (TARPON_D3D12_WAIT_BOUNDARY=1)");
+        let mode = match std::env::var("TARPON_D3D12_WAIT_BOUNDARY").as_deref() {
+            Ok("1") => BoundaryMode::Always,
+            Ok("cond") => BoundaryMode::Cond,
+            _ => BoundaryMode::Off,
+        };
+        match mode {
+            BoundaryMode::Always => eprintln!("tarpon-d3d12: a queue's Wait puts an event boundary between the work before and after it (TARPON_D3D12_WAIT_BOUNDARY=1)"),
+            BoundaryMode::Cond => eprintln!("tarpon-d3d12: a queue's Wait puts an event boundary only while a heap tile has two addresses and work came since the last one (TARPON_D3D12_WAIT_BOUNDARY=cond)"),
+            BoundaryMode::Off => {}
         }
-        on
+        mode
     })
+}
+
+/// Whether `ID3D12CommandQueue::Wait` puts an event boundary on the GPU
+/// (`TARPON_D3D12_WAIT_BOUNDARY=1` or `cond`, off by default;
+/// [`boundary_for_wait`]).
+pub(crate) fn wait_boundary() -> bool {
+    boundary_mode() != BoundaryMode::Off
+}
+
+/// Boundaries by what became of the `Wait`s: put in, left out because no
+/// tile had two addresses, left out because no work came since the last.
+static BOUNDARY_COUNTS: [AtomicU64; 3] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+/// The command buffer count after each lane's last boundary.
+static LAST_BOUNDARY_SEQ: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// What a `Wait` on `queue`'s `lane` does about the event boundary: the
+/// boundary where the mode says (see [`BoundaryMode`]). Left out only when
+/// nothing can read stale: no tile has two addresses (a tile with one has no
+/// other address to read through, and a mapping that ended an alias was an
+/// event of its own), or no command buffer was committed since this lane's
+/// last boundary (nothing was written between the two).
+pub(crate) fn boundary_for_wait(queue: usize, lane: usize) -> bool {
+    match boundary_mode() {
+        BoundaryMode::Off => false,
+        BoundaryMode::Always => {
+            BOUNDARY_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+            boundary(queue, lane)
+        }
+        BoundaryMode::Cond => {
+            let slot = &LAST_BOUNDARY_SEQ[lane.min(LAST_BOUNDARY_SEQ.len() - 1)];
+            if super::alias::aliased() == 0 {
+                BOUNDARY_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            if submit::committed_seq() == slot.load(Ordering::Acquire) {
+                BOUNDARY_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            BOUNDARY_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+            let ok = boundary(queue, lane);
+            slot.store(submit::committed_seq(), Ordering::Release);
+            ok
+        }
+    }
+}
+
+/// The line of the once-a-frame report: boundaries per frame by what became
+/// of them, and the tiles at two addresses now. `None` while off.
+pub(crate) fn boundary_report(per: f64) -> Option<String> {
+    if boundary_mode() == BoundaryMode::Off {
+        return None;
+    }
+    let n = |i: usize| BOUNDARY_COUNTS[i].swap(0, Ordering::Relaxed) as f64 / per;
+    let (aliased, twice) = super::alias::counts();
+    Some(format!(
+        "tarpon-d3d12: event boundaries per frame: {:.1} put in, {:.1} left out (no heap tile at two addresses), {:.1} left out (no work since the last) (TARPON_D3D12_WAIT_BOUNDARY {:?}); heap tiles at two addresses now: {aliased} ({twice} mapped twice or more, the rest mapped and placed)",
+        n(0),
+        n(1),
+        n(2),
+        boundary_mode()
+    ))
 }
 
 /// The value the last mapping signals on the tiles event (0: none).

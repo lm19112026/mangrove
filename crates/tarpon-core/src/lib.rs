@@ -10,6 +10,7 @@
 
 pub mod config;
 pub mod heapcount;
+pub mod hud_facts;
 pub mod legacy;
 pub mod logging;
 pub mod overlay;

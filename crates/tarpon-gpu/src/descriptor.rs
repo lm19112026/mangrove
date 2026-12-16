@@ -210,6 +210,48 @@ const SHADER_VISIBLE: u32 = 1;
 #[cfg(windows)]
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
+/// The GPU addresses of the ray-query entries `TLAS_VIEW - k` for the given `k`
+/// ([`tarpon_shader::emit::tlas_slot_index`]) in every shader-visible view heap that has room for them
+/// (`TARPON_RT_QUERY`): the unix side writes the structure's header address there on the GPU, in the order of
+/// the command buffer that builds the structure.
+#[cfg(windows)]
+pub(crate) fn rtas_slots(indices: &[u32]) -> Vec<u64> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for &(_, _, heap) in heaps.iter() {
+        // SAFETY: registered heaps are live while `SHADER_HEAPS` is held.
+        let Some(Some(host)) = (unsafe { &*(heap as *const Heap) }).host.get() else {
+            continue;
+        };
+        for &k in indices {
+            out.extend(host.gpu_slot(tarpon_shader::emit::TLAS_VIEW - k));
+        }
+    }
+    out
+}
+
+/// Notes that a Metal top level exists (its entries are written on the GPU).
+#[cfg(windows)]
+pub(crate) fn note_rtas_bound() {
+    RTAS_BOUND.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a Metal top level has been encoded for binding ([`note_rtas_bound`]).
+#[cfg(windows)]
+static RTAS_BOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a Metal top level has been bound at the ray-query heap slot.
+pub(crate) fn rtas_bound() -> bool {
+    #[cfg(windows)]
+    {
+        RTAS_BOUND.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Maximum descriptor count across currently registered shader-visible
 /// `VIEWS_KIND` heaps (bounds `shadow::take_reads_for` scans).
 #[cfg(windows)]

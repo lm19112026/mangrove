@@ -178,6 +178,41 @@ const EARLY_FILE: &str = "early-pipelines.txt";
 const PREBUILT_FILE: &str = "prebuilt-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 8192;
+/// The same under `TARPON_PREWARM=1`: the list is the record of every title
+/// pipeline any run drew or dispatched with, so it is not cut at the size one
+/// run needs.
+const EARLY_MAX_PREWARM: usize = 65_536;
+
+/// `TARPON_PREWARM=1` (off by default): everything the title can need is made
+/// before or while it loads, not while it plays. It keeps the early list
+/// of title pipelines on hosts without a pipeline library, grows it with
+/// every run instead of cutting it at [`EARLY_MAX`], starts a pipeline when
+/// the title sets it on a list (`TARPON_PIPELINE_AHEAD`), sizes the loading
+/// pool from the cores (`TARPON_PIPELINE_POOL=auto`), and keeps the compiled
+/// pipelines in the Metal binary archive beside the converted shaders
+/// (`tarpon-d3d12`'s `archive`). None of it changes a pipeline or a draw: it
+/// moves when pipelines are made, and keeps what was made.
+pub(crate) fn prewarm() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("TARPON_PREWARM");
+        if on {
+            tracing::info!(
+                "TARPON_PREWARM: title pipelines are started at creation from the list of every \
+                 run, pipelines start when the title sets them, loading uses all but two cores"
+            );
+        }
+        on
+    })
+}
+
+fn early_max() -> usize {
+    if prewarm() {
+        EARLY_MAX_PREWARM
+    } else {
+        EARLY_MAX
+    }
+}
 
 fn library() -> Option<&'static Shared> {
     static LIBRARY: OnceLock<Option<Shared>> = OnceLock::new();
@@ -709,9 +744,14 @@ thread_local! {
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
-    let (Some(dir), Some(library)) = (DIR.get(), library()) else {
+    let Some(dir) = DIR.get() else {
         return;
     };
+    // A host without a pipeline library (ours, on Metal, refuses
+    // `CreatePipelineLibrary`) still has an early list to keep: it names the
+    // title pipelines the next run starts at creation, and only decides when
+    // a pipeline is made, never what it is made of.
+    let library = library();
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
@@ -719,7 +759,7 @@ pub(crate) fn save(now: bool) {
         }
         *last = Some(std::time::Instant::now());
     }
-    let (blob, prebuilt) = {
+    let (blob, prebuilt) = if let Some(library) = library {
         let mut l = library.state.lock().unwrap_or_else(|e| e.into_inner());
         library.store_kept(&mut l);
         if l.added == 0 && !l.prebuilt_changed {
@@ -762,6 +802,10 @@ pub(crate) fn save(now: bool) {
                 }
             }
         }
+    } else if USED_CHANGED.swap(false, Ordering::Relaxed) {
+        (None, None)
+    } else {
+        return;
     };
     let used = used().as_ref().map(Used::list).unwrap_or_default();
     let bytes = blob.as_ref().map_or(0, Staged::len);
@@ -993,6 +1037,11 @@ impl Used {
     /// The list to keep: this run's keys, then earlier runs' others, most
     /// recent first, at most `EARLY_MAX` (the oldest go once it is full).
     fn list(&self) -> Vec<String> {
+        self.list_of(early_max())
+    }
+
+    /// [`Used::list`] with at most `max` keys.
+    fn list_of(&self, max: usize) -> Vec<String> {
         let mut earlier: Vec<_> = self
             .before
             .iter()
@@ -1000,12 +1049,7 @@ impl Used {
             .collect();
         earlier.sort_unstable_by_key(|&(_, &place)| place);
         let earlier = earlier.into_iter().map(|(k, _)| k);
-        self.now
-            .iter()
-            .chain(earlier)
-            .take(EARLY_MAX)
-            .cloned()
-            .collect()
+        self.now.iter().chain(earlier).take(max).cloned().collect()
     }
 }
 
@@ -1081,6 +1125,33 @@ mod tests {
     }
 
     /// This run's keys stay in the list; earlier runs' fill it up to the cap.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn the_prewarm_list_is_not_cut_where_the_default_one_is() {
+        let mut used = Used::default();
+        used.now = (0..EARLY_MAX + 100).map(|i| format!("{i:032x}")).collect();
+        assert_eq!(used.list_of(EARLY_MAX).len(), EARLY_MAX);
+        assert_eq!(used.list_of(EARLY_MAX_PREWARM).len(), EARLY_MAX + 100);
+    }
+
+    #[test]
+    fn the_early_list_is_saved_without_a_pipeline_library() {
+        // Ours has none on Metal (`CreatePipelineLibrary` is refused); the
+        // list used to be written only beside a library.
+        let dir = std::env::temp_dir().join(format!("tarpon-early-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        use_pipeline_cache(dir.clone());
+        let Some(kept) = DIR.get().cloned() else {
+            return;
+        };
+        let key = "0123456789abcdef0123456789abcdef";
+        note_used(key);
+        save(true);
+        let text = std::fs::read_to_string(kept.join(EARLY_FILE)).expect("early list written");
+        assert!(text.lines().any(|l| l == key));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_early_list_keeps_this_run_first() {
         let keys =

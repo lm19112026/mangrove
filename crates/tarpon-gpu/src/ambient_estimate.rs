@@ -188,6 +188,13 @@ fn floor_share() -> f32 {
     *SET.get_or_init(|| set::floor(var("TARPON_AMBIENT_FLOOR").as_deref()))
 }
 
+/// How much colour the estimate keeps (`TARPON_AMBIENT_CHROMA`,
+/// `set::chroma`; all of it by default): the cells' light, the floor's hue.
+fn chroma() -> [f32; 2] {
+    static SET: OnceLock<[f32; 2]> = OnceLock::new();
+    *SET.get_or_init(|| set::chroma(var("TARPON_AMBIENT_CHROMA").as_deref()))
+}
+
 /// The probe: how many frame lines each of its steps lasts
 /// (`TARPON_AMBIENT_PROBE`, `set::probe`; `None`: no probe).
 fn probe() -> Option<u32> {
@@ -227,7 +234,8 @@ pub(crate) fn announce() {
                 settle(),
                 reflect_part(),
                 mix(),
-                floor_share()
+                floor_share(),
+                chroma()
             )
         );
     }
@@ -706,6 +714,7 @@ fn settings(share: f32) -> set::Pass {
         sky: [0.0, 0.0, 1.0],
         floor: [0.0; 3],
         sky_size: [0, 0],
+        chroma: chroma(),
     }
 }
 
@@ -1337,6 +1346,7 @@ mod tests {
         sky: [0.0, 0.0, 1.0],
         floor: [0.0; 3],
         sky_size: [0, 0],
+        chroma: set::CHROMA,
     };
 
     /// The sky dome of the GPU tests: 16x8, a bright blue half (with texels

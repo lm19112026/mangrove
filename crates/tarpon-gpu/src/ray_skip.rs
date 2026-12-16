@@ -107,6 +107,13 @@ pub(crate) const RESOLVE: u8 = 1;
 pub(crate) const ACTIVATE: u8 = 2;
 /// The local lights' shadow rays.
 pub(crate) const SHADOW: u8 = 4;
+/// Set in a pipeline's kind: every ray-pass program of it has its traversal replaced by a ray
+/// query (`TARPON_RT_QUERY`), so it may run with the Metal structure bound instead of being left out.
+pub(crate) const QUERY: u8 = 8;
+/// Any other program with a BVH walk (the reflection and GI traces, ...): with `TARPON_RT_QUERY` it is left out
+/// until a Metal top level is bound for it (when its traversal is lowered), and always when it is not lowered
+/// (its plain walk must not read the structures the exact BVH leaves in memory).
+pub(crate) const TRACE: u8 = 16;
 /// The parts, in the order the counts below keep them.
 const PARTS: [u8; 3] = [RESOLVE, ACTIVATE, SHADOW];
 
@@ -236,14 +243,107 @@ pub(crate) fn announce() {
     }
 }
 
+/// Walk programs of the scene's own lighting, never gated (their absence blacks the picture).
+const CORE_WALKS: [&[u8]; 2] = [b"CS_ComputeClosestDepth", b"CS_LaserLightShadowRaytracing"];
+
+/// `TARPON_RT_TRACE_GATE=1` or `strict` (default OFF): the [`TRACE`] part. Its programs are left out until a
+/// structure is bound, which only helps if their pipelines are made at all (see [`keep_compiled`]): while the
+/// BVH builder is not asked for, `pipeline::make::compile_omission` never compiles a pipeline with a ray-pass
+/// kind, so a gated program could never run after the gate lifts.
+pub(crate) fn trace_gate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("TARPON_RT_TRACE_GATE").is_ok_and(|v| matches!(v.trim(), "1" | "strict"))
+    })
+}
+
+/// A pipeline whose ray passes are lowered to ray queries (or a trace pass) is compiled like any other instead of
+/// being omitted for good while the builder is not asked for. On whenever `TARPON_RT_QUERY` is on;
+/// `TARPON_RT_NO_OMIT=0` restores the omission. A pass whose walk is not lowered keeps the old omission.
+pub(crate) fn keep_compiled(kind: u8) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(windows)]
+        let query = crate::shader_cache::rt_query();
+        #[cfg(not(windows))]
+        let query = false;
+        query && std::env::var("TARPON_RT_NO_OMIT").map_or(true, |v| v.trim() != "0")
+    }) && kind & (QUERY | TRACE) != 0
+}
+
+/// `TARPON_RT_TRACE_GATE=strict`: a walk that is not lowered stays left out for good.
+pub(crate) fn strict() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TARPON_RT_TRACE_GATE").is_ok_and(|v| v.trim() == "strict"))
+}
+
+/// `TARPON_RT_LEFTOUT_MAP=0` (default on): a left-out ray pass does not bind the title-memory page table.
+pub(crate) fn leftout_map() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TARPON_RT_LEFTOUT_MAP").map_or(true, |v| v.trim() != "0"))
+}
+
 /// What the program of shader container `container` is to this module:
 /// bits of [`RESOLVE`] and [`ACTIVATE`], 0 for nothing.
 fn kind_of(container: &[u8]) -> u8 {
-    NAMES
+    let named = NAMES
         .iter()
         .filter(|(_, name)| container.windows(name.len()).any(|w| w == *name))
-        .fold(0, |kind, (k, _)| kind | k)
+        .fold(0, |kind, (k, _)| kind | k);
+    // Any other walk program: a trace pass ([`TRACE`]). `TARPON_RT_TRACE_GATE=0` turns this part off (the walk
+    // programs run as before it existed). The deferred lighting's own walk programs are not trace passes of a
+    // feature: leaving them out leaves the lighting black.
+    #[cfg(windows)]
+    if named == 0
+        && trace_gate()
+        && crate::shader_cache::rt_query()
+        && !CORE_WALKS
+            .iter()
+            .any(|n| container.windows(n.len()).any(|w| w == *n))
+        && crate::shader_cache::container_has_walk(container)
+    {
+        return TRACE;
+    }
+    named
 }
+
+/// Dispatches of query-translated ray passes: run on the Metal structure, and left out because none was bound yet.
+static QUERY_RAN: AtomicU64 = AtomicU64::new(0);
+static QUERY_WAITED: AtomicU64 = AtomicU64::new(0);
+
+/// Dispatches of ray passes by pipeline (their shaders' hashes) since the last frame line: (left out, run).
+static PER_PIPELINE: std::sync::LazyLock<Mutex<std::collections::BTreeMap<String, (u64, u64)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A ray-pass dispatch of the pipeline whose shaders are `shaders` was left out (`ran` false) or run.
+pub(crate) fn note_dispatch(shaders: String, ran: bool) {
+    let mut m = PER_PIPELINE.lock().unwrap_or_else(|e| e.into_inner());
+    let e = m.entry(shaders).or_default();
+    if ran {
+        e.1 += 1;
+    } else {
+        e.0 += 1;
+    }
+}
+
+pub(crate) fn note_query_run(ran: bool) {
+    let c = if ran { &QUERY_RAN } else { &QUERY_WAITED };
+    if c.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::info!(
+            ran,
+            "TARPON_RT_QUERY: the first query-translated ray pass dispatch {}",
+            if ran {
+                "runs on the Metal structure"
+            } else {
+                "is left out: no Metal top level is bound yet"
+            }
+        );
+    }
+}
+
+/// Hashes of the programs a ray query replaces ([`QUERY`]).
+static QUERY_PROGRAMS: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// The programs seen so far that a part that is on leaves out, by their
 /// hash as logged.
@@ -256,13 +356,51 @@ static KNOWN: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64:
 /// first time, `hash` as logged: remembered if a part that is on leaves
 /// its program out. Nothing while the switch is off.
 pub(crate) fn note_program(stage: &str, hash: &str, container: &[u8]) {
-    let on = on();
+    let on = known_parts();
     if on == 0 || stage != "compute" {
         return;
     }
     let kind = kind_of(container) & on;
     if kind == 0 {
         return;
+    }
+    // A program whose traversal the ray query replaces (checked once, here).
+    #[cfg(windows)]
+    if crate::shader_cache::rt_query() {
+        let verdict = tarpon_shader::emit::rt_query_check(container);
+        tracing::info!(
+            hash,
+            part = name(kind & (RESOLVE | ACTIVATE | SHADOW | TRACE)),
+            "TARPON_RT_QUERY: a ray-pass program: {}",
+            match &verdict {
+                Ok(()) => "its traversal is replaced by a ray query".to_owned(),
+                Err(why) if why == "no traversal region" => {
+                    "no walk of its own: runs with the lowered ones once a Metal structure is bound"
+                        .to_owned()
+                }
+                Err(why) => format!("left as it is (stays skipped): {why}"),
+            }
+        );
+        // A ray pass with no walk of its own (the resolves, the activation, the screen-space shadow
+        // passes) consumes what the lowered walks wrote: with the ray query serving the walks it runs
+        // like them, once a Metal structure is bound. Only a program whose walk could not be lowered
+        // stays left out.
+        if verdict.is_ok()
+            || verdict
+                .as_ref()
+                .is_err_and(|why| why == "no traversal region")
+        {
+            QUERY_PROGRAMS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(hash.to_owned());
+        }
+    }
+    if kind & TRACE != 0 && TRACE_KNOWN.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::info!(
+            hash,
+            "the first trace program with a walk, left out until a Metal top level is bound for it (TARPON_RT_QUERY)"
+        );
     }
     for (i, part) in PARTS.into_iter().enumerate() {
         if kind & part != 0 && KNOWN[i].fetch_add(1, Ordering::Relaxed) == 0 {
@@ -284,31 +422,89 @@ fn name(part: u8) -> &'static str {
     match part {
         ACTIVATE => "CS_ScreenProbes_ActivateRays",
         SHADOW => "CS_RaytraceShadows_Mixed or CS_TraceShadowRays",
+        TRACE => "a trace pass with a walk of its own",
         _ => "CS_RaytracingResolve",
+    }
+}
+
+/// The parts whose programs are remembered: those a switch leaves out, and
+/// all of them while the BVH builder is asked for (`TARPON_BVH_BUILDER=1`),
+/// because the GPU guard (`tarpon_metal::gpu_guard`) may drop ray tracing
+/// in the middle of the run and then every ray pass must be left out, whatever
+/// `TARPON_RAY_SKIP` says ([`crate::pipeline::ray_pass_left_out`]).
+fn known_parts() -> u8 {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var("TARPON_BVH_BUILDER").is_ok_and(|v| v == "1"));
+    #[cfg(windows)]
+    let query = crate::shader_cache::rt_query();
+    #[cfg(not(windows))]
+    let query = false;
+    if (asked && tarpon_metal::gpu_guard::mode() != tarpon_metal::gpu_guard::Mode::Off) || query {
+        RESOLVE | ACTIVATE | SHADOW | TRACE
+    } else {
+        on()
     }
 }
 
 /// What a title pipeline of the shaders with these hashes is to this
 /// module (0: nothing, and always while the switch is off).
 pub(crate) fn kind<'a>(hashes: impl Iterator<Item = &'a str>) -> u8 {
-    if on() == 0 {
+    if known_parts() == 0 {
         return 0;
     }
     let programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(programs) = programs.as_ref() else {
         return 0;
     };
-    hashes
-        .filter_map(|hash| programs.get(hash))
-        .fold(0, |kind, k| kind | k)
+    let hashes: Vec<&str> = hashes.collect();
+    let kind = hashes
+        .iter()
+        .filter_map(|hash| programs.get(*hash))
+        .fold(0, |kind, k| kind | k);
+    let queries = QUERY_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
+    let known: Vec<&&str> = hashes
+        .iter()
+        .filter(|h| programs.contains_key(**h))
+        .collect();
+    if kind != 0 && !known.is_empty() && known.iter().all(|h| queries.contains(**h)) {
+        kind | QUERY
+    } else {
+        kind
+    }
 }
+
+/// Trace-pass programs known, and their dispatches left out since the last [`log`] ([`TRACE`]).
+static TRACE_KNOWN: AtomicU64 = AtomicU64::new(0);
+static TRACE_LEFT: AtomicU64 = AtomicU64::new(0);
 
 /// Dispatches left out since the last [`log`], by part.
 static LEFT_OUT: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
+/// Dispatches left out since the start of the run (never reset; the HUD's count).
+static LEFT_ALL: AtomicU64 = AtomicU64::new(0);
+
+/// What the HUD says about the ray passes: query-translated dispatches run on the Metal structure so far, ray-pass
+/// dispatches left out so far, and the programs a ray query replaces that were seen.
+pub(crate) fn hud_counts() -> (u64, u64, u64) {
+    let lowered = QUERY_PROGRAMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len() as u64;
+    (
+        QUERY_RAN.load(Ordering::Relaxed),
+        LEFT_ALL.load(Ordering::Relaxed),
+        lowered,
+    )
+}
+
 /// A dispatch of a pipeline of `kind` was left out: counted with its
 /// first part.
 pub(crate) fn left_out(kind: u8) {
+    LEFT_ALL.fetch_add(1, Ordering::Relaxed);
+    if kind & TRACE != 0 {
+        TRACE_LEFT.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     if let Some(i) = PARTS.iter().position(|p| kind & p != 0) {
         LEFT_OUT[i].fetch_add(1, Ordering::Relaxed);
     }
@@ -335,6 +531,34 @@ pub(crate) fn log(frames: f64) {
     let left = LEFT_OUT.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
     let known = KNOWN.each_ref().map(|n| n.load(Ordering::Relaxed));
     tracing::info!("{}", frame_line(left, frames, known));
+    let trace_known = TRACE_KNOWN.load(Ordering::Relaxed);
+    if trace_known > 0 {
+        tracing::info!(
+            "trace passes with a walk (TARPON_RT_QUERY): {:.1} dispatches/frame left out (unbound or not lowered); programs known {trace_known}",
+            TRACE_LEFT.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)
+        );
+    }
+    #[cfg(windows)]
+    if crate::shader_cache::rt_query() {
+        let m = std::mem::take(&mut *PER_PIPELINE.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut lines: Vec<String> = m
+            .iter()
+            .map(|(k, (left, ran))| {
+                format!(
+                    "{k}: {:.1} left out, {:.1} run per frame",
+                    *left as f64 / frames.max(1.0),
+                    *ran as f64 / frames.max(1.0)
+                )
+            })
+            .collect();
+        lines.truncate(8);
+        tracing::info!(
+            ran = QUERY_RAN.load(Ordering::Relaxed),
+            waited = QUERY_WAITED.load(Ordering::Relaxed),
+            "TARPON_RT_QUERY: ray-pass dispatches by pipeline: [{}]",
+            lines.join("; ")
+        );
+    }
 }
 
 #[cfg(test)]

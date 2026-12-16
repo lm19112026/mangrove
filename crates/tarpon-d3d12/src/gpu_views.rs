@@ -1154,3 +1154,9 @@ pub unsafe extern "system" fn TarponReadHeapEntries(
     }
     S_OK
 }
+
+/// Whether view writes or translations are queued for the next head.
+pub(crate) fn queued() -> bool {
+    !WRITES.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        || !VIEWS_ALL.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}

@@ -109,11 +109,63 @@ pub enum Id {
     Pacer,
     Slowest,
     Machine,
+    /// The picture rows the host sends (`tarpon_core::hud_facts`).
+    Picture,
+    Present,
+    Hdr,
+    Edr,
+    Rt,
+    /// The ray-tracing acceleration structure work's GPU time per second.
+    RtAs,
+    Rays,
+    Light,
+    Memory,
+    Build,
+}
+
+impl Id {
+    /// The row's id in the host's text.
+    fn of_info(name: &str) -> Option<Id> {
+        Some(match name {
+            "pic" => Id::Picture,
+            "pres" => Id::Present,
+            "hdr" => Id::Hdr,
+            "edr" => Id::Edr,
+            "rt" => Id::Rt,
+            "rtas" => Id::RtAs,
+            "rays" => Id::Rays,
+            "light" => Id::Light,
+            "mem" => Id::Memory,
+            "build" => Id::Build,
+            _ => return None,
+        })
+    }
+
+    /// Whether the row is one of the host's picture rows.
+    pub fn is_info(self) -> bool {
+        matches!(
+            self,
+            Id::Picture
+                | Id::Present
+                | Id::Hdr
+                | Id::Edr
+                | Id::Rt
+                | Id::RtAs
+                | Id::Rays
+                | Id::Light
+                | Id::Memory
+                | Id::Build
+        )
+    }
 }
 
 /// Lines under the graph, in order; `full` ones are left out of the minimal
-/// view.
-pub const LINES: [(Id, bool); 10] = [
+/// view. The picture and HDR rows are in the minimal view too.
+pub const LINES: [(Id, bool); 20] = [
+    (Id::Picture, false),
+    (Id::Present, true),
+    (Id::Hdr, false),
+    (Id::Edr, true),
     (Id::Spread, true),
     (Id::Low, false),
     (Id::Gpu, false),
@@ -122,9 +174,50 @@ pub const LINES: [(Id, bool); 10] = [
     (Id::Shaders, true),
     (Id::FrameGen, true),
     (Id::Pacer, true),
+    (Id::Rt, true),
+    (Id::RtAs, true),
+    (Id::Rays, true),
+    (Id::Light, true),
+    (Id::Memory, true),
     (Id::Slowest, true),
+    (Id::Build, true),
     (Id::Machine, true),
 ];
+
+/// One of the host's picture rows: its id, tone, label and value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InfoRow {
+    pub id: Id,
+    pub tone: Tone,
+    pub label: String,
+    pub value: String,
+}
+
+/// The rows in the host's text (one per line: id, tone letter, label and
+/// value, tab separated, NUL padded). A line that does not parse, or names a
+/// row this panel does not know, is skipped.
+pub fn parse_info(bytes: &[u8]) -> Vec<InfoRow> {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end])
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.splitn(4, '\t');
+            let (id, tone, label, value) = (f.next()?, f.next()?, f.next()?, f.next()?);
+            Some(InfoRow {
+                id: Id::of_info(id)?,
+                tone: match tone {
+                    "g" => Tone::Green,
+                    "y" => Tone::Yellow,
+                    "r" => Tone::Red,
+                    "s" => Tone::Secondary,
+                    _ => Tone::Primary,
+                },
+                label: label.to_owned(),
+                value: value.to_owned(),
+            })
+        })
+        .collect()
+}
 
 /// The panel's text.
 #[derive(Clone, Debug, Default)]
@@ -159,7 +252,13 @@ fn gb(v: f32) -> String {
 
 /// Lays the HUD's text out. `stats` is `None` before the first update;
 /// `full` picks the full or the minimal view's lines.
-pub fn build(stats: Option<&HudStats>, sys: &SysSample, machine: &Machine, full: bool) -> Rows {
+pub fn build(
+    stats: Option<&HudStats>,
+    sys: &SysSample,
+    machine: &Machine,
+    info: &[InfoRow],
+    full: bool,
+) -> Rows {
     let mut rows = Rows::default();
     let Some(s) = stats.filter(|s| s.valid != 0) else {
         rows.big_left = vec![
@@ -168,6 +267,7 @@ pub fn build(stats: Option<&HudStats>, sys: &SysSample, machine: &Machine, full:
             body("\nwaiting for frames", Tone::Tertiary),
         ];
         rows.big_right = vec![body("", Tone::Tertiary)];
+        add_info(&mut rows, info, full);
         add_machine(&mut rows, machine, full);
         return rows;
     };
@@ -180,9 +280,9 @@ pub fn build(stats: Option<&HudStats>, sys: &SysSample, machine: &Machine, full:
             Weight::Semibold,
         ),
         run(" fps", Tone::Secondary, 12.0, Weight::Medium),
-        body("\nrendered  ", Tone::Tertiary),
+        body("\nrendered, ", Tone::Tertiary),
         run(
-            format!("{:.1} ms", s.frame_ms),
+            format!("{:.1} ms/frame", s.frame_ms),
             Tone::Primary,
             BODY,
             Weight::Medium,
@@ -197,7 +297,14 @@ pub fn build(stats: Option<&HudStats>, sys: &SysSample, machine: &Machine, full:
             Weight::Semibold,
         ),
         run(" fps", Tone::Secondary, 11.0, Weight::Medium),
-        body("\nshown", Tone::Tertiary),
+        body(
+            if s.fg_mode != 0 && s.shown_fps > s.rendered_fps * 1.01 {
+                "\nshown, with generated"
+            } else {
+                "\nshown"
+            },
+            Tone::Tertiary,
+        ),
     ];
     let mut push = |id: Id, runs: Vec<Run>| {
         let wanted = LINES
@@ -219,13 +326,13 @@ pub fn build(stats: Option<&HudStats>, sys: &SysSample, machine: &Machine, full:
             body(format!("{:.1}", s.p95_ms), Tone::Primary),
             label("  max "),
             body(format!("{:.1}", s.max_ms), Tone::Primary),
-            label(" ms"),
+            label(" ms/frame"),
         ],
     );
     push(
         Id::Low,
         vec![
-            label("1% low "),
+            label("1% low (rendered) "),
             run(
                 format!("{:.1} fps", s.low_fps),
                 fps_tone(s.low_fps),
@@ -247,6 +354,7 @@ pub fn build(stats: Option<&HudStats>, sys: &SysSample, machine: &Machine, full:
             body(format!("  {:.1} ms busy", s.gpu_busy_ms), Tone::Primary),
             label("  waiting "),
             body(format!("{:.1} ms", s.gpu_wait_ms), Tone::Primary),
+            label(" /frame"),
         ],
     );
     let cpu = match sys.cpu_percent {
@@ -269,7 +377,7 @@ pub fn build(stats: Option<&HudStats>, sys: &SysSample, machine: &Machine, full:
     push(
         Id::Ram,
         vec![
-            label("RAM "),
+            label("RAM (game) "),
             run(
                 format!("{} / {} GB", gb(sys.ram_used_gb), gb(sys.ram_total_gb)),
                 load_tone(ram_percent),
@@ -307,7 +415,7 @@ pub fn build(stats: Option<&HudStats>, sys: &SysSample, machine: &Machine, full:
         1 => vec![
             label("Pacer "),
             body(
-                format!("steady, {:.1} ms", s.pacer_period_ms),
+                format!("steady, {:.1} ms between pictures", s.pacer_period_ms),
                 Tone::Primary,
             ),
         ],
@@ -342,8 +450,29 @@ pub fn build(stats: Option<&HudStats>, sys: &SysSample, machine: &Machine, full:
             ),
         ],
     );
+    add_info(&mut rows, info, full);
     add_machine(&mut rows, machine, full);
     rows
+}
+
+/// The host's picture rows, each a label and a value in its tone; the
+/// minimal view keeps the ones `LINES` lets through.
+fn add_info(rows: &mut Rows, info: &[InfoRow], full: bool) {
+    for r in info {
+        let wanted = LINES
+            .iter()
+            .find(|(i, _)| *i == r.id)
+            .is_some_and(|&(_, only_full)| full || !only_full);
+        if wanted {
+            rows.lines.push((
+                r.id,
+                vec![
+                    label(&format!("{} ", r.label)),
+                    run(r.value.clone(), r.tone, BODY, Weight::Medium),
+                ],
+            ));
+        }
+    }
 }
 
 fn add_machine(rows: &mut Rows, m: &Machine, full: bool) {
@@ -386,6 +515,19 @@ mod tests {
         s
     }
 
+    const INFO_TEXT: &str = "pic\tp\tPicture\t2560x1440 \u{2192} 3840x2160  MetalFX temporal  67% (1.50x)\n\
+pres\tp\tPresent\tcanvas 3440x1876  scale x2\n\
+hdr\tg\tHDR\tHDR10 PQ  peak 1600 / full 1000 nits\n\
+edr\tr\tEDR\t1.00x now / 1.00x potential  this screen has NO EDR\n\
+rt\ts\tRT\ttitle builder held back\n\
+rtas\tp\tRT AS GPU\t70.0 ms/s wall, 64.0 ms/s busy, 63.0 command buffers/s\n\
+rays\tp\tRays\tray passes skipped (activate+shadow)\n\
+light\tp\tLight\tambient off\n\
+mem\ty\tVRAM\t8.0 / 10.0 GB\n\
+build\ts\tBuild\ta1b2c3d  wine wine-tiles-rt\n\
+future\tp\tNew\tan unknown row is skipped\n\
+broken line\n";
+
     fn text(runs: &[Run]) -> String {
         runs.iter().map(|r| r.text.as_str()).collect()
     }
@@ -420,17 +562,24 @@ mod tests {
             os: "macOS 26.2".into(),
         };
         let s = stats();
-        let full = build(Some(&s), &sys, &m, true);
+        let info = parse_info(INFO_TEXT.as_bytes());
+        assert_eq!(info.len(), 10);
+        let full = build(Some(&s), &sys, &m, &info, true);
         assert_eq!(full.lines.len(), LINES.len());
-        let min = build(Some(&s), &sys, &m, false);
-        let ids: Vec<Id> = min.lines.iter().map(|(i, _)| *i).collect();
+        let min = build(Some(&s), &sys, &m, &info, false);
+        let mut ids: Vec<Id> = min.lines.iter().map(|(i, _)| *i).collect();
+        ids.sort_by_key(|i| *i as u32);
+        assert_eq!(ids, [Id::Low, Id::Gpu, Id::Picture, Id::Hdr]);
+        // From a host with no picture rows the panel is what it was.
+        let old = build(Some(&s), &sys, &m, &[], false);
+        let ids: Vec<Id> = old.lines.iter().map(|(i, _)| *i).collect();
         assert_eq!(ids, [Id::Low, Id::Gpu]);
     }
 
     #[test]
     fn the_slowest_line_names_the_cause_and_the_big_numbers_are_lit() {
         let sys = SysSample::default();
-        let rows = build(Some(&stats()), &sys, &Machine::default(), true);
+        let rows = build(Some(&stats()), &sys, &Machine::default(), &[], true);
         let slow = rows.lines.iter().find(|(i, _)| *i == Id::Slowest).unwrap();
         assert!(text(&slow.1).contains("52.3 ms"));
         assert!(text(&slow.1).contains("\u{2014} shader tr"));
@@ -441,8 +590,84 @@ mod tests {
     }
 
     #[test]
+    fn with_generation_the_headline_is_rendered_and_shown_counts_both() {
+        let mut s = stats();
+        s.fg_mode = 2;
+        s.fg_factor = 1;
+        s.rendered_fps = 6.7;
+        s.shown_fps = 13.4;
+        s.frame_ms = 148.2;
+        s.gpu_busy_ms = 113.8;
+        s.gpu_wait_ms = 26.8;
+        s.pacer = 1;
+        s.pacer_period_ms = 74.0;
+        let rows = build(
+            Some(&s),
+            &SysSample::default(),
+            &Machine::default(),
+            &[],
+            true,
+        );
+        assert_eq!(text(&rows.big_left), "6.7 fps\nrendered, 148.2 ms/frame");
+        assert_eq!(text(&rows.big_right), "13.4 fps\nshown, with generated");
+        let line = |id| text(&rows.lines.iter().find(|(i, _)| *i == id).unwrap().1);
+        assert!(line(Id::Gpu).contains("113.8 ms busy"), "{}", line(Id::Gpu));
+        assert!(line(Id::Gpu).ends_with("/frame"));
+        assert!(line(Id::Low).contains("rendered"));
+        assert!(line(Id::Pacer).contains("74.0 ms between pictures"));
+        // Without generation shown is the plain count.
+        s.fg_mode = 0;
+        s.shown_fps = s.rendered_fps;
+        let rows = build(
+            Some(&s),
+            &SysSample::default(),
+            &Machine::default(),
+            &[],
+            true,
+        );
+        assert_eq!(text(&rows.big_right), "6.7 fps\nshown");
+    }
+
+    #[test]
     fn without_frames_it_waits() {
-        let rows = build(None, &SysSample::default(), &Machine::default(), true);
+        let rows = build(None, &SysSample::default(), &Machine::default(), &[], true);
         assert!(text(&rows.big_left).contains("waiting for frames"));
+    }
+
+    #[test]
+    fn the_picture_rows_keep_their_tone_and_words() {
+        let info = parse_info(INFO_TEXT.as_bytes());
+        let edr = info.iter().find(|r| r.id == Id::Edr).unwrap();
+        assert_eq!(edr.tone, Tone::Red);
+        assert_eq!(edr.label, "EDR");
+        let rows = build(
+            Some(&stats()),
+            &SysSample::default(),
+            &Machine::default(),
+            &info,
+            true,
+        );
+        let hdr = rows.lines.iter().find(|(i, _)| *i == Id::Hdr).unwrap();
+        assert_eq!(text(&hdr.1), "HDR HDR10 PQ  peak 1600 / full 1000 nits");
+        assert_eq!(hdr.1[1].tone, Tone::Green);
+        // Padding after the text is ignored.
+        let mut padded = INFO_TEXT.as_bytes().to_vec();
+        padded.resize(1536, 0);
+        assert_eq!(parse_info(&padded).len(), 10);
+        assert!(parse_info(b"").is_empty());
+    }
+
+    #[test]
+    fn the_picture_rows_show_before_the_first_frames_too() {
+        let info = parse_info(INFO_TEXT.as_bytes());
+        let rows = build(
+            None,
+            &SysSample::default(),
+            &Machine::default(),
+            &info,
+            false,
+        );
+        assert!(rows.lines.iter().any(|(i, _)| *i == Id::Picture));
+        assert!(!rows.lines.iter().any(|(i, _)| *i == Id::Rt));
     }
 }

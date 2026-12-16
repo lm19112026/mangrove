@@ -84,8 +84,11 @@ struct State {
     /// format).
     offscreen: Option<(Handle, u32, u32, u32)>,
     /// Seconds a drawable stays at least before the next one is shown
-    /// ([`TarponPresentPace`]); 0 for none.
-    pace: f64,
+    /// ([`TarponPresentPace`]): `None` when frame generation asked for
+    /// nothing (the interval's or the GPU pacer's ask applies), `Some(0.0)`
+    /// for "show at once" (the interpolated picture,
+    /// `TARPON_FG_PACE_EXACT`), `Some(x)` for `x` seconds.
+    pace: Option<f64>,
     /// `TARPON_PRESENT_PACING`, as it was when the swap chain was made.
     pacing: Pacing,
     /// The last present not waited for (`TARPON_D3D12_PRESENT_NO_WAIT`):
@@ -147,17 +150,18 @@ impl Drop for PendingPresent {
 /// From Zebeast's 0f8b25006 (M1 Max, Metal route: median 225 -> 213 ms,
 /// picture unchanged).
 fn present_no_wait() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("TARPON_D3D12_PRESENT_NO_WAIT").is_ok_and(|v| v == "1");
-        if on {
+    static SW: crate::ab::Switch = crate::ab::Switch::new("TARPON_D3D12_PRESENT_NO_WAIT");
+    static ANNOUNCED: OnceLock<()> = OnceLock::new();
+    let on = SW.on();
+    if on {
+        ANNOUNCED.get_or_init(|| {
             eprintln!(
                 "tarpon-d3d12: presents return once committed; the next present reads how the last one ended \
                  (TARPON_D3D12_PRESENT_NO_WAIT=1)"
             );
-        }
-        on
-    })
+        });
+    }
+    on
 }
 
 /// The last presented drawable's pixels, once armed.
@@ -318,7 +322,7 @@ pub(crate) fn create(
             every: if check { 1 } else { every },
             dump,
             offscreen: None,
-            pace: 0.0,
+            pace: None,
             pacing: Pacing::from_env(),
             pending: None,
         }),
@@ -487,8 +491,14 @@ impl SwapChain {
     }
 
     fn present(&self, interval: u32, flags: DXGI_PRESENT) -> HRESULT {
+        // The host's mark for this present (frame generation's in-between
+        // picture), taken first so no early return leaves it for the next.
+        let generated = crate::hud::take_generated();
         if flags.0 & DXGI_PRESENT_TEST.0 != 0 {
             return S_OK;
+        }
+        if !generated {
+            crate::depgraph::present();
         }
         // The whole present is an encoding scope (`tarpon_metal::encoding`):
         // while the process ends, a present waits here, before any lock, and
@@ -503,7 +513,7 @@ impl SwapChain {
         if self.layer == 0 && !copy_out {
             return self.advance(&mut s);
         }
-        let sync = interval > 0 || s.pace > 0.0;
+        let sync = interval > 0 || s.pace.is_some_and(|p| p > 0.0);
         if self.layer != 0 && s.props.display_sync_enabled != sync {
             s.props.display_sync_enabled = sync;
             // SAFETY: our layer.
@@ -535,19 +545,29 @@ impl SwapChain {
         // seconds: frame generation's pace, a sync interval over 1, or the
         // period of the GPU's completions (`TARPON_PRESENT_PACING=gpu`) for
         // a present the interval shows at once; 0 for a plain present.
-        let gpu_timed = s.pace <= 0.0 && interval <= 1;
+        let gpu_timed = !s.pace.is_some_and(|p| p > 0.0) && interval <= 1;
         let entered = std::time::Instant::now();
-        frametimes::present(entered);
-        let pacer = if s.pace > 0.0 {
-            (1, s.pace * 1000.0)
-        } else if let Some(p) = s.pacing.period() {
+        frametimes::present(entered, generated);
+        let period = s.pacing.period();
+        let pacer = if let Some(p) = s.pace.filter(|p| *p > 0.0) {
+            (1, p * 1000.0)
+        } else if interval <= 1 && s.pace == Some(0.0) {
+            // Frame generation's "show at once": no GPU pacer ask.
+            (1, 0.0)
+        } else if let Some(p) = period {
             (1, p * 1000.0)
         } else if pacing::free_mode() != 0 {
             (2, 0.0)
         } else {
             (0, 0.0)
         };
-        crate::hud::present(std::ptr::from_ref(self) as usize, self.view, entered, pacer);
+        crate::hud::present(
+            std::ptr::from_ref(self) as usize,
+            self.view,
+            entered,
+            pacer,
+            generated,
+        );
         if gpu_timed
             && pacing::free_mode() != 0
             && let Some(cadence) = s.pacing.cadence()
@@ -555,13 +575,7 @@ impl SwapChain {
             cadence.free_enter(entered);
             submit::add(submit::S::PacerCpuNs, entered.elapsed().as_nanos() as u64);
         }
-        let min_duration = if s.pace > 0.0 {
-            s.pace
-        } else if interval > 1 {
-            f64::from(interval) / 60.0
-        } else {
-            s.pacing.period().unwrap_or(0.0)
-        };
+        let min_duration = asked_duration(s.pace, interval, s.pacing.period());
         // The GPU's end of the present's command buffer (host nanoseconds),
         // and how long its drawable took to come.
         let mut end = 0;
@@ -772,6 +786,7 @@ impl SwapChain {
         drop(holding);
         drop(order);
         residency::drain(gpu);
+        crate::exec::guard_poll();
         submit::add(submit::S::PresentUs, started.elapsed().as_micros() as u64);
         let shown_drawable = shown && self.layer != 0;
         if shown_drawable && gpu_timed && min_duration > 0.0 {
@@ -1199,7 +1214,9 @@ pub unsafe extern "system" fn TarponPresentReadback(
 /// on, each drawable is shown synced to the display and no sooner than
 /// `seconds` after the one before it was shown (Metal's
 /// `presentDrawable:afterMinimumDuration:`), whatever the sync interval; 0
-/// (or less) goes back to the interval's presents. Tarpon's frame
+/// goes back to the interval's presents, but exactly 0 (default,
+/// `TARPON_FG_PACE_EXACT`) shows the picture at once, and a negative value
+/// clears the pace. Tarpon's frame
 /// generation paces its pictures between the title's with it.
 ///
 /// # Safety
@@ -1213,13 +1230,46 @@ pub unsafe extern "system" fn TarponPresentPace(swapchain: *mut c_void, seconds:
     let Ok(chain) = unknown.cast_object_ref::<SwapChain>() else {
         return E_NOINTERFACE;
     };
-    let pace = if seconds.is_finite() && seconds > 0.0 {
-        seconds.min(1.0)
-    } else {
-        0.0
-    };
+    let pace = stored_pace(seconds, fg_pace_exact());
     chain.state.lock().unwrap_or_else(|e| e.into_inner()).pace = pace;
     S_OK
+}
+
+/// What a present asks the layer to wait after the one before, seconds:
+/// frame generation's pace when it set one, a sync interval over 1, the
+/// "show at once" of a pace of exactly 0 (the interpolated picture), else
+/// the GPU pacer's period (0 for none).
+fn asked_duration(pace: Option<f64>, interval: u32, period: Option<f64>) -> f64 {
+    match pace {
+        Some(p) if p > 0.0 => p,
+        _ if interval > 1 => f64::from(interval) / 60.0,
+        Some(_) => 0.0,
+        None => period.unwrap_or(0.0),
+    }
+}
+
+/// The stored pace for a [`TarponPresentPace`] call. A positive pace is
+/// that pace. Exactly 0 is "show at once" (`Some(0.0)`) unless `exact` is
+/// off (`TARPON_FG_PACE_EXACT=0`), where it clears the pace as it always
+/// did. A negative or non-finite value always clears it: frame generation
+/// gave none this turn, so the interval and the GPU pacer apply.
+fn stored_pace(seconds: f64, exact: bool) -> Option<f64> {
+    if seconds.is_finite() && seconds > 0.0 {
+        Some(seconds.min(1.0))
+    } else if seconds == 0.0 && exact {
+        Some(0.0)
+    } else {
+        None
+    }
+}
+
+/// `TARPON_FG_PACE_EXACT` (default on; `TARPON_AB` may toggle it per frame):
+/// frame generation's pace of 0 means "show at once", not "ask the GPU
+/// pacer". `0` restores the old behaviour.
+fn fg_pace_exact() -> bool {
+    static AB: crate::ab::ValueSwitch = crate::ab::ValueSwitch::new("TARPON_FG_PACE_EXACT");
+    let env = u64::from(std::env::var("TARPON_FG_PACE_EXACT").map_or(true, |v| v != "0"));
+    AB.get(env) != 0
 }
 
 dxgi::no_private_data!(SwapChain_Impl);
@@ -1513,5 +1563,53 @@ impl IDXGISwapChain4_Impl for SwapChain_Impl {
         // The layer tone-maps to the display's own range (extended range is
         // on for PQ and scRGB): mastering metadata changes nothing there.
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use super::{asked_duration, stored_pace};
+
+    /// The GPU pacer's ask in free mode at a clamped 250 ms frame time and
+    /// 90 % share (vsum-load: "at least 225.0 ms apart").
+    const PACER: Option<f64> = Some(0.225);
+
+    #[test]
+    fn the_interpolated_present_asks_zero_and_is_not_delayed_by_the_pacer_period() {
+        let pace = stored_pace(0.0, true);
+        assert_eq!(pace, Some(0.0));
+        assert_eq!(asked_duration(pace, 1, PACER), 0.0);
+        assert_eq!(asked_duration(pace, 1, None), 0.0);
+    }
+
+    #[test]
+    fn the_real_present_asks_the_half_frame_pace() {
+        let pace = stored_pace(0.126, true);
+        assert_eq!(pace, Some(0.126));
+        assert_eq!(asked_duration(pace, 0, PACER), 0.126);
+        // Capped at a second as before.
+        assert_eq!(stored_pace(5.0, true), Some(1.0));
+    }
+
+    #[test]
+    fn pacing_without_frame_generation_is_unchanged() {
+        assert_eq!(asked_duration(None, 1, PACER), 0.225);
+        assert_eq!(asked_duration(None, 1, None), 0.0);
+        assert_eq!(asked_duration(None, 2, PACER), 2.0 / 60.0);
+        // Frame generation gave none this turn (negative): the pacer applies.
+        assert_eq!(stored_pace(-1.0, true), None);
+        assert_eq!(stored_pace(f64::NAN, true), None);
+        assert_eq!(asked_duration(stored_pace(-1.0, true), 1, PACER), 0.225);
+    }
+
+    #[test]
+    fn fg_pace_exact_off_gives_the_old_behaviour() {
+        // Old: 0 cleared the pace and the pacer's period applied.
+        let pace = stored_pace(0.0, false);
+        assert_eq!(pace, None);
+        assert_eq!(asked_duration(pace, 1, PACER), 0.225);
+        // Positive paces and negatives are the same either way.
+        assert_eq!(stored_pace(0.126, false), Some(0.126));
+        assert_eq!(stored_pace(-1.0, false), None);
     }
 }

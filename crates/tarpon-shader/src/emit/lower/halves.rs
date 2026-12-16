@@ -354,7 +354,7 @@ impl Lower<'_> {
         // inside even where the group has no upper half.
         let dwords = group.div_ceil(2 * HALF) * 2;
         let (words, borrowed) = self.exchange_words(dwords)?;
-        let [[lo], [hi]] = self.exchange_half_payload([own], [missing], [words], borrowed, at);
+        let [[lo], [hi]] = self.exchange_half_payload([own], [missing], [words], borrowed, at)?;
         Ok((lo, hi))
     }
 
@@ -395,7 +395,12 @@ impl Lower<'_> {
         arrays: [V; N],
         borrowed: bool,
         at: usize,
-    ) -> [[V; N]; 2] {
+    ) -> Result<[[V; N]; 2], Why> {
+        // Where the group's waves are not together, each half waits for the
+        // other on words of its own (`lower::pair`).
+        if self.pair_here() {
+            return self.pair_payload(own, missing, at);
+        }
         #[cfg(test)]
         {
             super::EXCHANGE_LOG.with(|l| l.borrow_mut().push(self.cur_ir));
@@ -467,7 +472,7 @@ impl Lower<'_> {
                 *value = self.s.m.select(at, present, *value, fallback);
             }
         }
-        [lo, hi]
+        Ok([lo, hi])
     }
 
     /// Whether the exchanges alternate between two copies of their words
@@ -772,6 +777,8 @@ impl Lower<'_> {
         self.s.flags |= flags::WAVE_OPS;
         let own = self.read_lane(x, index);
         let (lo, hi) = self.exchange_halves(own, zero, c)?;
+        // A wait for the other half moved the lowering on.
+        let c = self.cur;
         let upper = self.s.m.bin(c, Bin::And, lane, k32);
         let upper = self.s.m.cmp(c, pred::NE, upper, zero);
         Ok(self.s.m.select(c, upper, hi, lo))
@@ -793,7 +800,8 @@ impl Lower<'_> {
             let own = self
                 .s
                 .op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
-            return Ok(self.exchange_halves(own, zero, c)?.0);
+            let lo = self.exchange_halves(own, zero, c)?.0;
+            return Ok(lo);
         };
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
         let b = self
@@ -813,12 +821,14 @@ impl Lower<'_> {
             self.half_ballot_words(group, dwords)
         {
             let (words, borrowed) = self.exchange_words(dwords)?;
-            self.exchange_half_payload([own, ballot], [zero, zero], [words, ballots], borrowed, c)
+            self.exchange_half_payload([own, ballot], [zero, zero], [words, ballots], borrowed, c)?
         } else {
             let (lo_val, hi_val) = self.exchange_halves(own, zero, c)?;
             let (lo_ballot, hi_ballot) = self.exchange_halves(ballot, zero, c)?;
             [[lo_val, lo_ballot], [hi_val, hi_ballot]]
         };
+        // A wait for the other half moved the lowering on.
+        let c = self.cur;
         let lo_empty = self.s.m.cmp(c, pred::EQ, lo_ballot, zero);
         let hi_any = self.s.m.cmp(c, pred::NE, hi_ballot, zero);
         let pick_hi = self.s.m.bin(c, Bin::And, lo_empty, hi_any);
@@ -947,7 +957,8 @@ impl Lower<'_> {
                     [words, ballots, lanes],
                     borrowed,
                     c,
-                );
+                )?;
+            let c = self.cur;
             let lo_f = self.as_float(lo_sum);
             let hi_f = self.as_float(hi_sum);
             let sum = self.s.m.bin(c, Bin::Add, lo_f, hi_f);

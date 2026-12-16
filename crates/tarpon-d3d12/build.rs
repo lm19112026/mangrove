@@ -47,6 +47,46 @@ kernel void indirect_count(device const uint *records [[buffer(0)]],
     }
 }
 
+// The group counts of a mesh ExecuteIndirect, checked on the GPU
+// (`TARPON_INDIRECT_MESH_GUARD=1`): records of three words (x, y, z groups)
+// copied, except those D3D12 itself forbids (a count over 65535 in any
+// dimension, or more than 2^22 groups in all), which become zeroes (the draw
+// runs nothing). Each such record is counted in `dbg`, with its words: dbg[0]
+// records over the limit, dbg[1..4] the last one's x, y, z, dbg[4] records
+// checked, dbg[5] the number of the last one.
+struct ClampArgs {
+    uint max;
+    uint stride;
+    uint words;
+    uint unused;
+};
+
+kernel void indirect_clamp(device const uint *records [[buffer(0)]],
+                           device uint *out [[buffer(1)]],
+                           constant ClampArgs &a [[buffer(2)]],
+                           device atomic_uint *dbg [[buffer(3)]],
+                           uint i [[thread_position_in_grid]]) {
+    if (i >= a.max) {
+        return;
+    }
+    uint x = records[i * a.stride];
+    uint y = records[i * a.stride + 1u];
+    uint z = records[i * a.stride + 2u];
+    ulong total = (ulong)x * (ulong)y * (ulong)z;
+    bool bad = x > 65535u || y > 65535u || z > 65535u || total > 4194304ul;
+    atomic_fetch_add_explicit(&dbg[4], 1u, memory_order_relaxed);
+    if (bad) {
+        atomic_fetch_add_explicit(&dbg[0], 1u, memory_order_relaxed);
+        atomic_store_explicit(&dbg[1], x, memory_order_relaxed);
+        atomic_store_explicit(&dbg[2], y, memory_order_relaxed);
+        atomic_store_explicit(&dbg[3], z, memory_order_relaxed);
+        atomic_store_explicit(&dbg[5], i, memory_order_relaxed);
+    }
+    for (uint w = 0; w < a.words; w++) {
+        out[i * a.words + w] = bad ? 0u : records[i * a.stride + w];
+    }
+}
+
 // The mesh groups of a geometry pipeline's indirect draws, as
 // `draw::geometry_draw` works them out on the CPU: per record (its first
 // word the vertex or index count, its second the instances), groups of

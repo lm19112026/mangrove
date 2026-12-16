@@ -52,6 +52,7 @@ fn unix() -> Option<(u64, Dispatcher)> {
             let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
                 | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
             if GetModuleHandleExA(flags, (unix as *const ()).cast(), &mut module) == 0 {
+                eprintln!("tarponmsc: no module handle for the DLL itself (GetModuleHandleExA failed)");
                 return None;
             }
             let query: Query =
@@ -66,6 +67,7 @@ fn unix() -> Option<(u64, Dispatcher)> {
                 std::ptr::null_mut(),
             );
             if status != 0 || handle == 0 {
+                eprintln!("tarponmsc: no unix library behind this DLL (NtQueryVirtualMemory status {status:#x}, handle {handle:#x}): tarponmsc.so is missing from this Wine's lib/wine/x86_64-unix, does not load, or the DLL was not made a builtin with winebuild --builtin");
                 return None;
             }
             let slot = dispatcher as *const Dispatcher;
@@ -263,4 +265,47 @@ pub unsafe extern "system" fn tarpon_msc_thread_cpu(params: *mut c_void) -> i32 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn tarpon_msc_hud(params: *mut c_void) -> i32 {
     call(16, params)
+}
+
+/// Ray tracing on Metal's acceleration structures, unix call 17: `params`
+/// is an `RtParams` (`crates/tarponmsc-unix`'s `rt_call`), whose `op` says
+/// what to do (make the state, build a structure from geometry read through
+/// title addresses, release one, report). 0 on success.
+///
+/// # Safety
+/// `params` points to an `RtParams` whose arrays are live for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn tarpon_msc_rt(params: *mut c_void) -> i32 {
+    call(17, params)
+}
+
+/// Textures made without GPU-optimized contents, unix call 18: `params` is
+/// a `PlainTextureParams` (`crates/tarponmsc-unix`'s `plain`). 0 on success.
+///
+/// # Safety
+/// `params` points to a `PlainTextureParams` live for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn tarpon_msc_plain_texture(params: *mut c_void) -> i32 {
+    call(18, params)
+}
+
+/// The protect probe (`TARPON_PROTECT_PROBE=2`), unix call 19: `params` is
+/// a `ProbeParams` (`crates/tarponmsc-unix`'s `protprobe`), whose `op` says
+/// what to do (register the calling thread, bracket a call, read the CPU
+/// time, give the shared counters). 0 on success.
+///
+/// # Safety
+/// `params` points to a `ProbeParams` live for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn tarpon_msc_protprobe(params: *mut c_void) -> i32 {
+    call(19, params)
+}
+
+/// The protocol word (`tarpon_metal::MSC_PROTOCOL`): 1 up to unix call 16
+/// (the HUD), 2 with call 17 (ray tracing), 3 with call 18 (plain
+/// textures), 4 with call 19 (the protect probe). Callers log it against
+/// their own.
+#[unsafe(no_mangle)]
+pub extern "system" fn tarpon_msc_protocol() -> u32 {
+    4
 }

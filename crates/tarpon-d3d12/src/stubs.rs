@@ -49,13 +49,24 @@ impl ID3D12Device_Impl for Device_Impl {
         let desc = unsafe { pdesc.as_ref() }.copied().unwrap_or_default();
         // `TARPON_ASYNC_QUEUE=1`: a compute queue encodes into the second
         // Metal queue (`lanes`).
-        let lane = usize::from(
-            desc.Type == D3D12_COMMAND_LIST_TYPE_COMPUTE && lanes::on() && lanes::make(self.gpu),
-        );
+        let lane = if lanes::staging_wanted(&desc) && lanes::make_staging(self.gpu) {
+            // `TARPON_STAGING_LANE=1`: tarpon-gpu's staging queue.
+            lanes::STAGING
+        } else {
+            let second = desc.Type == D3D12_COMMAND_LIST_TYPE_COMPUTE
+                && lanes::on()
+                && lanes::make(self.gpu);
+            // `TARPON_STAGING_LANE_EAGER=1`: the staging lane is made now.
+            if second && lanes::staging_eager() {
+                lanes::make_staging(self.gpu);
+            }
+            usize::from(second)
+        };
         let q: ID3D12CommandQueue = Queue {
             device: self.device2(),
             desc,
             lane,
+            staging: std::sync::atomic::AtomicBool::new(false),
         }
         .into();
         hand_out(q, riid, ppcommandqueue)
@@ -789,6 +800,21 @@ impl ID3D12Device2_Impl for Device_Impl {
     }
 }
 
+impl Queue_Impl {
+    /// Takes this queue as tarpon-gpu's texture staging queue: its
+    /// submissions are not heads of launches, and a park hold lets its
+    /// batches and signals past. Reached by `TarponSetStagingQueue` (always)
+    /// and by `SetName("texture staging queue")` (tests, DRED builds).
+    pub(crate) fn register_staging(&self) {
+        self.staging.store(true, std::sync::atomic::Ordering::Release);
+        let at = std::ptr::from_ref(self) as usize;
+        let before = submit::STAGING_QUEUE.swap(at, std::sync::atomic::Ordering::AcqRel);
+        if before != at {
+            tracing::info!("texture staging queue registered with our D3D12 (queue {at:#x})");
+        }
+    }
+}
+
 impl ID3D12Object_Impl for Queue_Impl {
     fn GetPrivateData(
         &self,
@@ -817,6 +843,10 @@ impl ID3D12Object_Impl for Queue_Impl {
         Err(E_NOTIMPL.into())
     }
     fn SetName(&self, name: &windows_core::PCWSTR) -> windows_core::Result<()> {
+        // SAFETY: a NUL-terminated name from the caller.
+        if !name.is_null() && unsafe { name.to_string() }.is_ok_and(|n| n == "texture staging queue") {
+            self.register_staging();
+        }
         Ok(())
     }
 }
@@ -843,6 +873,24 @@ pub extern "system" fn TarponHeadDrained() -> u64 {
     HEAD_DRAINED.load(std::sync::atomic::Ordering::Acquire)
 }
 
+static HEAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static HEAD_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Sleeps (condvar, no spin) until [`TarponHeadDrained`] reaches `target` or
+/// `max_us` microseconds pass; returns the count then (`TARPON_HEAD_DRAIN_CONDVAR=1`).
+#[unsafe(no_mangle)]
+pub extern "system" fn TarponWaitHeadDrained(target: u64, max_us: u64) -> u64 {
+    let load = || HEAD_DRAINED.load(std::sync::atomic::Ordering::Acquire);
+    if load() >= target {
+        return load();
+    }
+    let g = HEAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = HEAD_CV
+        .wait_timeout_while(g, std::time::Duration::from_micros(max_us), |_| load() < target)
+        .unwrap_or_else(|e| e.into_inner());
+    load()
+}
+
 impl ID3D12CommandQueue_Impl for Queue_Impl {
     fn UpdateTileMappings(
         &self,
@@ -857,6 +905,9 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         prangetilecounts: *const u32,
         flags: D3D12_TILE_MAPPING_FLAGS,
     ) {
+        // Early command buffers of ray-tracing work read tile-mapped memory
+        // by address (`preencode`).
+        preencode::moved();
         // `TARPON_D3D12_TILES=1`: in submission order (`tiles::reserved`).
         if tiles::on() {
             // SAFETY: the caller's arrays, as D3D12 says.
@@ -888,6 +939,7 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         pregionsize: *const D3D12_TILE_REGION_SIZE,
         flags: D3D12_TILE_MAPPING_FLAGS,
     ) {
+        preencode::moved();
         // `TARPON_D3D12_TILES=1`: in submission order (`tiles::reserved`).
         if tiles::on() {
             // SAFETY: the caller's coordinates and size, as D3D12 says.
@@ -927,17 +979,42 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
             submit::add(submit::S::LaneSubmissions, 1);
         }
         let queue = std::ptr::from_ref(self) as usize;
+        // A parked hold (`TARPON_PARK_HELD`): the staging queue goes past
+        // it; the others leave their head's view writes to the release.
+        let (_past_hold, defer_head) =
+            submit::park_mode(self.staging.load(std::sync::atomic::Ordering::Acquire));
         let locking = prof::time(prof::P::Lock);
         let mut batch = submit::Batch::on_lane(gpu, queue, lists.len(), self.lane);
         drop(locking);
         // View rows written ahead (`gpu_views`), then views written since
         // the last submission, in GPU order; then the heaps' translations
         // queued for one dispatch each (`TARPON_GPU_VIEWS_HEAD=1`).
-        gpu_views::apply_writes(&mut batch);
-        patches::apply(&mut batch);
-        gpu_views::encode_ahead_all(&mut batch);
+        // Not on lane 1 behind a wait on lane 0 alone for a landing not
+        // signalled yet (`TarponQueueWaitCpuOwnLane`): what is there is the
+        // landing's staging copies, which read no heap, and a heap write
+        // there would order lane 1 behind lane 0's work, which waits for
+        // that landing. The writes stay queued for the next batch.
+        // The heads drained are the launches' (`TarponHeadDrained`): not the
+        // staging queue's submission, which may sit between a launch's start
+        // and its own, and would let its target be met before its head.
+        let staging_gate = self.lane == 1 && lanes::own_pending();
+        if staging_gate && !self.staging.load(std::sync::atomic::Ordering::Acquire) {
+            lanes::own_stray(true, "a lane-1 batch of a queue other than the staging queue");
+        }
+        if !staging_gate && !defer_head {
+            gpu_views::apply_writes(&mut batch);
+            patches::apply(&mut batch);
+            gpu_views::encode_ahead_all(&mut batch);
+        }
         let mut exec_state = exec::State::default();
-        HEAD_DRAINED.fetch_add(1, std::sync::atomic::Ordering::Release);
+        if !self.staging.load(std::sync::atomic::Ordering::Acquire) && !staging_gate {
+            HEAD_DRAINED.fetch_add(1, std::sync::atomic::Ordering::Release);
+            {
+                // Taking the lock orders the add before a waiter's re-check.
+                let _g = HEAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                HEAD_CV.notify_all();
+            }
+        }
         // Where passes' attachments are counted (`actions`), the lists'
         // commands are taken first: what follows a pass's last draw in the
         // submission decides its store actions.
@@ -1006,7 +1083,9 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         let planned = parallel::plan(&all, &batch);
         if let Some(cuts) = &planned.cuts {
             let _t = prof::time(prof::P::Run);
+            let began = std::time::Instant::now();
             parallel::encode(&mut batch, all, cuts);
+            planned.held_encoded(began.elapsed());
         } else {
             let began = std::time::Instant::now();
             // Counting without the walk above (`TARPON_ENCODE_PARALLEL`):
@@ -1018,6 +1097,7 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
                 exec::run(recorded, &mut exec_state, &mut batch);
             }
             planned.observe(began.elapsed());
+            planned.held_encoded(began.elapsed());
         }
         // Commits what is left.
         let last = prof::time(prof::P::Last);
@@ -1079,9 +1159,10 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         }
         // `TARPON_D3D12_WAIT_BOUNDARY=1`: an event boundary there, for
         // work that reaches one heap tile through two addresses.
-        if tiles::reserved::wait_boundary() {
-            tiles::reserved::boundary(queue, self.lane);
-        }
+        if tiles::reserved::wait_boundary()
+            && tiles::reserved::boundary_for_wait(queue, self.lane) && submit::bypassing_parked_hold() {
+                submit::count_release_boundary();
+            }
         Ok(())
     }
     fn GetTimestampFrequency(&self) -> windows_core::Result<u64> {

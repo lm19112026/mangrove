@@ -47,9 +47,40 @@ pub(crate) enum Part {
     /// Opening pages for our write and guarding them again
     /// (`crate::watch::writing` and its drop, `Tracked::taken`).
     Guard = 3,
+    /// `copy_back_marks_upto` as a whole (a landing's marked pages).
+    Marks = 4,
+    /// The landing's tail: dropping the upload list.
+    TailUploads = 5,
+    /// The landing's tail: `list::recycle_batch`.
+    TailRecycle = 6,
+    /// The landing's tail: waiting for the flight state's lock.
+    TailLock = 7,
+    /// The landing's tail: title fence signals, wake-ups, ledger.
+    TailSignals = 8,
+    /// Inside the recycle: the synchronous cleanup of lists past the spare
+    /// list's size (holds dropped, copies unregistered).
+    RecycleOverflow = 9,
+    /// Inside the marked copy-back's page loop: un-arming the page and
+    /// looking at what it saved.
+    MarkedBook = 10,
+    /// The page loop: the checksums of the copy's pages.
+    MarkedSums = 11,
+    /// The page loop: the snapshot the declared copy-backs compare with.
+    MarkedSnapshot = 12,
+    /// The page loop: the widened views over the pages.
+    MarkedWidened = 13,
+    /// A landing's declared copy-backs (`copy_back_for`) as a whole.
+    Declared = 14,
+    /// A landing's texture read-backs (`texback::land`).
+    TexBacks = 15,
+    /// A landing's `after` actions.
+    After = 16,
+    /// A landing's marks taken apart from the copy-back (`take_reads_for`,
+    /// the views made for what shaders read).
+    ReadsFor = 17,
 }
 
-const PARTS: usize = 4;
+const PARTS: usize = 18;
 
 /// What the copy-back counts ([`count`]).
 #[derive(Clone, Copy)]
@@ -77,9 +108,15 @@ pub(crate) enum Count {
     ReadRuns = 7,
     /// Bytes of title memory read ([`read`]).
     BytesRead = 8,
+    /// Spans written through the second, always-writable view of their pages
+    /// (`TARPON_COPY_BACK_ALIAS=1`): no opening, no re-guarding.
+    AliasSpans = 9,
+    /// Spans the alias could not write (not a view's pages): written by the
+    /// opening path.
+    AliasFallbacks = 10,
 }
 
-const COUNTS: usize = 9;
+const COUNTS: usize = 11;
 
 /// Nanoseconds per [`Part`] since the last report.
 static PART_NS: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
@@ -185,7 +222,7 @@ pub(crate) fn log(frames: f64) {
             100.0 * a as f64 / b as f64
         }
     };
-    let [read, compare, write, guard] = part;
+    let [read, compare, write, guard, marks, tail_uploads, tail_recycle, tail_lock, tail_signals, recycle_overflow, m_book, m_sums, m_snapshot, m_widened, declared, tex_backs, after, reads_for] = part;
     let [
         read_calls,
         write_calls,
@@ -196,6 +233,8 @@ pub(crate) fn log(frames: f64) {
         bytes_written,
         read_runs,
         bytes_read,
+        alias_spans,
+        alias_fallbacks,
     ] = n;
     tracing::info!(
         "copy-back per frame, ms: reading title memory {:.1} ({:.0} calls in {:.0} contiguous runs, {:.1} µs a \
@@ -224,6 +263,41 @@ pub(crate) fn log(frames: f64) {
         per(pairs),
         per(pairs) * pair_ns() / 1e6,
     );
+    tracing::info!(
+        "landing parts per frame, ms: marked copy-back as a whole {:.1}; tail: upload list dropped {:.1}, \
+         lists recycled {:.1} (of it the overflow cleanup {:.1}, on the recycle thread with TARPON_RECYCLE_LATER), flight state lock waited {:.1}, title fences signalled {:.1} (TARPON_BACK_SPLIT=1); \
+         inside the marked copy-back's page loop: un-arming and saved bytes {:.1}, page checksums {:.1}, snapshot {:.1}, widened views {:.1}; \
+         beside it: declared copy-backs {:.1}, texture read-backs {:.1}, after actions {:.1}, reads and views for shaders {:.1}",
+        ms(marks),
+        ms(tail_uploads),
+        ms(tail_recycle),
+        ms(recycle_overflow),
+        ms(tail_lock),
+        ms(tail_signals),
+        ms(m_book),
+        ms(m_sums),
+        ms(m_snapshot),
+        ms(m_widened),
+        ms(declared),
+        ms(tex_backs),
+        ms(after),
+        ms(reads_for),
+    );
+    if alias_spans + alias_fallbacks > 0 {
+        tracing::info!(
+            "copy-back alias per frame: {:.0} spans written through the second view, {:.0} spans \
+             through the opening path (TARPON_COPY_BACK_ALIAS=1)",
+            per(alias_spans),
+            per(alias_fallbacks),
+        );
+    }
+    #[cfg(windows)]
+    if let Some((checked, mismatches)) = crate::alias_write::take_check() {
+        tracing::info!(
+            "copy-back alias check per frame: {:.0} spans read back through the title's view, {mismatches} bytes-different spans in all since the last line (TARPON_COPY_BACK_ALIAS=check)",
+            checked as f64 / frames,
+        );
+    }
 }
 
 #[cfg(test)]

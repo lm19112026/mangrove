@@ -202,6 +202,8 @@ pub(crate) struct Late {
     pub(crate) after: u32,
     /// `TARPON_STAGING_WRITTEN`: staged by the preparation too.
     pub(crate) prep: Option<Arc<PrepStaged>>,
+    /// `TARPON_GPUSTAGE_CENSUS`: the writer bits meeting this texture (0 with the census off).
+    pub(crate) census: u8,
 }
 
 impl Late {
@@ -384,7 +386,17 @@ fn aux(host: &Host) -> Option<&'static Aux> {
         // waits at the head of the new flight for this very landing. A
         // compute queue gets a Metal queue of its own with
         // `TARPON_ASYNC_QUEUE=1`.
-        if crate::host::gpu_copies::ours() && !crate::host::gpu_copies::async_queue() {
+        //
+        // `TARPON_NOLANE_STAGE_PARK=1`: without that Metal queue the copies
+        // run on lane 0, in submission order behind the flights in the air,
+        // and the flight behind the landing is parked (committed only after
+        // the landing), so nothing stands ahead of them that waits for them.
+        // The queue is made at startup ([`init_eager`]), never while work is
+        // in flight.
+        if crate::host::gpu_copies::ours()
+            && !crate::host::gpu_copies::async_queue()
+            && !super::super::overlap::nolane_stage_park_requested()
+        {
             tracing::info!(
                 "TARPON_STAGING_BEHIND needs TARPON_ASYNC_QUEUE=1 on our D3D12 (a Metal queue for the staging \
                  copies): the flight in the air lands first, as without the switch"
@@ -395,6 +407,13 @@ fn aux(host: &Host) -> Option<&'static Aux> {
         let made = (|| unsafe {
             let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                // `TARPON_STAGING_LANE=1`: a Metal queue of its own on our
+                // D3D12 (the high priority asks for it).
+                Priority: if super::super::overlap::staging_lane_asked() {
+                    D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0
+                } else {
+                    D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0
+                },
                 ..Default::default()
             })?;
             let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -410,6 +429,7 @@ fn aux(host: &Host) -> Option<&'static Aux> {
         match made {
             Ok(aux) => {
                 crate::host::name(&aux.queue, || "texture staging queue".into());
+                register_with_d3d12(&aux.queue);
                 Some(aux)
             }
             Err(e) => {
@@ -425,20 +445,112 @@ fn aux(host: &Host) -> Option<&'static Aux> {
     .as_ref()
 }
 
+/// Tells our D3D12 that `queue` is the texture staging queue, whether or not
+/// DRED is on (`host::name` calls `SetName` only with it). Without this our
+/// D3D12 counts the staging queue's submissions as heads of launches and a
+/// park hold holds its copies and their signal back, behind the parked
+/// flight the landing releases. Nothing happens where `d3d12.dll` is not
+/// ours (no `TarponSetStagingQueue` export).
+pub(crate) fn register_with_d3d12(queue: &ID3D12CommandQueue) {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    type Set = unsafe extern "system" fn(*mut std::ffi::c_void) -> windows::core::HRESULT;
+    // SAFETY: module query with NUL-terminated names; the export has the
+    // signature `Set` names.
+    let set: Option<Set> = unsafe {
+        let module = GetModuleHandleA(c"d3d12.dll".as_ptr().cast());
+        if module.is_null() {
+            None
+        } else {
+            GetProcAddress(module, c"TarponSetStagingQueue".as_ptr().cast()).map(|f| std::mem::transmute(f))
+        }
+    };
+    if let Some(set) = set {
+        // SAFETY: a live queue of ours.
+        let hr = unsafe { set(queue.as_raw()) };
+        if hr.is_err() {
+            tracing::warn!(?hr, "the texture staging queue was not registered with our D3D12");
+        }
+    }
+}
+
+/// Tests: whether our D3D12 knows the aux queue (made through the real
+/// naming path, `aux`) as the staging queue; `None` without the queue or our
+/// D3D12.
+#[cfg(test)]
+pub(crate) fn registered_with_d3d12(host: &Host) -> Option<bool> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    type Is = unsafe extern "system" fn(*mut std::ffi::c_void) -> u32;
+    let aux = aux(host)?;
+    // SAFETY: module query with NUL-terminated names; the export has the
+    // signature `Is` names.
+    let is: Is = unsafe {
+        let module = GetModuleHandleA(c"d3d12.dll".as_ptr().cast());
+        if module.is_null() {
+            return None;
+        }
+        std::mem::transmute(GetProcAddress(module, c"TarponIsStagingQueue".as_ptr().cast())?)
+    };
+    // SAFETY: a live queue of ours.
+    Some(unsafe { is(aux.queue.as_raw()) } == 1)
+}
+
 /// Whether the copies of a landing have a queue to run on (made on first
 /// ask).
 pub(crate) fn available(host: &Host) -> bool {
+    // No second lane: only with the park (`TARPON_NOLANE_STAGE_PARK=1`, in
+    // this phase of the A/B toggle) is a landing's staging queued; else the
+    // flight in the air lands first, as ever.
+    if crate::host::gpu_copies::ours()
+        && !crate::host::gpu_copies::async_queue()
+        && !super::super::overlap::nolane_stage_park()
+    {
+        return false;
+    }
     aux(host).is_some()
+}
+
+/// `TARPON_NOLANE_STAGE_PARK=1`: makes the staging queue now, at startup,
+/// before any work is in flight (never lazily under the encoder lock).
+pub(crate) fn init_eager(host: &Host) {
+    if crate::host::gpu_copies::ours()
+        && !crate::host::gpu_copies::async_queue()
+        && super::super::overlap::nolane_stage_park_requested()
+    {
+        let made = aux(host).is_some();
+        tracing::info!(made, "TARPON_NOLANE_STAGE_PARK: the staging queue made at startup (lane 0)");
+    }
+}
+
+/// `TARPON_LEDGER_PREFILTER=1` (off by default; in-run A/B switch).
+static LEDGER_PREFILTER: crate::ab::Switch = crate::ab::Switch::new("TARPON_LEDGER_PREFILTER");
+
+/// The items of `all` for which `has_work` holds, in order.
+pub(crate) fn keep_live<'a, T>(all: &[&'a T], has_work: impl Fn(&T) -> bool) -> Vec<&'a T> {
+    all.iter().copied().filter(|t| has_work(t)).collect()
 }
 
 /// Stages the textures a preparation queued for this landing, copies them
 /// into their host textures on the queue of our own and waits for them. Called
 /// by the landing after its writes are in title memory, before it is
 /// signalled.
-pub(super) fn run(host: &Host, late: &[Late]) {
+pub(super) fn run(host: &Host, late: &[&Late]) {
     if late.is_empty() {
         return;
     }
+    // `TARPON_LEDGER_PREFILTER=1`: only what can do anything is kept: a
+    // texture whose pages may have changed, or one whose state moves. For
+    // the rest the refresh would find every tracker clean and the copies and
+    // barriers below would have nothing to do, so nothing is cloned or
+    // listed for them (about 11,000 of the queued ones in a heavy frame).
+    // Read per landing.
+    let live: Vec<&Late>;
+    let counted = late.len();
+    let late = if LEDGER_PREFILTER.on() {
+        live = keep_live(late, |l| l.after != l.rest || l.staging.maybe_changed());
+        &live[..]
+    } else {
+        late
+    };
     static HANG: crate::hang::Label =
         crate::hang::Label("a landing's texture staging copies on the staging queue");
     let _waits = crate::hang::within(&HANG);
@@ -448,9 +560,30 @@ pub(super) fn run(host: &Host, late: &[Late]) {
         .map(|l| (l.staging.clone(), l.copy.clone()))
         .collect();
     let dirty: Vec<bool> = late.iter().map(|l| l.staging.maybe_changed()).collect();
-    let refreshed: Vec<Option<crate::texture::Upload>> = crate::texture::refresh_all(&work);
+    let why_on = crate::watch::dirty_why_on();
+    let whys: Vec<crate::watch::Why> = if why_on {
+        late.iter().map(|l| l.staging.dirty_why()).collect()
+    } else {
+        Vec::new()
+    };
+    let (refreshed, why_us): (Vec<Option<crate::texture::Upload>>, Vec<u64>) = if why_on {
+        crate::texture::refresh_all_timed(&work)
+    } else {
+        (crate::texture::refresh_all(&work), Vec::new())
+    };
+    if why_on {
+        for (i, w) in whys.iter().enumerate() {
+            if dirty[i] {
+                note_why(*w, refreshed[i].is_some(), why_us[i]);
+            }
+        }
+    }
+    super::gpustage_census::landing(
+        late,
+        &refreshed.iter().map(Option::is_some).collect::<Vec<_>>(),
+    );
     add(C::Landings, 1);
-    add(C::Run, late.len() as u64);
+    add(C::Run, counted as u64);
     add(C::Dirty, dirty.iter().filter(|&&d| d).count() as u64);
     // `TARPON_STAGING_WRITTEN`: a texture the preparation staged that
     // changed again since. Its upload list (not run yet: the new flight
@@ -586,9 +719,57 @@ pub(super) fn run(host: &Host, late: &[Late]) {
     *aux.list.lock().unwrap_or_else(|e| e.into_inner()) = Some(list);
 }
 
+/// `TARPON_STAGING_DIRTY_WHY`: per [`crate::watch::Why`] (hit, page only,
+/// other, unknown): dirty textures at landings, those that uploaded, and the
+/// microseconds their refreshes took on their threads.
+static WHY_COUNTS: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
+
+fn note_why(why: crate::watch::Why, uploaded: bool, us: u64) {
+    let c = &WHY_COUNTS[why as usize];
+    c[0].fetch_add(1, Ordering::Relaxed);
+    c[1].fetch_add(u64::from(uploaded), Ordering::Relaxed);
+    c[2].fetch_add(us, Ordering::Relaxed);
+}
+
+fn log_why(frames: f64) {
+    if !crate::watch::dirty_why_on() {
+        return;
+    }
+    let c = WHY_COUNTS.each_ref().map(|r| r.each_ref().map(|a| a.swap(0, Ordering::Relaxed)));
+    let skipped = crate::watch::by_bytes_skipped();
+    let frames = frames.max(f64::MIN_POSITIVE);
+    let n = |i: usize, k: usize| c[i][k] as f64 / frames;
+    let ms = |i: usize| c[i][2] as f64 / 1e3 / frames;
+    tracing::info!(
+        "staging dirty why per frame: hit by run {:.1} ({:.2} ms), page only {:.1} ({:.2} ms), other (fault, alias, \
+         opening) {:.1} ({:.2} ms), unknown {:.1} ({:.2} ms); uploaded: hit {:.1}, page only {:.1}, other {:.1}, \
+         unknown {:.1}; nothing to upload: hit {:.1}, page only {:.1}, other {:.1}, unknown {:.1}; \
+         TARPON_MARK_BY_BYTES left out {:.1} marks",
+        n(0, 0),
+        ms(0),
+        n(1, 0),
+        ms(1),
+        n(2, 0),
+        ms(2),
+        n(3, 0),
+        ms(3),
+        n(0, 1),
+        n(1, 1),
+        n(2, 1),
+        n(3, 1),
+        n(0, 0) - n(0, 1),
+        n(1, 0) - n(1, 1),
+        n(2, 0) - n(2, 1),
+        n(3, 0) - n(3, 1),
+        skipped as f64 / frames,
+    );
+}
+
 /// The frame report's line, per frame over `frames`; none with the switch
 /// off or nothing to say.
 pub(super) fn log(frames: f64) {
+    super::gpustage_census::log(frames);
+    log_why(frames);
     let counts = COUNTERS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let held = HELD_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let kinds = KINDS.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -663,6 +844,16 @@ pub(super) fn log(frames: f64) {
 #[cfg(test)]
 mod unit {
     use super::*;
+
+    #[test]
+    fn the_prefilter_keeps_what_has_work_in_order() {
+        let items = [1, 2, 3, 4, 5, 6];
+        let refs: Vec<&i32> = items.iter().collect();
+        let live = keep_live(&refs, |&n| n % 2 == 0);
+        assert_eq!(live, vec![&2, &4, &6]);
+        assert!(keep_live(&refs, |_| false).is_empty());
+        assert_eq!(keep_live(&refs, |_| true).len(), 6);
+    }
 
     #[test]
     fn the_switch_reads_its_modes() {

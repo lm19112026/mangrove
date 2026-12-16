@@ -1213,6 +1213,18 @@ impl HostHeap {
         Some(h)
     }
 
+    /// The GPU address of view slot `index`'s entry (a shader-visible heap on our Metal D3D12, whose
+    /// heap start is the address of its first 24-byte entry), for the heaps that have room for the
+    /// ray-query slot: those holding the null buffer views at their fixed places.
+    pub(crate) fn gpu_slot(&self, index: u32) -> Option<u64> {
+        if self.sampler || self.null_root_srv != Some(tarpon_shader::emit::NULL_BUFFER_VIEW) {
+            return None;
+        }
+        // SAFETY: a live shader-visible heap.
+        let start = unsafe { self.heap.GetGPUDescriptorHandleForHeapStart() }.ptr;
+        (start != 0).then(|| start + u64::from(index) * u64::from(self.step))
+    }
+
     pub(crate) fn null_root_view(&self, uav: bool) -> Option<u32> {
         self.null_root_srv.map(|srv| srv - u32::from(uav))
     }

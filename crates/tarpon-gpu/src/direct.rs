@@ -2931,6 +2931,14 @@ fn boundary_replaces_cpu_wait() -> bool {
     })
 }
 
+/// `TARPON_D3D12_WAIT_BOUNDARY=cond`: our D3D12 puts a boundary at the
+/// title's `Wait`s only where tiles have two addresses, and this module's own
+/// waits for writers of shown-twice pages stay CPU waits.
+fn boundary_cond() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TARPON_D3D12_WAIT_BOUNDARY").is_ok_and(|v| v == "cond"))
+}
+
 /// Whether the event boundary stands in for the CPU wait: asked for, and our
 /// D3D12 puts the boundary at every `Wait` (`=1`).
 fn replaces_cpu_wait(ask: bool, boundary: Option<&str>) -> bool {
@@ -2946,8 +2954,14 @@ pub(crate) fn apply(queue: &ID3D12CommandQueue, batch: Batch) {
     if let Some(v) = batch.wait
         && let Some(host) = crate::host::host()
     {
-        // SAFETY: our fence; the queue waits for a value it signals.
-        let _ = unsafe { queue.Wait(host.submission_fence(), v) };
+        // `TARPON_D3D12_WAIT_BOUNDARY=cond`: the writer of pages shown twice
+        // is waited for on the CPU below (the documented coherent way), and
+        // this `Wait` is left out, so no event boundary is put in for it:
+        // the boundary of `cond` is for the title's own waits.
+        if !boundary_cond() {
+            // SAFETY: our fence; the queue waits for a value it signals.
+            let _ = unsafe { queue.Wait(host.submission_fence(), v) };
+        }
         // Our D3D12 holds nothing back for a queue's Wait, and on Metal a
         // write through one address of a tile is read through another only
         // once the writer is done as the CPU sees it (or behind an event;
@@ -3398,6 +3412,7 @@ mod tests {
         assert!(!replaces_cpu_wait(true, None));
         assert!(!replaces_cpu_wait(true, Some("0")));
         assert!(replaces_cpu_wait(true, Some("1")));
+        assert!(!replaces_cpu_wait(true, Some("cond")), "cond leaves the CPU wait");
     }
 
     #[test]

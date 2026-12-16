@@ -1161,3 +1161,98 @@ fn gpu_pacing_shows_drawables_the_period_of_gpu_completions_apart() {
         assert!((35_000..=250_000).contains(&us), "{us} us in {paced:?}");
     }
 }
+
+#[test]
+fn frame_generations_pace_of_zero_shows_at_once_and_is_not_delayed_by_the_gpu_pacer() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(gpu) = gpu() else { return };
+    // SAFETY: plain module query.
+    let pace = unsafe {
+        GetModuleHandleA(s!("d3d12.dll"))
+            .ok()
+            .and_then(|m| GetProcAddress(m, s!("TarponPresentPace")))
+    }
+    .expect("d3d12.dll exports TarponPresentPace");
+    // SAFETY: the export has this signature (tarpon_d3d12::swapchain).
+    let pace = unsafe {
+        std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            unsafe extern "system" fn(*mut c_void, f64) -> HRESULT,
+        >(pace)
+    };
+    let spacing = std::time::Duration::from_millis(40);
+    // SAFETY: the tests run one at a time (`SERIAL`), and the swap chain
+    // reads the switch as it is made.
+    unsafe { std::env::set_var("TARPON_PRESENT_PACING", "gpu") };
+    let chain = swap_chain(&gpu, 32, 32, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("TARPON_PRESENT_PACING") };
+    gpu.arm(&chain);
+    let mut n = 0usize;
+    // One present with the pace set as `seconds` (None: not called), the
+    // least duration it asked, in microseconds.
+    let mut present = |seconds: Option<f64>| -> u32 {
+        if let Some(seconds) = seconds {
+            // SAFETY: our live swap chain.
+            let hr = unsafe { pace(chain.as_raw(), seconds) };
+            assert!(hr.is_ok(), "TarponPresentPace({seconds}): {hr:?}");
+        }
+        let color = if n.is_multiple_of(2) {
+            [1.0, 0.0, 0.0, 1.0]
+        } else {
+            [0.0, 0.0, 1.0, 1.0]
+        };
+        n += 1;
+        gpu.clear_and_present(&chain, color);
+        let (frame, _) = gpu.presented(&chain);
+        std::thread::sleep(spacing);
+        frame.min_duration_us
+    };
+    // Plain presents give the pacer a period.
+    let plain: Vec<u32> = (0..6).map(|_| present(None)).collect();
+    let period = plain[5];
+    assert!(
+        period >= 35_000,
+        "the pacer asks a period after plain presents: {plain:?}"
+    );
+    // The interpolated picture: at once, whatever the pacer would ask.
+    assert_eq!(
+        present(Some(0.0)),
+        0,
+        "pace 0 shows at once (TARPON_FG_PACE_EXACT on)"
+    );
+    // The real picture: the half-frame pace.
+    assert_eq!(present(Some(0.126)), 126_000);
+    // A real picture's present is no cadence sample (and its pace may make a
+    // later drawable late), so plain presents give the pacer its period back.
+    let rebuild = |present: &mut dyn FnMut(Option<f64>) -> u32| {
+        let rebuilt: Vec<u32> = (0..12)
+            .map(|_| present(None))
+            .take_while(|&us| us < 35_000)
+            .collect();
+        assert!(rebuilt.len() < 12, "the period came back: {rebuilt:?}");
+    };
+    rebuild(&mut present);
+    // A negative pace clears it: the pacer's ask applies again.
+    let cleared = present(Some(-1.0));
+    assert!(
+        cleared >= 35_000,
+        "cleared pace gives the pacer's ask back: {cleared}"
+    );
+    rebuild(&mut present);
+    // Restored behaviour: 0 clears the pace, as before the switch.
+    // SAFETY: as above.
+    unsafe { std::env::set_var("TARPON_FG_PACE_EXACT", "0") };
+    let old_zero = present(Some(0.0));
+    let old_real = present(Some(0.126));
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("TARPON_FG_PACE_EXACT") };
+    eprintln!(
+        "period {period} us; cleared {cleared}; with TARPON_FG_PACE_EXACT=0: pace 0 asked {old_zero}, real {old_real}"
+    );
+    assert!(
+        old_zero >= 35_000,
+        "TARPON_FG_PACE_EXACT=0: pace 0 falls to the pacer as it did: {old_zero}"
+    );
+    assert_eq!(old_real, 126_000);
+}

@@ -361,6 +361,30 @@ impl GraphicsState {
         )
     }
 
+    /// Some if this pipeline's depth bounds test is done in its pixel shader
+    /// (`tarpon_shader::emit::Options::depth_bounds`): the title enables it,
+    /// the host has none, and the pixel shader can read the depth buffer
+    /// while the draw leaves it alone (no depth writes: the shader's view of
+    /// it and its attachment never disagree) of one sample per pixel. Else
+    /// the bounds stay ignored, as before (logged once, `warn_depth_bounds`).
+    /// `TARPON_DEPTH_BOUNDS=0` turns the emulation off.
+    fn emulated_depth_bounds(&self, host: &crate::host::Host) -> Option<()> {
+        if !self.depth_bounds || host.depth_bounds_supported {
+            return None;
+        }
+        let writes = self.depth.DepthEnable.as_bool()
+            && self.depth.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO;
+        if !crate::switch::on_by_default("TARPON_DEPTH_BOUNDS")
+            || writes
+            || self.samples.Count > 1
+            || self.depth_format == DXGI_FORMAT_UNKNOWN
+        {
+            crate::host::warn_depth_bounds();
+            return None;
+        }
+        Some(())
+    }
+
     fn depth_with_bounds(&self, host: &crate::host::Host) -> Option<D3D12_DEPTH_STENCIL_DESC1> {
         if !self.depth_bounds {
             return None;
@@ -622,6 +646,33 @@ impl HostPipeline {
                 }
                 v
             }
+            None => stages,
+        };
+        // A host without a depth bounds test: a pixel shader that tests the
+        // bounds itself (`emulated_depth_bounds`). Not where the pixel shader
+        // was linked to its mesh shader, whose translation it would lose.
+        let bounds_ps = g
+            .filter(|_| linked.is_none())
+            .and_then(|g| g.emulated_depth_bounds(host()?))
+            .and_then(|()| {
+                let ps = find("pixel")?;
+                let made = super::translate_pixel_depth_bounds(ps);
+                if made.is_none() {
+                    tracing::warn!(
+                        ?shaders,
+                        "depth bounds ignored: the pixel shader does not translate with the test"
+                    );
+                }
+                made
+            });
+        let stages = match &bounds_ps {
+            Some(bounds) => stages
+                .into_iter()
+                .map(|(s, v)| match v {
+                    D3D12_SHADER_VISIBILITY_PIXEL => (bounds, v),
+                    _ => (s, v),
+                })
+                .collect(),
             None => stages,
         };
         if super::refuse_over_limit_mesh()

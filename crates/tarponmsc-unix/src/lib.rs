@@ -25,6 +25,7 @@ mod archive;
 #[cfg(test)]
 mod clock_probe_tests;
 mod debug;
+mod dock_icon;
 mod dxbc;
 #[cfg(test)]
 mod fault4_tests;
@@ -36,7 +37,46 @@ mod mtl4;
 #[cfg(test)]
 mod mtl4_tests;
 mod pipeline;
+mod plain;
+#[cfg(test)]
+mod plain_tests;
+pub mod protprobe;
+#[cfg(test)]
+mod protprobe_tests;
 mod residency;
+pub mod rt;
+pub mod rt_call;
+#[cfg(test)]
+mod rt_candidate_tests;
+pub mod rt_exact;
+pub mod rt_gather;
+#[cfg(test)]
+mod rt_gather_tests;
+#[cfg(test)]
+mod rt_preencode_tests;
+#[cfg(test)]
+mod rt_not_inited_tests;
+pub mod rt_gpubuild;
+pub(crate) mod rt_journal;
+pub(crate) mod rt_kmap;
+#[cfg(test)]
+mod rt_kmap_tests;
+pub(crate) mod rt_residency;
+#[cfg(test)]
+mod rt_residency_tests;
+#[cfg(test)]
+mod rt_gpubuild_tests;
+pub mod rt_leafmap;
+pub(crate) mod rt_ops;
+pub(crate) mod rt_size;
+pub(crate) mod rt_split;
+pub mod rt_stage;
+pub mod rt_call_split;
+#[cfg(test)]
+mod rt_leafmap_tests;
+pub mod rt_rehydrate;
+#[cfg(test)]
+mod rt_tests;
 mod sizes;
 mod source;
 mod thread_cpu;
@@ -396,6 +436,23 @@ unsafe extern "C" fn size_and_align(args: *mut c_void) -> u32 {
     }
 }
 
+/// Unix call 18: a texture made without GPU-optimized contents (`plain`).
+unsafe extern "C" fn plain_texture(args: *mut c_void) -> u32 {
+    // SAFETY: the DLL passes a `PlainTextureParams` it owns for the call.
+    let p = unsafe { &mut *args.cast::<plain::PlainTextureParams>() };
+    if p.device == 0 {
+        return fail_with(&mut p.error, "no device");
+    }
+    // SAFETY: the caller's live device.
+    match unsafe { plain::create(p) } {
+        Ok(()) => {
+            p.error[0] = 0;
+            OK
+        }
+        Err(why) => fail_with(&mut p.error, &why),
+    }
+}
+
 /// Unix call 8: a Metal library compiled from its source (`source`).
 unsafe extern "C" fn library_from_source(args: *mut c_void) -> u32 {
     // SAFETY: the DLL passes a `SourceParams` it owns for the call.
@@ -512,9 +569,47 @@ pub const THREAD_CPU_CALL: usize = 15;
 /// The native HUD call's number ([`hud_call`]).
 pub const HUD_CALL: usize = 16;
 
+/// The ray-tracing call's number ([`rt_call`]).
+pub const RT_CALL: usize = 17;
+
+/// Unix call 17: ray tracing on Metal's acceleration structures
+/// (`rt_call`).
+unsafe extern "C" fn rt_unix_call(args: *mut c_void) -> u32 {
+    // SAFETY: the DLL passes an `RtParams` it owns for the call.
+    let p = unsafe { &mut *args.cast::<rt_call::RtParams>() };
+    // SAFETY: the caller's arrays, live for the call.
+    match unsafe { rt_call::run(p) } {
+        Ok(()) => {
+            p.error[0] = 0;
+            OK
+        }
+        Err(why) => fail_with(&mut p.error, &why),
+    }
+}
+
+/// The plain texture call's number ([`plain_texture`]).
+pub const PLAIN_TEXTURE_CALL: usize = 18;
+
+/// The protect probe's call number ([`protprobe_call`]).
+pub const PROTPROBE_CALL: usize = 19;
+
+/// Unix call 19: the protect probe (`protprobe`, `TARPON_PROTECT_PROBE=2`).
+unsafe extern "C" fn protprobe_call(args: *mut c_void) -> u32 {
+    // SAFETY: the DLL passes a `ProbeParams` it owns for the call.
+    let p = unsafe { &mut *args.cast::<protprobe::ProbeParams>() };
+    // SAFETY: the caller's block, live for the call.
+    match unsafe { protprobe::run(p) } {
+        Ok(()) => {
+            p.error[0] = 0;
+            OK
+        }
+        Err(why) => fail_with(&mut p.error, &why),
+    }
+}
+
 /// Wine's table of this library's calls, by number.
 #[unsafe(no_mangle)]
-pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 17] = [
+pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 20] = [
     convert,
     release,
     render_pipeline,
@@ -532,6 +627,9 @@ pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 17
     archive::set_env,
     thread_cpu_call,
     hud_call,
+    rt_unix_call,
+    plain_texture,
+    protprobe_call,
 ];
 
 const _: () = assert!(ARCHIVE_CALLS[1] + 1 == TILES_CALL);
@@ -540,4 +638,7 @@ const _: () = assert!(MTL4_CALL + 1 == ICB_CALL);
 const _: () = assert!(ICB_CALL + 1 == SET_ENV_CALL);
 const _: () = assert!(SET_ENV_CALL + 1 == THREAD_CPU_CALL);
 const _: () = assert!(THREAD_CPU_CALL + 1 == HUD_CALL);
-const _: () = assert!(HUD_CALL + 1 == __wine_unix_call_funcs.len());
+const _: () = assert!(HUD_CALL + 1 == RT_CALL);
+const _: () = assert!(RT_CALL + 1 == PLAIN_TEXTURE_CALL);
+const _: () = assert!(PLAIN_TEXTURE_CALL + 1 == PROTPROBE_CALL);
+const _: () = assert!(PROTPROBE_CALL + 1 == __wine_unix_call_funcs.len());
