@@ -11,9 +11,9 @@
 //!    same block. Plain VALU operations compute it from constants and
 //!    scalar registers alone, so every active
 //!    lane holds the same function of the same scalars. The scalars are
-//!    root parameters and what scalar loads and scalar ALU operations make
-//!    of them: what each host half computes for itself in every halves
-//!    translation, none of them made from a lane mask or a lane's value. A
+//!    root parameters and what scalar ALU operations make of them: what each host half computes for itself in every halves
+//!    translation, none of them made from a lane mask or a lane's value
+//!    (scalar loads from memory are not among them, see `scalar_ok_of`). A
 //!    multiply-accumulate (`v_mac_f32`, `v_fmac_f32`) adds to its old
 //!    destination, which is held to the same as its operands.
 //! 2. **Only lanes EXEC has at the read see the result.** A half with no
@@ -514,10 +514,15 @@ impl Analysis<'_, '_> {
                     && !banned.iter().any(|n| name.contains(n))
                     && reads_ok(memo)
             }
-            Fields::Smem { .. } => {
-                (name.starts_with("s_load_") || name.starts_with("s_buffer_load_"))
-                    && reads_ok(memo)
-            }
+            // A scalar load reads memory, which the console's wave reads
+            // once and each host half reads for itself. Nothing says the
+            // bytes stay the same between the two halves' reads: a buffer
+            // the program or another wave of the group writes could change
+            // between them, and then the halves would not agree on the
+            // first lane's value. So no scalar load is "alike" here, and a
+            // first-lane read of a value made from one goes through the
+            // halves' exchange.
+            Fields::Smem { .. } => false,
             _ => false,
         }
     }
