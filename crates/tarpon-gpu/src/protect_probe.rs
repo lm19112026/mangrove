@@ -1296,13 +1296,19 @@ mod tests {
         );
     }
 
+    /// The tests that force the mode share it and the tally with each other
+    /// (process globals): one at a time, so that they also pass when the
+    /// tests run in parallel (CI on a real Windows).
+    static SERIAL: Mutex<()> = Mutex::new(());
+
     /// Forces the probe's mode while it lives.
-    struct Mode;
+    struct Mode(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
     impl Mode {
         fn set(mode: u8) -> Mode {
+            let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
             TEST_MODE.store(mode, Ordering::SeqCst);
             with_tally(|t| *t = Tally::default());
-            Mode
+            Mode(guard)
         }
     }
     impl Drop for Mode {
@@ -1332,12 +1338,19 @@ mod tests {
     }
 
     /// The unix side needs a tarponmsc with the probe's call (a Wine that
-    /// has `protocol 4`).
-    fn needs_unix_probe() {
+    /// has `protocol 4`). Skipped visibly where there is no Wine, and so no
+    /// tarponmsc, to ask (a real Windows); under a Wine without the call the
+    /// test fails, as it can run there.
+    fn needs_unix_probe() -> bool {
+        if !crate::under_wine() {
+            crate::skipped_gpu_test("needs Wine's tarponmsc for the probe's unix side: not running under Wine");
+            return false;
+        }
         assert!(
             tarpon_metal::Msc::get().is_some_and(|m| m.has_protprobe()),
             "this Wine's tarponmsc has no protect probe call (needs the wine-tiles-protprobe2 clone)"
         );
+        true
     }
 
     fn ext(start_ms: f64) -> impl FnOnce() -> Ext {
@@ -1514,7 +1527,9 @@ mod tests {
     #[test]
     fn shared_counters_count_across_threads_and_show_in_samples() {
         let _m = Mode::set(2);
-        needs_unix_probe();
+        if !needs_unix_probe() {
+            return;
+        }
         assert_eq!(
             sample_now(0).mach + sample_now(0).rt + sample_now(0).xmem,
             0
@@ -1565,7 +1580,9 @@ mod tests {
     #[test]
     fn a_ledger_call_blocked_in_a_held_mutex_reports_a_mutex_wait_and_little_cpu() {
         let _m = Mode::set(2);
-        needs_unix_probe();
+        if !needs_unix_probe() {
+            return;
+        }
         tarpon_metal::protprobe::configure(2_000_000, 200);
         on_thread("tarpon-ledger", || {
             assert!(timed(11, || tarpon_metal::protprobe::test_call(true, 40)));
@@ -1602,7 +1619,9 @@ mod tests {
     #[test]
     fn a_ledger_call_spinning_in_syscalls_reports_cpu_near_wall() {
         let _m = Mode::set(2);
-        needs_unix_probe();
+        if !needs_unix_probe() {
+            return;
+        }
         tarpon_metal::protprobe::configure(2_000_000, 200);
         on_thread("tarpon-ledger", || {
             assert!(timed(12, || tarpon_metal::protprobe::test_call(false, 40)));
@@ -1627,7 +1646,9 @@ mod tests {
     #[test]
     fn fast_calls_are_not_sampled_and_other_threads_only_read_cpu() {
         let _m = Mode::set(2);
-        needs_unix_probe();
+        if !needs_unix_probe() {
+            return;
+        }
         on_thread("tarpon-ledger", || {
             for _ in 0..50 {
                 timed(13, || ());

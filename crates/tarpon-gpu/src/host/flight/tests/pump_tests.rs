@@ -524,23 +524,30 @@ unsafe extern "system" fn ask_inputs(_ctx: *mut std::ffi::c_void, _fence_set: u3
     words.len()
 }
 
-/// Gives our D3D12 the fake unix side (what the recorder gives it in the game), once.
-fn register_fake_rt_unix_side() {
+/// Gives our D3D12 the fake unix side (what the recorder gives it in the game), once. False where the
+/// loaded `d3d12.dll` is not ours (it has no `TarponRtTxRegister`: the stock D3DMetal, or a real Windows).
+fn register_fake_rt_unix_side() -> bool {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     static ONCE: std::sync::Once = std::sync::Once::new();
+    static OURS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     ONCE.call_once(|| {
         // SAFETY: `d3d12.dll` is loaded once the host device exists; the exports and their ABIs are the DLL's.
         unsafe {
             let m = GetModuleHandleA(c"d3d12.dll".as_ptr().cast());
             assert!(!m.is_null(), "d3d12.dll is loaded");
-            let reg = |name: &std::ffi::CStr, f: usize| {
-                let p = GetProcAddress(m, name.as_ptr().cast()).expect("an export");
+            let Some(first) = GetProcAddress(m, c"TarponRtTxRegister".as_ptr().cast()) else {
+                return;
+            };
+            let reg = |p: unsafe extern "system" fn() -> isize, f: usize| {
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(usize)>(p)(f);
             };
-            reg(c"TarponRtTxRegister", ask_tx as *const () as usize);
-            reg(c"TarponRtProbeRegister", ask_inputs as *const () as usize);
+            reg(first, ask_tx as *const () as usize);
+            let probe = GetProcAddress(m, c"TarponRtProbeRegister".as_ptr().cast()).expect("an export");
+            reg(probe, ask_inputs as *const () as usize);
+            OURS.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     });
+    OURS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The title submits a list holding `pieces` RT pieces on a queue of `kind` (0 direct, 2 compute), through
@@ -588,7 +595,10 @@ fn ask_early_asks_the_pieces_of_direct_and_compute_queue_lists_through_execute()
         crate::skipped_gpu_test("the second host queue's lists are not asked (run without TARPON_ASYNC_QUEUE)");
         return;
     }
-    register_fake_rt_unix_side();
+    if !register_fake_rt_unix_side() {
+        crate::skipped_gpu_test("needs our own d3d12.dll (its TarponRtTxRegister export): this host's d3d12.dll is not ours");
+        return;
+    }
     for kind in [0u32, 2] {
         crate::external::TEST_ASK_EARLY.store(2, Ordering::Relaxed);
         let (early, launch) = ask_early_through_execute(kind, 3);
