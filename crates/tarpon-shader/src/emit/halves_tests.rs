@@ -8858,6 +8858,7 @@ fn console_thread_zero_prefix(l: u32) -> u32 {
 fn a_thread_zero_loop_reading_its_first_lane_keeps_the_group_in_step_in_halves() {
     let words = thread_zero_prefix_sums();
     let mut failed = Vec::new();
+    let mut wave_sizes = Vec::new();
     for threads in [128u32, 256] {
         let n = native(&words, true, threads, threads * 4);
         let lowered = super::with_cap_barriers(false, || {
@@ -8865,7 +8866,7 @@ fn a_thread_zero_loop_reading_its_first_lane_keeps_the_group_in_step_in_halves()
         });
         match lowered {
             Ok(l) => {
-                assert_eq!(l.wave_size, Some(32), "{threads} threads: not in halves");
+                wave_sizes.push((threads, l.wave_size));
                 if let Ok(mut v) =
                     validator::Validator::load(validator::Validator::default_path().as_deref())
                 {
@@ -8899,6 +8900,18 @@ fn a_thread_zero_loop_reading_its_first_lane_keeps_the_group_in_step_in_halves()
                 })
             });
             failed.extend(found.into_iter().map(|m| format!("{threads} threads: {m}")));
+        }
+    }
+    // The comparison with the console's values above comes first, so that a
+    // translation-level expectation can never hide it. Since the first-lane
+    // rule of `lower::first_lane` (34badbbcf) thread 0's loop reads its first
+    // lane in each host half by itself: the group is not in halves at all
+    // (`wave_size` None), and the comparison still has to hold.
+    for (threads, wave_size) in wave_sizes {
+        if wave_size.is_some() {
+            failed.push(format!(
+                "{threads} threads: in halves ({wave_size:?}), the first-lane rule no longer applies"
+            ));
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
