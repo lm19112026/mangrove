@@ -1911,11 +1911,13 @@ mod tests {
         let none = D3D12_RESOURCE_FLAGS(0);
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-        // A concrete sampled or render-target texture: no bit at either level.
+        // A concrete sampled or render-target texture without an sRGB twin (see
+        // `srgb_twins_keep_pixel_format_view_under_exact_usage`): no bit at
+        // either level.
         for flags in [none, rt] {
-            let d = tex_desc(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, flags);
-            assert!(exact_needs_pfv(&d, 71, 1).is_none());
-            assert!(exact_needs_pfv(&d, 71, 2).is_none());
+            let d = tex_desc(DXGI_FORMAT_R16G16B16A16_FLOAT, flags);
+            assert!(exact_needs_pfv(&d, 115, 1).is_none());
+            assert!(exact_needs_pfv(&d, 115, 2).is_none());
         }
         // A typeless one, or a depth-stencil with a stencil plane: both levels.
         let typeless = tex_desc(DXGI_FORMAT_R8G8B8A8_TYPELESS, rt);
