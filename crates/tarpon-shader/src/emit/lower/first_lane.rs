@@ -85,6 +85,10 @@ pub(super) fn read_alone(x: &Parts) -> HashSet<Value> {
             .map(|&(v, _, _)| v)
             .chain(group_inputs(x))
             .collect(),
+        memory_stable: !p
+            .blocks
+            .iter()
+            .any(|b| b.insts.iter().any(writes_buffer_memory)),
     };
     let mut out = HashSet::new();
     for (b, block) in p.blocks.iter().enumerate() {
@@ -117,6 +121,9 @@ struct Analysis<'a, 'p> {
     /// The phis taking each value.
     phi_uses: HashMap<Value, Vec<(usize, usize)>>,
     params: HashSet<Value>,
+    /// The program writes no buffer memory (see [`writes_buffer_memory`]):
+    /// the bytes a scalar load reads cannot change during the dispatch.
+    memory_stable: bool,
 }
 
 /// The system SGPRs a compute program starts with that are one value in
@@ -135,6 +142,46 @@ fn group_inputs(x: &Parts) -> Vec<Value> {
         .filter(|(r, _)| matches!(r, Reg::S(k) if *k < 100))
         .map(|&(_, v)| v)
         .collect()
+}
+
+/// Whether `inst` may write buffer memory: any store or atomic of the
+/// buffer, flat/global/scratch and scalar memory classes, and every GDS or
+/// ordered-count form (anything unknown counts as a write: a memory
+/// instruction without a name too).
+///
+/// Not counted, and why:
+/// - Image stores and atomics (`image_store*`, `image_atomic*`): a title
+///   texture is a Metal texture of its own in our translation, never the
+///   bytes of a buffer. A texture the GPU writes keeps its texels in the
+///   host copy; they go back to title memory only after the host GPU fence
+///   (`tarpon-gpu`'s `texback`), outside the dispatch. Typed buffers are
+///   `buffer_*_format` (MTBUF) forms, which count as buffer stores here.
+/// - LDS (`ds_*` without `gds`): group-shared on-chip memory a scalar load
+///   cannot address.
+/// - Exports (`exp`): they leave through the pipeline, not memory.
+fn writes_buffer_memory(inst: &Inst) -> bool {
+    let name = inst.name();
+    let write = name.contains("store") || name.contains("atomic");
+    match &inst.fields {
+        Fields::Buffer { .. } | Fields::Flat { .. } | Fields::Smem { .. } => {
+            name.is_empty() || write
+        }
+        // GDS counters (`ds_append`, `ds_consume`, `ds_ordered_count`,
+        // `ds_gws_*`, any `gds` access) are not LDS: leave them out of the
+        // proof rather than reason about what a GDS address can alias.
+        Fields::Ds { gds, .. } => {
+            *gds
+                || name.is_empty()
+                || name.starts_with("ds_gws")
+                || matches!(name, "ds_append" | "ds_consume" | "ds_ordered_count")
+        }
+        Fields::Image { .. }
+        | Fields::Sop { .. }
+        | Fields::Sopp { .. }
+        | Fields::Valu(_)
+        | Fields::Vintrp { .. }
+        | Fields::Exp { .. } => false,
+    }
 }
 
 /// Lane masks and other registers a value of the first condition may not be
@@ -515,14 +562,20 @@ impl Analysis<'_, '_> {
                     && reads_ok(memo)
             }
             // A scalar load reads memory, which the console's wave reads
-            // once and each host half reads for itself. Nothing says the
-            // bytes stay the same between the two halves' reads: a buffer
-            // the program or another wave of the group writes could change
-            // between them, and then the halves would not agree on the
-            // first lane's value. So no scalar load is "alike" here, and a
-            // first-lane read of a value made from one goes through the
-            // halves' exchange.
-            Fields::Smem { .. } => false,
+            // once and each host half reads for itself. The two agree only
+            // if the bytes cannot change between the halves' reads, so a
+            // load counts as alike in both halves only in a program that
+            // writes no buffer memory at all (`memory_stable`): nothing in
+            // the dispatch can then change what the halves read. Memory
+            // that another dispatch writes is ordered against this one by
+            // the title's barriers, as for every other read. Anything else
+            // (a program that stores to or atomically updates a buffer, even
+            // one the load does not read) goes through the halves' exchange.
+            Fields::Smem { .. } => {
+                self.memory_stable
+                    && (name.starts_with("s_load_") || name.starts_with("s_buffer_load_"))
+                    && reads_ok(memo)
+            }
             _ => false,
         }
     }

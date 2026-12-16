@@ -1603,6 +1603,68 @@ fn bounded_code_scalar_load_removes_only_the_proven_exchange() {
     }
 }
 
+/// [`scalar_first_lane`] of `Mutable` (a constant buffer whose descriptor
+/// comes from user data) with the output written by an `image_store` in
+/// place of the buffer stores, then, when `buffer_store` is set, one buffer
+/// store too. The program's UAV image is the 8-dword table entry at
+/// dword 32.
+fn mutable_first_lane_with_image_store(buffer_store: bool) -> (Vec<u32>, UsedResource) {
+    let mut words = scalar_first_lane(&MASK_LANES_12_44, ScalarFirstLane::Mutable);
+    // The tail: store(5, 0), s_mov exec, store(5, 4), store(6, 8), s_endpgm.
+    words.truncate(words.len() - 8);
+    words.push(0xBEFE_0400); // s_mov_b64 exec, s[0:1]
+    words.extend([
+        // s_load_dwordx8 s[16:23], s[4:5], 0x80
+        0x3D << 26 | 3 << 18 | 16 << 6 | 2,
+        125 << 25 | 0x80,
+        S_WAITCNT_LGKM,
+        0x7E10_0300, // v_mov_b32 v8, v0
+        0x7E12_0280, // v_mov_b32 v9, 0
+        0x7E0C_020C, // v_mov_b32 v6, s12
+    ]);
+    // image_store v6, v[8:9], s[16:23] dmask:0x1 dim:2D unorm
+    words.extend([
+        0x3C << 26 | 0x08 << 18 | 1 << 12 | 1 << 8 | 1 << 3,
+        (16u32 >> 2) << 16 | 6 << 8 | 8,
+    ]);
+    if buffer_store {
+        words.extend(store(6, 12));
+    }
+    words.push(S_ENDPGM);
+    let image = UsedResource {
+        kind: ResourceType::Uav,
+        root: RootType::Table,
+        table_offset_dwords: 32,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 8,
+        user_data: 0,
+        slot: 1,
+    };
+    (words, image)
+}
+
+/// The first-lane read of a constant loaded from memory skips the halves'
+/// exchange only in a program that writes no buffer memory at all
+/// (`lower::first_lane`, `writes_buffer_memory`): with only an image store
+/// the group is not in halves (a title texture is a host texture of its
+/// own, never the bytes of a buffer); with one buffer store too it is.
+#[test]
+fn a_constant_first_lane_read_skips_the_exchange_only_without_buffer_writes() {
+    for threads in [64u32, 96, 128] {
+        for (buffer_store, wave_size) in [(false, None), (true, Some(32))] {
+            let (words, image) = mutable_first_lane_with_image_store(buffer_store);
+            let mut n = native(&words, true, threads, 0);
+            n.used.push(image);
+            let l = lowered_with(&n, true, true).expect("translated");
+            assert_eq!(
+                l.wave_size, wave_size,
+                "{threads} threads, buffer store {buffer_store}"
+            );
+        }
+    }
+}
+
 fn scalar_first_lane_options() -> super::Options {
     super::Options {
         host_wave32: true,
@@ -5396,6 +5458,31 @@ fn a_first_lane_read_in_a_loop_matches_the_console_on_every_gpu() {
 /// every lane EXEC has. `inside`: `v2 = s12` under the region's EXEC (only
 /// lanes that ran the read see it), else after EXEC is restored (every
 /// lane).
+/// `words` with the scalar they read from a constant buffer (`s_load_dwordx4`
+/// of the descriptor, `s_buffer_load_dword s14`) made by `s_mov_b32 s14, 41`
+/// instead. Since a scalar load from memory is held to the same in both halves
+/// only in a program that writes no buffer memory (`lower::first_lane`), the
+/// tests of the rule's other conditions (the value's EXEC, who sees the
+/// result) use a scalar no memory makes; the programs with the load stay in
+/// the GPU tests and in `a_constant_first_lane_read_skips_the_exchange_...`.
+fn constant_scalar_source(words: &[u32]) -> Vec<u32> {
+    let load = [
+        0xF408_0B02,
+        0xFA00_0020,
+        S_WAITCNT_LGKM,
+        0xF420_0396,
+        0xFA00_0000,
+    ];
+    let at = words
+        .windows(load.len())
+        .position(|w| w == load)
+        .expect("the scalar load of the program");
+    let mut out = words[..at].to_vec();
+    out.extend([0xBE8E_03FF, 41]); // s_mov_b32 s14, 41
+    out.extend(&words[at + load.len()..]);
+    out
+}
+
 fn readfirstlane_of_a_scalar_in_branch(
     mask_words: &[u32],
     with_mbcnt: bool,
@@ -5482,10 +5569,14 @@ fn the_scalar_readfirstlane_programs_are_what_their_comments_say() {
 #[test]
 fn a_first_lane_read_only_active_lanes_see_is_made_in_each_half() {
     for mask in [&MASK_LANES_8_9, &MASK_LANES_40_41, &MASK_LANES_12_44] {
-        let inside = readfirstlane_of_a_scalar_in_branch(mask, true, true, false);
+        let inside = constant_scalar_source(&readfirstlane_of_a_scalar_in_branch(
+            mask, true, true, false,
+        ));
         let alone = lowered(&native(&inside, true, 64, 0), true).expect("read alone in halves");
         assert_eq!(alone.wave_size, Some(32));
-        let outside = readfirstlane_of_a_scalar_in_branch(mask, true, false, false);
+        let outside = constant_scalar_source(&readfirstlane_of_a_scalar_in_branch(
+            mask, true, false, false,
+        ));
         let across = lowered(&native(&outside, true, 64, 0), true).expect("read across in halves");
         // At least two exchanges (the value, the ballot) of two barriers.
         assert!(
@@ -5579,7 +5670,7 @@ fn readfirstlane_under_two_narrowings(mask: &[u32], inside: bool) -> Vec<u32> {
 fn first_lane_under_two_narrowings_uses_the_wider_producer() {
     for mask in [&MASK_LANES_8_9, &MASK_LANES_40_41, &MASK_LANES_12_44] {
         let lower = |inside| {
-            let words = readfirstlane_under_two_narrowings(mask, inside);
+            let words = constant_scalar_source(&readfirstlane_under_two_narrowings(mask, inside));
             lowered(&native(&words, true, 64, 0), true).expect("translated shader")
         };
         let contained = lower(true);
@@ -5596,7 +5687,9 @@ fn a_first_lane_read_under_narrower_exec_reuses_the_producer() {
     for mask in [&MASK_LANES_8_9, &MASK_LANES_40_41, &MASK_LANES_12_44] {
         for with_mbcnt in [false, true] {
             let lower = |inside, wider| {
-                let words = readfirstlane_of_a_scalar_in_branch(mask, with_mbcnt, inside, wider);
+                let words = constant_scalar_source(&readfirstlane_of_a_scalar_in_branch(
+                    mask, with_mbcnt, inside, wider,
+                ));
                 lowered(&native(&words, true, 64, 0), true).expect("translated shader")
             };
             let same_exec = lower(true, false);
@@ -5609,7 +5702,7 @@ fn a_first_lane_read_under_narrower_exec_reuses_the_producer() {
             );
             assert!(escaping.barriers > wider_exec.barriers);
             if with_mbcnt && *mask == MASK_LANES_12_44 {
-                let unrelated = readfirstlane_after_an_unrelated_narrowing();
+                let unrelated = constant_scalar_source(&readfirstlane_after_an_unrelated_narrowing());
                 let emitted = lowered(&native(&unrelated, true, 64, 0), true)
                     .expect("unrelated narrowing stays exact");
                 assert!(emitted.barriers > wider_exec.barriers);
@@ -5771,7 +5864,7 @@ fn the_mac_read_programs_are_what_their_comments_say() {
 fn a_first_lane_read_of_a_multiply_accumulate_is_made_in_each_half() {
     for threads in [64, 128] {
         let of = |per_lane: bool| {
-            let words = mac_read_in_a_region(&MASK_LANES_12_44, per_lane);
+            let words = constant_scalar_source(&mac_read_in_a_region(&MASK_LANES_12_44, per_lane));
             lowered(&native(&words, true, threads, 0), true)
                 .unwrap_or_else(|e| panic!("per_lane={per_lane} {threads} threads: {e}"))
         };
