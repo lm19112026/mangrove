@@ -136,6 +136,9 @@ pub(super) struct InputFilter {
     latches: [Latch; LATCHED],
     /// Radial thumbstick deadzone in `[0, 1)`; `0.0` disables filtering.
     deadzone: f32,
+    /// The latch of keyboard and mouse play's pad: always on while that
+    /// is, so a tap between two reads is kept until the title reads.
+    kbm: Latch,
 }
 
 impl InputFilter {
@@ -196,6 +199,26 @@ impl InputFilter {
         Some(latch.apply(pad, now, hold))
     }
 
+    /// Latches keyboard and mouse play's pad (buttons and trigger peaks);
+    /// sticks pass as they are, they are averages already.
+    pub(super) fn latch_kbm(&mut self, pad: PadState, now: u64) -> PadState {
+        self.kbm.apply(pad, now, LATCH_HOLD)
+    }
+
+    /// Keyboard and mouse play went inactive (focus lost, menu, Command):
+    /// nothing unread is kept, so the next reading is neutral at once.
+    pub(super) fn reset_kbm(&mut self, now: u64) {
+        self.kbm = Latch {
+            handed: now,
+            ..Latch::default()
+        };
+    }
+
+    /// A pad reading went to the title: the next latch state starts here.
+    pub(super) fn handed_kbm(&mut self, now: u64) {
+        self.kbm.hand_out(now);
+    }
+
     /// Records that a reading for device `index` was handed to the title at `now`.
     pub(super) fn handed(&mut self, index: usize, now: u64) {
         if self.latch.is_some()
@@ -212,6 +235,7 @@ pub(super) fn for_tests(latch_hold: Option<u64>, deadzone: f32) -> InputFilter {
         latch: latch_hold,
         latches: Default::default(),
         deadzone,
+        kbm: Latch::default(),
     }
 }
 
@@ -378,5 +402,22 @@ mod tests {
         let mut pads = [pad(0, 0.0), None, None, None];
         InputFilter::default().apply_deadzone(&mut pads);
         assert_eq!(pads[0].unwrap().left_x, 0.25);
+    }
+
+    #[test]
+    fn resetting_the_keyboard_latch_forgets_an_unread_press_and_peak() {
+        let mut filter = for_tests(Some(LATCH_HOLD), 0.0);
+        filter.latch_kbm(
+            PadState {
+                buttons: A,
+                right_trigger: 1.0,
+                ..Default::default()
+            },
+            1_000,
+        );
+        filter.latch_kbm(PadState::default(), 2_000);
+        filter.reset_kbm(3_000);
+        let shown = filter.latch_kbm(PadState::default(), 4_000);
+        assert_eq!(shown, PadState::default());
     }
 }

@@ -403,6 +403,10 @@ impl Source for ScriptedSource {
         }
     }
 
+    fn kbm(&mut self) -> Option<super::gameinput::KbmHost> {
+        self.inner.kbm()
+    }
+
     fn rumble(&mut self, slot: usize, low: u16, high: u16) {
         if self.replay.is_none() {
             self.inner.rumble(slot, low, high);

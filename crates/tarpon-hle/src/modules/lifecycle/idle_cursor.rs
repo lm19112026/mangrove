@@ -139,6 +139,15 @@ pub(super) fn message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
             look(at, over_active(hwnd, at), Instant::now());
             Some(0)
         }
+        // Keyboard and mouse play holds the cursor: the window shows none.
+        wm::WM_SETCURSOR
+            if (lparam & 0xFFFF) as u32 == wm::HTCLIENT
+                && crate::modules::gameinput::cursor_grabbed() =>
+        {
+            // SAFETY: plain call, as `WM_SETCURSOR` asks of the window.
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            Some(1)
+        }
         wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
             let at = cursor()?;
             let hidden = CURSOR.with(|c| {
