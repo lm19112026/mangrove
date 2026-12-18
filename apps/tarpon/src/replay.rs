@@ -152,6 +152,12 @@ pub(crate) struct Replay {
     /// textures are then taken to the states the whole frame leaves them in.
     #[arg(long, value_parser = at)]
     until: Option<(u32, Option<u32>)>,
+    /// Cut the frame after the n-th (from 0, default 0) command that runs a
+    /// pipeline with this text in its name or shader hash: `<text>` or
+    /// `<text>:<n>`. With --dump (and no --dump-from) the dump is of what
+    /// that one command wrote; --dump-id adds buffers.
+    #[arg(long = "until-dispatch", value_parser = dispatch_at)]
+    until_dispatch: Option<(String, u32)>,
     /// After the run, write the textures the frame wrote (from --dump-from
     /// on, to the cut) to this folder, each subresource as the host lays it
     /// out for a copy, with index.tsv.
@@ -194,6 +200,16 @@ fn at(text: &str) -> std::result::Result<(u32, Option<u32>), String> {
             Some(c.trim().parse().map_err(|_| bad())?),
         )),
         None => Ok((text.trim().parse().map_err(|_| bad())?, None)),
+    }
+}
+
+/// `<text>` or `<text>:<n>`.
+fn dispatch_at(text: &str) -> std::result::Result<(String, u32), String> {
+    match text.rsplit_once(':') {
+        Some((t, n)) if n.trim().parse::<u32>().is_ok() => {
+            Ok((t.trim().to_owned(), n.trim().parse().unwrap_or(0)))
+        }
+        _ => Ok((text.trim().to_owned(), 0)),
     }
 }
 
@@ -385,6 +401,7 @@ fn options(r: Replay) -> Options {
         compare: r.compare,
         debug: r.debug_layer,
         until: r.until,
+        until_dispatch: r.until_dispatch,
         dump: r.dump,
         dump_from: r.dump_from,
         dump_ids: r.dump_id,

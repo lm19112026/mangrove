@@ -74,11 +74,68 @@ pub(crate) struct Kept {
 }
 
 /// A released buffer, with the command buffers committed before its
-/// release (`submit::committed_seq`).
+/// release (`submit::committed_seq`), and under
+/// `TARPON_D3D12_RELEASE_GATE=1` what it exactly waits for
+/// (`pool_gate`).
 struct Released {
     kept: Kept,
     after: u64,
+    gate: Option<crate::pool_gate::Gate>,
+    /// Counted in `pool_gate::LANE_DEFERRED` already.
+    counted: bool,
     at: Instant,
+}
+
+/// What the GPU has done, read outside the pool's lock (`submit::ticket`
+/// takes the submission locks): the highest command buffer seen done, and
+/// for the gate the epochs ended, then the ticket of what was sent by
+/// then, then the ticket every lane is done up to.
+#[derive(Clone, Copy)]
+struct Clock {
+    done_seq: u64,
+    closed: u64,
+    ticket: Option<u64>,
+    done_ticket: u64,
+}
+
+fn clock() -> Clock {
+    let done_seq = submit::done_seq();
+    if !crate::pool_gate::on() {
+        return Clock {
+            done_seq,
+            closed: 0,
+            ticket: None,
+            done_ticket: 0,
+        };
+    }
+    // In this order, as `residency::promotion` reads them.
+    let closed = epochs::EPOCHS.closed();
+    let ticket = submit::ticket();
+    let done_ticket = submit::done_ticket();
+    Clock {
+        done_seq,
+        closed,
+        ticket,
+        done_ticket,
+    }
+}
+
+/// Whether the GPU is done with `r`: the old rule (the command buffers
+/// committed before the release are at most the highest seen done, on any
+/// lane), or under `TARPON_D3D12_RELEASE_GATE=1` the gate (every lane
+/// done with the work sent before, and with the work recorded before and
+/// sent after).
+fn ready(r: &mut Released, c: &Clock) -> bool {
+    let old = crate::pool_gate::old_rule(r.after, c.done_seq);
+    let Some(g) = r.gate.as_mut() else {
+        return old;
+    };
+    let open = g.open(c.closed, || c.ticket, || c.done_ticket);
+    if old && !open && !r.counted {
+        r.counted = true;
+        crate::pool_gate::LANE_DEFERRED.fetch_add(1, Ordering::Relaxed);
+    }
+    open
 }
 
 #[derive(Default)]
@@ -209,6 +266,7 @@ pub(crate) fn take(width: u64, zeroed: bool) -> Option<Kept> {
     }
     let len = width.max(1).next_multiple_of(16 << 10);
     let most = len + len / 4;
+    let c = clock();
     let found = with(|p| {
         let key = p
             .clean
@@ -225,11 +283,10 @@ pub(crate) fn take(width: u64, zeroed: bool) -> Option<Kept> {
             return Some((kept, false));
         }
         // One the GPU is done with that the zeroing thread has not got to.
-        let done = submit::done_seq();
         let i = p
             .dirty
-            .iter()
-            .position(|r| r.after <= done && (len..=most).contains(&r.kept.len))?;
+            .iter_mut()
+            .position(|r| (len..=most).contains(&r.kept.len) && ready(r, &c))?;
         let r = p.dirty.remove(i)?;
         p.bytes -= r.kept.len;
         Some((r.kept, true))
@@ -275,6 +332,8 @@ pub(crate) fn give(buffer: Handle, va: u64, cpu: *mut u8, width: u64) -> bool {
     if !on() || cpu.is_null() {
         return false;
     }
+    let gate = crate::pool_gate::on()
+        .then(|| crate::pool_gate::Gate::at_release(epochs::mark(), submit::ticket()));
     let kept = with(|p| {
         let Some((len, dirty)) = p.ours.remove(&buffer) else {
             return false;
@@ -293,6 +352,8 @@ pub(crate) fn give(buffer: Handle, va: u64, cpu: *mut u8, width: u64) -> bool {
                 dirty: dirty.max(width),
             },
             after: submit::committed_seq(),
+            gate,
+            counted: false,
             at: Instant::now(),
         });
         true
@@ -306,7 +367,7 @@ pub(crate) fn give(buffer: Handle, va: u64, cpu: *mut u8, width: u64) -> bool {
 
 /// The pool's buffers to give back to Metal, longest unused first, until
 /// it keeps at most [`cap`].
-fn over(p: &mut Pool) -> Vec<Handle> {
+fn over(p: &mut Pool, c: &Clock) -> Vec<Handle> {
     let mut out = Vec::new();
     while p.bytes > cap() {
         // The oldest of the clean ones, else of the dirty ones the GPU is
@@ -326,8 +387,7 @@ fn over(p: &mut Pool) -> Vec<Handle> {
             out.push(kept.buffer);
             continue;
         }
-        let done = submit::done_seq();
-        match p.dirty.iter().position(|r| r.after <= done) {
+        match p.dirty.iter_mut().position(|r| ready(r, c)) {
             Some(i) => {
                 let r = p.dirty.remove(i).expect("found");
                 p.bytes -= r.kept.len;
@@ -351,12 +411,12 @@ fn zeroer() {
                 loop {
                     // The oldest released buffer the GPU is done with.
                     let (next, spare) = {
+                        let mut c = clock();
                         let mut g = POOL.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             let p = g.get_or_insert_with(Pool::default);
-                            let spare = over(p);
-                            let done = submit::done_seq();
-                            let ready = p.dirty.front().is_some_and(|r| r.after <= done);
+                            let spare = over(p, &c);
+                            let ready = p.dirty.front_mut().is_some_and(|r| ready(r, &c));
                             if ready || !spare.is_empty() {
                                 let next = if ready { p.dirty.pop_front() } else { None };
                                 if let Some(r) = &next {
@@ -375,6 +435,15 @@ fn zeroer() {
                                 .wait_timeout(g, wait)
                                 .unwrap_or_else(|e| e.into_inner())
                                 .0;
+                            if crate::pool_gate::on() {
+                                // The gate's clock takes the submission
+                                // locks: read without the pool's.
+                                drop(g);
+                                c = clock();
+                                g = POOL.lock().unwrap_or_else(|e| e.into_inner());
+                            } else {
+                                c = clock();
+                            }
                         }
                     };
                     for h in spare {
@@ -419,6 +488,19 @@ fn give_back(gpu: &Gpu, h: Handle) {
 
 /// The line's part: buffers made, taken again and given back since the
 /// last, per `per`.
+/// The release gate's counts since the start (`TARPON_D3D12_RELEASE_GATE=1`;
+/// empty where it is off).
+fn gate_report() -> String {
+    if !crate::pool_gate::on() {
+        return String::new();
+    }
+    format!(
+        "; release gate: pending objects deferred {}, pool buffers deferred for a lane {} (TARPON_D3D12_RELEASE_GATE)",
+        crate::pool_gate::PENDING_DEFERRED.load(Ordering::Relaxed),
+        crate::pool_gate::LANE_DEFERRED.load(Ordering::Relaxed)
+    )
+}
+
 pub(crate) fn report(per: f64) -> String {
     // The places, every five lines.
     if sites_on() {
@@ -442,7 +524,10 @@ pub(crate) fn report(per: f64) -> String {
     let dirty = TAKEN_DIRTY.swap(0, Ordering::Relaxed) as f64 / per;
     let back = GIVEN_BACK.swap(0, Ordering::Relaxed) as f64 / per;
     if !on() {
-        return format!("; committed buffers made {made:.1} ({bytes:.1} MB)");
+        return format!(
+            "; committed buffers made {made:.1} ({bytes:.1} MB){}",
+            gate_report()
+        );
     }
     let (kept, mb) = with(|p| {
         (
@@ -450,10 +535,11 @@ pub(crate) fn report(per: f64) -> String {
             p.bytes as f64 / (1 << 20) as f64,
         )
     });
+    let gate = gate_report();
     let zeroed = ZEROED_BYTES.swap(0, Ordering::Relaxed) as f64 / per / (1 << 20) as f64;
     let zero_ms = ZEROED_NS.swap(0, Ordering::Relaxed) as f64 / per / 1e6;
     format!(
         "; committed buffers made {made:.1} ({bytes:.1} MB), taken again {taken:.1} ({dirty:.1} zeroed by the taker), \
-         given back {back:.1}, kept {kept} ({mb:.0} MB, TARPON_D3D12_BUFFER_POOL), zeroed beside {zeroed:.1} MB in {zero_ms:.2} ms"
+         given back {back:.1}, kept {kept} ({mb:.0} MB, TARPON_D3D12_BUFFER_POOL), zeroed beside {zeroed:.1} MB in {zero_ms:.2} ms{gate}"
     )
 }

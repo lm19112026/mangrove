@@ -18,6 +18,9 @@ use std::cell::RefCell;
 pub(crate) struct Env {
     /// What every `getDimensions` returns (a null view: all 0).
     pub dims: [u32; 4],
+    /// Non-zero: every load answers a dword of its offset and index, the
+    /// same each time and for every lane (like memory no one writes).
+    pub noise: u32,
 }
 
 /// One store a run made: the operation's name, its offset or index
@@ -76,8 +79,25 @@ pub(crate) fn capture<R>(env: Env, f: impl FnOnce() -> R) -> (R, Vec<Result<Run,
     (r, runs)
 }
 
+thread_local! {
+    static GRAB: RefCell<Option<Option<Module>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` and keeps the last module it writes on this thread.
+pub(crate) fn grab<R>(f: impl FnOnce() -> R) -> (R, Option<Module>) {
+    GRAB.with(|g| *g.borrow_mut() = Some(None));
+    let r = f();
+    let m = GRAB.with(|g| g.borrow_mut().take()).flatten();
+    (r, m)
+}
+
 /// Evaluates `m` if a [`capture`] is running on this thread.
 pub(crate) fn observe(m: &Module) {
+    GRAB.with(|g| {
+        if let Some(slot) = g.borrow_mut().as_mut() {
+            *slot = Some(m.clone());
+        }
+    });
     let env = HOOK.with(|h| h.borrow().as_ref().map(|(env, _)| env.clone()));
     if let Some(env) = env {
         let run = run(m, &env);
@@ -312,11 +332,19 @@ impl Thread<'_> {
             "getDimensions" => Val::Agg(self.env.dims.iter().map(|&d| int32(d)).collect()),
             "cbufferLoadLegacy" | "cbufferLoad" | "bufferLoad" | "rawBufferLoad"
             | "textureLoad" => {
-                let zero = if short.ends_with(".f32") {
+                let mut zero = if short.ends_with(".f32") {
                     Val::F(0.0)
                 } else {
                     int32(0)
                 };
+                if self.env.noise != 0 && !short.ends_with(".f32") {
+                    let mut h = u64::from(self.env.noise).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    for a in args.iter().skip(2).take(2) {
+                        h = (h ^ a.int().unwrap_or(0)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                        h ^= h >> 29;
+                    }
+                    zero = int32((h >> 20) as u32 & 0xFFFF);
+                }
                 Val::Agg(vec![
                     zero.clone(),
                     zero.clone(),
@@ -360,6 +388,8 @@ impl Thread<'_> {
                 });
                 Val::Opaque
             }
+            // A resource's atomic: the old value, 0 where every resource is.
+            "atomicBinOp" | "atomicCompareExchange" => int32(0),
             _ => return Err(format!("{name} is not modelled")),
         })
     }
@@ -475,6 +505,9 @@ pub(crate) struct GroupRun {
     /// Group barriers the threads passed (once each, not per thread).
     #[allow(dead_code)]
     pub barriers: usize,
+    /// The most instructions (to the slice) one thread ran: a thread that
+    /// waited out a spin ran a lot.
+    pub max_steps: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -487,6 +520,9 @@ enum At {
 }
 
 struct Lane<'a> {
+    /// Instructions the lane has run in all its slices (a lane that waits
+    /// on another by spinning yields after each slice).
+    steps: u64,
     t: Thread<'a>,
     block: usize,
     pc: usize,
@@ -574,6 +610,7 @@ pub(crate) fn run_group(m: &Module, env: &Env, group: &Group) -> Result<GroupRun
             from: usize::MAX,
             at: At::Run,
             id,
+            steps: 0,
         })
         .collect();
     let mut sh = Shared {
@@ -649,6 +686,7 @@ pub(crate) fn run_group(m: &Module, env: &Env, group: &Group) -> Result<GroupRun
                 out: sh.out,
                 races: sh.races,
                 barriers,
+                max_steps: lanes.iter().map(|l| l.steps).max().unwrap_or(0),
             });
         }
         let live: Vec<&Lane<'_>> = lanes.iter().filter(|l| l.at != At::Done).collect();
@@ -698,7 +736,7 @@ fn enter(l: &mut Lane<'_>, m: &Module) -> Result<(), String> {
 fn advance(l: &mut Lane<'_>, m: &Module, g: &Group, sh: &mut Shared) -> Result<(), String> {
     let wave = l.id / g.wave;
     let int32 = |x: u32| Val::Int(u64::from(x), 32);
-    for _ in 0..10_000_000u32 {
+    for _ in 0..SLICE {
         let b = &m.blocks[l.block];
         if l.pc >= b.body.len() {
             let next = match b.term.ok_or("a block without a terminator")? {
@@ -738,6 +776,7 @@ fn advance(l: &mut Lane<'_>, m: &Module, g: &Group, sh: &mut Shared) -> Result<(
                         None
                     }
                     n if n.starts_with("waveActive")
+                        || n == "waveIsFirstLane"
                         || n.starts_with("wavePrefix")
                         || n == "waveReadLaneAt.i32"
                         || n == "waveReadLaneFirst.i32" =>
@@ -863,8 +902,17 @@ fn advance(l: &mut Lane<'_>, m: &Module, g: &Group, sh: &mut Shared) -> Result<(
         }
         l.pc += 1;
     }
-    Err("a thread ran ten million instructions without leaving".into())
+    // A slice over: the lane runs on at the next round, after the others
+    // had theirs (what a spin on another wave's words needs).
+    l.steps += u64::from(SLICE);
+    if l.steps > 400_000_000 {
+        return Err("a thread ran two hundred million instructions without leaving".into());
+    }
+    Ok(())
 }
+
+/// Instructions a lane runs before the others get their turn.
+const SLICE: u32 = 400;
 
 /// Runs the wave operation `inst` for the `waiting` lanes of one wave (all
 /// the lanes of it that have not left), and gives each its result.
@@ -988,6 +1036,14 @@ fn wave_op(
                 }
                 results = vec![acc.unwrap_or_else(|| identity(op)); waiting.len()];
             }
+        }
+        "waveIsFirstLane" => {
+            let first = (0..waiting.len())
+                .min_by_key(|&k| lane_of(waiting[k]))
+                .ok_or("no lanes")?;
+            results = (0..waiting.len())
+                .map(|k| Val::Int(u64::from(k == first), 1))
+                .collect();
         }
         "waveReadLaneFirst.i32" | "waveReadLaneFirst.f32" => {
             let first = (0..waiting.len())

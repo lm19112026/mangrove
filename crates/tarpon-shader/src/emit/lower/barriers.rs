@@ -287,7 +287,7 @@ pub(crate) fn step_and_cap_with(
         uniform_branches.contains(&d)
             || st.bools.support(when).iter().all(|a| match *a {
                 Atom::Uniform(v) => alike.contains(&v),
-                Atom::Any(_) => st.literal,
+                Atom::Any(_) => st.literal && !ANY_SPLITS.get(),
                 _ => false,
             })
     };
@@ -845,4 +845,18 @@ pub(crate) fn fence_plan(p: &Program) -> Option<Set<(usize, usize)>> {
         }
     }
     Some(plan)
+}
+
+thread_local! {
+    /// Whether a wave-wide vote (`Atom::Any`) may differ between the console waves of a group.
+    pub(crate) static ANY_SPLITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`in_step`] for a group of several console waves in literal halves: a
+/// vote over a console wave is not the same in every wave of the group.
+pub(crate) fn group_step(p: &Program, st: &Structured) -> Vec<bool> {
+    let was = ANY_SPLITS.replace(true);
+    let r = in_step(p, st);
+    ANY_SPLITS.set(was);
+    r
 }

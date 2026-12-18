@@ -307,6 +307,9 @@ impl Shader {
                         tracing::info!(
                             stage = self.stage,
                             hash = %self.hash,
+                            // The first 8 bytes of the DXIL's digest: the
+                            // name `cs <digest>` in the GPU time lists.
+                            digest = %t.host.dxil.get(4..12).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect::<String>(),
                             user_data = t.host.user_data.len(),
                             samplers = t.host.samplers.len(),
                             cached,
@@ -1096,17 +1099,38 @@ fn build_linked_pair(
 /// geometry-shader vertex deltas.
 #[cfg(windows)]
 pub(crate) fn translate_pixel_center(ps: &Shader) -> Option<Arc<Shader>> {
+    translate_pixel_variant(ps, PixelVariant::Center)
+}
+
+/// Re-translates a pixel shader that tests depth bounds itself
+/// (`tarpon_shader::emit::Options::depth_bounds`), for a pipeline the host
+/// cannot give a depth bounds test.
+#[cfg(windows)]
+pub(crate) fn translate_pixel_depth_bounds(ps: &Shader) -> Option<Arc<Shader>> {
+    translate_pixel_variant(ps, PixelVariant::DepthBounds)
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum PixelVariant {
+    Center,
+    DepthBounds,
+}
+
+#[cfg(windows)]
+fn translate_pixel_variant(ps: &Shader, variant: PixelVariant) -> Option<Arc<Shader>> {
     if crate::pipeline_filter::reason(&ps.full_hash).is_some() {
         crate::pipeline_filter::note_match(&ps.full_hash);
         return None;
     }
-    type CenterCache = HashMap<[u8; 32], Option<Arc<Shader>>>;
-    static CENTER: Mutex<Option<CenterCache>> = Mutex::new(None);
-    if let Some(hit) = CENTER
+    type VariantCache = HashMap<(PixelVariant, [u8; 32]), Option<Arc<Shader>>>;
+    static VARIANTS: Mutex<Option<VariantCache>> = Mutex::new(None);
+    let key = (variant, ps.full_hash);
+    if let Some(hit) = VARIANTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .and_then(|m| m.get(&ps.full_hash))
+        .and_then(|m| m.get(&key))
     {
         return hit.clone();
     }
@@ -1115,7 +1139,10 @@ pub(crate) fn translate_pixel_center(ps: &Shader) -> Option<Arc<Shader>> {
         None
     } else {
         let mut options = crate::shader_cache::runtime_options();
-        options.per_vertex_center = true;
+        match variant {
+            PixelVariant::Center => options.per_vertex_center = true,
+            PixelVariant::DepthBounds => options.depth_bounds = true,
+        }
         if crate::shader_cache::write_marks_override().is_none() {
             options.write_marks = crate::shader_cache::per_pipeline_write_marks(&bytes);
         }
@@ -1124,10 +1151,16 @@ pub(crate) fn translate_pixel_center(ps: &Shader) -> Option<Arc<Shader>> {
                 let ps_t = ps.translated()?;
                 let used = ps_t.used.clone();
                 let (used_written, write_unknown) = (ps_t.used_written.clone(), ps_t.write_unknown);
-                tracing::info!(
-                    pixel = %ps.hash,
-                    "pixel shader re-translated with center-interpolated per-vertex fallback for mesh pipeline"
-                );
+                match variant {
+                    PixelVariant::Center => tracing::info!(
+                        pixel = %ps.hash,
+                        "pixel shader re-translated with center-interpolated per-vertex fallback for mesh pipeline"
+                    ),
+                    PixelVariant::DepthBounds => tracing::info!(
+                        pixel = %ps.hash,
+                        "pixel shader re-translated with the depth bounds test in the shader"
+                    ),
+                }
                 Some(ps.with_translation(Translated {
                     host,
                     used,
@@ -1140,17 +1173,17 @@ pub(crate) fn translate_pixel_center(ps: &Shader) -> Option<Arc<Shader>> {
                 tracing::warn!(
                     pixel = %ps.hash,
                     error = %e,
-                    "pixel shader center-interpolated per-vertex fallback failed"
+                    "pixel shader variant failed (center-interpolated fallback or depth bounds test)"
                 );
                 None
             }
         }
     };
-    CENTER
+    VARIANTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(HashMap::new)
-        .insert(ps.full_hash, result.clone());
+        .insert(key, result.clone());
     result
 }
 
@@ -1308,6 +1341,44 @@ pub(crate) fn ray_pass_left_out(this: This) -> bool {
     }
     let kind = pipeline(this).ray_pass;
     if kind == 0 || builder::runs() {
+        return false;
+    }
+    let result = ray_pass_left_out_inner(this, kind);
+    if crate::shader_cache::rt_query() {
+        crate::ray_skip::note_dispatch(shaders_of(this), !result);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn ray_pass_left_out_inner(_this: This, kind: u8) -> bool {
+    // A pass whose traversal is a ray query runs on the Metal structure once one is bound.
+    if kind & crate::ray_skip::QUERY != 0 {
+        if crate::descriptor::rtas_bound() {
+            crate::ray_skip::note_query_run(true);
+            return false;
+        }
+        crate::ray_skip::note_query_run(false);
+    }
+    let queried = kind & crate::ray_skip::QUERY != 0;
+    let kind = kind & !crate::ray_skip::QUERY;
+    // A trace pass with a walk of its own: left out until its structure is bound (above), and for good when its
+    // walk is not lowered (the plain walk must not read the structures the exact BVH leaves in title memory).
+    // (a walk that is not lowered runs as it did before the gate, unless TARPON_RT_TRACE_GATE=strict: the title's
+    // own walk then never reads the exact structures, but a scene pass whose walk could not be lowered is lost.)
+    if kind & crate::ray_skip::TRACE != 0 && (queried || crate::ray_skip::strict()) {
+        crate::ray_skip::left_out(kind);
+        return true;
+    }
+    // The programs of every ray pass are known while the builder is asked for;
+    // `TARPON_RAY_SKIP` picks among them, unless the GPU guard dropped ray
+    // tracing: then all of them are left out.
+    let kind = if tarpon_metal::gpu_guard::degraded(tarpon_metal::gpu_guard::feature::RAYS) {
+        kind
+    } else {
+        kind & crate::ray_skip::on()
+    };
+    if kind == 0 {
         return false;
     }
     crate::ray_skip::left_out(kind);
@@ -1563,7 +1634,16 @@ fn hand_out(
         skip_hashes(),
     );
     #[cfg(windows)]
-    let pending = match make::compile_omission(builder, ambient, ray_pass, builder::asked()) {
+    let pending = match make::compile_omission(
+        builder,
+        ambient,
+        if crate::ray_skip::keep_compiled(ray_pass) {
+            0
+        } else {
+            ray_pass
+        },
+        builder::asked(),
+    ) {
         Some(omission) => pending.with_compile_omission(omission),
         None => pending,
     };
@@ -1796,7 +1876,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(windows)]
-mod builder;
+pub(crate) mod builder;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
@@ -1805,6 +1885,12 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+
+/// Queued pipelines while the pool is making them (see `make::being_made`).
+#[cfg(windows)]
+pub(crate) fn being_made() -> Option<u64> {
+    make::being_made()
+}
 // Also built for tests, which run where `host` cannot.
 #[cfg(all(test, windows, feature = "diagnostics"))]
 mod placed_uav_tests;

@@ -235,9 +235,17 @@ extern "system" fn signal(this: This, value: u64) -> HRESULT {
 /// Moves a fence to `value` and wakes the events waiting for it (a queue's
 /// Signal, when the work before it has run).
 pub(crate) fn set(this: This, value: u64) -> HRESULT {
+    set_by(this, value, crate::title_waits::Who::Other)
+}
+
+/// [`set`], naming the writer for `TARPON_TITLE_WAITS=1`.
+pub(crate) fn set_by(this: This, value: u64, who: crate::title_waits::Who) -> HRESULT {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    if crate::title_waits::on() {
+        crate::title_waits::note_write((&raw const fence.value) as usize, value, who);
+    }
     // Patched fence waits sleeping for a write (`TARPON_MWAITX_WAKE=1`).
     moved();
     waiters.retain(|&(wanted, event, since)| {

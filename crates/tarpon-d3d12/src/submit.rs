@@ -79,6 +79,47 @@ pub(crate) fn profile() -> bool {
     *ON.get_or_init(|| std::env::var("TARPON_D3D12_PROFILE").is_ok_and(|v| v == "1"))
 }
 
+/// Whether every encoder goes in a command buffer of its own (committed
+/// without waiting) whose GPU time is put down to what the encoder ran,
+/// under the title's PIX event (`TARPON_D3D12_ENCTIME=1`, diagnostics): the
+/// encoders themselves are as they are (unlike [`profile`], which also ends
+/// the encoder after every dispatch), so a render pass keeps its attachments
+/// loaded once. Every `TARPON_ENCTIME_SECS` (1 by default) seconds the 40
+/// that cost most are listed per frame, with the sum, which is the GPU's
+/// busy time (what no label covers is "(no label)"), and the totals by PIX
+/// event. Implies the encoder labels.
+pub(crate) fn enctime() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("TARPON_D3D12_ENCTIME").is_ok_and(|v| v == "1") || crate::depgraph::on()
+    })
+}
+
+/// Whether every dispatch also ends its encoder and goes in a command buffer
+/// of its own ([`profile`]'s way, for dispatches only): `TARPON_ENCTIME_SPLIT=1`
+/// with [`enctime`]. The encoders' dispatches are serial and kept apart by
+/// memory barriers anyway, so only the command buffers' own cost is added
+/// (the list then shows each program's time, which a multi-dispatch encoder's
+/// line hides). Use it for a second run, not for the first.
+pub(crate) fn dispatch_split() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        profile() || (enctime() && std::env::var("TARPON_ENCTIME_SPLIT").is_ok_and(|v| v == "1"))
+    })
+}
+
+/// Seconds between the encoder time lists (`TARPON_ENCTIME_SECS`).
+fn enctime_secs() -> f64 {
+    static N: OnceLock<f64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("TARPON_ENCTIME_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n: &f64| n > 0.0)
+            .unwrap_or(1.0)
+    })
+}
+
 /// Dispatches, draws and copies a command buffer takes before it is
 /// committed (`TARPON_D3D12_COMMIT_EVERY`, 256 by default).
 fn commit_every() -> u32 {
@@ -254,11 +295,87 @@ pub(crate) fn blit_close() -> (ClearsRuns, u32) {
     })
 }
 
-static ENCODE: Mutex<()> = Mutex::new(());
+/// The encoder lock's state: held, lent by a holder that waits in
+/// [`wait_for_release`] (it touches nothing until the hold ends), borrowed
+/// by one thread of a parked hold's release path.
+struct EncodeState {
+    locked: bool,
+    lent: bool,
+    borrowed: bool,
+    /// The loan is the pool wait's (`TARPON_PARK_LEND_POOL`, [`pool_lend_begin`]), not a
+    /// [`wait_for_release`]'s.
+    pool: bool,
+}
 
-/// The lock encoding and committing hold.
-pub(crate) fn lock() -> MutexGuard<'static, ()> {
+static ENCODE: Mutex<EncodeState> = Mutex::new(EncodeState {
+    locked: false,
+    lent: false,
+    borrowed: false,
+    pool: false,
+});
+static ENCODE_CV: Condvar = Condvar::new();
+
+fn encode_state() -> MutexGuard<'static, EncodeState> {
     ENCODE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The encoder lock (or, for a bypassing thread, a loan of it).
+pub(crate) struct EncodeGuard {
+    borrowed: bool,
+}
+
+impl Drop for EncodeGuard {
+    fn drop(&mut self) {
+        let mut e = encode_state();
+        if self.borrowed {
+            e.borrowed = false;
+        } else {
+            e.locked = false;
+            e.lent = false;
+            e.pool = false;
+        }
+        drop(e);
+        ENCODE_CV.notify_all();
+    }
+}
+
+/// The lock encoding and committing hold. A thread that bypasses a parked
+/// hold ([`bypass`]: the landing's staging batch, the release path) may
+/// borrow it from a holder that waits for the release.
+pub(crate) fn lock() -> EncodeGuard {
+    let exempt = BYPASS.with(std::cell::Cell::get);
+    let started = Instant::now();
+    let mut e = encode_state();
+    let mut waited = false;
+    loop {
+        if !e.locked {
+            e.locked = true;
+            if waited && exempt {
+                park_count(pc::LOCK_WAIT_US, started.elapsed().as_micros() as u64);
+            }
+            return EncodeGuard { borrowed: false };
+        }
+        if exempt && e.lent && !e.borrowed {
+            // The release path (it commits what the hold holds, then the held flight goes on committing
+            // directly) borrows a lock lent while the held encode waits for the pool only with
+            // `TARPON_PARK_STREAM`.
+            let releaser = RELEASER.with(std::cell::Cell::get);
+            if e.pool && releaser && !stream_on() {
+                if !waited {
+                    pool_count(pl::RELEASE_REFUSED, 1);
+                }
+            } else {
+                e.borrowed = true;
+                park_count(pc::LENT, 1);
+                if e.pool {
+                    pool_count(if releaser { pl::BORROWED_RELEASE } else { pl::BORROWED_STAGING }, 1);
+                }
+                return EncodeGuard { borrowed: true };
+            }
+        }
+        waited = true;
+        e = ENCODE_CV.wait(e).unwrap_or_else(|x| x.into_inner());
+    }
 }
 
 /// The fence every encoder waits for at its start and updates at its end.
@@ -407,6 +524,11 @@ pub(crate) struct Batch {
     /// `TARPON_G2_COUNT` / `TARPON_COMPUTE_CONCURRENT`: what the open
     /// compute encoder's dispatches since its last memory barrier reached.
     pub g2: crate::g2::Tracker,
+    /// What the open encoder's dispatches reach together (`depgraph`).
+    pub dep: crate::depgraph::Union,
+    /// Encoders ended since the last commit (`TARPON_D3D12_ENCTIME` lists a
+    /// command buffer of several as such).
+    pub encoders_in_buffer: u32,
     /// Where [`batched`]: dispatches not yet given to the open compute
     /// encoder ([`Batch::flush_compute`]).
     pub compute_pending: cmds::Cmds,
@@ -444,7 +566,7 @@ pub(crate) struct Batch {
     /// The encoding's phase for the hang watch, and the encoder lock: the
     /// submission's own batch holds them; a part after the first does not.
     _holding: Option<Holding>,
-    _lock: Option<MutexGuard<'static, ()>>,
+    _lock: Option<EncodeGuard>,
     /// The record-time epoch it holds open until it is committed and sent
     /// (`epochs`, `TARPON_D3D12_RELEASE_EXACT=1`); none for a part (the
     /// submission's own batch lives until every part is committed).
@@ -552,10 +674,17 @@ impl Batch {
         let encoding = tarpon_metal::encoding::enter();
         // The lock `execute_held` took for the held submission, or our own.
         let lock = HANDED.with(|h| h.borrow_mut().take()).unwrap_or_else(lock);
+        // Lane-1 waits held back behind a wait on lane 0 alone
+        // (`TarponQueueWaitCpuOwnLane`) whose landing is signalled go first.
+        if lane == 1 {
+            crate::lanes::own_flush(gpu);
+        }
         let submission = SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
         let holding = Holding::begin(format!(
             "submission #{submission} ({lists} lists) on queue {queue:#x}{}",
-            if lane != 0 {
+            if lane == crate::lanes::STAGING {
+                " (staging Metal queue)"
+            } else if lane != 0 {
                 " (second Metal queue)"
             } else {
                 ""
@@ -598,6 +727,8 @@ impl Batch {
             compute_bound: [None; 3],
             trace_label: Vec::new(),
             g2: Default::default(),
+            dep: Default::default(),
+            encoders_in_buffer: 0,
             compute_pending: cmds::Cmds::default(),
             compute_scratch: cmds::Cmds::default(),
             render_pending: cmds::Cmds::default(),
@@ -679,6 +810,8 @@ impl Batch {
             compute_bound: [None; 3],
             trace_label: Vec::new(),
             g2: Default::default(),
+            dep: Default::default(),
+            encoders_in_buffer: 0,
             compute_pending: cmds::Cmds::default(),
             compute_scratch: cmds::Cmds::default(),
             render_pending: cmds::Cmds::default(),
@@ -712,6 +845,10 @@ impl Batch {
 
     /// What a part of this submission is encoded for ([`Batch::part`]): the
     /// queue, the submission's number, its queue type and its lane.
+    pub(crate) fn queue_address(&self) -> usize {
+        self.queue
+    }
+
     pub(crate) fn part_of(&self) -> (usize, u64, u8, usize) {
         (self.queue, self.submission, self.tag, self.lane)
     }
@@ -733,7 +870,7 @@ impl Batch {
     /// what it held: from then on its command buffers go to Metal as they
     /// are made. Before work that needs everything before it committed (a
     /// wait for the GPU, recorded Metal work).
-    fn take_turn(&mut self) {
+    fn take_turn(&mut self, why: parallel::Turn) {
         let Some(part) = self.part.as_mut() else {
             return;
         };
@@ -742,7 +879,9 @@ impl Batch {
         }
         {
             let _t = prof::time(prof::P::TurnWait);
+            let began = Instant::now();
             part.gate.wait_for(part.index);
+            parallel::part_wait(part.index, why, began.elapsed().as_micros() as u64);
         }
         part.turn = true;
         for done in std::mem::take(&mut part.held) {
@@ -757,7 +896,7 @@ impl Batch {
             return;
         }
         self.commit_as(true);
-        self.take_turn();
+        self.take_turn(parallel::Turn::Finish);
         // Its drop signals the end of the part (`Part::end`).
         if let Some(mut part) = self.part.take() {
             part.end();
@@ -779,7 +918,7 @@ impl Batch {
     /// `encoder` of `kind` ("compute", "copies", "pass") gets that label, so
     /// a faulted encoder in the error line says what it is.
     pub(crate) fn trace_open(&mut self, encoder: Handle, kind: &'static str) {
-        if !tarpon_metal::va_ledger::tracing() || labels::on() {
+        if !tarpon_metal::va_ledger::encoder_status() || labels::on() {
             return;
         }
         self.trace_label.clear();
@@ -796,7 +935,7 @@ impl Batch {
     /// As [`Batch::trace_open`]: work of `kind` ("title", "helper ...")
     /// ran in the open `encoder`; its label lists each kind once.
     pub(crate) fn trace_work(&mut self, encoder: Handle, kind: &'static str) {
-        if !tarpon_metal::va_ledger::tracing() || labels::on() || self.trace_label.contains(&kind) {
+        if !tarpon_metal::va_ledger::encoder_status() || labels::on() || self.trace_label.contains(&kind) {
             return;
         }
         self.trace_label.push(kind);
@@ -1505,22 +1644,62 @@ impl Batch {
     /// too. The command buffer's GPU time is kept under `label`
     /// ([`metal_timed`]).
     pub(crate) fn metal(&mut self, label: Option<&Arc<str>>, run: impl FnOnce(Handle, Handle)) {
+        self.metal_early(label, None, run);
+    }
+
+    /// [`Batch::metal`] for a piece of ray-tracing work that may have been
+    /// encoded ahead (`preencode`, `TARPON_RT_PREENCODE=1`): at its place,
+    /// after the part's turn, the command buffer made early is committed
+    /// here if it stands, else `run` encodes it in place, under the lock
+    /// that orders it against the early ones.
+    pub(crate) fn metal_early(
+        &mut self,
+        label: Option<&Arc<str>>,
+        early: Option<&crate::external::Recorded>,
+        run: impl FnOnce(Handle, Handle),
+    ) {
         self.settle_clears(actions::EndWhy::External);
         // Behind everything before it (where encoders overlap, a join puts
         // it all behind the one fence).
         self.join();
         self.commit();
-        self.take_turn();
-        let cmdbuf = self.cmdbuf();
+        self.take_turn(parallel::Turn::Metal);
+        let quiet = || self.part.as_ref().is_none_or(|p| p.gate.others_wait_for_their_turn(p.index));
+        let taken = early.map(|work| crate::preencode::take(work, self.lane, self.chain() != 0, &quiet));
+        let began = Instant::now();
+        let mut in_place = None;
+        let cmdbuf = match taken {
+            Some(crate::preencode::Taken::Adopt(buf)) => {
+                // The command buffer the work was encoded into ahead: ours
+                // from here on, as if `cmdbuf()` had made it.
+                let c = buf.into_raw();
+                self.cmdbuf = c;
+                add_kept(S::CommandBuffers, 1);
+                c
+            }
+            other => {
+                in_place = other;
+                self.cmdbuf()
+            }
+        };
         if let (Some(m), Some(label)) = (debug::msc(self.gpu), label) {
             self.notes.push(format!("recorded Metal work: {label}"));
             m.label(cmdbuf, label);
         }
-        run(cmdbuf, self.chain());
+        if in_place.is_some() || early.is_none() {
+            run(cmdbuf, self.chain());
+            if early.is_some() {
+                crate::preencode::in_place_took(began.elapsed().as_micros() as u64);
+            }
+        }
+        drop(in_place);
+        if let Some(part) = self.part.as_ref() {
+            parallel::part_metal(part.index, began.elapsed().as_micros() as u64);
+        }
         self.work += 1;
         add(S::MetalWork, 1);
-        if profile() {
-            self.what = label.map(|l| l.to_string());
+        if profile() || enctime() {
+            self.what = label.map(|l| format!("metal work: {l}"));
         }
         self.timed = label.cloned();
         self.commit();
@@ -1562,6 +1741,9 @@ impl Batch {
             return;
         }
         let (gpu, lane) = (self.gpu, self.lane);
+        if lane == 1 {
+            crate::lanes::own_stray(false, "heap write on lane 1 (lanes_before)");
+        }
         let markers = crate::lanes::mark_others(gpu, lane);
         if markers.is_empty() {
             return;
@@ -2089,7 +2271,15 @@ impl Batch {
         // command buffer made counts against the queue's (64, `lib.rs`)
         // until done, the held ones too.
         let held = HOLDING.load(Ordering::Relaxed);
-        if sync() || profile() || self.chain() == 0 || (self.work >= full && !held) {
+        // `TARPON_D3D12_ENCTIME`: a command buffer per encoder, but not while
+        // held: the held ones count against the queue's 64 until the release,
+        // and asking for the 65th blocks with the encoder lock held (the
+        // hang of q5rt-enctime in the loading, 66 lists held). Encoders
+        // encoded while held share a command buffer, listed as such.
+        self.encoders_in_buffer += 1;
+        if sync() || profile() || (enctime() && !held) || self.chain() == 0
+            || (self.work >= full && !held)
+        {
             self.commit();
         }
     }
@@ -2158,7 +2348,32 @@ impl Batch {
         } else {
             0
         };
-        let done = Done {
+        // What the encoder ran (`TARPON_D3D12_ENCTIME`), and for
+        // `TARPON_DEPGRAPH` what it reached with its kind.
+        if enctime() && self.what.is_none() {
+            let w = self.names.encoder_what();
+            self.names.begin_encoder("", 0);
+            self.what = (!w.is_empty()).then_some(w);
+            // Several encoders in one command buffer (held lists): their
+            // time cannot be told apart.
+            if self.encoders_in_buffer > 1 {
+                self.what = Some(format!(
+                    "several encoders in one command buffer (held): {}",
+                    self.what.take().unwrap_or_default()
+                ));
+            }
+        }
+        self.encoders_in_buffer = 0;
+        let what_now = self.what.take();
+        let dep = crate::depgraph::on().then(|| {
+            let kind = what_now
+                .as_deref()
+                .and_then(|w| w.split([' ', ':']).next())
+                .unwrap_or("other")
+                .to_owned();
+            (std::mem::take(&mut self.dep), kind)
+        });
+        let mut done = Done {
             cmdbuf: std::mem::take(&mut self.cmdbuf),
             mtl4,
             chunks: if last {
@@ -2172,7 +2387,8 @@ impl Batch {
                 Vec::new()
             },
             notes: std::mem::take(&mut self.notes),
-            what: self.what.take(),
+            what: what_now,
+            dep,
             timed: self.timed.take(),
             meta: Meta {
                 seq: 0,
@@ -2191,20 +2407,18 @@ impl Batch {
             signal,
         };
         self.work = 0;
-        // Held back, in order, while a hold lasts (`TarponExecuteHeld`):
-        // committed and sent at its release.
-        if !(sync() || self.chain() == 0) {
-            let mut h = hold();
-            if h.holding {
-                if done.cmdbuf != 0 || done.mtl4.is_some() {
-                    self.committed += 1;
-                }
-                h.items.push(Item::Done(done));
-                return;
-            }
-        }
         if done.cmdbuf != 0 || done.mtl4.is_some() {
             self.committed += 1;
+        }
+        // Held back, in order, while a hold lasts (`TarponExecuteHeld`):
+        // committed and sent at its release. A part after the first is
+        // checked in its turn instead ([`Batch::release`]): its command
+        // buffers made before then would go in out of order.
+        if !(sync() || self.chain() == 0) && !self.part.as_ref().is_some_and(|p| p.index > 0) {
+            let Some(back) = self.hold_back(done) else {
+                return;
+            };
+            done = back;
         }
         match self.part.as_mut() {
             // Held until the parts before it are committed.
@@ -2213,16 +2427,59 @@ impl Batch {
                     part.held.push(done);
                     return;
                 }
-                self.take_turn();
+                self.take_turn(parallel::Turn::Held);
                 self.release(done);
             }
             _ => self.release(done),
         }
     }
 
+    /// Puts `done` in the lasting hold's items if the hold holds this
+    /// batch's work back; gives it back otherwise. From a part of a
+    /// submission, counts it if a part before it put in an item after it
+    /// (must never happen: [`pc::OUT_OF_ORDER`]).
+    fn hold_back(&self, done: Done) -> Option<Done> {
+        let mut h = hold();
+        if !held_back(&h, self.queue) {
+            // A part committing directly after parts of its submission were
+            // held: the hold was released while the submission encoded.
+            let after = self.part.is_some() && h.order.0 == self.submission;
+            drop(h);
+            if after {
+                park_count(pc::RELEASED_ENCODING, 1);
+            }
+            return Some(done);
+        }
+        let mut late = false;
+        if let Some(p) = self.part.as_ref() {
+            late = h.order.0 == self.submission && p.index < h.order.1;
+            h.order = (self.submission, p.index);
+        } else {
+            h.order = (self.submission, 0);
+        }
+        h.items.push(Item::Done(done));
+        drop(h);
+        if late {
+            park_count(pc::OUT_OF_ORDER, 1);
+            debug_assert!(false, "a part's command buffer went into the hold after a later part's");
+        }
+        None
+    }
+
     /// Commits `done`'s command buffer (if any) and gives it to the
     /// completion thread, or waits for it where [`sync`].
     fn release(&mut self, mut done: Done) {
+        // A part after the first of a submission under a hold: held now, in
+        // its turn, so the items enter the hold in the order of the parts
+        // (`TARPON_D3D12_PARK_PARALLEL`). Released meanwhile, it commits
+        // directly, behind the items the release committed (the hold's lock
+        // is kept across that).
+        if self.part.as_ref().is_some_and(|p| p.index > 0) && !(sync() || self.chain() == 0) {
+            let Some(back) = self.hold_back(done) else {
+                return;
+            };
+            done = back;
+        }
         done.meta.committed_at = Instant::now();
         // A run's commit is a command buffer's commit too: it gets its
         // number and counts against the queue until it is done.
@@ -2232,6 +2489,13 @@ impl Batch {
             ENCODING_COMMITTED.store(u64::from(self.committed), Ordering::Relaxed);
         }
         if done.cmdbuf != 0 {
+            // Allocations made while this command buffer was encoded (an
+            // argument chunk, `draw::Arena`) are in no residency set until a
+            // flush: the one at the head of `ExecuteCommandLists` came
+            // before them. The GPU reads them by address, so they join the
+            // sets before the commit (as a Metal 4 run's begin does,
+            // `mtl4::flush_residency`).
+            residency::flush_before_commit(self.gpu, usize::from(done.meta.lane));
             phase(Phase::Committing);
             let _t = prof::time(prof::P::Commit);
             done.meta.commit_ns = fencetime::stamp();
@@ -2263,7 +2527,7 @@ impl Batch {
         let started = Instant::now();
         self.commit();
         // A part's drain waits for the parts before it to be committed.
-        self.take_turn();
+        self.take_turn(parallel::Turn::Drain);
         wait_for_release();
         phase(Phase::Draining);
         // Its own lane's work (`lanes`; all of it with one lane). The
@@ -2417,6 +2681,7 @@ pub(crate) fn side_buffer(gpu: &'static Gpu, lane: usize, run: impl FnOnce(Handl
         keep: Vec::new(),
         notes: Vec::new(),
         what: None,
+        dep: None,
         timed: None,
         meta: Meta {
             seq: 0,
@@ -2437,7 +2702,7 @@ pub(crate) fn side_buffer(gpu: &'static Gpu, lane: usize, run: impl FnOnce(Handl
     // batch's command buffers are: committed and sent at its release.
     {
         let mut h = hold();
-        if h.holding {
+        if held_back(&h, 0) {
             h.items.push(Item::Done(done));
             return;
         }
@@ -2500,6 +2765,8 @@ struct Done {
     keep: Vec<Handle>,
     notes: Vec<String>,
     what: Option<String>,
+    /// `TARPON_DEPGRAPH`: what the encoder reached and its kind.
+    dep: Option<(crate::depgraph::Union, String)>,
     timed: Option<Arc<str>>,
     meta: Meta,
     /// Its ticket ([`ticket`]), given as it is sent.
@@ -2577,6 +2844,7 @@ impl Reach {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Item {
     Done(Done),
     Reach(Reach),
@@ -2659,6 +2927,12 @@ fn pending() -> MutexGuard<'static, Pending> {
     pending_of(0)
 }
 
+/// Command buffers of lane `lane` committed and not done (a look, for the
+/// log line of a lane's making).
+pub(crate) fn lane_in_flight(lane: usize) -> usize {
+    pending_of(lane).in_flight as usize
+}
+
 fn pending_of(lane: usize) -> MutexGuard<'static, Pending> {
     PENDING[lane.min(crate::lanes::LANES - 1)]
         .lock()
@@ -2710,7 +2984,7 @@ pub(crate) fn signal_from(
     // Behind the held work while a hold lasts.
     {
         let mut h = hold();
-        if h.holding {
+        if held_back(&h, queue) {
             h.items
                 .push(Item::Reach(Reach::new(fence, value, queue, encoded, lane)));
             return Ok(());
@@ -2825,6 +3099,15 @@ struct Hold {
     /// of records, a clear on the CPU, a present, a tile mapping waited
     /// for on the CPU) and touches nothing until then.
     encoder_waiting: bool,
+    /// `TARPON_PARK_HELD`: the hold of a parked flight ([`execute_held_parked`]):
+    /// the staging queue's batches and signals are exempt (committed at
+    /// once, ahead of the held items), and the watchdog is later.
+    park: bool,
+    /// The queue (its address) whose submission began the hold; 0 if none.
+    queue: usize,
+    /// The submission and part whose command buffer was put in last (for
+    /// [`pc::OUT_OF_ORDER`]).
+    order: (u64, usize),
 }
 
 static HOLD: Mutex<Hold> = Mutex::new(Hold {
@@ -2833,7 +3116,237 @@ static HOLD: Mutex<Hold> = Mutex::new(Hold {
     since: None,
     begun: 0,
     encoder_waiting: false,
+    park: false,
+    queue: 0,
+    order: (0, 0),
 });
+
+/// The address of tarpon-gpu's texture staging queue (0 until named).
+pub(crate) static STAGING_QUEUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    /// This thread's batches commit past a parked hold (the staging queue's,
+    /// and the release batch of [`release_parked`]).
+    static BYPASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This thread is the release path of a parked hold ([`release_parked_as`]).
+    static RELEASER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `TARPON_PARK_LEND_POOL=1` (off by default, read per call so `TARPON_AB` toggles it per frame): while a held
+/// encode waits in `preencode::take` for the pre-encode pool's piece, it lends the encoder lock as
+/// [`wait_for_release`] does, so the landing's staging batch goes past it.
+pub(crate) static PARK_LEND_POOL: crate::ab::Switch = crate::ab::Switch::new("TARPON_PARK_LEND_POOL");
+/// `TARPON_PARK_STREAM=1` (off by default, per call): the release path may borrow that loan too, so the
+/// release commits what the hold holds so far while the held flight is still being encoded, and the rest of the
+/// flight commits command buffer by command buffer as it ends (the hold is over; `Batch::hold_back` hands them
+/// on). The same command buffers in the same order.
+pub(crate) static PARK_STREAM: crate::ab::Switch = crate::ab::Switch::new("TARPON_PARK_STREAM");
+
+/// Counters of the pool wait and the loans, read through `TarponParkPoolCounts`.
+pub(crate) static POOL_COUNTS: [AtomicU64; POOL_COUNTERS] = [const { AtomicU64::new(0) }; POOL_COUNTERS];
+/// How many values [`POOL_COUNTS`] has (`TarponParkPoolCounts` writes all).
+pub const POOL_COUNTERS: usize = 32;
+/// Indexes of [`POOL_COUNTS`].
+pub(crate) mod pl {
+    /// Loans begun while the held encode waited for the pool, and the microseconds they lasted.
+    pub const LEND_BEGUN: usize = 0;
+    pub const LEND_US: usize = 1;
+    /// Borrows of such a loan by a staging batch, and by the release path.
+    pub const BORROWED_STAGING: usize = 2;
+    pub const BORROWED_RELEASE: usize = 3;
+    /// A release batch found the pool loan and was refused it (`TARPON_PARK_STREAM` off).
+    pub const RELEASE_REFUSED: usize = 4;
+    /// Waits for the pool where a loan was asked for and refused at least once because another part of the
+    /// held submission was still encoding.
+    pub const NOT_QUIET: usize = 5;
+    /// M5: RT pieces taken, taken after a wait for the pool, and the microseconds of that wait.
+    pub const TAKES: usize = 6;
+    pub const TAKES_WAITED: usize = 7;
+    pub const TAKE_WAIT_US: usize = 8;
+    /// M5: of the pieces found ready, how many microseconds before the take they were ready (summed) and how many.
+    pub const READY_AHEAD_US: usize = 9;
+    pub const READY_AHEAD_N: usize = 10;
+    /// M5: of the pieces asked and adopted: microseconds from the ask to the pool beginning, from the begin to
+    /// ready (the encode), from the ask to the take, and how many.
+    pub const ASK_TO_BEGIN_US: usize = 11;
+    pub const ENCODE_US: usize = 12;
+    pub const ASK_TO_TAKE_US: usize = 13;
+    pub const ASKED_TAKEN_N: usize = 14;
+    /// M7: held flights that reached an RT piece, the command buffers already in the hold when the first one was
+    /// taken (summed), and the microseconds since the hold began (summed); RT pieces taken under a park hold.
+    pub const FIRST_RT_N: usize = 15;
+    pub const FIRST_RT_ITEMS: usize = 16;
+    pub const FIRST_RT_US: usize = 17;
+    pub const HOLD_PIECES: usize = 18;
+    /// M6: pieces the pool encoded, and where its time went (microseconds): waiting for the encode lock,
+    /// reading the inputs, making the command buffer, the begin transaction, the piece's own run (the recorder
+    /// and the unix call), the end transaction, aborting outstanding ones; and idle between pieces.
+    pub const POOL_PIECES: usize = 19;
+    pub const POOL_LOCK_US: usize = 20;
+    pub const POOL_INPUTS_US: usize = 21;
+    pub const POOL_CMDBUF_US: usize = 22;
+    pub const POOL_BEGIN_US: usize = 23;
+    pub const POOL_RUN_US: usize = 24;
+    pub const POOL_END_US: usize = 25;
+    pub const POOL_ABORT_US: usize = 26;
+    pub const POOL_IDLE_US: usize = 27;
+    /// M5: the time a take spent aborting outstanding pre-encodes before encoding in place.
+    pub const TAKE_ABORT_US: usize = 28;
+    /// Parked holds released while a pool loan lasted (the stream began).
+    pub const RELEASED_LENT: usize = 29;
+    /// Pieces taken after the hold was released (streamed).
+    pub const TAKES_STREAMED: usize = 30;
+}
+
+/// Tests: forces the two switches (bit 0 lend, bit 1 stream) when bit 8 is set.
+#[cfg(test)]
+pub(crate) static TEST_SWITCHES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn lend_pool_on() -> bool {
+    #[cfg(test)]
+    if TEST_SWITCHES.load(Ordering::Relaxed) & 0x100 != 0 {
+        return TEST_SWITCHES.load(Ordering::Relaxed) & 1 != 0;
+    }
+    PARK_LEND_POOL.on()
+}
+
+fn stream_on() -> bool {
+    #[cfg(test)]
+    if TEST_SWITCHES.load(Ordering::Relaxed) & 0x100 != 0 {
+        return TEST_SWITCHES.load(Ordering::Relaxed) & 2 != 0;
+    }
+    PARK_STREAM.on()
+}
+
+pub(crate) fn pool_count(i: usize, n: u64) {
+    POOL_COUNTS[i].fetch_add(n, Ordering::Relaxed);
+}
+
+/// M7 (counters only): an RT piece is reached by the encode. Under a park hold, counts it, and for the first one
+/// of the hold how many command buffers are in the hold already and how long the hold has lasted.
+pub(crate) fn note_rt_piece_in_hold() {
+    static FIRST_OF: AtomicU64 = AtomicU64::new(0);
+    let h = hold();
+    if !h.holding || !h.park {
+        if !h.holding && h.begun != 0 && FIRST_OF.load(Ordering::Relaxed) == h.begun {
+            pool_count(pl::TAKES_STREAMED, 1);
+        }
+        return;
+    }
+    pool_count(pl::HOLD_PIECES, 1);
+    if FIRST_OF.swap(h.begun, Ordering::Relaxed) != h.begun {
+        let items = h.items.iter().filter(|i| matches!(i, Item::Done(d) if d.cmdbuf != 0)).count();
+        let us = h.since.map_or(0, |t| t.elapsed().as_micros() as u64);
+        drop(h);
+        pool_count(pl::FIRST_RT_N, 1);
+        pool_count(pl::FIRST_RT_ITEMS, items as u64);
+        pool_count(pl::FIRST_RT_US, us);
+    }
+}
+
+/// `TARPON_PARK_HELD` counters, read through `TarponParkHeldCounts`.
+pub(crate) static PARK_COUNTS: [AtomicU64; PARK_COUNTERS] = [const { AtomicU64::new(0) }; PARK_COUNTERS];
+/// How many values [`PARK_COUNTS`] has (`TarponParkHeldCounts` writes all).
+pub const PARK_COUNTERS: usize = 26;
+/// Indexes of [`PARK_COUNTS`].
+pub(crate) mod pc {
+    /// Batches and signals of the staging queue committed past a hold.
+    pub const EXEMPT_COMMITS: usize = 0;
+    /// Encoder locks lent to a batch while a waiter sat in `wait_for_release`.
+    pub const LENT: usize = 1;
+    /// Release batches run (view writes made at the landing).
+    pub const RELEASE_BATCHES: usize = 2;
+    /// `wait_for_release` calls made while a parked hold lasted.
+    pub const ENCODER_WAITS: usize = 3;
+    /// A batch on a bypassing thread called `wait_for_release`, other than
+    /// the release path's own tile mapping ([`pc::RELEASE_MAPPING_SKIPPED`])
+    /// (must be 0).
+    pub const LENT_WAIT_SKIPPED: usize = 4;
+    /// Microseconds the exempt batches waited for the encoder lock.
+    pub const LOCK_WAIT_US: usize = 5;
+    /// A batch or signal of a queue other than the one that began a parked
+    /// hold, held without bypass (must be 0: the staging queue not being
+    /// registered is the shape that hung a run).
+    pub const FOREIGN_HELD: usize = 6;
+    /// Parked holds released by a watchdog's recover release (must be 0).
+    pub const RECOVERED: usize = 7;
+    /// Event boundaries a `Wait` put in on a thread bypassing a parked hold
+    /// (the early-pump waits issued at the release).
+    pub const BOUNDARIES: usize = 8;
+    /// Submissions encoded in parts under a park hold of their queue
+    /// (`TARPON_D3D12_PARK_PARALLEL`), and their parts.
+    pub const CUT: usize = 9;
+    pub const CUT_PARTS: usize = 10;
+    /// Submissions under a park hold kept on one thread because their lists
+    /// can drain (`Why::HoldDrain`), because the hold is not a park hold of
+    /// their queue (`Why::HoldNotPark`), or for any other reason the hold
+    /// gives (`Why::Hold`: the switch off, an encoder waiting, a bypassing
+    /// thread, Metal 4).
+    pub const SERIAL_DRAIN: usize = 11;
+    pub const SERIAL_NOT_PARK: usize = 12;
+    pub const SERIAL_OTHER: usize = 13;
+    /// A command buffer of a part put into a hold after one of a later part
+    /// of the same submission (must be 0).
+    pub const OUT_OF_ORDER: usize = 14;
+    /// Microseconds the encoding of the lists took under a park hold, and
+    /// submissions: cut in parts, and on one thread.
+    pub const ENCODE_CUT_US: usize = 15;
+    pub const ENCODE_SERIAL_US: usize = 16;
+    pub const ENCODE_SERIAL: usize = 17;
+    /// `wait_for_release` calls the release path's own tile mappings did not
+    /// make (the thread bypasses the hold; nothing held can come before the
+    /// mapping; expected, not a bug).
+    pub const RELEASE_MAPPING_SKIPPED: usize = 18;
+    /// A part committed directly after parts of its submission were held:
+    /// the hold was released while the submission was encoded in parts.
+    pub const RELEASED_ENCODING: usize = 19;
+    /// `SERIAL_DRAIN` by the first reason found (`exec::DrainWhy`, 6
+    /// values from here): indirect on the CPU, counted, no plain pipeline,
+    /// geometry draw without a job, no buffer span, CPU UAV clear.
+    pub const DRAIN_BY: usize = 20;
+}
+
+/// Whether this thread is bypassing a parked hold (the release path).
+pub(crate) fn bypassing_parked_hold() -> bool {
+    BYPASS.with(std::cell::Cell::get) && hold().holding
+}
+
+/// Counts an event boundary put in at the release.
+pub(crate) fn count_release_boundary() {
+    park_count(pc::BOUNDARIES, 1);
+}
+
+pub(crate) fn park_count(i: usize, n: u64) {
+    PARK_COUNTS[i].fetch_add(n, Ordering::Relaxed);
+}
+
+/// Whether a batch or signal of `queue` is held back by the lasting hold
+/// `h`: all of them, except under a parked hold the staging queue's and the
+/// bypassing thread's.
+fn held_back(h: &Hold, queue: usize) -> bool {
+    if !h.holding {
+        return false;
+    }
+    if h.park {
+        let st = STAGING_QUEUE.load(Ordering::Acquire);
+        if BYPASS.with(std::cell::Cell::get) || (st != 0 && st == queue) {
+            park_count(pc::EXEMPT_COMMITS, 1);
+            return false;
+        }
+        if queue != 0 && queue != h.queue {
+            park_count(pc::FOREIGN_HELD, 1);
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "tarpon-d3d12: TARPON_PARK_HELD: work of queue {queue:#x} is held behind a parked hold begun on \
+                     queue {:#x} (the registered staging queue is {st:#x}; it should be the staging queue)",
+                    h.queue
+                );
+            }
+        }
+    }
+    true
+}
 /// Notified at a release.
 static HOLD_RELEASED: Condvar = Condvar::new();
 /// [`Hold::holding`], read without the lock where a stale answer costs at
@@ -2847,7 +3360,7 @@ fn hold() -> MutexGuard<'static, Hold> {
 thread_local! {
     /// The encoder lock [`execute_held`] took for the held submission's
     /// `ExecuteCommandLists` on this thread ([`Batch::new`] takes it).
-    static HANDED: std::cell::RefCell<Option<MutexGuard<'static, ()>>> =
+    static HANDED: std::cell::RefCell<Option<EncodeGuard>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -2857,21 +3370,105 @@ thread_local! {
 /// waits until what is held is released (by the holder, or the watchdog),
 /// the lock kept. Never on the thread that releases.
 pub(crate) fn wait_for_release() {
+    // Never on the thread working under a lent lock: it is the one that
+    // releases (or its batch is what the release waits for).
+    if BYPASS.with(std::cell::Cell::get) {
+        park_count(pc::LENT_WAIT_SKIPPED, 1);
+        // Must not happen (the release path's own tile mapping counts apart, `wait_for_release_mapping`): the
+        // first one says who called, once per run.
+        static NAMED: AtomicBool = AtomicBool::new(false);
+        if !NAMED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "tarpon-d3d12: a thread bypassing a park hold called wait_for_release (it waits for nothing); caller:\n{}",
+                std::backtrace::Backtrace::force_capture()
+            );
+        }
+        return;
+    }
     let mut h = hold();
     if !h.holding {
         return;
+    }
+    if h.park {
+        park_count(pc::ENCODER_WAITS, 1);
     }
     h.encoder_waiting = true;
     add(S::HoldWaits, 1);
     let before = PHASE.load(Ordering::Relaxed);
     phase(Phase::HoldWait);
     let _t = prof::time(prof::P::ReleaseWait);
+    // Lent: our caller holds the encoder lock and touches nothing until
+    // the release; the releasing thread may borrow it (lock order HOLD ->
+    // encode state, the state is never held with HOLD taken inside).
+    if h.park {
+        encode_state().lent = true;
+        ENCODE_CV.notify_all();
+    }
     while h.holding {
         h = HOLD_RELEASED.wait(h).unwrap_or_else(|e| e.into_inner());
     }
     h.encoder_waiting = false;
     drop(h);
+    // Back from the loan: a borrower still at work finishes first.
+    {
+        let mut e = encode_state();
+        while e.borrowed {
+            e = ENCODE_CV.wait(e).unwrap_or_else(|x| x.into_inner());
+        }
+        e.lent = false;
+    }
     PHASE.store(before, Ordering::Relaxed);
+}
+
+/// `TARPON_PARK_LEND_POOL`: the held encode waits in `preencode::take` for the pool's piece. Lends the encoder
+/// lock as [`wait_for_release`] does (`lent` and `pool` set, waiters told), under these conditions:
+/// - the switch is on, and a park hold of the held submission lasts;
+/// - this thread does not bypass the hold (it is the held encode, or a part of it) and the lock is held and not
+///   lent or borrowed already;
+/// - `quiet`: every other part of the held submission waits for its turn, or is done (`Gate::others_wait_for_their_turn`),
+///   so nothing of the submission touches the lane's encoder order while the borrower encodes.
+///
+/// Takes HOLD, then the encode state (the lock order of [`wait_for_release`]); holds neither on return.
+pub(crate) fn pool_lend_begin(quiet: &dyn Fn() -> bool) -> tarpon_metal::preencode2::Lend {
+    use tarpon_metal::preencode2::Lend;
+    if !lend_pool_on() || BYPASS.with(std::cell::Cell::get) {
+        return Lend::Never;
+    }
+    let h = hold();
+    if !(h.holding && h.park) {
+        return Lend::Never;
+    }
+    if !quiet() {
+        return Lend::Later;
+    }
+    let mut e = encode_state();
+    if !e.locked || e.lent || e.borrowed {
+        return Lend::Never;
+    }
+    e.lent = true;
+    e.pool = true;
+    drop(e);
+    drop(h);
+    pool_count(pl::LEND_BEGUN, 1);
+    ENCODE_CV.notify_all();
+    Lend::Yes
+}
+
+/// The end of the loan [`pool_lend_begin`] made: waits for a borrower still at work, outside the encode state
+/// and HOLD, then takes the loan back.
+pub(crate) fn pool_lend_end(began: Instant) {
+    {
+        let mut e = encode_state();
+        while e.borrowed {
+            e = ENCODE_CV.wait(e).unwrap_or_else(|x| x.into_inner());
+        }
+        e.lent = false;
+        e.pool = false;
+    }
+    pool_count(pl::LEND_US, began.elapsed().as_micros() as u64);
+    if !hold().holding {
+        pool_count(pl::RELEASED_LENT, 1);
+    }
 }
 
 /// How long a hold may last before the watchdog releases it.
@@ -2885,7 +3482,7 @@ const HOLD_LIMIT: Duration = Duration::from_secs(2);
 /// it is held. False (nothing run) where holds do not work (work waited for
 /// piece by piece, the profile's command buffers, a trace, one list at a
 /// time) or one lasts already.
-pub(crate) fn execute_held(gpu: &'static Gpu, execute: impl FnOnce()) -> bool {
+pub(crate) fn execute_held(gpu: &'static Gpu, park: bool, queue: usize, execute: impl FnOnce()) -> bool {
     if sync() || profile() || fence(gpu) == 0 || trace_on() || debug::serial_on() {
         return false;
     }
@@ -2907,6 +3504,9 @@ pub(crate) fn execute_held(gpu: &'static Gpu, execute: impl FnOnce()) -> bool {
         h.since = Some(Instant::now());
         h.begun += 1;
         h.encoder_waiting = false;
+        h.park = park;
+        h.queue = queue;
+        h.order = (0, 0);
     }
     hold_watchdog(gpu);
     add(S::Holds, 1);
@@ -2915,6 +3515,51 @@ pub(crate) fn execute_held(gpu: &'static Gpu, execute: impl FnOnce()) -> bool {
     // Not taken where `execute` made no submission.
     drop(HANDED.with(|h| h.borrow_mut().take()));
     true
+}
+
+/// What the lasting hold is, for the plan of a submission
+/// ([`parallel::decide`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HoldView {
+    /// [`hold_state`].
+    pub state: u32,
+    /// A parked hold (`TARPON_PARK_HELD`), not a launch hold.
+    pub park: bool,
+    /// The queue (its address) whose submission began the hold.
+    pub queue: usize,
+    /// This thread bypasses a parked hold (the release path, the staging
+    /// queue).
+    pub bypass: bool,
+}
+
+pub(crate) fn hold_view() -> HoldView {
+    let h = hold();
+    HoldView {
+        state: match (h.holding, h.encoder_waiting) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+        },
+        park: h.park,
+        queue: h.queue,
+        bypass: BYPASS.with(std::cell::Cell::get),
+    }
+}
+
+/// [`wait_for_release`] for a tile mapping waited for on the CPU. On the
+/// release path's own thread (it bypasses the hold: `direct::launching`
+/// maps the pages of the flight being released, in `TarponReleaseParked`'s
+/// caller) it waits for nothing and counts
+/// [`pc::RELEASE_MAPPING_SKIPPED`]: everything before the flight is
+/// committed (the hold began behind the encoder lock, so nothing came
+/// before it that is still held), and what is held comes after the
+/// mapping, as it did when the mapping was made at the launch.
+pub(crate) fn wait_for_release_mapping() {
+    if BYPASS.with(std::cell::Cell::get) {
+        park_count(pc::RELEASE_MAPPING_SKIPPED, 1);
+        return;
+    }
+    wait_for_release();
 }
 
 /// 0 where no hold lasts, 1 while one does, 2 while one does and the
@@ -2935,18 +3580,35 @@ pub(crate) fn release_held(gpu: &Gpu) -> bool {
     release_where(gpu, |_| true)
 }
 
+/// Releases a parked hold whose own landing did not (a watchdog), in the
+/// order the old flow had: first what other queues sent while it lasted (the
+/// landing's staging copies and their signals), then the held flight. Counts
+/// `pc::RECOVERED` and logs an error naming `reason`.
+pub(crate) fn release_recover(gpu: &Gpu, reason: &str) -> bool {
+    let n = hold().items.len();
+    let done = release_inner(gpu, true, true, |h| h.park);
+    if done {
+        park_count(pc::RECOVERED, 1);
+        tracing::error!(
+            items = n,
+            "TARPON_PARK_HELD: a parked hold was released by its watchdog (a bug: {reason})"
+        );
+    }
+    done
+}
+
 /// [`release_held`] for the end of the process: without the residency
 /// flush, which may itself need Metal work behind the closed encoding gate.
 fn release_held_for_exit(gpu: &Gpu) -> bool {
-    release_inner(gpu, false, |_| true)
+    release_inner(gpu, false, false, |_| true)
 }
 
 /// [`release_held`] where `which` says the lasting hold is the one meant.
 fn release_where(gpu: &Gpu, which: impl FnOnce(&Hold) -> bool) -> bool {
-    release_inner(gpu, true, which)
+    release_inner(gpu, true, false, which)
 }
 
-fn release_inner(gpu: &Gpu, flush: bool, which: impl FnOnce(&Hold) -> bool) -> bool {
+fn release_inner(gpu: &Gpu, flush: bool, foreign_first: bool, which: impl FnOnce(&Hold) -> bool) -> bool {
     if flush {
         residency::flush(gpu);
     }
@@ -2955,11 +3617,25 @@ fn release_inner(gpu: &Gpu, flush: bool, which: impl FnOnce(&Hold) -> bool) -> b
         return false;
     }
     h.holding = false;
+    h.park = false;
     HOLDING.store(false, Ordering::Relaxed);
     if let Some(since) = h.since.take() {
         add(S::HeldUs, since.elapsed().as_micros() as u64);
     }
-    for item in std::mem::take(&mut h.items) {
+    let mut items = std::mem::take(&mut h.items);
+    if foreign_first {
+        // Stable: the order inside each pass stays as submitted.
+        let own = h.queue;
+        let queue_of = |i: &Item| match i {
+            Item::Done(d) => d.meta.queue,
+            Item::Reach(r) => r.queue,
+        };
+        let (mut foreign, own_items): (Vec<Item>, Vec<Item>) =
+            items.into_iter().partition(|i| queue_of(i) != own);
+        foreign.extend(own_items);
+        items = foreign;
+    }
+    for item in items {
         match item {
             Item::Done(mut done) => {
                 done.meta.committed_at = Instant::now();
@@ -2994,6 +3670,123 @@ fn release_inner(gpu: &Gpu, flush: bool, which: impl FnOnce(&Hold) -> bool) -> b
     true
 }
 
+/// Marks the thread as the release path of a parked hold while it lives ([`RELEASER`]).
+struct ReleaserGuard(bool);
+
+impl ReleaserGuard {
+    fn enter() -> ReleaserGuard {
+        ReleaserGuard(RELEASER.with(|r| r.replace(true)))
+    }
+}
+
+impl Drop for ReleaserGuard {
+    fn drop(&mut self) {
+        RELEASER.with(|r| r.set(self.0));
+    }
+}
+
+/// While the guard lives this thread's batches and signals commit past a
+/// parked hold, and its encoder-lock requests may borrow a waiter's lock.
+pub(crate) struct Bypass(bool);
+
+impl Bypass {
+    pub(crate) fn was(&self) -> bool {
+        self.0
+    }
+    /// A guard that puts the flag back to `prev` when dropped.
+    pub(crate) fn restore(prev: bool) -> Bypass {
+        Bypass(prev)
+    }
+}
+
+pub(crate) fn bypass() -> Bypass {
+    Bypass(BYPASS.with(|b| b.replace(true)))
+}
+
+impl Drop for Bypass {
+    fn drop(&mut self) {
+        BYPASS.with(|b| b.set(self.0));
+    }
+}
+
+/// What an `ExecuteCommandLists` of a queue (`staging`: tarpon-gpu's
+/// staging queue) does while a parked hold lasts: the staging queue's
+/// batches bypass it; any other batch is held and leaves the view and heap
+/// writes queued before its head to the release batch ([`release_parked`]),
+/// which puts them ahead of all held work, as the old flow's late encoding
+/// put them at the head of the flight.
+pub(crate) fn park_mode(staging: bool) -> (Option<Bypass>, bool) {
+    if BYPASS.with(std::cell::Cell::get) {
+        return (None, false);
+    }
+    {
+        let h = hold();
+        if !(h.holding && h.park) {
+            return (None, false);
+        }
+    }
+    if staging {
+        (Some(bypass()), false)
+    } else {
+        (None, true)
+    }
+}
+
+/// `TarponReleaseParked`: the release of a parked hold. First, on this
+/// thread past the hold (and under a lent encoder lock where the holder
+/// waits for the release), a small batch with the view and heap writes
+/// queued since, so they reach the GPU ahead of the held work; then the
+/// release. True where something was held.
+pub(crate) fn release_parked(gpu: &'static Gpu, queue: usize, lane: usize) -> bool {
+    release_parked_as(gpu, queue, lane, None)
+}
+
+/// [`release_parked`] for a watchdog (`TarponReleaseParkedRecover`): the
+/// items go in [`release_recover`]'s order. `reason` names the watchdog.
+pub(crate) fn release_parked_recover(gpu: &'static Gpu, queue: usize, lane: usize, reason: &str) -> bool {
+    release_parked_as(gpu, queue, lane, Some(reason))
+}
+
+fn release_parked_as(gpu: &'static Gpu, queue: usize, lane: usize, recover: Option<&str>) -> bool {
+    let _bypass = bypass();
+    let _releaser = ReleaserGuard::enter();
+    if gpu_views::queued() || patches::queued() {
+        let mut batch = Batch::on_lane(gpu, queue, 0, lane);
+        gpu_views::apply_writes(&mut batch);
+        patches::apply(&mut batch);
+        gpu_views::encode_ahead_all(&mut batch);
+        drop(batch);
+        park_count(pc::RELEASE_BATCHES, 1);
+    }
+    match recover {
+        Some(reason) => release_recover(gpu, reason),
+        None => release_held(gpu),
+    }
+}
+
+/// The d3d12 watchdog's release of the hold `begun`: a parked hold goes
+/// through [`release_recover`]'s order.
+fn release_where_or_recover(gpu: &Gpu, begun: u64) -> bool {
+    let parked = {
+        let h = hold();
+        h.holding && h.begun == begun && h.park
+    };
+    if parked {
+        let n = hold().items.len();
+        let done = release_inner(gpu, true, true, |h| h.begun == begun);
+        if done {
+            park_count(pc::RECOVERED, 1);
+            tracing::error!(
+                items = n,
+                "TARPON_PARK_HELD: a parked hold was released by the d3d12 watchdog after 4 s (a bug)"
+            );
+        }
+        done
+    } else {
+        release_where(gpu, |h| h.begun == begun)
+    }
+}
+
 /// The watchdog: a hold that lasts past [`HOLD_LIMIT`] is released (the
 /// caller failed to), so the GPU does not wait for good.
 fn hold_watchdog(gpu: &'static Gpu) {
@@ -3006,12 +3799,18 @@ fn hold_watchdog(gpu: &'static Gpu) {
                     std::thread::sleep(Duration::from_millis(100));
                     let late = {
                         let h = hold();
-                        (h.holding && h.since.is_some_and(|since| since.elapsed() > HOLD_LIMIT))
+                        // A parked hold is released by its landing: the
+                        // limit is a backstop behind tarpon-gpu's own (2 s).
+                        let limit = if h.park { HOLD_LIMIT * 2 } else { HOLD_LIMIT };
+                        // Not while a borrower works under the waiter's lock.
+                        (h.holding
+                            && h.since.is_some_and(|since| since.elapsed() > limit)
+                            && !encode_state().borrowed)
                             .then_some(h.begun)
                     };
                     // That hold only: one begun since is not late.
                     if let Some(begun) = late
-                        && release_where(gpu, |h| h.begun == begun)
+                        && release_where_or_recover(gpu, begun)
                     {
                         add(S::HoldsTimedOut, 1);
                         eprintln!("tarpon-d3d12: a hold lasted over {HOLD_LIMIT:?}: released (TarponRelease missing)");
@@ -3150,6 +3949,9 @@ fn drain_for_exit(limit: Duration) -> u32 {
 fn queues_idle(gpu: &'static Gpu, limit: Duration) -> u32 {
     let mut queues = vec![gpu.queue];
     if let Some(l) = crate::lanes::second() {
+        queues.push(l.queue);
+    }
+    if let Some(l) = crate::lanes::third() {
         queues.push(l.queue);
     }
     let (tx, rx) = std::sync::mpsc::channel();
@@ -3419,7 +4221,7 @@ fn ahead_of_finish(gpu: &Gpu, lane: usize, done: &Done, early: fencetime::Early)
 /// Waits for `done`'s command buffer, keeps its GPU times, reports it
 /// (where `report`) if it failed, and releases it and what it held. Its
 /// failure, if any.
-fn finish(gpu: &Gpu, done: Done, report: bool) -> Option<(CommandBufferStatus, String)> {
+fn finish(gpu: &Gpu, mut done: Done, report: bool) -> Option<(CommandBufferStatus, String)> {
     let wm = gpu.wm;
     // D6: a run's command buffer is an MTL4 one: its work is done when its
     // queue's event reaches the commit's value (`mtl4::Committed::wait`),
@@ -3477,8 +4279,16 @@ fn finish(gpu: &Gpu, done: Done, report: bool) -> Option<(CommandBufferStatus, S
                 gpu_time(start, end)
             };
             note_command_buffer(&done.meta, start, end);
+            if let Some((union, kind)) = done.dep.take() {
+                crate::depgraph::note(union.node(&kind, own));
+            }
             if let Some(what) = &done.what {
                 profiled(what, own);
+            } else if enctime() {
+                profiled("(no label)", own);
+            }
+            if enctime() {
+                ENC_BUSY.fetch_add(own, Ordering::Relaxed);
             }
             if let Some(label) = &done.timed {
                 if status == CommandBufferStatus::Completed {
@@ -3530,17 +4340,29 @@ fn finish(gpu: &Gpu, done: Done, report: bool) -> Option<(CommandBufferStatus, S
             ));
         }
         add(S::Errors, 1);
+        crate::exec::guard_poll();
         if report {
             if debug::victim(why) {
                 eprintln!("tarpon-d3d12: a command buffer ended {status:?}: {why}");
             } else {
                 eprintln!(
-                    "tarpon-d3d12: a command buffer ended {status:?}: {why} (its encoders: {}){}",
+                    "tarpon-d3d12: a command buffer ended {status:?}: {why} (its encoders: {}) [{}]{}",
                     if done.notes.is_empty() {
                         "not labelled, TARPON_D3D12_GPU_DEBUG is 0".to_string()
                     } else {
                         done.notes.join(" | ")
                     },
+                    fault_context(&FaultContext {
+                        lane: done.meta.lane,
+                        seq: done.meta.seq,
+                        submission: done.meta.submission,
+                        work: done.meta.work,
+                        committed_ms: done.meta.committed_at.elapsed().as_millis(),
+                        ticket: done.ticket,
+                        sent: SENT.load(Ordering::Acquire),
+                        done: done_ticket(),
+                        residency: residency::summary(),
+                    }),
                     if sync() {
                         ""
                     } else {
@@ -3560,6 +4382,31 @@ fn finish(gpu: &Gpu, done: Done, report: bool) -> Option<(CommandBufferStatus, S
         unsafe { (wm.NSObject_release)(h) };
     }
     failure
+}
+
+/// What the first failed command buffer of a run says about where it was:
+/// the lane it ran on, its place among the work sent, and how far the
+/// residency sets had got ([`fault_context`]). A fault that hits one lane
+/// only, or a set that lacks what the lane's work reaches, shows here
+/// without a trace file.
+pub(crate) struct FaultContext {
+    pub lane: u8,
+    pub seq: u64,
+    pub submission: u64,
+    pub work: u32,
+    pub committed_ms: u128,
+    pub ticket: u64,
+    pub sent: u64,
+    pub done: u64,
+    pub residency: String,
+}
+
+/// The text of a [`FaultContext`], one line.
+pub(crate) fn fault_context(c: &FaultContext) -> String {
+    format!(
+        "lane {}, command buffer {} of submission {} with {} dispatches, draws and copies, ticket {}, committed {} ms before, {} sent and {} done; {}",
+        c.lane, c.seq, c.submission, c.work, c.ticket, c.committed_ms, c.sent, c.done, c.residency
+    )
 }
 
 /// `TARPON_FRAME_BUDGET=1`: each present prints when the command buffers
@@ -3772,16 +4619,26 @@ fn profiled(what: &str, ns: u64) {
 /// frame over `frames` frames, and starts again.
 fn report_profile(frames: f64) {
     let taken = std::mem::take(&mut *PROFILE.lock().unwrap_or_else(|e| e.into_inner()));
+    let busy = ENC_BUSY.swap(0, Ordering::Relaxed);
     if taken.is_empty() {
         return;
     }
     let total: u64 = taken.values().map(|v| v.1).sum();
     let mut v: Vec<(String, (u64, u64))> = taken.into_iter().collect();
     v.sort_by_key(|a| std::cmp::Reverse(a.1.1));
-    let mut text = format!(
-        "tarpon-d3d12: GPU time by work, ms per frame over {frames:.0} frames ({:.1} ms in all):",
-        total as f64 / 1e6 / frames
-    );
+    let mut text = if enctime() {
+        format!(
+            "tarpon-d3d12: GPU time by encoder (TARPON_D3D12_ENCTIME), ms per frame over {frames:.0} frames: \
+             {:.1} ms in all, GPU busy {:.1} ms",
+            total as f64 / 1e6 / frames,
+            busy as f64 / 1e6 / frames
+        )
+    } else {
+        format!(
+            "tarpon-d3d12: GPU time by work, ms per frame over {frames:.0} frames ({:.1} ms in all):",
+            total as f64 / 1e6 / frames
+        )
+    };
     for (what, (n, ns)) in v.iter().take(40) {
         text += &format!(
             "\n  {:8.2} ms {:7.1}x {:8.1} us each  {what}",
@@ -3790,9 +4647,75 @@ fn report_profile(frames: f64) {
             *ns as f64 / 1e3 / (*n).max(1) as f64
         );
     }
+    if enctime() {
+        // The totals by the title's PIX event and by kind.
+        let mut by_event: BTreeMap<String, u64> = BTreeMap::new();
+        for (what, (_, ns)) in &v {
+            *by_event.entry(event_of(what)).or_default() += ns;
+        }
+        let mut e: Vec<(String, u64)> = by_event.into_iter().collect();
+        e.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let copies = std::mem::take(&mut *COPY_NOTES.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut c: Vec<(String, (u64, u64))> = copies.into_iter().collect();
+        c.sort_by_key(|a| std::cmp::Reverse(a.1.1));
+        text += "\n  the title's buffer/texture copies, per frame:";
+        for (what, (n, bytes)) in c.iter().take(14) {
+            text += &format!(
+                "\n  {:8.1}x {:8.2} MB  {what}",
+                *n as f64 / frames,
+                *bytes as f64 / 1e6 / frames
+            );
+        }
+        text += "\n  by the title's PIX event:";
+        for (name, ns) in e.iter().take(25) {
+            text += &format!("\n  {:8.2} ms  {name}", *ns as f64 / 1e6 / frames);
+        }
+    }
     tracing::info!("{text}");
     eprintln!("{text}");
 }
+
+/// The PIX event in an encoder's work text ("kind [event]: names"), "(no
+/// event)" without one; the text's kind for work with none.
+fn event_of(what: &str) -> String {
+    match (what.find('['), what.find("]")) {
+        (Some(a), Some(b)) if a < b => what[a + 1..b].to_owned(),
+        _ => format!(
+            "(no event) {}",
+            what.split([' ', ':']).next().unwrap_or_default()
+        ),
+    }
+}
+
+/// The title's buffer/texture copies since the last encoder list
+/// ([`enctime`]): by kind, size class and level, (copies, bytes).
+static COPY_NOTES: Mutex<BTreeMap<String, (u64, u64)>> = Mutex::new(BTreeMap::new());
+
+/// Notes one copy of `bytes` between a buffer and a texture's `size` texels
+/// at `level` (`TARPON_D3D12_ENCTIME=1`).
+pub(crate) fn copy_note(kind: &str, bytes: u64, level: u32, size: [u32; 3]) {
+    let class = match bytes {
+        0..=4_096 => "<= 4 KB",
+        4_097..=65_536 => "<= 64 KB",
+        65_537..=1_048_576 => "<= 1 MB",
+        1_048_577..=16_777_216 => "<= 16 MB",
+        _ => "> 16 MB",
+    };
+    let key = format!(
+        "{kind} {class}, {}, {}x{}",
+        if level == 0 { "mip 0" } else { "mip > 0" },
+        size[0].next_power_of_two().min(8192),
+        size[1].next_power_of_two().min(8192),
+    );
+    let mut m = COPY_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    let e = m.entry(key).or_default();
+    e.0 += 1;
+    e.1 = e.1.saturating_add(bytes);
+}
+
+/// The GPU's busy time (nanoseconds) since the last encoder list
+/// ([`enctime`]): the sum the list has to equal.
+static ENC_BUSY: AtomicU64 = AtomicU64::new(0);
 
 /// What the line once a second counts.
 #[derive(Clone, Copy)]
@@ -3912,6 +4835,16 @@ pub(crate) enum S {
     /// Queue waits on the GPU for a fence only the CPU signals
     /// (`TarponQueueWaitCpu`: tarpon-gpu's flights behind a landing).
     CpuFenceWaits,
+    /// Of those, waits on lane 0 alone (`TarponQueueWaitCpuOwnLane`), and
+    /// the lane-1 waits held back behind one until its landing was signalled
+    /// (`lanes::own_defer`).
+    OwnLaneWaits,
+    OwnLaneDeferred,
+    /// Guards, must stay 0: lane-1 batches of any queue but the staging
+    /// queue's, and lane-1 waits for lane 0's work, while a wait on lane 0
+    /// alone is pending (`lanes::own_stray`).
+    OwnLaneStrayBatches,
+    OwnLaneStrayWaits,
     /// Kernel runs that worked out geometry pipelines' groups (each ends an
     /// open render pass).
     GeometryGroupRuns,
@@ -3919,6 +4852,10 @@ pub(crate) enum S {
     /// only those stand between two dispatches of one encoder with
     /// `TARPON_D3D12_BARRIER_SCOPE`).
     BarriersAfterWrites,
+    /// Memory barriers before an indirect dispatch that `TARPON_D3D12_INDIRECT_SCOPE` left out (the fired counter).
+    IndirectScopeSkipped,
+    /// Memory barriers after a resource barrier that `TARPON_D3D12_BARRIER_SCOPE` left out (a transition out of a state no dispatch wrote).
+    BarrierScopeSkipped,
     /// Look aheads for them ended by a barrier naming textures or buffers
     /// (`TARPON_D3D12_GROUPS_AHEAD` passes it), and by an aliasing one or
     /// one of every unordered access (never passed).
@@ -4213,7 +5150,8 @@ pub(crate) fn report() {
         String::new()
     };
     // Committed buffers made and taken again (`recycle`).
-    let buffers = crate::recycle::report(per) + &crate::queues::report(per);
+    let buffers = crate::recycle::report(per) + &crate::queues::report(per) + &crate::preencode::report(per)
+        + &crate::rtprobe::report(per);
     let paced = if g(S::PacedPresents) > 0 {
         let held = if g(S::PacingHeld) > 0 {
             format!(
@@ -4286,8 +5224,12 @@ pub(crate) fn report() {
     let buffers = if g(S::CpuFenceWaits) > 0 {
         buffers
             + &format!(
-                "; queue waits on the GPU for a CPU-signalled fence {:.1}",
-                n(S::CpuFenceWaits)
+                "; queue waits on the GPU for a CPU-signalled fence {:.1} (on lane 0 alone {:.1}, lane-1 waits held back for them {:.1}; guards, must be 0: stray lane-1 batches {}, lane-1 waits for lane 0 {})",
+                n(S::CpuFenceWaits),
+                n(S::OwnLaneWaits),
+                n(S::OwnLaneDeferred),
+                g(S::OwnLaneStrayBatches),
+                g(S::OwnLaneStrayWaits)
             )
     } else {
         buffers
@@ -4407,12 +5349,12 @@ pub(crate) fn report() {
         n(S::CacheHits),
         g(S::Errors),
     );
-    if profile() {
+    if profile() || enctime() {
         static SINCE: Mutex<(f64, u64)> = Mutex::new((0.0, 0));
         let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
         since.0 += secs;
         since.1 += presents;
-        if since.0 >= 5.0 {
+        if since.0 >= if enctime() { enctime_secs() } else { 5.0 } {
             let frames = if since.1 > 0 { since.1 as f64 } else { since.0 };
             *since = (0.0, 0);
             drop(since);
@@ -4425,6 +5367,8 @@ pub(crate) fn report() {
         prof::report(per, unit),
         parallel::report(per, unit),
         repeat::report(per, unit, presents > 0),
+        crate::tiles::reserved::boundary_report(per),
+        crate::depgraph::report(),
     ]
     .into_iter()
     .flatten()
@@ -4451,7 +5395,7 @@ pub(crate) fn report() {
          {:.1}, a barrier naming a buffer it binds {:.1}, every dispatch {:.1}; barriers of named buffers taken so \
          {:.1}, {:.1} of them with no dispatch before that bound one (TARPON_D3D12_NAMED_BARRIERS {}); barriers \
          taken by their states {:.1}, {:.1} of them ending the open encoder (TARPON_D3D12_ENCODER_ORDER exact {}); \
-         resource barriers behind unordered writes {:.1} (TARPON_D3D12_BARRIER_SCOPE {})",
+         resource barriers behind unordered writes {:.1} (TARPON_D3D12_BARRIER_SCOPE {}); memory barriers left out: by INDIRECT_SCOPE {:.1}, by BARRIER_SCOPE {:.1}",
         order::mode(),
         n(S::Barriers),
         n(S::BlitsKept),
@@ -4481,6 +5425,8 @@ pub(crate) fn report() {
         if order::exact() { "on" } else { "off" },
         n(S::BarriersAfterWrites),
         if crate::barrier_scope() { "on" } else { "off" },
+        n(S::IndirectScopeSkipped),
+        n(S::BarrierScopeSkipped),
     );
     tracing::info!("{line}");
     eprintln!("{line}");
@@ -4830,8 +5776,10 @@ pub(crate) fn watch() {
             .name("tarpon-d3d12 stall watch".into())
             .spawn(|| {
                 let mut next: Option<u64> = None;
+                let mut guard = tarpon_metal::gpu_guard::Watch::default();
                 loop {
                     std::thread::sleep(Duration::from_secs(1));
+                    guard_tick(&mut guard);
                     let limit = stall_secs();
                     if limit == 0 {
                         continue;
@@ -4849,6 +5797,95 @@ pub(crate) fn watch() {
                 }
             });
     });
+}
+
+/// The GPU safety net's once-a-second look (`tarpon_metal::gpu_guard`): the
+/// longest a command buffer has been in flight on any lane. Only that: a CPU
+/// fence wait or a held lock can be long without the GPU being stuck, and
+/// releasing GPU waits while the work is merely slow would let a command
+/// buffer run before what it waits for. A command buffer in flight for the
+/// trip time (4 s; a frame is tens of ms) is stuck.
+///
+/// On a trip: the features that feed the GPU garbage are dropped for the
+/// run (the BVH builder and the ray passes: `gpu_guard::degraded`), and in
+/// full mode every event wait is raised past its value so no flight waits
+/// for a signal that will not come (the same release the quit drain makes),
+/// again every second while it lasts. An escalation (the GPU runs something
+/// that does not end) is logged once; nothing here kills the process: ending
+/// it with flights in the air is what crashed the WindowServer.
+fn guard_tick(watch: &mut tarpon_metal::gpu_guard::Watch) {
+    use tarpon_metal::gpu_guard::{Action, Mode, feature};
+    let mode = tarpon_metal::gpu_guard::mode();
+    if mode == Mode::Off {
+        return;
+    }
+    let stuck = (0..crate::lanes::count())
+        .filter_map(|lane| {
+            current_of(lane)
+                .as_ref()
+                .map(|c| (c.since.elapsed().as_secs(), c.meta.seq, lane))
+        })
+        .max();
+    let trip = tarpon_metal::gpu_guard::trip_secs();
+    let action = watch.observe(stuck.map(|s| s.0), trip);
+    if action == Action::Idle {
+        return;
+    }
+    let (secs, seq, lane) = stuck.unwrap_or_default();
+    // A command buffer that is not on the GPU (Committed: queued behind earlier work, or waiting on an event
+    // the CPU signals) while a submission holds the encoder lock for as long: the CPU is what is slow (rtray3: a
+    // 7.6 s host submission under the lock kept a tiles event unsignalled for 3 s, and that was no ray query
+    // looping, it went on after ray tracing was dropped). Waits are still released below; ray tracing stays.
+    let cpu_stall = action == Action::Trip && {
+        let on_gpu = current_of(lane)
+            .as_ref()
+            .zip(gpu())
+            .is_some_and(|(c, g)| {
+                // SAFETY: the command buffer is retained while it is the completion thread's, under its lock.
+                matches!(
+                    // SAFETY: the pointers and handles used here were created or checked earlier in this function, and stay valid for the call.
+                    unsafe { (g.wm.MTLCommandBuffer_status)(c.cmdbuf) },
+                    CommandBufferStatus::Scheduled
+                )
+            });
+        let held = encoding()
+            .as_ref()
+            .map(|e| (e.since.elapsed().as_secs(), e.what.clone()));
+        match held {
+            Some((s, what)) if !on_gpu && s >= trip.min(2) => {
+                eprintln!(
+                    "tarpon-d3d12: GPU guard: the command buffer is not on the GPU and {what} has held the encoder lock for {s} s ({}): a CPU-side stall, not a GPU hang; ray tracing is kept",
+                    phase_name()
+                );
+                true
+            }
+            _ => false,
+        }
+    };
+    if action == Action::Trip && !cpu_stall {
+        let news = tarpon_metal::gpu_guard::degrade(feature::ALL);
+        eprintln!(
+            "tarpon-d3d12: GPU guard: command buffer #{seq} (lane {lane}) in flight for {secs} s: ray tracing dropped for the rest of the run{}, waits released ({mode:?} mode)",
+            if news { "" } else { " (already)" }
+        );
+        // What the command buffer is and where it stands (Committed: queued behind earlier work or waiting on
+        // an event wait encoded before it; Scheduled: on the GPU), and the ones behind it.
+        eprintln!("tarpon-d3d12: GPU guard: {}", flight_lines(6));
+    }
+    if action == Action::Escalate {
+        eprintln!(
+            "tarpon-d3d12: GPU guard: command buffer #{seq} (lane {lane}) still in flight after {secs} s with every wait released: the GPU runs work that does not end; not killing the process (a kill with flights in the air takes the WindowServer down); end it with the quit file"
+        );
+    }
+    if mode == Mode::Full {
+        let raised = tarpon_metal::shutdown_signal::signal_all_now();
+        let tiles = gpu().map_or(0, tiles::reserved::signal_for_exit);
+        if raised + tiles != 0 {
+            eprintln!(
+                "tarpon-d3d12: GPU guard: {raised} event(s) and {tiles} tiles event(s) raised past their waits"
+            );
+        }
+    }
 }
 
 /// The longest stall now, in whole seconds, and what it is.
@@ -4957,10 +5994,10 @@ fn describe(gpu: &Gpu, cmdbuf: Handle, m: &Meta) -> String {
 /// lane's command buffers in flight and signals queued, then the stall
 /// report of the first lane (what is encoded, pending, waited for).
 pub(crate) fn hang_report() {
-    let encoder = match ENCODE.try_lock() {
-        Ok(_) => "free".to_string(),
-        Err(std::sync::TryLockError::Poisoned(_)) => "poisoned".to_string(),
-        Err(std::sync::TryLockError::WouldBlock) => format!("held ({})", phase_name()),
+    let encoder = if encode_state().locked {
+        format!("held ({})", phase_name())
+    } else {
+        "free".to_string()
     };
     let lanes: Vec<String> = (0..crate::lanes::count())
         .map(|l| {
@@ -4972,8 +6009,24 @@ pub(crate) fn hang_report() {
             )
         })
         .collect();
+    let hold_text = {
+        let h = hold();
+        if h.holding {
+            format!(
+                "hold: {} items held, park {}, begun on queue {:#x}, encoder waiting {}, age {:.2} s, staging queue {:#x}",
+                h.items.len(),
+                h.park,
+                h.queue,
+                h.encoder_waiting,
+                h.since.map_or(0.0, |s| s.elapsed().as_secs_f64()),
+                STAGING_QUEUE.load(Ordering::Acquire)
+            )
+        } else {
+            "no hold".to_string()
+        }
+    };
     eprintln!(
-        "tarpon-d3d12 (hang watchdog): the encoder lock {encoder}; hold state {}; {}",
+        "tarpon-d3d12 (hang watchdog): the encoder lock {encoder}; hold state {} ({hold_text}); {}",
         hold_state(),
         lanes.join("; ")
     );
@@ -5130,5 +6183,326 @@ mod named_tests {
         assert!(!n.complete());
         n.clear();
         assert!(n.complete());
+    }
+}
+
+#[cfg(test)]
+mod fault_context_tests {
+    use super::*;
+
+    #[test]
+    fn the_context_names_lane_work_and_residency() {
+        let text = fault_context(&FaultContext {
+            lane: 1,
+            seq: 4021,
+            submission: 3911,
+            work: 62,
+            committed_ms: 55,
+            ticket: 5663,
+            sent: 5665,
+            done: 5662,
+            residency: "residency: x".to_string(),
+        });
+        assert_eq!(
+            text,
+            "lane 1, command buffer 4021 of submission 3911 with 62 dispatches, draws and copies, ticket 5663, committed 55 ms before, 5665 sent and 5662 done; residency: x"
+        );
+    }
+}
+
+#[cfg(test)]
+mod enctime_tests {
+    use super::event_of;
+
+    #[test]
+    fn the_event_is_taken_from_the_work_text() {
+        assert_eq!(event_of("compute [Lighting]: cs a (+3)"), "Lighting");
+        assert_eq!(event_of("pass [GBuffer]: 3840x2160"), "GBuffer");
+        assert_eq!(event_of("copies: copy x"), "(no event) copies");
+        assert_eq!(event_of("metal work: Metal top-level build"), "(no event) metal");
+    }
+}
+
+/// `TARPON_PARK_HELD`: the encoder lock's loan and what a parked hold lets
+/// past (no GPU needed).
+#[cfg(test)]
+mod park_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// One test at a time: the hold and the lock are process-wide.
+    static ONE: Mutex<()> = Mutex::new(());
+
+    fn begin_fake_hold(park: bool) {
+        let mut h = hold();
+        h.holding = true;
+        h.park = park;
+        h.since = Some(Instant::now());
+        HOLDING.store(true, Ordering::Relaxed);
+    }
+
+    fn end_fake_hold() {
+        let mut h = hold();
+        h.holding = false;
+        h.park = false;
+        h.since = None;
+        h.items.clear();
+        HOLDING.store(false, Ordering::Relaxed);
+        drop(h);
+        HOLD_RELEASED.notify_all();
+    }
+
+    #[test]
+    fn staging_queue_and_bypass_go_past_a_parked_hold_only() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        STAGING_QUEUE.store(0x1000, Ordering::Release);
+        begin_fake_hold(true);
+        {
+            let h = hold();
+            assert!(!held_back(&h, 0x1000), "the staging queue goes past");
+            assert!(held_back(&h, 0x2000), "any other queue is held");
+        }
+        {
+            let _b = bypass();
+            let h = hold();
+            assert!(!held_back(&h, 0x2000), "a bypassing thread goes past");
+        }
+        end_fake_hold();
+        // A plain hold (TARPON_LAUNCH_HELD) holds everything, staging too.
+        begin_fake_hold(false);
+        {
+            let h = hold();
+            assert!(held_back(&h, 0x1000));
+        }
+        end_fake_hold();
+        STAGING_QUEUE.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn park_held_is_not_ready_without_a_staging_queue_and_foreign_work_is_counted() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        STAGING_QUEUE.store(0, Ordering::Release);
+        assert_eq!(crate::TarponParkHeldReady(), 3, "no staging queue registered");
+        begin_fake_hold(true);
+        hold().queue = 0xA000;
+        let before = PARK_COUNTS[pc::FOREIGN_HELD].load(Ordering::Relaxed);
+        {
+            let h = hold();
+            // The queue that began the hold: held, not foreign.
+            assert!(held_back(&h, 0xA000));
+            assert_eq!(PARK_COUNTS[pc::FOREIGN_HELD].load(Ordering::Relaxed), before);
+            // Another queue without bypass (the staging queue unregistered):
+            // held and counted.
+            assert!(held_back(&h, 0xB000));
+            assert_eq!(PARK_COUNTS[pc::FOREIGN_HELD].load(Ordering::Relaxed), before + 1);
+        }
+        // Registered, the same queue goes past and is not foreign.
+        STAGING_QUEUE.store(0xB000, Ordering::Release);
+        {
+            let h = hold();
+            assert!(!held_back(&h, 0xB000));
+            assert_eq!(PARK_COUNTS[pc::FOREIGN_HELD].load(Ordering::Relaxed), before + 1);
+        }
+        end_fake_hold();
+        hold().queue = 0;
+        STAGING_QUEUE.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn the_releaser_borrows_the_lock_of_a_waiter_without_deadlock() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        begin_fake_hold(true);
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        // The waiter: holds the encoder lock and waits for the release, as
+        // a drain, a present or a tile mapping does.
+        let waiter = std::thread::spawn(move || {
+            let guard = lock();
+            locked_tx.send(()).unwrap();
+            wait_for_release();
+            drop(guard);
+            done_tx.send(()).unwrap();
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).expect("waiter has the lock");
+        // Wait until it sits in wait_for_release and lends.
+        let t = Instant::now();
+        while !encode_state().lent {
+            assert!(t.elapsed() < Duration::from_secs(5), "waiter never lent");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(hold_state(), 2);
+        // The releaser: past the hold, borrows, works, releases.
+        let (rel_tx, rel_rx) = mpsc::channel();
+        let releaser = std::thread::spawn(move || {
+            let _b = bypass();
+            let g = lock();
+            assert!(g.borrowed, "the lock was lent, not taken");
+            // A second borrower waits its turn: a lender serves one.
+            end_fake_hold();
+            drop(g);
+            rel_tx.send(()).unwrap();
+        });
+        rel_rx.recv_timeout(Duration::from_secs(5)).expect("releaser did not deadlock");
+        done_rx.recv_timeout(Duration::from_secs(5)).expect("waiter woke after the release");
+        waiter.join().unwrap();
+        releaser.join().unwrap();
+        assert!(!encode_state().locked && !encode_state().lent && !encode_state().borrowed);
+    }
+
+    #[test]
+    fn a_plain_thread_does_not_borrow() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        begin_fake_hold(true);
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let guard = lock();
+            locked_tx.send(()).unwrap();
+            wait_for_release();
+            drop(guard);
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let t = Instant::now();
+        while !encode_state().lent {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (got_tx, got_rx) = mpsc::channel();
+        let plain = std::thread::spawn(move || {
+            let _g = lock();
+            got_tx.send(()).unwrap();
+        });
+        assert!(
+            got_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a thread that does not bypass waits for the waiter"
+        );
+        end_fake_hold();
+        got_rx.recv_timeout(Duration::from_secs(5)).expect("it runs once the waiter is done");
+        waiter.join().unwrap();
+        plain.join().unwrap();
+    }
+
+    #[test]
+    fn a_bypassing_thread_never_waits_for_the_release() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        begin_fake_hold(true);
+        let before = PARK_COUNTS[pc::LENT_WAIT_SKIPPED].load(Ordering::Relaxed);
+        {
+            let _b = bypass();
+            wait_for_release();
+        }
+        assert_eq!(PARK_COUNTS[pc::LENT_WAIT_SKIPPED].load(Ordering::Relaxed), before + 1);
+        end_fake_hold();
+    }
+
+    fn force(bits: u32) {
+        TEST_SWITCHES.store(0x100 | bits, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_pool_loan_needs_the_switch_a_park_hold_the_lock_held_and_the_other_parts_quiet() {
+        use tarpon_metal::preencode2::Lend;
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let yes = || true;
+        let no = || false;
+        force(0b01);
+        // No hold: never.
+        assert_eq!(pool_lend_begin(&yes), Lend::Never);
+        // A launch hold (not a park hold): never.
+        begin_fake_hold(false);
+        assert_eq!(pool_lend_begin(&yes), Lend::Never);
+        end_fake_hold();
+        begin_fake_hold(true);
+        // Nobody holds the lock: never (the held encode is not under it).
+        assert_eq!(pool_lend_begin(&yes), Lend::Never);
+        let guard = lock();
+        // Another part still running: later, nothing lent.
+        assert_eq!(pool_lend_begin(&no), Lend::Later);
+        assert!(!encode_state().lent);
+        // The switch off: never.
+        force(0b00);
+        assert_eq!(pool_lend_begin(&yes), Lend::Never);
+        // A bypassing thread (the release path, the staging queue) never lends.
+        force(0b01);
+        {
+            let _b = bypass();
+            assert_eq!(pool_lend_begin(&yes), Lend::Never);
+        }
+        // Quiet: lent, flagged as the pool's.
+        assert_eq!(pool_lend_begin(&yes), Lend::Yes);
+        assert!(encode_state().lent && encode_state().pool);
+        // Once at a time: a second lender is refused.
+        assert_eq!(pool_lend_begin(&yes), Lend::Never);
+        pool_lend_end(Instant::now());
+        assert!(!encode_state().lent && !encode_state().pool);
+        // Never with a borrower at work.
+        encode_state().borrowed = true;
+        assert_eq!(pool_lend_begin(&yes), Lend::Never);
+        encode_state().borrowed = false;
+        drop(guard);
+        end_fake_hold();
+        TEST_SWITCHES.store(0, Ordering::Relaxed);
+        assert!(!encode_state().locked && !encode_state().lent && !encode_state().borrowed && !encode_state().pool);
+    }
+
+    #[test]
+    fn staging_borrows_a_pool_loan_the_release_only_with_stream_and_the_loan_waits_for_its_borrower() {
+        use tarpon_metal::preencode2::Lend;
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        for stream in [false, true] {
+            force(if stream { 0b11 } else { 0b01 });
+            begin_fake_hold(true);
+            let guard = lock();
+            assert_eq!(pool_lend_begin(&|| true), Lend::Yes);
+            // Staging (bypass, not the releaser): borrows.
+            let (in_tx, in_rx) = mpsc::channel();
+            let (out_tx, out_rx) = mpsc::channel::<()>();
+            let staging = std::thread::spawn(move || {
+                let _b = bypass();
+                let g = lock();
+                assert!(g.borrowed);
+                in_tx.send(()).unwrap();
+                out_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                drop(g);
+            });
+            in_rx.recv_timeout(Duration::from_secs(5)).expect("staging borrowed the pool loan");
+            // The lender ends its loan: it waits for the borrower (never overlaps its encode).
+            let (end_tx, end_rx) = mpsc::channel();
+            let ender = std::thread::spawn(move || {
+                pool_lend_end(Instant::now());
+                end_tx.send(()).unwrap();
+            });
+            assert!(end_rx.recv_timeout(Duration::from_millis(200)).is_err(), "the loan waits for the borrower");
+            out_tx.send(()).unwrap();
+            end_rx.recv_timeout(Duration::from_secs(5)).expect("the loan ended after the borrower left");
+            ender.join().unwrap();
+            staging.join().unwrap();
+            // The release path, on a second loan.
+            assert_eq!(pool_lend_begin(&|| true), Lend::Yes);
+            let (got_tx, got_rx) = mpsc::channel();
+            let releaser = std::thread::spawn(move || {
+                let _b = bypass();
+                let _r = ReleaserGuard::enter();
+                let g = lock();
+                got_tx.send(g.borrowed).unwrap();
+            });
+            if stream {
+                assert!(got_rx.recv_timeout(Duration::from_secs(5)).unwrap(), "with the stream the release borrows");
+            } else {
+                assert!(
+                    got_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+                    "without the stream the release waits for the lock, not for the loan"
+                );
+            }
+            // The loan ends and the lock goes: the refused releaser then takes the lock itself.
+            pool_lend_end(Instant::now());
+            drop(guard);
+            if !stream {
+                assert!(!got_rx.recv_timeout(Duration::from_secs(5)).unwrap(), "it took the free lock");
+            }
+            releaser.join().unwrap();
+            end_fake_hold();
+        }
+        TEST_SWITCHES.store(0, Ordering::Relaxed);
+        assert!(!encode_state().locked && !encode_state().lent && !encode_state().borrowed && !encode_state().pool);
     }
 }

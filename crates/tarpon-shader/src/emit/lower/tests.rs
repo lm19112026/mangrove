@@ -71,8 +71,10 @@ fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_paired: false,
         halves_free_flow: false,
         halves_exchange: 0,
+        depth_bounds: false,
         native: &native,
         p: &p,
         st: &st,
@@ -138,8 +140,10 @@ fn lower_wave(
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_paired: false,
         halves_free_flow: false,
         halves_exchange: 0,
+        depth_bounds: false,
         native: &native,
         p: &p,
         st: &st,
@@ -526,8 +530,10 @@ fn perm_features(selector: u32) -> u64 {
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_paired: false,
         halves_free_flow: false,
         halves_exchange: 0,
+        depth_bounds: false,
         native: &native,
         p: &p,
         st: &st,
@@ -1456,7 +1462,7 @@ const V_LSHLREV_V1_2_V0: u32 = 0x3402_0082; // v_lshlrev_b32 v1, 2, v0
 const DS_WRITE_V1_V0: [u32; 2] = [0xD834_0000, 0x0000_0001]; // ds_write_b32 v1, v0
 const DS_READ_V2_V1_4: [u32; 2] = [0xD8D8_0004, 0x0200_0001]; // ds_read_b32 v2, v1 offset:4
 const SAVE_EXEC: u32 = 0xBE80_047E; // s_mov_b64 s[0:1], exec
-const CMPX_V0_EQ_0: u32 = 0x7DA4_0080; // v_cmpx_eq_u32 exec, 0, v0
+const CMPX_V0_EQ_0: u32 = 0x7DAA_0080; // v_cmpx_ne_u32 exec, 0, v0: lanes 1 on, never one thread
 const RESTORE_EXEC: u32 = 0xBEFE_0400; // s_mov_b64 exec, s[0:1]
 
 /// `s_cbranch_execz` over the next `words` words.
@@ -1516,8 +1522,10 @@ fn lowered_result(
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_paired: false,
         halves_free_flow: false,
         halves_exchange: 0,
+        depth_bounds: false,
         native: &native,
         p: &p,
         st: &st,
@@ -1766,8 +1774,10 @@ fn lowered_halves_lds(
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_paired: false,
         halves_free_flow: false,
         halves_exchange: 0,
+        depth_bounds: false,
         native: &native,
         p: &p,
         st: &st,
@@ -1834,8 +1844,10 @@ fn lowered_literal(words: &[u32]) -> Result<Lowered, crate::ShaderError> {
             halves_first_meet: false,
             halves_reduce_meet: false,
             halves_wide_meet: false,
+            halves_paired: false,
             halves_free_flow: false,
             halves_exchange: 0,
+            depth_bounds: false,
             narrow_waves: false,
             uav_size_level0: false,
         },
@@ -2595,8 +2607,10 @@ fn ds_bpermute_wave64_preserves_32_lane_half() {
             halves_first_meet: false,
             halves_reduce_meet: false,
             halves_wide_meet: false,
+            halves_paired: false,
             halves_free_flow: false,
             halves_exchange: 0,
+            depth_bounds: false,
             native: &native,
             p: &p,
             st: &st,
@@ -2657,6 +2671,17 @@ fn lower_ps_for_early_z(
     db_shader_control: u32,
     view_marks: bool,
 ) -> Lowered {
+    lower_ps_with_bounds(extra, export, outputs, db_shader_control, view_marks, false)
+}
+
+fn lower_ps_with_bounds(
+    extra: &[u32],
+    export: [u32; 2],
+    outputs: Vec<crate::emit::container::SigElement>,
+    db_shader_control: u32,
+    view_marks: bool,
+    depth_bounds: bool,
+) -> Lowered {
     use crate::native::{HwStage, NativeProgram, RootParam, RootType, StageIo};
     const S_WAITCNT_ALL: u32 = 0xBF8C_0000;
     let mut w = vec![
@@ -2703,8 +2728,10 @@ fn lower_ps_for_early_z(
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_paired: false,
         halves_free_flow: false,
         halves_exchange: 0,
+        depth_bounds,
         native: &native,
         p: &p,
         st: &st,
@@ -2727,6 +2754,52 @@ fn lower_ps_for_early_z(
         bounds_proof: Default::default(),
     })
     .expect("lower")
+}
+
+/// A pixel program translated with the depth bounds test emulated
+/// (`Options::depth_bounds`) reads the stored depth of its pixel through the
+/// view the host names and discards outside the bounds before anything else
+/// runs: three user-data dwords of `USER_DEPTH_BOUNDS`, a position input
+/// the signature lacked, a discard (so never early depth).
+#[test]
+fn depth_bounds_emulation_reads_the_stored_depth_and_discards() {
+    let export = [0xF800_180F, 0x0504_0302];
+    let plain = lower_ps_with_bounds(&[], export, Vec::new(), 0, true, false);
+    let bounded = lower_ps_with_bounds(&[], export, Vec::new(), 0, true, true);
+    let mine = |l: &Lowered| {
+        let mut d: Vec<u32> = l
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Other(crate::emit::USER_DEPTH_BOUNDS))
+            .map(|u| u.dword)
+            .collect();
+        d.sort_unstable();
+        d
+    };
+    assert!(mine(&plain).is_empty());
+    assert_eq!(mine(&bounded), [0, 1, 2]);
+    let at: std::collections::BTreeSet<u32> = bounded.user_data.iter().map(|u| u.index).collect();
+    assert_eq!(
+        at.len(),
+        bounded.user_data.len(),
+        "user-data dwords collide"
+    );
+    assert!(
+        !bounded.early_depth_stencil,
+        "a discarding program is not early depth"
+    );
+    let c = crate::dxbc::Container::parse(&bounded.dxil).unwrap();
+    let isg = c.part(crate::dxbc::FourCC::ISG1).expect("inputs").data;
+    assert!(
+        isg.windows(11).any(|w| w == b"SV_Position"),
+        "no position input"
+    );
+    #[cfg(windows)]
+    if let Ok(mut v) = crate::emit::validator::Validator::load(
+        crate::emit::validator::Validator::default_path().as_deref(),
+    ) {
+        v.validate(&mut bounded.dxil.clone()).unwrap();
+    }
 }
 
 #[test]
@@ -3575,8 +3648,10 @@ fn lower_halves_io(
             halves_first_meet: false,
             halves_reduce_meet: false,
             halves_wide_meet: false,
+            halves_paired: false,
             halves_free_flow: false,
             halves_exchange: 0,
+            depth_bounds: false,
             native: &native,
             p: &p,
             st: &st,
@@ -3601,6 +3676,182 @@ fn lower_halves_io(
     });
     super::NO_PREDICATION.with(|c| c.set(false));
     lowered
+}
+
+std::thread_local! {
+    /// `Options::halves_paired` for [`lower_paired`].
+    static PAIRED_GROUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`lower_halves_io`] as the translation's own entry takes a program: no
+/// forced per-lane form, and with `paired` a group of several console waves
+/// that the per-lane form refuses is tried in whole-wave halves whose
+/// halves wait for each other (`lower::pair`).
+fn lower_paired(words: &[u32], threads: u32, paired: bool) -> Result<Lowered, crate::ShaderError> {
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let layout = vec![RootParam {
+        sgprs: 4,
+        ..root(RootType::Constants, 0, 0)
+    }];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 256,
+        layout,
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 4 << 1,
+            threads: [threads, 1, 1],
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, true, 256).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    // The program's own control flow, as a loop lockstep predication would
+    // not take (nested, with scalars live out) leaves it.
+    super::NO_PREDICATION.with(|c| c.set(true));
+    let lowered = crate::emit::with_thread_ticket(false, || {
+        super::retry::lower_limited(
+            &Parts {
+                halves_rendezvous: true,
+                halves_first_meet: false,
+                halves_reduce_meet: false,
+                halves_wide_meet: false,
+                halves_paired: paired,
+                halves_free_flow: false,
+                halves_exchange: 0,
+                depth_bounds: false,
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+                atomic_locks: false,
+                atomic_lock_rounds: false,
+                atomic_umax: false,
+                racy_minmax: false,
+                bias_as_gradients: false,
+                host_wave32: true,
+                narrow_waves: false,
+                uav_size_level0: false,
+                view_marks: false,
+                write_marks: Default::default(),
+                bounds_proof: Default::default(),
+            },
+            None,
+            false,
+            true,
+            false,
+        )
+    });
+    super::NO_PREDICATION.with(|c| c.set(false));
+    lowered
+}
+
+/// A first-lane read of the thread id in the block only thread `thread`
+/// runs (`v_cmpx_eq_u32 exec, thread, v0`): the read is that thread's own,
+/// in the host wave that holds it, whichever half. Where the lanes are
+/// more than one thread, the same read keeps its refusal.
+#[test]
+fn a_first_lane_read_in_a_single_thread_block_needs_no_exchange() {
+    let first_across = super::halves::FIRST_ACROSS;
+    let refused = |w: &[u32]| matches!(lower_halves(w), Err(crate::ShaderError::Unsupported { what, .. }) if what == first_across);
+    let region = |cmpx: &[u32]| {
+        let mut w = Vec::from(WRITELANE_V4_V1_5);
+        w.extend(cmpx);
+        w.extend([skip(3)]);
+        w.extend([0x7E0C_0500, 0xBF07_8006, 0xBF85_0001]); // v_readfirstlane_b32 s6, v0; s_cmp_lg_u32 s6, 0; s_cbranch_scc1
+        w.extend([0xBE87_0380, S_ENDPGM]);
+        w
+    };
+    // Thread 0: the inline constant 0.
+    let one = region(&[0x7DA4_0080]);
+    let l = lower_halves(&one).expect("a single thread's first-lane read lowers in halves");
+    assert_eq!(l.wave_size, Some(32));
+    assert_eq!(l.shape.barriers, 0, "no cross-half exchange was emitted");
+    // Thread 5 (an inline constant).
+    let five = region(&[0x7DA4_0085]);
+    let l = lower_halves(&five).expect("thread 5's first-lane read lowers in halves");
+    assert_eq!(l.shape.barriers, 0);
+    // Thread 40 (a literal).
+    let forty = region(&[0x7DA4_00FF, 40]);
+    let l = lower_halves(&forty).expect("thread 40's first-lane read lowers in halves");
+    assert_eq!(l.shape.barriers, 0);
+    // Not one thread: every thread but 0, below 7, above 40.
+    for cmpx in [
+        vec![0x7DAA_0080], // v_cmpx_ne_u32 exec, 0, v0
+        vec![0x7DA2_0087], // v_cmpx_lt_u32 exec, 7, v0 (v0 above 7)
+        vec![0x7DA8_00FF, 40],
+    ] {
+        assert!(refused(&region(&cmpx)), "{cmpx:x?} is more than one thread");
+    }
+    // One thread of another value than the thread id: v1 can be anything.
+    assert!(
+        refused(&region(&[0x7DA4_0280])),
+        "a compare of v1 is not one thread"
+    );
+}
+
+/// A first-lane read in a loop of one console wave's code, where the
+/// group's waves are not together: the per-lane form refuses it (no group
+/// barrier can go there); paired, each wave's halves wait for each other on
+/// group-shared words.
+#[test]
+fn a_first_lane_read_in_one_waves_loop_translates_paired() {
+    // Wave 0: three passes of `v1 += first lane of v0 + pass`, in the lanes
+    // above 19; the other waves skip the loop. The latch is an
+    // unconditional `s_branch`.
+    let body = vec![
+        0x801E_811E, // s_add_u32 s30, s30, 1
+        0x4A08_001E, // v_add_nc_u32 v4, s30, v0
+        0x7D82_00FF,
+        19,          // v_cmp_lt_u32 vcc, 19, v0
+        0xBE94_246A, // s_and_saveexec_b64 s[20:21], vcc
+        0xBF88_0005, // s_cbranch_execz +5
+        0x7E18_0504, // v_readfirstlane_b32 s12, v4
+        0xBF07_800C, // s_cmp_lg_u32 s12, 0 (the read's result is branched on)
+        0xBF85_0001, // s_cbranch_scc1 +1
+        0xBF80_0000, // s_nop 0
+        0x4A02_020C, // v_add_nc_u32 v1, s12, v1
+        0xBEFE_0414, // s_mov_b64 exec, s[20:21]
+        0xBF06_831E, // s_cmp_eq_u32 s30, 3
+    ];
+    let mut w = vec![
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7D88_00FF,
+        64,                                        // v_cmp_gt_u32 vcc, 64, v0
+        0xBF87_0001,                               // s_cbranch_vccnz -> the loop
+        0xBF82_0000 | (body.len() as u32 + 2 + 1), // s_branch -> the end
+        0xBE9E_0380,                               // s_mov_b32 s30, 0
+    ];
+    w.extend(&body);
+    w.extend([
+        0xBF85_0001, // s_cbranch_scc1 -> the end
+        0xBF82_0000 | ((0x1_0000 - (body.len() as u32 + 2)) & 0xFFFF), // s_branch -> the loop
+        S_ENDPGM,
+    ]);
+    for threads in [96u32, 128, 256] {
+        let off = lower_paired(&w, threads, false);
+        assert!(
+            matches!(&off, Err(crate::ShaderError::Unsupported { .. })),
+            "{threads}: the per-lane form refuses a first-lane read in one wave's loop: {:?}",
+            off.as_ref().map(|_| ())
+        );
+        super::PAIR_WAITS.with(|c| c.set(0));
+        let on = lower_paired(&w, threads, true)
+            .unwrap_or_else(|e| panic!("{threads}: refused paired: {e}"));
+        assert_eq!(on.wave_size, Some(32));
+        assert!(
+            super::PAIR_WAITS.with(std::cell::Cell::get) > 0,
+            "{threads}: the halves wait for each other on words of their own"
+        );
+    }
 }
 
 /// A `v_writelane_b32` asks for the console's lane layout (so the program
@@ -5013,8 +5264,10 @@ fn mask_meets(words: &[u32], threads: u32, rendezvous: bool) {
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_paired: false,
         halves_free_flow: false,
         halves_exchange: 0,
+        depth_bounds: false,
         native: &native,
         p: &p,
         st: &st,
@@ -5088,8 +5341,10 @@ fn lower_pixel_quad(ctrl: u16, mask: u32) -> Lowered {
             halves_first_meet: false,
             halves_reduce_meet: false,
             halves_wide_meet: false,
+            halves_paired: false,
             halves_free_flow: false,
             halves_exchange: 0,
+            depth_bounds: false,
             native: &native,
             p: &p,
             st: &st,

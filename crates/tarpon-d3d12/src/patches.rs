@@ -409,3 +409,16 @@ fn dispatch_pieces(batch: &mut Batch, pso: Handle, heap: Handle, pieces: &[(Hand
 fn heap_cpu(slots: &Slots) -> Option<usize> {
     slots.patched.as_ref().map(|p| p.cpu)
 }
+
+/// Whether a heap written in GPU order has slots queued for the next head.
+pub(crate) fn queued() -> bool {
+    HEAPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|s| s.patched.as_ref())
+        .any(|p| {
+            let d = p.lock();
+            !(d.list.is_empty() && d.ahead.is_empty() && d.views.is_empty())
+        })
+}

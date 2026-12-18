@@ -674,6 +674,26 @@ pub(crate) fn copies(key: usize, mut each: impl FnMut(&Arc<Shadow>)) {
     }
 }
 
+/// Every copy the page tables name, once each, by title address: `(start,
+/// length, GPU address of its first byte, its buffer)`. `None` if the tables
+/// are busy.
+#[cfg(windows)]
+pub(crate) fn rt_copies() -> Option<Vec<(u64, u64, u64, ID3D12Resource)>> {
+    let tables = SHARED.try_lock().ok()?;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (_, s) in tables.iter() {
+        for c in &s.layout.copies {
+            if seen.insert(Arc::as_ptr(c) as usize) {
+                let (start, len) = c.range();
+                out.push((start, len, c.rt_gpu(), c.rt_buffer().clone()));
+            }
+        }
+    }
+    out.sort_by_key(|c| c.0);
+    Some(out)
+}
+
 /// The page table of view heap `key`, as the last submission using it
 /// left it.
 fn layout(key: usize) -> Arc<Layout> {

@@ -47,7 +47,7 @@
 //! public); programs use the ratios and the denominator's sign.
 
 use super::{Lower, Why};
-use crate::emit::bitcode::{Bin, Cast, V, pred};
+use crate::emit::bitcode::{Attr, Bin, Cast, V, pred};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Reg};
 use crate::resource::Source;
@@ -65,7 +65,7 @@ enum Nodes {
 /// A title-memory lookup of a node's byte: the raw buffer, the byte's
 /// offset in it, its address's low dword.
 #[derive(Clone, Copy)]
-struct Lookup {
+pub(super) struct Lookup {
     h: V,
     at: V,
     lo: V,
@@ -209,6 +209,157 @@ impl Lower<'_> {
         Ok(())
     }
 
+    /// A traversal replaced by a ray query (`crate::rtlower`): the ray of the
+    /// pseudo-instruction against the top-level structure bound in the heap
+    /// at [`super::super::shader::TLAS_VIEW`], accepting the first hit; the
+    /// hit distance goes to V15 and 1 to V17 on a hit, both as they were
+    /// without one.
+    pub(super) fn bvh_query(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        let Fields::Image { addr, .. } = &inst.fields else {
+            unreachable!()
+        };
+        let mut regs = Vec::new();
+        for a in addr {
+            if let Operand::Vector { reg, dwords } = *a {
+                regs.extend((0..dwords).map(|k| reg + k));
+            }
+        }
+        // Node (one or two dwords), extent, origin, direction, inverse direction.
+        let first = regs
+            .len()
+            .checked_sub(10)
+            .ok_or("a ray query without a ray")?;
+        let mut f = [self.s.m.f32(0); 10];
+        for (k, x) in f.iter_mut().enumerate() {
+            let v = regs.get(first + k).and_then(|&r| inst.read(Reg::V(r)));
+            // The inverse direction (the last three) is not needed by a query: a walk that makes it itself,
+            // inside the region, leaves it unread.
+            let v = match v {
+                Some(v) => v,
+                None if k >= 7 => continue,
+                None => {
+                    eprintln!("missing ray operand k={k} reg v{:?}", regs.get(first + k));
+                    return Err("a ray query operand");
+                }
+            };
+            let w = self.i32_of(v)?;
+            *x = self.as_float(w);
+        }
+        let (extent, o, d) = (f[0], [f[1], f[2], f[3]], [f[4], f[5], f[6]]);
+        // The pseudo-instruction writes the hit distance, then the hit record; each keeps its old value on a miss.
+        let (dist_reg, rec_reg) = match (inst.writes.first(), inst.writes.get(1)) {
+            (Some(d), Some(r)) => (d.0, r.0),
+            _ => return Err("a ray query without its outputs"),
+        };
+        let any_hit = crate::rtlower::query_any_hit(inst.name());
+        let ray_mask = u32::from(crate::rtlower::query_mask(inst.name()));
+        let old15 = inst
+            .read(dist_reg)
+            .ok_or("a ray query without the distance")?;
+        let old17 = inst.read(rec_reg).ok_or("a ray query without the record")?;
+        let (old15, old17) = (self.i32_of(old15)?, self.i32_of(old17)?);
+        let guard = self.guard(b, i)?;
+        let at = self.begin_guarded(guard);
+        let _c = self.cur;
+        // The bound top level of the walk's base address (`tlas_slot_index_of_base`); without one the first slot.
+        let key = inst.reads.iter().find_map(|(reg, v)| match reg {
+            Reg::V(n)
+                if !regs.contains(n)
+                    && *reg != dist_reg
+                    && *reg != rec_reg
+                    && !inst.writes.iter().any(|w| w.0 == *reg) =>
+            {
+                Some(*v)
+            }
+            _ => None,
+        });
+        let (slot, found) = match key {
+            None => (self.s.m.i32(super::super::shader::TLAS_VIEW), None),
+            Some(v) => {
+                use super::super::bitcode::Bin;
+                let base = self.i32_of(v)?;
+                let (index, found) = self.tlas_resolve(base);
+                let c = self.cur;
+                let top = self.s.m.i32(super::super::shader::TLAS_VIEW);
+                (self.s.m.bin(c, Bin::Sub, top, index), Some(found))
+            }
+        };
+        let c = self.cur;
+        // A base that no bound structure has: nothing to hit (an extent of 0).
+        let extent = match found {
+            Some(found) => {
+                let none = self.s.m.f32(0);
+                self.s.m.select(c, found, extent, none)
+            }
+            None => extent,
+        };
+        let tlas = self.s.heap_handle(c, slot, false, false, (16, 0));
+        let i32t = self.s.t.i32;
+        let cull = match crate::rtlower::query_cull(inst.name()) {
+            1 => 0x10,
+            2 => 0x20,
+            _ => 0,
+        };
+        // force opaque; end at the first hit or not; the program's own face culling
+        let flags = self.s.m.i32(if any_hit { 1 | 4 } else { 1 } | cull);
+        let zero = self.s.m.i32(0);
+        let query = self.s.op(
+            c,
+            "allocateRayQuery",
+            Attr::NoUnwind,
+            i32t,
+            178,
+            &[flags, zero],
+        );
+        let (no_flags, mask) = (self.s.m.i32(0), self.s.m.i32(ray_mask));
+        let tmin = self.s.m.f32(0);
+        let void = self.s.t.void;
+        self.s.op(
+            c,
+            "rayQuery_TraceRayInline",
+            Attr::NoUnwind,
+            void,
+            179,
+            &[
+                query, tlas, no_flags, mask, o[0], o[1], o[2], tmin, d[0], d[1], d[2], extent,
+            ],
+        );
+        let i1 = self.s.m.int(1);
+        self.s
+            .op(c, "rayQuery_Proceed", Attr::NoUnwind, i1, 180, &[query]);
+        let status = self.s.op(
+            c,
+            "rayQuery_StateScalar.i32",
+            Attr::ReadOnly,
+            i32t,
+            184,
+            &[query],
+        );
+        let f32t = self.s.t.f32;
+        let t = self.s.op(
+            c,
+            "rayQuery_StateScalar.f32",
+            Attr::ReadOnly,
+            f32t,
+            200,
+            &[query],
+        );
+        let one = self.s.m.i32(1);
+        let hit = self.s.m.cmp(c, pred::EQ, status, one);
+        let t_bits = self.as_int(t);
+        let new15 = self.s.m.select(c, hit, t_bits, old15);
+        let new17 = self.s.m.select(c, hit, one, old17);
+        let r = self.end_guarded(at, &[(new15, old15), (new17, old17)]);
+        self.write(inst, dist_reg, r[0], guard);
+        self.write(inst, rec_reg, r[1], guard);
+        // The compared counts after the distance and the record: the query has no cap, 0.
+        for k in 2..inst.writes.len() {
+            let z = self.s.m.i32(0);
+            self.write(inst, inst.writes[k].0, z, guard);
+        }
+        Ok(())
+    }
+
     /// The four result dwords of `ray` against the node `node` points to.
     fn bvh_lanes(&mut self, nodes: &Nodes, node: V, ray: &Ray) -> Result<[V; 4], Why> {
         let c = self.cur;
@@ -295,7 +446,7 @@ impl Lower<'_> {
     /// `dwords` dwords at byte `offset` past `address`, a 64-bit GPU address
     /// (`i64`), from title memory ([`Lower::memory`]), and the lookup they
     /// were read through.
-    fn raw_load(&mut self, address: V, offset: u32, dwords: u32) -> (Vec<V>, Lookup) {
+    pub(super) fn raw_load(&mut self, address: V, offset: u32, dwords: u32) -> (Vec<V>, Lookup) {
         let c = self.cur;
         let i64t = self.s.m.int(64);
         let off = self.s.m.int_const(i64t, i64::from(offset));

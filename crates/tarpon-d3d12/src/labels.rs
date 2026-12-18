@@ -15,7 +15,9 @@ use std::sync::{Arc, OnceLock};
 /// (`TARPON_ENCODER_LABELS=1`).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TARPON_ENCODER_LABELS").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        std::env::var("TARPON_ENCODER_LABELS").is_ok_and(|v| v == "1") || crate::submit::enctime()
+    })
 }
 
 /// A title's PIX event as the command list records it.
@@ -114,6 +116,25 @@ impl Names {
             }
             Event::Marker(name) => self.marker = Some(name.clone()),
         }
+    }
+
+    /// What the open encoder ran, for the per-encoder GPU time
+    /// (`TARPON_D3D12_ENCTIME=1`): "kind [event] names (+n)", no serial, so
+    /// the same work in every frame adds up under one line.
+    pub(crate) fn encoder_what(&self) -> String {
+        let g = &self.encoder;
+        let mut s = g.kind.to_owned();
+        if let Some(e) = g.event.as_deref() {
+            s += &format!(" [{e}]");
+        }
+        if !g.names.is_empty() {
+            s += ": ";
+            s += &g.names.join(", ");
+        }
+        if g.extra > 0 {
+            s += &format!(" (+{})", g.extra);
+        }
+        s
     }
 
     /// A new command buffer `serial`.
@@ -281,6 +302,24 @@ mod tests {
             "compute 7 [Lighting]: cs ab12, cs cd34 (+4)"
         );
         assert!(compose("pass", 1, None, &["x".repeat(1000)], 0).len() <= MAX_LABEL);
+    }
+
+    #[test]
+    fn the_encoder_what_has_no_serial_so_frames_add_up() {
+        let mut a = Names::default();
+        a.begin_encoder("compute", 2);
+        a.event(&Event::Begin("Lighting".into()));
+        a.work("cs a");
+        a.work("cs b");
+        let mut b = Names::default();
+        b.begin_encoder("compute", 99);
+        b.event(&Event::Begin("Lighting".into()));
+        b.work("cs a");
+        b.work("cs b");
+        assert_eq!(a.encoder_what(), "compute [Lighting]: cs a, cs b");
+        assert_eq!(a.encoder_what(), b.encoder_what());
+        a.begin_encoder("", 0);
+        assert_eq!(a.encoder_what(), "");
     }
 
     #[test]

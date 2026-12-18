@@ -53,6 +53,7 @@ const GET_VERSIONS: u64 = 4;
 const GET_PROVIDER_VERSION: u64 = 6;
 
 // `FfxApiCreateContextUpscaleFlags` bits.
+const FLAG_HDR: u32 = 1 << 0;
 const FLAG_DEPTH_INVERTED: u32 = 1 << 3;
 const FLAG_AUTO_EXPOSURE: u32 = 1 << 5;
 
@@ -462,6 +463,9 @@ struct ScalerKey {
     color_size: [u32; 2],
     render_size: [u32; 2],
     out_tex_size: [u32; 2],
+    /// What the scaler outputs: the picture's size, or, when the title renders
+    /// more pixels than the picture has (supersampling), the render's size
+    /// (1:1; a downsample to the picture follows).
     out_size: [u32; 2],
     out_usage: u32,
 }
@@ -500,6 +504,9 @@ struct MetalCtxInner {
     key: Option<ScalerKey>,
     scaler: Option<CachedScaler>,
     temporal_failed: bool,
+    /// Supersampling's staging picture for an output a shader cannot write:
+    /// (size, format, texture).
+    stage: Option<([u32; 2], u32, Arc<Owned>)>,
 }
 
 struct MetalCtx {
@@ -513,6 +520,28 @@ struct MetalCtx {
 }
 
 impl MetalCtx {
+    /// A texture a shader can write, of the picture's size and format
+    /// (kept for the next dispatch).
+    fn staging(&self, size: [u32; 2], format: u32, device: Handle) -> Option<Arc<Owned>> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((s, f, tex)) = &inner.stage
+            && *s == size
+            && *f == format
+        {
+            return Some(tex.clone());
+        }
+        let tex = framegen::new_texture(
+            self.wm,
+            device,
+            format,
+            size,
+            texture_usage::SHADER_READ | texture_usage::SHADER_WRITE,
+        )
+        .map(Arc::new)?;
+        inner.stage = Some((size, format, tex.clone()));
+        Some(tex)
+    }
+
     fn ensure_scaler(&self, key: ScalerKey) -> CachedScaler {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.key == Some(key)
@@ -579,6 +608,11 @@ impl MetalCtx {
                         scratch_out = scratch_out.is_some(),
                         "MetalFX: MTLFXTemporalScaler active"
                     );
+                    tarpon_core::overlay::set_upscaler(if key.out_size == key.render_size {
+                        "MetalFX temporal (1:1)"
+                    } else {
+                        "MetalFX temporal"
+                    });
                     chosen = Some(CachedScaler::Temporal {
                         scaler: Arc::new(Owned(handle)),
                         scratch_out,
@@ -670,6 +704,7 @@ impl MetalCtx {
                         unjittered = unjitter.is_some(),
                         "MetalFX: MTLFXSpatialScaler active"
                     );
+                    tarpon_core::overlay::set_upscaler("MetalFX spatial");
                     chosen = Some(CachedScaler::Spatial {
                         scaler: Arc::new(Owned(handle)),
                         scratch_in,
@@ -722,6 +757,50 @@ struct MetalDispatchWork {
     /// Optional FrameGen depth+motion snapshot packing to run in the same
     /// command buffer before/with the upscaler.
     fg_pack: Option<(&'static Kernels, Arc<Owned>, Pack)>,
+    /// Supersampling: the scaler's picture (at the render's size) is brought
+    /// down to `out_size` by the area filter.
+    ssaa: Option<SsaaWork>,
+}
+
+/// What supersampling adds to a dispatch.
+struct SsaaWork {
+    kernels: &'static Kernels,
+    /// The size the scaler works at and the filter reads.
+    size: [u32; 2],
+    /// The values are display-coded (`tarpon_metal::ssaa::gamma_coded`).
+    gamma: bool,
+    /// Where the filter writes when the title's output cannot be written by a
+    /// shader; copied to the output after.
+    stage: Option<Arc<Owned>>,
+}
+
+/// Encodes the downsample from `src` (`work.size`) to the title's output.
+///
+/// # Safety
+/// As `framegen::encode_ssaa_down`.
+unsafe fn encode_ssaa(
+    w: &MetalDispatchWork,
+    ss: &SsaaWork,
+    cmdbuf: Handle,
+    fence: Handle,
+    src: Handle,
+    src_size: [u32; 2],
+) {
+    let dst = ss.stage.as_ref().map_or(w.output, |s| s.0);
+    // SAFETY: by the caller; `dst` is the output or our staging texture.
+    unsafe {
+        framegen::encode_ssaa_down(
+            w.wm, ss.kernels, cmdbuf, fence, src, dst, src_size, w.out_size, ss.gamma,
+        );
+    }
+    if let Some(stage) = &ss.stage {
+        // SAFETY: copy the filtered picture into the title's output texture.
+        unsafe {
+            tarpon_gpu::external::encode_blit_copy(
+                w.wm, cmdbuf, fence, stage.0, w.output, w.out_size,
+            );
+        }
+    }
 }
 
 unsafe extern "system" fn run_metal_dispatch(ctx: *mut c_void, cmdbuf: Handle, fence: Handle) {
@@ -749,7 +828,10 @@ unsafe extern "system" fn run_metal_dispatch(ctx: *mut c_void, cmdbuf: Handle, f
                     cmdbuf, scaler.0, w.color, dst, w.depth, w.motion, w.exposure, fence, &w.props,
                 );
             }
-            if let Some(scratch) = scratch_out {
+            if let (Some(ss), Some(scratch)) = (&w.ssaa, scratch_out) {
+                // SAFETY: the scaler's picture at the render's size, filtered down.
+                unsafe { encode_ssaa(w, ss, cmdbuf, fence, scratch.0, ss.size) };
+            } else if let Some(scratch) = scratch_out {
                 // SAFETY: copy scaled output into the title's output texture.
                 unsafe {
                     tarpon_gpu::external::encode_blit_copy(
@@ -797,13 +879,23 @@ unsafe extern "system" fn run_metal_dispatch(ctx: *mut c_void, cmdbuf: Handle, f
             unsafe {
                 (w.fx.MTLCommandBuffer_encodeSpatialScale)(cmdbuf, scaler.0, src, dst, fence);
             }
-            if let Some(scratch) = scratch_out {
+            if let (Some(ss), Some(scratch)) = (&w.ssaa, scratch_out) {
+                // SAFETY: the scaler's picture at the render's size, filtered down.
+                unsafe { encode_ssaa(w, ss, cmdbuf, fence, scratch.0, ss.size) };
+            } else if let Some(scratch) = scratch_out {
                 // SAFETY: copy scaled output into the title's output texture.
                 unsafe {
                     tarpon_gpu::external::encode_blit_copy(
                         w.wm, cmdbuf, fence, scratch.0, w.output, w.out_size,
                     );
                 }
+            }
+        }
+        CachedScaler::BlitFallback if w.ssaa.is_some() => {
+            // No scaler: the title's own render, filtered down.
+            if let Some(ss) = &w.ssaa {
+                // SAFETY: the render region of the colour, filtered down.
+                unsafe { encode_ssaa(w, ss, cmdbuf, fence, w.color, w.render) };
             }
         }
         CachedScaler::BlitFallback => {
@@ -935,6 +1027,34 @@ fn dispatch_metalfx(ctx_ptr: *mut *mut c_void, desc: *mut Header) -> u32 {
         "MetalFX: first ffxDispatch"
     );
 
+    // Supersampling: the title renders more pixels than the picture it asks
+    // for (`TARPON_SUPERSAMPLE`). MetalFX's temporal scaler cannot make a
+    // picture smaller, so it runs 1:1 at the render's size and the area
+    // filter brings the result down to `out_size`.
+    let big = [
+        render[0].max(color_mt.width),
+        render[1].max(color_mt.height),
+    ];
+    let mut ssaa_size = tarpon_metal::ssaa::supersampled(big, out_size);
+    let mut ssaa_kernels = None;
+    if ssaa_size.is_some() {
+        match Kernels::get(mctx.wm, color_mt.device) {
+            Ok(k) => ssaa_kernels = Some(k),
+            Err(why) => {
+                once!(warn, %why, "supersampling: the downsample kernel is unavailable; the picture is cropped");
+                ssaa_size = None;
+            }
+        }
+    }
+    if ssaa_size.is_some() {
+        once!(
+            info,
+            render = ?render,
+            output = ?out_size,
+            scaler = ?ssaa_size,
+            "supersampling: the title renders more than the output (scaler 1:1, area filter down)"
+        );
+    }
     let key = ScalerKey {
         device: color_mt.device,
         color_fmt: color_mt.pixel_format,
@@ -944,7 +1064,7 @@ fn dispatch_metalfx(ctx_ptr: *mut *mut c_void, desc: *mut Header) -> u32 {
         color_size: [color_mt.width, color_mt.height],
         render_size: render,
         out_tex_size: [out_mt.width, out_mt.height],
-        out_size,
+        out_size: ssaa_size.unwrap_or(out_size),
         out_usage: out_mt.usage,
     };
     let scaler = mctx.ensure_scaler(key);
@@ -957,16 +1077,26 @@ fn dispatch_metalfx(ctx_ptr: *mut *mut c_void, desc: *mut Header) -> u32 {
     {
         match Kernels::get(mctx.wm, color_mt.device) {
             Ok(kernels) => {
+                // Supersampling: frame generation works at the picture's size
+                // (as at 1:1), its snapshot made from the render's depth and
+                // motion by point sampling at the centres of the areas.
+                let snap_size = if ssaa_size.is_some() {
+                    out_size
+                } else {
+                    render
+                };
                 if let Some(snap_owned) = tarpon_gpu::external::acquire_framegen_snapshot(
                     mctx.wm,
                     color_mt.device,
-                    render,
+                    snap_size,
                 ) {
-                    let mut fg_args = FgArgs::new(render, out_size);
+                    let mut fg_args = FgArgs::new(snap_size, out_size);
+                    // Motion in UV units: the title's, over its own render size.
                     fg_args.motion_scale = [
                         motion_scale[0] / render[0].max(1) as f32,
                         motion_scale[1] / render[1].max(1) as f32,
                     ];
+                    fg_args.src_render = render;
                     fg_args.motion_size = [m_mt.width, m_mt.height];
                     fg_args.flags = if depth_reversed { DEPTH_INVERTED } else { 0 };
                     let pack = Pack {
@@ -980,9 +1110,13 @@ fn dispatch_metalfx(ctx_ptr: *mut *mut c_void, desc: *mut Header) -> u32 {
                     fg_handoff = Some(tarpon_gpu::external::FrameGenSnapshot {
                         generation: 0,
                         snapshot: snap_owned,
-                        render,
+                        render: snap_size,
                         motion_scale,
-                        jitter,
+                        // In the snapshot's pixels (they are the render's at 1:1).
+                        jitter: [
+                            jitter[0] * snap_size[0] as f32 / render[0].max(1) as f32,
+                            jitter[1] * snap_size[1] as f32 / render[1].max(1) as f32,
+                        ],
                         frame_ms,
                         near,
                         far,
@@ -1014,6 +1148,35 @@ fn dispatch_metalfx(ctx_ptr: *mut *mut c_void, desc: *mut Header) -> u32 {
         },
     };
 
+    let ssaa = match (ssaa_size, ssaa_kernels) {
+        (Some(size), Some(kernels)) => {
+            let usable = out_mt.usage & texture_usage::SHADER_WRITE != 0;
+            let stage = if usable {
+                None
+            } else {
+                mctx.staging(out_size, out_mt.pixel_format, color_mt.device)
+            };
+            if usable || stage.is_some() {
+                Some(SsaaWork {
+                    kernels,
+                    size,
+                    gamma: tarpon_metal::ssaa::gamma_coded(
+                        (mctx.flags & FLAG_HDR) != 0,
+                        out_mt.pixel_format,
+                    ),
+                    stage,
+                })
+            } else {
+                once!(
+                    warn,
+                    "supersampling: no staging texture for the output; the picture is cropped"
+                );
+                None
+            }
+        }
+        _ => None,
+    };
+
     let has_fg = fg_pack.is_some();
     let work_box = Box::new(MetalDispatchWork {
         wm: mctx.wm,
@@ -1030,6 +1193,7 @@ fn dispatch_metalfx(ctx_ptr: *mut *mut c_void, desc: *mut Header) -> u32 {
         out_size,
         props,
         fg_pack,
+        ssaa,
     });
     let label = if has_fg {
         c"MetalFX upscaler + FG pack"
@@ -1214,6 +1378,7 @@ extern "C" fn ffxCreateContext(
                     key: None,
                     scaler: None,
                     temporal_failed: false,
+                    stage: None,
                 }),
             });
             tracing::info!(

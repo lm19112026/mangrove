@@ -96,7 +96,7 @@ fn lower_limited_as_structured(
     if !literal_halves
         || !parts.host_wave32
         || !parts.native.wave64
-        || !one_console_wave(&parts.native.io)
+        || !(one_console_wave(&parts.native.io) || several_console_waves(parts))
         || !matches!(
             &original,
             Err(ShaderError::Unsupported {
@@ -154,6 +154,14 @@ fn interned(text: String) -> &'static str {
 /// branches per console wave, where a group barrier waits for all of them.
 pub(crate) fn one_console_wave(io: &StageIo) -> bool {
     matches!(io, StageIo::Cs(cs) if (33..=64).contains(&cs.threads.iter().product::<u32>()))
+}
+
+/// Whether a compute program's group is several console waves whose halves
+/// wait for each other where the waves are not together
+/// ([`Options::halves_paired`](super::super::Options), `lower::pair`).
+fn several_console_waves(parts: &Parts) -> bool {
+    parts.halves_paired
+        && matches!(&parts.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 64)
 }
 
 /// The whole-wave translation of a wave64 compute program whose group is

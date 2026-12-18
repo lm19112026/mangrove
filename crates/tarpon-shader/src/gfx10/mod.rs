@@ -67,6 +67,14 @@ impl Instruction {
     pub fn name(&self) -> Option<&'static str> {
         self.name
     }
+
+    /// The same instruction under another name: how the lowering of a
+    /// ray-tracing region marks the pseudo-instruction it puts in a loop's
+    /// place (`rtlower`).
+    pub(crate) fn renamed(mut self, name: &'static str) -> Instruction {
+        self.name = Some(name);
+        self
+    }
 }
 
 /// Decodes every instruction reachable from offset 0, sorted by offset.

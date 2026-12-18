@@ -25,7 +25,7 @@ const FORMAT: u32 = 2;
 const MAGIC: &[u8; 4] = b"VMSC";
 const HEADER: usize = 4 + 4 + 4 + 4 + 8 * 3;
 
-fn dir() -> Option<&'static Path> {
+pub(crate) fn dir() -> Option<&'static Path> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
         let dir = match std::env::var_os("TARPON_D3D12_CACHE") {

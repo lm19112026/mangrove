@@ -44,6 +44,28 @@ pub const HEAP_SAMPLERS: u32 = 2048;
 /// holds no buffer view where a shader reads one at an index it computes
 /// (`emit`, "Buffer views at computed heap indices").
 pub const NULL_BUFFER_VIEW: u32 = HEAP_VIEWS - 2;
+/// The heap index the host binds the ray-tracing top-level acceleration
+/// structure at, for a traversal replaced by a ray query (`rtlower`): an RTAS
+/// view in the resource heap, one slot below the null buffer view's.
+pub const TLAS_VIEW: u32 = HEAP_VIEWS - 4;
+/// How many top-level structures can be bound at once: [`TLAS_VIEW`] and the slots below it (the contract is
+/// [`crate::rtslots`]: a key `va >> 8` is placed by the host with open addressing and the shader finds its slot by
+/// the same probes in the key directory of the leaf table).
+pub const TLAS_VIEW_COUNT: u32 = crate::rtslots::SLOTS;
+/// The first probe of a top-level structure at `va` ([`crate::rtslots::hash`] of its key): where the host starts
+/// placing it and the shader starts looking. Not its slot (a collision moves it on).
+pub const fn tlas_slot_index(va: u64) -> u32 {
+    crate::rtslots::hash(crate::rtslots::key_of(va))
+}
+/// The heap index the host binds the candidate loop's leaf table at (`rtcand`): a raw buffer view just below the top-level
+/// slots. Layout: word `instance_index` holds the word offset `d` of the instance's bottom level directory; word `d + geometry`
+/// holds the word offset of that geometry's leaf entries; word `that + primitive` is the leaf pointer relative to the bottom
+/// level's base (type 0, or 1 for the second triangle of a pair node), `0xFFFF_FFFF` for a degenerate triangle.
+pub const LEAF_TABLE_VIEW: u32 = TLAS_VIEW - TLAS_VIEW_COUNT;
+/// [`tlas_slot_index`] from the walk's base `va >> 8` (its low 32 bits, all a walk keeps).
+pub const fn tlas_slot_index_of_base(base_low: u32) -> u32 {
+    crate::rtslots::hash(base_low)
+}
 /// The view-mark table's register: `t2` (a raw root SRV) in
 /// [`MEMORY_SPACE`] (`emit`, "Write marks").
 pub const VIEW_MARKS: u32 = 2;

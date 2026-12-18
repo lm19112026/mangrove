@@ -2,8 +2,11 @@
 //! frames, on the per-frame line (`TARPON_FRAME_STATS`, on; `=0` turns it
 //! off).
 //!
-//! A frame is the time from one present's entry to the next's. At each
-//! present the counters of the waits and the work that can stretch a frame
+//! A frame is the time from one RENDERED present's entry to the next's:
+//! frame generation's in-between pictures go through the same swap chain
+//! but are not frames (their presents add their counters to the frame they
+//! fall in and are otherwise skipped), so a frame here is the same frame the
+//! title's caption counts. At each present the counters of the waits and the work that can stretch a frame
 //! are read (a few relaxed loads) and the frame gets what they gained since
 //! the present before. Once a second the line gives the least, median, 95th
 //! percentile and longest frame, the frames over twice the median, and for
@@ -50,8 +53,12 @@ pub(crate) const HUD_WINDOW: Duration = Duration::from_secs(5);
 const RING_CAP: usize = 640;
 
 struct State {
+    /// The last rendered present's entry.
     last: Option<Instant>,
     seen: [u64; PARTS],
+    /// What the counters gained since the last rendered present (the
+    /// in-between pictures' presents in it included).
+    pending: [u32; PARTS],
     recs: Vec<Rec>,
     dropped: u64,
     /// The last few seconds' frames with their ends, for the native HUD
@@ -62,6 +69,7 @@ struct State {
 static STATE: Mutex<State> = Mutex::new(State {
     last: None,
     seen: [0; PARTS],
+    pending: [0; PARTS],
     recs: Vec::new(),
     dropped: 0,
     ring: VecDeque::new(),
@@ -101,48 +109,66 @@ fn read() -> [u64; PARTS] {
     ]
 }
 
-/// A present began at `now`.
-pub(crate) fn present(now: Instant) {
+/// A present began at `now`; `generated` is one of frame generation's
+/// in-between pictures, which is not a frame.
+pub(crate) fn present(now: Instant, generated: bool) {
     let hud = crate::hud::wanted();
-    if !enabled() && !hud {
+    let keep = enabled();
+    if !keep && !hud {
         return;
     }
     let cost = Instant::now();
     let cur = read();
     {
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(last) = st.last {
+        st.note(now, cur, generated, keep, hud);
+    }
+    submit::add(S::FrameStatsCpuNs, cost.elapsed().as_nanos() as u64);
+}
+
+impl State {
+    /// A present at `now` with the counters at `cur`: the counters' gain is
+    /// the frame's; a generated present only adds its gain to the frame it
+    /// falls in, a rendered one ends it.
+    fn note(&mut self, now: Instant, cur: [u64; PARTS], generated: bool, keep: bool, hud: bool) {
+        #[allow(clippy::needless_range_loop)]
+        for i in 0..PARTS {
+            // A count (the last part) is not microseconds.
+            let gained = cur[i].saturating_sub(self.seen[i]).min(u64::from(u32::MAX)) as u32;
+            self.pending[i] = self.pending[i].saturating_add(gained);
+        }
+        self.seen = cur;
+        if generated {
+            return;
+        }
+        if let Some(last) = self.last {
             let us = now
                 .duration_since(last)
                 .as_micros()
                 .min(u128::from(u32::MAX)) as u32;
-            let parts = std::array::from_fn(|i| {
-                // A count (the last part) is not microseconds.
-                cur[i].saturating_sub(st.seen[i]).min(u64::from(u32::MAX)) as u32
-            });
-            if enabled() {
-                if st.recs.len() < CAP {
-                    st.recs.push(Rec { us, parts });
+            let parts = self.pending;
+            if keep {
+                if self.recs.len() < CAP {
+                    self.recs.push(Rec { us, parts });
                 } else {
-                    st.dropped += 1;
+                    self.dropped += 1;
                 }
             }
             if hud {
-                while st.ring.len() >= RING_CAP
-                    || st
+                while self.ring.len() >= RING_CAP
+                    || self
                         .ring
                         .front()
                         .is_some_and(|(end, _)| now.duration_since(*end) > HUD_WINDOW + HUD_WINDOW)
                 {
-                    st.ring.pop_front();
+                    self.ring.pop_front();
                 }
-                st.ring.push_back((now, Rec { us, parts }));
+                self.ring.push_back((now, Rec { us, parts }));
             }
         }
-        st.last = Some(now);
-        st.seen = cur;
+        self.pending = [0; PARTS];
+        self.last = Some(now);
     }
-    submit::add(S::FrameStatsCpuNs, cost.elapsed().as_nanos() as u64);
 }
 
 /// The cause slot of a frame that took `excess` microseconds more than the
@@ -298,7 +324,7 @@ pub(crate) fn take_line() -> Option<String> {
         .collect::<Vec<_>>()
         .join(", ");
     let line = format!(
-        "; frame times this second (present to present): min {:.1} / median {:.1} / p95 {:.1} / max {:.1} ms, {} of {n} frames over 2x the median{}{}",
+        "; frame times this second (rendered frame to rendered frame): min {:.1} / median {:.1} / p95 {:.1} / max {:.1} ms, {} of {n} frames over 2x the median{}{}",
         ms(sorted[0]),
         ms(median),
         ms(p95),
@@ -346,7 +372,7 @@ mod tests {
         // state is shared, so it is measured here, first).
         let t = Instant::now();
         for _ in 0..20_000 {
-            present(Instant::now());
+            present(Instant::now(), false);
         }
         let per = t.elapsed().as_secs_f64() / 20_000.0;
         assert!(per < 0.000_05, "{per} s a frame");
@@ -378,5 +404,47 @@ mod tests {
             line.contains("1 other (the title's or the GPU's own work) (150 ms over)"),
             "{line}"
         );
+    }
+
+    /// With frame generation a frame is rendered present to rendered
+    /// present: the in-between pictures' presents are no frames of their own
+    /// (no 1.9 ms "frames"), and the waits they saw count to the frame.
+    #[test]
+    fn generated_presents_are_not_frames() {
+        let mut st = State {
+            last: None,
+            seen: [0; PARTS],
+            pending: [0; PARTS],
+            recs: Vec::new(),
+            dropped: 0,
+            ring: VecDeque::new(),
+        };
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut cur = [0u64; PARTS];
+        // Rendered at 0, then per frame: a generated picture 2 ms after the
+        // rendered one before it, and the next rendered one 100 ms on.
+        st.note(ms(0), cur, false, true, true);
+        for k in 1..=4u64 {
+            cur[1] += 3_000;
+            st.note(ms(100 * (k - 1) + 2), cur, true, true, true);
+            cur[1] += 7_000;
+            st.note(ms(100 * k), cur, false, true, true);
+        }
+        assert_eq!(st.recs.len(), 4);
+        assert!(
+            st.recs.iter().all(|r| r.us == 100_000),
+            "{:?}",
+            st.recs.iter().map(|r| r.us).collect::<Vec<_>>()
+        );
+        // Both presents' waits are in the frame they fell in.
+        assert!(st.recs.iter().all(|r| r.parts[1] == 10_000));
+        assert_eq!(st.ring.len(), 4);
+        // Without generation every present is a frame, as before.
+        st.recs.clear();
+        for k in 5..=7u64 {
+            st.note(ms(100 * k), cur, false, true, true);
+        }
+        assert_eq!(st.recs.len(), 3);
     }
 }

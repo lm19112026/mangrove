@@ -2156,6 +2156,17 @@ unsafe fn note(this: Ptr, cmd: impl FnOnce(&Recorder) -> Cmd) {
     }
 }
 
+/// A call into the title's acceleration-structure builder, noted in the host
+/// list `list` (`tarpon-hle`'s `rt_metal_build`, with `TARPON_RT_METAL_BUILD`):
+/// so a capture holds what a replay needs to build the same structures.
+pub use super::wire::{RtBuild, RtGeometry};
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn note_rt_build(list: *mut c_void, build: RtBuild) {
+    // SAFETY: a list with a shim, or nothing is noted.
+    unsafe { note(list, |_| Cmd::RtBuild { build }) }
+}
+
 unsafe extern "system" fn list_close(this: Ptr) -> HRESULT {
     // SAFETY: as above.
     unsafe {

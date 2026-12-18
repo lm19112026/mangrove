@@ -166,6 +166,34 @@ pub(crate) fn floor_of(
     }
 }
 
+/// What `TARPON_AMBIENT_CHROMA` is when unset: all the colour, as before.
+pub(crate) const CHROMA: [f32; 2] = [1.0, 1.0];
+
+/// `TARPON_AMBIENT_CHROMA=<cells>[,<floor>]`: how much colour the estimate
+/// keeps, each a share from 0 (grey: the luminance alone) to 1 (as it is;
+/// the default). The first is for the light the visible surfaces send out
+/// (the cells, so also the slow mean and every point of the picture); the
+/// second for the hue of the floor (the sky dome's colour, as washed out as
+/// it was). A value left out, unreadable or not finite keeps 1; shares
+/// above 1 count as 1, below 0 as 0.
+///
+/// Why: the light the title keeps for its screen traces
+/// (`CS_CacheScreenSpaceRadiance`) is the light the surfaces send *out*,
+/// albedo times light, and the estimate feeds it back as the light they
+/// *receive*. Where one albedo dominates the picture (leaves) the
+/// indirect light takes its colour: a green cast over the whole scene.
+/// The sky's share of that light is what a real bounce is mostly made of,
+/// and it is not on screen.
+pub(crate) fn chroma(value: Option<&str>) -> [f32; 2] {
+    let mut out = CHROMA;
+    for (to, part) in out.iter_mut().zip(value.unwrap_or("").split(',')) {
+        if let Some(v) = part.trim().parse::<f32>().ok().filter(|v| v.is_finite()) {
+            *to = v.clamp(0.0, 1.0);
+        }
+    }
+    out
+}
+
 /// The program that keeps the light visible surfaces send out, for the
 /// title's own screen traces, by the start of its name, and where it writes
 /// it (R11G11B10_FLOAT, half the picture's size): root parameter and place
@@ -350,6 +378,7 @@ cbuffer Set : register(b0) {
     float mean_part; float turn; float least_part; float most_part;
     float sky_gain; float sky_least; float sky_power; float floor_r;
     float floor_g; float floor_b; uint sky_width; uint sky_height;
+    float chroma_cells; float chroma_floor;
 };
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are, and at FLOOR_AT the least light any texel
@@ -402,7 +431,10 @@ void main(uint3 at : SV_DispatchThreadID) {
             bool sane = c.r >= 0.0 && c.g >= 0.0 && c.b >= 0.0 && c.r < 65100.0 && c.g < 65100.0 && c.b < 65100.0;
             if (!sane) c = float3(0.0, 0.0, 0.0);
             // Lamps and glints count, but not for everything.
-            sum += c / max(1.0, luma(c) / 20.0);
+            c = c / max(1.0, luma(c) / 20.0);
+            // Only a share of the colour (TARPON_AMBIENT_CHROMA).
+            float lc = luma(c);
+            sum += lerp(float3(lc, lc, lc), c, chroma_cells);
         }
     cells_out.Store4((at.y * CX + at.x) * 16, asuint(float4(sum / 25.0, 1.0)));
 }
@@ -447,7 +479,7 @@ void main(uint3 at : SV_DispatchThreadID) {
         // The sky's colour, half washed out; a dark sky has none worth
         // following.
         const float3 NIGHT = float3(0.6, 0.75, 1.0);
-        float3 hue = lerp(NIGHT, lerp(float3(1.0, 1.0, 1.0), dome / max(m, 1e-6), 0.5), saturate(m / 0.05));
+        float3 hue = lerp(NIGHT, lerp(float3(1.0, 1.0, 1.0), dome / max(m, 1e-6), 0.5 * chroma_floor), saturate(m / 0.05));
         least_light = hue * (sky_gain * pow(max(m, 0.0), sky_power) + sky_least);
     }
     cells_out.Store4(FLOOR_AT * 16, asuint(float4(least_light, 1.0)));
@@ -668,10 +700,12 @@ pub(crate) struct Pass {
     pub(crate) sky: [f32; 3],
     pub(crate) floor: [f32; 3],
     pub(crate) sky_size: [u32; 2],
+    /// [`chroma`]: the share of colour the cells and the floor's hue keep.
+    pub(crate) chroma: [f32; 2],
 }
 
 /// Dwords of the passes' constant buffer.
-pub(crate) const CONSTANTS: usize = 28;
+pub(crate) const CONSTANTS: usize = 30;
 
 /// A pass's root constants, in the order the constant buffer declares them
 /// (all scalars, so four to a row whatever the compiler's packing).
@@ -693,7 +727,8 @@ pub(crate) fn constants(p: &Pass) -> [u32; CONSTANTS] {
     out[16..20].copy_from_slice(&p.mix.map(f32::to_bits));
     out[20..23].copy_from_slice(&p.sky.map(f32::to_bits));
     out[23..26].copy_from_slice(&p.floor.map(f32::to_bits));
-    out[26..].copy_from_slice(&p.sky_size);
+    out[26..28].copy_from_slice(&p.sky_size);
+    out[28..].copy_from_slice(&p.chroma.map(f32::to_bits));
     out
 }
 
@@ -708,6 +743,7 @@ pub(crate) fn start_line(
     held: f32,
     mix: [f32; 4],
     floor: f32,
+    chroma: [f32; 2],
 ) -> String {
     let floored = if floor > 0.0 {
         format!(
@@ -739,6 +775,14 @@ pub(crate) fn start_line(
         ),
         None => format!("the mean of the light around goes {FOLLOW} of the way a frame"),
     };
+    let coloured = if chroma == CHROMA {
+        "all the colour of the light the surfaces send out is kept".to_owned()
+    } else {
+        format!(
+            "colour kept: {} of the cells' light, {} of the floor's hue (TARPON_AMBIENT_CHROMA)",
+            chroma[0], chroma[1]
+        )
+    };
     let reflections = if held > 0.0 {
         format!("reflections held to {held} of the light around")
     } else {
@@ -748,7 +792,7 @@ pub(crate) fn start_line(
         "TARPON_AMBIENT=estimate: the screen probes' indirect diffuse light is replaced by an \
          estimate from the light visible surfaces send out ({share} of it; {CX}x{CY} cells, \
          {PX}x{PY} points; a texel is {} the slow mean, turned {} by its normal, between {} and {} \
-         times the mean around it), {shaded}; {floored}; {left}; {reflections}; {air}; {settles}",
+         times the mean around it), {shaded}; {floored}; {left}; {reflections}; {air}; {settles}; {coloured}",
         mix[0], mix[1], mix[2], mix[3]
     )
 }
@@ -829,11 +873,15 @@ pub(crate) fn frame_line(
         }) => format!(
             "the light around (slow mean) is {r:.4} {g:.4} {b:.4}, luminance {:.4}; the picture's \
              {PX}x{PY} points hold a luminance of {mean:.4} on average (least {least:.4}, most \
-             {most:.4}); the floor (TARPON_AMBIENT_FLOOR={floor}) is {:.4}, and {:.0}% of the points \
+             {most:.4}); the floor (TARPON_AMBIENT_FLOOR={floor}) is {:.4} (red {:.4} green {:.4} \
+             blue {:.4}), and {:.0}% of the points \
              are under it; texels are written about {written:.4} (the share {share} of the \
              estimate, or the floor; the constant stand-in writes its level)",
             luminance([r, g, b]),
             luminance(least_light),
+            least_light[0],
+            least_light[1],
+            least_light[2],
             under * 100.0,
         ),
         None => format!(
@@ -1117,6 +1165,16 @@ pub(crate) mod reference {
     /// The `KEEP` pass: the light of each cell, the mean of 25 texels of
     /// `radiance` (`size` texels), bright ones held down.
     pub(crate) fn keep(radiance: &dyn Fn(u32, u32) -> V3, size: [u32; 2]) -> Vec<V3> {
+        keep_chroma(radiance, size, 1.0)
+    }
+
+    /// [`keep`] with only the share `chroma` of each texel's colour: the
+    /// rest is its luminance (`TARPON_AMBIENT_CHROMA`).
+    pub(crate) fn keep_chroma(
+        radiance: &dyn Fn(u32, u32) -> V3,
+        size: [u32; 2],
+        chroma: f32,
+    ) -> Vec<V3> {
         (0..CELLS)
             .map(|i| {
                 let mut sum = [0.0f32; 3];
@@ -1133,8 +1191,10 @@ pub(crate) mod reference {
                         c = [0.0; 3];
                     }
                     let held = (luma(c) / 20.0).max(1.0);
+                    let c = c.map(|v| v / held);
+                    let l = luma(c);
                     for k in 0..3 {
-                        sum[k] += c[k] / held;
+                        sum[k] += l + (c[k] - l) * chroma;
                     }
                 }
                 sum.map(|v| v / 25.0)
@@ -1224,13 +1284,19 @@ pub(crate) mod reference {
     /// `crate::ambient_set::SOURCE`) works it out from the dome's mean
     /// `dome`, with gain, least level and power `follow`.
     pub(crate) fn sky_light(dome: V3, follow: [f32; 3]) -> V3 {
+        sky_light_chroma(dome, follow, 1.0)
+    }
+
+    /// [`sky_light`] with the hue's share `chroma` (1: as it was; 0: the
+    /// dome's colour does not count, the day's light is white).
+    pub(crate) fn sky_light_chroma(dome: V3, follow: [f32; 3], chroma: f32) -> V3 {
         let [gain, least, power] = follow;
         let m = luma(dome);
         let night = [0.6, 0.75, 1.0];
         let t = (m / 0.05).clamp(0.0, 1.0);
         let level = gain * m.max(0.0).powf(power) + least;
         [0, 1, 2].map(|k| {
-            let washed = 1.0 + (dome[k] / m.max(1e-6) - 1.0) * 0.5;
+            let washed = 1.0 + (dome[k] / m.max(1e-6) - 1.0) * 0.5 * chroma;
             (night[k] + (washed - night[k]) * t) * level
         })
     }
@@ -1239,7 +1305,7 @@ pub(crate) mod reference {
     /// with a sky part the light that follows a dome of mean `dome`.
     pub(crate) fn floor_light(set: &super::Pass, dome: V3) -> V3 {
         if set.sky[0] > 0.0 {
-            sky_light(dome, set.sky)
+            sky_light_chroma(dome, set.sky, set.chroma[1])
         } else {
             set.floor
         }
@@ -1267,7 +1333,7 @@ pub(crate) mod reference {
 
 #[cfg(test)]
 mod tests {
-    use super::reference::{Scene, V3, keep, luma, mean, pack, unpack};
+    use super::reference::{Scene, V3, keep, keep_chroma, luma, mean, pack, sky_light, unpack};
     use super::*;
 
     /// `estimate` and `estimate:<share>` ask for the estimate; everything
@@ -1674,6 +1740,71 @@ mod tests {
 
     /// The constants go out in the order the shader declares them.
     #[test]
+    fn chroma_is_all_of_it_unless_set() {
+        assert_eq!(chroma(None), [1.0, 1.0]);
+        assert_eq!(chroma(Some("")), [1.0, 1.0]);
+        assert_eq!(chroma(Some("0")), [0.0, 1.0]);
+        assert_eq!(chroma(Some("0.25,0.5")), [0.25, 0.5]);
+        assert_eq!(chroma(Some(" 0 , 0 ")), [0.0, 0.0]);
+        // Out of range is held to it; what is no number keeps its default.
+        assert_eq!(chroma(Some("3,-2")), [1.0, 0.0]);
+        assert_eq!(chroma(Some("x,0.5")), [1.0, 0.5]);
+        assert_eq!(chroma(Some("nan,inf")), [1.0, 1.0]);
+        assert_eq!(chroma(Some("0.5,0.5,0.1")), [0.5, 0.5]);
+    }
+
+    /// The green cast: a picture of leaves sends out green light; with the
+    /// colour taken out the cells carry the luminance alone, so the
+    /// indirect light no longer takes the dominant albedo's colour.
+    #[test]
+    fn the_cells_keep_only_a_share_of_the_colour() {
+        let size = [1280, 720];
+        let leaves = |_: u32, _: u32| [0.05, 0.4, 0.08];
+        let all = keep_chroma(&leaves, size, 1.0);
+        assert_eq!(all, keep(&leaves, size));
+        assert!(near(all[0][1] / all[0][0], 8.0, 1e-4));
+        let grey = keep_chroma(&leaves, size, 0.0);
+        let l = luma([0.05, 0.4, 0.08]);
+        for c in &grey {
+            assert!(near(c[0], l, 1e-5) && near(c[1], l, 1e-5) && near(c[2], l, 1e-5));
+        }
+        // The luminance is kept at any share, so the brightness does not
+        // change with it, and the colour comes in linearly.
+        let half = keep_chroma(&leaves, size, 0.5);
+        assert!(near(luma(half[7]), luma(all[7]), 1e-5));
+        assert!(near(half[7][1], (all[7][1] + grey[7][1]) / 2.0, 1e-5));
+        // A texel that is no number is still left out, and a bright one
+        // still held down, before the colour is taken.
+        let bad = keep_chroma(&|_, _| [f32::NAN, 1.0, 1.0], size, 0.0);
+        assert!(bad.iter().all(|c| c == &[0.0; 3]));
+        let glint = keep_chroma(&|_, _| [0.0, 200.0, 0.0], size, 0.0);
+        assert!(near(luma(glint[0]), 20.0, 1e-4), "{:?}", glint[0]);
+        // The slow mean of grey cells is grey.
+        let m = mean(&grey, [0.0; 4], 0.04, 0.0, 0.1);
+        assert!(near(m[0], m[1], 1e-5) && near(m[1], m[2], 1e-5));
+    }
+
+    #[test]
+    fn the_floors_hue_can_be_taken_out() {
+        use super::reference::sky_light_chroma;
+        let follow = [0.108, 0.05, 0.4];
+        let dome = [1.0, 6.0, 1.0];
+        let as_was = sky_light_chroma(dome, follow, 1.0);
+        assert_eq!(as_was, sky_light(dome, follow));
+        assert!(as_was[1] > as_was[0] * 1.5, "{as_was:?}");
+        let white = sky_light_chroma(dome, follow, 0.0);
+        assert!(near(white[0], white[1], 1e-6) && near(white[1], white[2], 1e-6));
+        // Its brightness is the same: the washed hue has the dome's luminance.
+        let m = luma(dome);
+        assert!(m > 0.05);
+        let level = follow[0] * m.powf(follow[2]) + follow[1];
+        assert!(near(white[1], level, 1e-5));
+        // A dark sky has the night's hue whatever the share.
+        let night = sky_light_chroma([0.001; 3], follow, 0.0);
+        assert_eq!(night, sky_light([0.001; 3], follow));
+    }
+
+    #[test]
     fn constants_follow_the_shader() {
         let p = Pass {
             level: 0.8,
@@ -1692,6 +1823,7 @@ mod tests {
             sky: [0.108, 0.05, 0.4],
             floor: [0.18, 0.17, 0.16],
             sky_size: [128, 64],
+            chroma: [0.5, 0.25],
         };
         let c = constants(&p);
         let floats: Vec<f32> = c[..7].iter().map(|&w| f32::from_bits(w)).collect();
@@ -1711,7 +1843,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             [0.108, 0.05, 0.4, 0.18, 0.17, 0.16]
         );
-        assert_eq!(c[26..], [128, 64]);
+        assert_eq!(c[26..28], [128, 64]);
+        assert_eq!(
+            c[28..]
+                .iter()
+                .map(|&w| f32::from_bits(w))
+                .collect::<Vec<_>>(),
+            [0.5, 0.25]
+        );
         let declared = declared(SOURCE);
         assert_eq!(
             declared,
@@ -1743,7 +1882,9 @@ mod tests {
                 "floor_g",
                 "floor_b",
                 "sky_width",
-                "sky_height"
+                "sky_height",
+                "chroma_cells",
+                "chroma_floor"
             ]
         );
         assert_eq!(declared.len(), CONSTANTS);
@@ -1814,13 +1955,23 @@ mod tests {
 
     #[test]
     fn the_start_line_says_what_is_on() {
-        let line = start_line(1.0, [1.0, 0.6, 0.1, 0.45], 0.0, 0.0, None, 0.5, MIX, 0.3);
+        let line = start_line(
+            1.0,
+            [1.0, 0.6, 0.1, 0.45],
+            0.0,
+            0.0,
+            None,
+            0.5,
+            MIX,
+            0.3,
+            CHROMA,
+        );
         assert!(line.contains("shaded from depth; no texel gets less than the floor, 0.3 of the constant stand-in's light (TARPON_AMBIENT_FLOOR); what the title's"), "{line}");
         assert!(line.starts_with("TARPON_AMBIENT=estimate: "), "{line}");
         assert!(line.contains("(1 of it; 64x36 cells, 160x90 points; a texel is 0.2 the slow mean, turned 1.2 by its normal, between 0.2 and 2.5 times the mean around it), shaded from depth"), "{line}");
         assert!(line.contains("what the title's resolve left is replaced; reflections held to 0.5 of the light around; what the air scatters is left alone; "), "{line}");
         assert!(
-            line.ends_with("the mean of the light around goes 0.04 of the way a frame"),
+            line.ends_with("goes 0.04 of the way a frame; all the colour of the light the surfaces send out is kept"),
             "{line}"
         );
         let line = start_line(
@@ -1832,6 +1983,7 @@ mod tests {
             0.0,
             MIX,
             0.0,
+            [0.0, 0.5],
         );
         assert!(line.contains("not shaded; no floor under it; "), "{line}");
         assert!(
@@ -1848,7 +2000,7 @@ mod tests {
             ),
             "{line}"
         );
-        assert!(line.ends_with("settles by the clock (TARPON_AMBIENT_SETTLE: 250 ms, a change by more than 3 times at once, 0 s fresh)"), "{line}");
+        assert!(line.ends_with("settles by the clock (TARPON_AMBIENT_SETTLE: 250 ms, a change by more than 3 times at once, 0 s fresh); colour kept: 0 of the cells' light, 0.5 of the floor's hue (TARPON_AMBIENT_CHROMA)"), "{line}");
     }
 
     #[test]
@@ -1868,7 +2020,7 @@ mod tests {
             ),
             "{line}"
         );
-        assert!(line.contains("the floor (TARPON_AMBIENT_FLOOR=0.3) is 0.2500, and 60% of the points are under it; texels are written about 0.3100 (the share 0.5 of the estimate, or the floor;"), "{line}");
+        assert!(line.contains("the floor (TARPON_AMBIENT_FLOOR=0.3) is 0.2500 (red 0.2500 green 0.2500 blue 0.2500), and 60% of the points are under it; texels are written about 0.3100 (the share 0.5 of the estimate, or the floor;"), "{line}");
         assert!(line.ends_with("; 1.0 keepings, 2.0 raisings, 1.0 holds of reflections and 0.0 bounds of the air/frame"), "{line}");
         let line = frame_line(1.0, 0.3, None, [0.0; 4], None);
         assert!(
@@ -2076,6 +2228,7 @@ mod tests {
         sky: [0.0, 0.0, 1.0],
         floor: [0.0; 3],
         sky_size: [0, 0],
+        chroma: CHROMA,
     };
 
     /// Texels are placed by their depth: the picture's middle straight

@@ -1,0 +1,217 @@
+ntdll: skip uniform chunks in get_vprot_range_size with a per-chunk summary.
+
+VirtualQuery asks get_vprot_range_size for the whole run of equal protection
+(max_size = ~0, because the caller returns RegionSize). The function scans one
+vprot byte per page, a word at a time, under virtual_mutex. On a run of tens
+of GiB that is milliseconds under the mutex, and a thread that queries in a
+loop starves every other VM call (the mutex is first-fit): VirtualProtect
+calls of 10-150 ms were measured.
+
+Next to each 1 MiB block of pages_vprot there are now 256 16-bit entries, one
+per chunk of 4096 pages (16 MiB of address space): 0 = unknown, 0x100 | v =
+all 4096 vprot bytes of the chunk are exactly v. The entries are in the same
+mmap as their block and have its lifetime. get_vprot_range_size skips a
+uniform chunk whose byte matches under the mask, stops at one that differs
+(its first page differs), and records a chunk that turns out to be uniform
+when it has to scan it. Chunks that are not entirely inside the range, and
+unknown chunks that are not uniform, are scanned as before, so the returned
+size and protection are identical to the unpatched function.
+
+Every store to a vprot byte resets the entries of the chunks it touches
+before the store. All such stores are in three functions, and every caller
+holds virtual_mutex (checked one by one):
+  set_page_vprot: delete_view, create_view, set_vprot, free_pages,
+        free_pages_preserve_placeholder, virtual_create_builtin_view,
+        virtual_alloc_thread_stack
+  set_page_vprot_bits: set_vprot, update_write_watches, reset_write_watches,
+        decommit_pages, set_page_vprot_committed (get_committed_size),
+        grow_thread_stack, virtual_handle_fault (takes it itself),
+        NtProtectVirtualMemory, NtGetWriteWatch
+  set_page_vprot_exec_write_protect: reset_write_watches,
+        virtual_enable_write_exceptions, NtGetWriteWatch,
+        set_dirty_state_information
+The readers of the entries (get_vprot_range_size, set_page_vprot_committed)
+run under the mutex too.
+The vprot blocks are zero when allocated, which reads as unknown. There is
+no other store through pages_vprot[] (grep: pages_vprot and vprot_ptr).
+
+The SEC_RESERVE branch of get_committed_size no longer rewrites the committed
+bit of chunks that are known to have it in every byte (set_page_vprot_committed):
+the store would change nothing and would only clear the summary.
+Only 64-bit builds have the two-level table, so only they change.
+
+---
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -226,6 +226,15 @@
+ static const size_t pages_vprot_mask = (1 << 20) - 1;
+ static size_t pages_vprot_size;
+ static BYTE **pages_vprot;
++
++/* Summary of the page protection bytes, one 16-bit entry per chunk of 4096 pages (16 MiB).
++ * The entries of a vprot block are stored behind its 1 MiB of bytes and have its lifetime.
++ * 0 means unknown, 0x100 | v means that all 4096 vprot bytes of the chunk are exactly v.
++ * Every store to a vprot byte resets the entries of the chunks it touches, and all of them
++ * happen with virtual_mutex held, as do all the readers (get_vprot_range_size). */
++static const size_t vprot_sum_shift = 12;
++static const size_t vprot_sum_pages = 1 << 12;
++static const size_t vprot_sum_mask = (1 << 12) - 1;
+ #else  /* on 32-bit we use a simple array with one byte per page */
+ static BYTE *pages_vprot;
+ #endif
+@@ -1112,10 +1121,41 @@
+ #endif
+     for (i = 0; i < host_page_size / page_size; i++) vprot |= vprot_ptr[i];
+     return vprot;
++}
++
++
++#ifdef _WIN64
++/***********************************************************************
++ *           get_vprot_sum
++ *
++ * Return the summary entry of the chunk that contains the page index idx.
++ * The vprot block of the page must be allocated.
++ */
++static inline UINT16 *get_vprot_sum( size_t idx )
++{
++    UINT16 *sums = (UINT16 *)(pages_vprot[idx >> pages_vprot_shift] + pages_vprot_mask + 1);
++    return sums + ((idx & pages_vprot_mask) >> vprot_sum_shift);
+ }
+ 
+ 
+ /***********************************************************************
++ *           reset_vprot_sums
++ *
++ * Mark the summaries of all the chunks that overlap the page range [idx, end) as unknown.
++ * Must be called before (or with) every store to the vprot bytes of that range.
++ */
++static inline void reset_vprot_sums( size_t idx, size_t end )
++{
++    size_t chunk, last;
++
++    if (idx >= end) return;
++    last = (end - 1) >> vprot_sum_shift;
++    for (chunk = idx >> vprot_sum_shift; chunk <= last; chunk++) *get_vprot_sum( chunk << vprot_sum_shift ) = 0;
++}
++#endif
++
++
++/***********************************************************************
+  *           get_vprot_range_size
+  *
+  * Return the size of the region with equal masked vprot byte.
+@@ -1158,6 +1198,30 @@
+     {
+ #ifdef _WIN64
+         if (!(curr_idx & pages_vprot_mask)) vprot_ptr = pages_vprot[curr_idx >> pages_vprot_shift];
++        if (!(curr_idx & vprot_sum_mask) && end_idx - curr_idx >= vprot_sum_pages)
++        {
++            /* a whole chunk lies in the range: use or record its summary */
++            UINT16 *sum = get_vprot_sum( curr_idx );
++            UINT16 entry = *sum;
++
++            if (!entry)
++            {
++                const UINT_PTR *words = (const UINT_PTR *)vprot_ptr;
++                UINT_PTR first = word_from_byte * *vprot_ptr;
++                size_t i;
++
++                for (i = 0; i < vprot_sum_pages / sizeof(UINT_PTR); i++) if (words[i] != first) break;
++                if (i == vprot_sum_pages / sizeof(UINT_PTR)) *sum = entry = 0x100 | *vprot_ptr;
++            }
++            if (entry)
++            {
++                if ((*vprot ^ entry) & mask) return (curr_idx - start_idx) << page_shift;
++                /* the loop increment adds the first word */
++                curr_idx += vprot_sum_pages - sizeof(UINT_PTR);
++                vprot_ptr += vprot_sum_pages - sizeof(UINT_PTR);
++                continue;
++            }
++        }
+ #endif
+         if ((vprot_word ^ *(UINT_PTR *)vprot_ptr) & mask_word)
+         {
+@@ -1180,6 +1244,7 @@
+     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+ 
+ #ifdef _WIN64
++    reset_vprot_sums( idx, end );
+     while (idx >> pages_vprot_shift != end >> pages_vprot_shift)
+     {
+         size_t dir_size = pages_vprot_mask + 1 - (idx & pages_vprot_mask);
+@@ -1204,6 +1269,7 @@
+     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+ 
+ #ifdef _WIN64
++    reset_vprot_sums( idx, end );
+     for ( ; idx < end; idx++)
+     {
+         BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
+@@ -1211,6 +1277,33 @@
+     }
+ #else
+     for ( ; idx < end; idx++) pages_vprot[idx] = (pages_vprot[idx] & ~clear) | set;
++#endif
++}
++
++
++/***********************************************************************
++ *           set_page_vprot_committed
++ *
++ * Same as set_page_vprot_bits( addr, size, VPROT_COMMITTED, 0 ), but it leaves alone the part
++ * of the range in chunks that are known to have the bit in all their bytes already.
++ */
++static void set_page_vprot_committed( const void *addr, size_t size )
++{
++#ifdef _WIN64
++    size_t idx = (size_t)addr >> page_shift;
++    size_t end = ((size_t)addr + size + page_mask) >> page_shift;
++
++    while (idx < end)
++    {
++        size_t next = min( end, (idx | vprot_sum_mask) + 1 );
++        UINT16 entry = *get_vprot_sum( idx );
++
++        if (!(entry && (entry & VPROT_COMMITTED)))
++            set_page_vprot_bits( (const char *)(idx << page_shift), (next - idx) << page_shift, VPROT_COMMITTED, 0 );
++        idx = next;
++    }
++#else
++    set_page_vprot_bits( addr, size, VPROT_COMMITTED, 0 );
+ #endif
+ }
+ 
+@@ -1227,6 +1320,7 @@
+     size_t idx = (size_t)addr >> page_shift;
+     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+ 
++    reset_vprot_sums( idx, end );
+     for ( ; idx < end; idx++)
+     {
+         BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
+@@ -1256,9 +1350,13 @@
+     for (i = idx >> pages_vprot_shift; i < (end + pages_vprot_mask) >> pages_vprot_shift; i++)
+     {
+         if (pages_vprot[i]) continue;
+-        if ((ptr = anon_mmap_alloc( pages_vprot_mask + 1, PROT_READ | PROT_WRITE )) == MAP_FAILED)
++        /* the summary entries follow the vprot bytes, zero (unknown) like the bytes */
++        size_t block_size = pages_vprot_mask + 1 + ((pages_vprot_mask + 1) >> vprot_sum_shift) * sizeof(UINT16);
++
++        block_size = ROUND_SIZE( 0, block_size, host_page_mask );
++        if ((ptr = anon_mmap_alloc( block_size, PROT_READ | PROT_WRITE )) == MAP_FAILED)
+         {
+-            ERR( "anon mmap error %s for vprot table, size %08lx\n", strerror(errno), pages_vprot_mask + 1 );
++            ERR( "anon mmap error %s for vprot table, size %08lx\n", strerror(errno), block_size );
+             return FALSE;
+         }
+         pages_vprot[i] = ptr;
+@@ -2476,7 +2574,7 @@
+                 if (reply->committed)
+                 {
+                     *vprot |= VPROT_COMMITTED;
+-                    set_page_vprot_bits( base, size, VPROT_COMMITTED, 0 );
++                    set_page_vprot_committed( base, size );
+                 }
+             }
+         }

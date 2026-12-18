@@ -50,6 +50,36 @@ const MIB: u64 = 1 << 20;
 /// bits and keeps `0xffffffff` for "none".
 pub const LARGEST: u64 = 4095 * MIB;
 
+/// What the title's render targets were measured to need at 3840x2160 on
+/// Series X (run mt399, 11 Dec): pool 2 in use, and the shared pages needed
+/// at once (run mt382). Both grow about with the pixels rendered; they are
+/// what [`supersample_fit`] scales to judge a render size above the output's.
+pub const MEASURED_4K: (u64, u64) = (2537 * MIB, 1293 * MIB);
+
+/// The pixels the measurements in [`MEASURED_4K`] were made at.
+const MEASURED_PIXELS: u64 = 3840 * 2160;
+
+/// What a render above the output needs of the title's two limits, against
+/// what they can give (the pool at most [`LARGEST`], the pages at most
+/// [`MOST_PAGES`] of 64 KiB): `(pool bytes, pool fits, page bytes, pages fit)`.
+/// An estimate by the pixels; a run that stops at the title's
+/// out-of-memory breakpoint (+0x2219650) or page stop (+0x2473e88) says
+/// what was missing.
+pub fn supersample_fit(render: (u32, u32)) -> (u64, bool, u64, bool) {
+    let now = u128::from(render.0) * u128::from(render.1);
+    let scaled = |measured: u64| {
+        u64::try_from((u128::from(measured) * now).div_ceil(u128::from(MEASURED_PIXELS)))
+            .unwrap_or(u64::MAX)
+    };
+    let (pool, pages) = (scaled(MEASURED_4K.0), scaled(MEASURED_4K.1));
+    (
+        pool,
+        pool <= LARGEST,
+        pages,
+        pages <= u64::from(MOST_PAGES) * PAGE,
+    )
+}
+
 /// A console's pool: where its size is, the size, and the render size the
 /// console ships with (what the size was made for).
 pub struct Pool {
@@ -101,9 +131,9 @@ pub fn asked(value: Option<&str>) -> Result<Asked, &'static str> {
     };
     match value.trim().parse::<u64>() {
         Ok(0) => Ok(Asked::Console),
-        Ok(mb) if mb * MIB <= LARGEST => Ok(Asked::Size(mb * MIB)),
+        Ok(mb) if mb * MIB <= UNITS_LARGEST => Ok(Asked::Size(mb * MIB)),
         _ => Err(
-            "expected MiB, 1 to 4095 (the title's allocator counts in 32 bits), or 0 for the console's size",
+            "expected MiB, 1 to 32768 (above 4095 the pool's allocator is moved to 16-byte units), or 0 for the console's size",
         ),
     }
 }
@@ -154,12 +184,39 @@ pub unsafe fn apply_asked(base: usize, size: usize, series_s: bool, render: (u32
         );
         Asked::Auto
     });
+    if render.0 * render.1 > 3840 * 2160 {
+        let (pool, pool_fits, pages, pages_fit) = supersample_fit(render);
+        if !pool_fits || !pages_fit {
+            tracing::warn!(render = ?render, pool_mb = pool / MIB, pages_mb = pages / MIB, "target pool: this render size is estimated not to fit the title's limits (4095 MiB pool, 4095 MiB pages)");
+            println!(
+                "target pool    WARNING: {}x{} needs about {} MiB of pool (at most {}) and {} MiB of shared pages (at most {}): the title will probably stop at its out-of-memory breakpoint; render fewer pixels (TARPON_SUPERSAMPLE)",
+                render.0,
+                render.1,
+                pool / MIB,
+                LARGEST / MIB,
+                pages / MIB,
+                u64::from(MOST_PAGES) * PAGE / MIB
+            );
+        }
+    }
     // SAFETY: the caller's promise.
     unsafe { apply_pages(base, size, series_s, render) };
     let pool = if series_s { &SERIES_S } else { &SERIES_X };
-    let Some(bytes) = wanted(pool, asked, render) else {
+    let Some(mut bytes) = wanted(pool, asked, render) else {
         return;
     };
+    // Above 4095 MiB the title's pool allocator (32-bit offsets) is moved to units of 16 bytes first.
+    if bytes > LARGEST {
+        // SAFETY: the caller's promise.
+        match unsafe { apply_units(base, size) } {
+            Patched::Done => {}
+            other => {
+                tracing::warn!(done = ?other, "target pool: the 16-byte units of the pool's allocator could not be set up (another build?): the pool stays at 4095 MiB");
+                eprintln!("Tarpon: target pool: more than 4095 MiB asked but the allocator could not be moved to 16-byte units ({other:?}): 4095 MiB");
+                bytes = LARGEST;
+            }
+        }
+    }
     // SAFETY: the caller's promise.
     let done = unsafe { crate::resolution::write(base, size, &pool.site, &bytes.to_le_bytes()) };
     let (mb, console_mb) = (bytes / MIB, pool.size / MIB);
@@ -183,6 +240,326 @@ pub unsafe fn apply_asked(base: usize, size: usize, series_s: bool, render: (u32
         "target pool    {mb} MiB for the console's {console_mb} ({why}) at title+{:#x}: {done:?}",
         pool.site.at
     );
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// The pool's allocator in units of 16 bytes (`TARPON_TARGET_POOL_MB` above 4095).
+//
+// The class of the nine pools (vtable +0x61883a0) keeps a sub-allocator at this+0x38 (a list of 20-byte nodes,
+// 32-bit offsets and sizes; alloc +0x10ca6d0, free +0x53ea050, init +0x554f680, the top-down alloc +0x221a750,
+// the size of an allocation +0x50924c0, the largest free block +0x4ee29a0) whose code serves other classes too.
+// Nothing of it is changed. The pool class's own wrappers are made to hand it sizes and alignments in units of
+// 16 bytes and to turn its offsets back into bytes, by pointing the six call sites that call it at stubs (in
+// memory of ours near the image) and the two vtable slots that return its used and free counters (this+0x58 and
+// +0x60, the sub-allocator's own, now in units) at stubs that shift them back. Pointers, `this+0x20` (the base)
+// and `this+0x30` (the size) stay bytes. Offsets are then good to 64 GiB.
+//
+// All accesses to a pool object found in the image go through those wrappers or its vtable: the one pool of ours
+// is a static object (+0x71c2808) that only its set-up function names; the other direct calls of the
+// getters sit in a compare-the-slot-then-call-it thunk, which takes our stub from the vtable.
+
+/// The most a pool can be given with the units (the sub-allocator's sizes are 32 bits of 16 bytes: 64 GiB).
+pub const UNITS_LARGEST: u64 = 32768 * MIB;
+
+static UNITS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the pool allocator was moved to units (the counters it keeps are then in 16-byte units).
+pub fn units_active() -> bool {
+    UNITS_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What a call site's stub does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stub {
+    /// Size (rdx) rounded up and alignment (r8) in units, the offset back in bytes (`0xffffffff` stays).
+    Alloc,
+    /// Offset (rdx) in units, then on to the original.
+    ShiftRdx,
+    /// Offset (r8) in units; the size it returns back in bytes.
+    Size,
+    /// The size it returns back in bytes.
+    Largest,
+}
+
+/// A `call rel32` in the pool class's code that is redirected: the site (a [`Site`] with its five bytes), the
+/// function it calls and what the stub does.
+pub struct CallSite {
+    pub site: Site,
+    pub target: usize,
+    pub stub: Stub,
+}
+
+pub const CALL_SITES: [CallSite; 6] = [
+    CallSite {
+        site: Site {
+            at: 0x221a65d,
+            what: "pool allocate: sub-allocator alloc",
+            bytes: &[0xe8, 0x6e, 0x00, 0xeb, 0xfe],
+        },
+        target: 0x10ca6d0,
+        stub: Stub::Alloc,
+    },
+    CallSite {
+        site: Site {
+            at: 0x221a713,
+            what: "pool allocate from the top: sub-allocator top alloc",
+            bytes: &[0xe8, 0x38, 0x00, 0x00, 0x00],
+        },
+        target: 0x221a750,
+        stub: Stub::Alloc,
+    },
+    CallSite {
+        site: Site {
+            at: 0x53ea02f,
+            what: "pool free: sub-allocator free",
+            bytes: &[0xe8, 0x1c, 0x00, 0x00, 0x00],
+        },
+        target: 0x53ea050,
+        stub: Stub::ShiftRdx,
+    },
+    CallSite {
+        site: Site {
+            at: 0x5b1a81f,
+            what: "pool constructor: sub-allocator init",
+            bytes: &[0xe8, 0x5c, 0x4e, 0xa3, 0xff],
+        },
+        target: 0x554f680,
+        stub: Stub::ShiftRdx,
+    },
+    CallSite {
+        site: Site {
+            at: 0x50924a0,
+            what: "pool allocation size: sub-allocator lookup",
+            bytes: &[0xe8, 0x1b, 0x00, 0x00, 0x00],
+        },
+        target: 0x50924c0,
+        stub: Stub::Size,
+    },
+    CallSite {
+        site: Site {
+            at: 0x4ee297f,
+            what: "pool largest free block: sub-allocator query",
+            bytes: &[0xe8, 0x1c, 0x00, 0x00, 0x00],
+        },
+        target: 0x4ee29a0,
+        stub: Stub::Largest,
+    },
+];
+
+/// The pool class's vtable, and the two slots (12: bytes in use, 14: bytes free) whose original functions are
+/// shared with other classes and so cannot be changed: their entries point at stubs instead.
+pub const POOL_VTABLE: usize = POOL_ALLOCATOR_TABLE;
+pub const VTABLE_SLOTS: [(usize, usize); 2] = [(12, 0x50e4f70), (14, 0x78aff0)];
+
+/// A `call rel32` from `at` (the address of its first byte) to `to`; `None` when out of reach.
+pub fn rel_call(at: usize, to: usize) -> Option<[u8; 5]> {
+    let rel = i32::try_from(to as i64 - (at as i64 + 5)).ok()?;
+    let mut c = [0xe8, 0, 0, 0, 0];
+    c[1..].copy_from_slice(&rel.to_le_bytes());
+    Some(c)
+}
+
+/// The target of a `call rel32` at image offset `at` with these bytes.
+pub fn call_target(at: usize, bytes: &[u8]) -> Option<usize> {
+    if bytes.len() != 5 || bytes[0] != 0xe8 {
+        return None;
+    }
+    let rel = i32::from_le_bytes(bytes[1..].try_into().ok()?);
+    usize::try_from(at as i64 + 5 + i64::from(rel)).ok()
+}
+
+/// The machine code of a stub that calls or jumps to the original at `orig` (an absolute address).
+pub fn stub_code(stub: Stub, orig: u64) -> Vec<u8> {
+    let imm = orig.to_le_bytes();
+    let mut c: Vec<u8> = Vec::new();
+    let call_orig = |c: &mut Vec<u8>| {
+        c.extend([0x48, 0x83, 0xec, 0x28]); // sub rsp, 0x28
+        c.extend([0x48, 0xb8]); // mov rax, imm64
+        c.extend(imm);
+        c.extend([0xff, 0xd0]); // call rax
+    };
+    let ret = |c: &mut Vec<u8>| {
+        c.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]); // add rsp, 0x28 ; ret
+    };
+    match stub {
+        Stub::Alloc => {
+            c.extend([0x48, 0x83, 0xc2, 0x0f]); // add rdx, 15
+            c.extend([0x48, 0xc1, 0xea, 0x04]); // shr rdx, 4
+            c.extend([0x49, 0xc1, 0xe8, 0x04]); // shr r8, 4
+            c.extend([0xb8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1 (no flags)
+            c.extend([0x4c, 0x0f, 0x44, 0xc0]); // cmovz r8, rax: an alignment under a unit is one unit
+            call_orig(&mut c);
+            c.extend([0xb9, 0xff, 0xff, 0xff, 0xff]); // mov ecx, 0xffffffff
+            c.extend([0x48, 0x39, 0xc8]); // cmp rax, rcx
+            c.extend([0x74, 0x04]); // je +4: none stays none
+            c.extend([0x48, 0xc1, 0xe0, 0x04]); // shl rax, 4
+            ret(&mut c);
+        }
+        Stub::ShiftRdx => {
+            c.extend([0x48, 0xc1, 0xea, 0x04]); // shr rdx, 4
+            c.extend([0x48, 0xb8]); // mov rax, imm64
+            c.extend(imm);
+            c.extend([0xff, 0xe0]); // jmp rax
+        }
+        Stub::Size => {
+            c.extend([0x49, 0xc1, 0xe8, 0x04]); // shr r8, 4
+            call_orig(&mut c);
+            c.extend([0x89, 0xc0]); // mov eax, eax
+            c.extend([0x48, 0xc1, 0xe0, 0x04]); // shl rax, 4
+            ret(&mut c);
+        }
+        Stub::Largest => {
+            call_orig(&mut c);
+            c.extend([0x48, 0xc1, 0xe0, 0x04]); // shl rax, 4
+            ret(&mut c);
+        }
+    }
+    c
+}
+
+/// The stub for vtable slot 12 (bytes in use) when `free` is false, 14 (bytes free) when true.
+pub fn counter_stub(free: bool) -> Vec<u8> {
+    let mut c = Vec::new();
+    if free {
+        c.extend([0x48, 0x8b, 0x41, 0x60]); // mov rax, [rcx+0x60]
+        c.extend([0x48, 0x2b, 0x41, 0x58]); // sub rax, [rcx+0x58]
+    } else {
+        c.extend([0x48, 0x8b, 0x41, 0x58]); // mov rax, [rcx+0x58]
+    }
+    c.extend([0x48, 0xc1, 0xe0, 0x04]); // shl rax, 4
+    c.push(0xc3); // ret
+    c
+}
+
+/// Memory we can execute, near the image at `base` (a `call rel32` reaches 2 GiB), below it as the loader's other
+/// pools are.
+#[cfg(windows)]
+fn code_near(base: usize, len: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
+    };
+    let len = len.next_multiple_of(PAGE as usize);
+    (1..1900usize).find_map(|step| {
+        let want = base.checked_sub(len.next_multiple_of(1 << 20) + (step << 20))?;
+        // SAFETY: a plain allocation at a hint; failure returns null.
+        let at = unsafe {
+            VirtualAlloc(
+                want as *const _,
+                len,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_EXECUTE_READWRITE,
+            )
+        };
+        (!at.is_null()).then_some(at as usize)
+    })
+}
+
+/// Moves the pool class's allocator to units of 16 bytes ([`CALL_SITES`], [`VTABLE_SLOTS`]): every site is
+/// checked first, and nothing is changed unless all of them are as expected.
+///
+/// # Safety
+/// The image of `size` bytes at `base` stays mapped and no thread runs its code yet.
+#[cfg(windows)]
+pub unsafe fn apply_units(base: usize, size: usize) -> crate::resolution::Patched {
+    use crate::resolution::Patched;
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if units_active() {
+        return Patched::Done;
+    }
+    // The call sites' bytes, the vtable entries: compared before anything is written.
+    for c in &CALL_SITES {
+        // SAFETY: the caller's promise.
+        let found = unsafe { crate::resolution::matches(base, size, &c.site) };
+        if found != Patched::Done {
+            return found;
+        }
+        if call_target(c.site.at, c.site.bytes) != Some(c.target) {
+            return Patched::Failed("a call site does not call what it should");
+        }
+    }
+    let table = base + POOL_VTABLE;
+    for &(slot, old) in &VTABLE_SLOTS {
+        let at = table + 8 * slot;
+        if at + 8 > base + size {
+            return Patched::Failed("the vtable is outside the image");
+        }
+        // SAFETY: inside the mapped image (checked).
+        let value = unsafe { (at as *const u64).read_unaligned() } as usize;
+        // (the image keeps its preferred base in the file; a relocated one holds the base it was put at)
+        if value != base + old && value != 0x1_4000_0000 + old {
+            return Patched::Differs;
+        }
+    }
+    // The stubs, one after the other in memory of ours.
+    let mut code: Vec<u8> = Vec::new();
+    let mut at_stub: Vec<usize> = Vec::new();
+    let Some(mem) = code_near(base, 0x1000) else {
+        return Patched::Failed("no memory near the image for the stubs");
+    };
+    for c in &CALL_SITES {
+        while !code.len().is_multiple_of(16) {
+            code.push(0xcc);
+        }
+        at_stub.push(mem + code.len());
+        code.extend(stub_code(c.stub, (base + c.target) as u64));
+    }
+    let mut counters: Vec<usize> = Vec::new();
+    for (k, _) in VTABLE_SLOTS.iter().enumerate() {
+        while !code.len().is_multiple_of(16) {
+            code.push(0xcc);
+        }
+        counters.push(mem + code.len());
+        code.extend(counter_stub(k == 1));
+    }
+    if code.len() > 0x1000 {
+        return Patched::Failed("the stubs do not fit");
+    }
+    let mut calls: Vec<[u8; 5]> = Vec::new();
+    for (c, stub) in CALL_SITES.iter().zip(&at_stub) {
+        let Some(call) = rel_call(base + c.site.at, *stub) else {
+            return Patched::Failed("a stub is out of reach of its call site");
+        };
+        calls.push(call);
+    }
+    // SAFETY: our own page, just made, `code.len()` at most its size.
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), mem as *mut u8, code.len());
+        FlushInstructionCache(GetCurrentProcess(), mem as *const _, code.len());
+    }
+    let parts: Vec<(&Site, &[u8])> = CALL_SITES
+        .iter()
+        .zip(&calls)
+        .map(|(c, call)| (&c.site, call.as_slice()))
+        .collect();
+    // SAFETY: the caller's promise.
+    let done = unsafe { crate::resolution::write_together(base, size, &parts) };
+    if done != Patched::Done {
+        return done;
+    }
+    // The vtable (read-only data): the two counters.
+    for (&(slot, _), stub) in VTABLE_SLOTS.iter().zip(&counters) {
+        let at = table + 8 * slot;
+        let mut old = 0;
+        // SAFETY: inside the image (checked), made writable for the write and put back; nothing runs it yet.
+        unsafe {
+            if VirtualProtect(at as *const _, 8, PAGE_READWRITE, &mut old) == 0 {
+                return Patched::Failed("Windows would not make the vtable writable");
+            }
+            (at as *mut u64).write_unaligned(*stub as u64);
+            let mut was = 0;
+            VirtualProtect(at as *const _, 8, old, &mut was);
+        }
+    }
+    UNITS_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(
+        stubs = at_stub.len() + counters.len(),
+        code = format_args!("{mem:#x}"),
+        "target pool: the pool allocator counts in 16-byte units (offsets good to 64 GiB)"
+    );
+    Patched::Done
 }
 
 /// 64 KiB, the size of one of the title's physical pages.
@@ -241,7 +618,11 @@ pub const PAGE_ARRAY_SITES: [Site; 4] = [
 /// `TARPON_TARGET_PAGES_MB=<MiB>`: 1 to 4095, or `0` for the console's
 /// count; as [`asked`], in pages of 64 KiB.
 pub fn asked_pages(value: Option<&str>) -> Result<Asked, &'static str> {
-    asked(value).map_err(|_| "expected MiB, 1 to 4095 (the title counts their bytes in 32 bits), or 0 for the console's")
+    const WHY: &str = "expected MiB, 1 to 4095 (the title counts their bytes in 32 bits), or 0 for the console's";
+    match asked(value).map_err(|_| WHY)? {
+        Asked::Size(bytes) if bytes > LARGEST => Err(WHY),
+        other => Ok(other),
+    }
 }
 
 /// The pages for rendering `render` where the console has `console` pages
@@ -446,7 +827,7 @@ pub fn out_of_memory_note(
     }
     if allocator == TARGET_ALLOCATOR {
         note.push_str(
-            "; this is the render targets' pool: render fewer pixels (TARPON_RENDER_SCALE, TARPON_OUTPUT, TARPON_UPSCALER) or give it more (TARPON_TARGET_POOL_MB=<MiB>, 4095 at most)",
+            "; this is the render targets' pool: render fewer pixels (TARPON_RENDER_SCALE, TARPON_OUTPUT, TARPON_UPSCALER) or give it more (TARPON_TARGET_POOL_MB=<MiB>; above 4095 the allocator is moved to 16-byte units)",
         );
     }
     note
@@ -485,8 +866,14 @@ pub unsafe fn describe_stop(
         // SAFETY: inside the mapped image (checked), aligned.
         .then(|| unsafe {
             let fields = allocator as *const u64;
-            (fields.read() as usize == base + POOL_ALLOCATOR_TABLE)
-                .then(|| (fields.add(0x58 / 8).read(), fields.add(0x60 / 8).read()))
+            (fields.read() as usize == base + POOL_ALLOCATOR_TABLE).then(|| {
+                // (in 16-byte units once the allocator was moved to them)
+                let scale = if units_active() { 16 } else { 1 };
+                (
+                    fields.add(0x58 / 8).read() * scale,
+                    fields.add(0x60 / 8).read() * scale,
+                )
+            })
         })
         .flatten();
     let named = if inside { allocator - base } else { allocator };
@@ -517,6 +904,39 @@ pub unsafe fn describe_pages_stop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the supersampling switch can ask for: 1.2 and 1.25 fit the
+    /// title's 4 GiB pool by the 4K measurement, 1.5 and 2.0 do not (their
+    /// shared pages: 1.5 fits, 2.0 does not).
+    #[test]
+    fn supersampling_is_judged_by_the_measured_4k_use() {
+        let fit = |w, h| supersample_fit((w, h));
+        let (pool, ok, _, pages_ok) = fit(3840, 2160);
+        assert_eq!((pool / MIB, ok, pages_ok), (2537, true, true));
+        let (pool, ok, _, pages_ok) = fit(4608, 2592);
+        assert!(ok && pages_ok, "1.2: {} MiB", pool / MIB);
+        let (pool, ok, _, _) = fit(4800, 2700);
+        assert!(ok, "1.25: {} MiB", pool / MIB);
+        let (_, ok, pages, pages_ok) = fit(5760, 3240);
+        assert!(!ok, "1.5 does not fit the pool");
+        assert!(pages_ok, "1.5 fits the pages: {} MiB", pages / MIB);
+        let (_, ok, _, pages_ok) = fit(7680, 4320);
+        assert!(!ok && !pages_ok);
+    }
+
+    /// Above the console's render the pool and the pages are at their
+    /// ceilings from 1.2 on, and the pages stay below them to 1.5.
+    #[test]
+    fn the_pools_follow_the_supersampled_render() {
+        let render = (4608, 2592);
+        assert_eq!(grown(&SERIES_X, render), Some(LARGEST));
+        let pages = grown_pages(CONSOLE_PAGES.0, SERIES_X.renders, render).unwrap();
+        assert!(pages > PAGE_ARRAY_ROOM && pages < MOST_PAGES, "{pages}");
+        let pages = grown_pages(CONSOLE_PAGES.0, SERIES_X.renders, (5760, 3240)).unwrap();
+        assert!(pages < MOST_PAGES, "{pages}");
+        let pages = grown_pages(CONSOLE_PAGES.0, SERIES_X.renders, (7680, 4320)).unwrap();
+        assert_eq!(pages, MOST_PAGES);
+    }
 
     /// The counts compared are the consoles', and the one told is the one
     /// replaced.
@@ -640,7 +1060,10 @@ mod tests {
         assert_eq!(asked(Some("0")), Ok(Asked::Console));
         assert_eq!(asked(Some(" 3072 ")), Ok(Asked::Size(3072 * MIB)));
         assert_eq!(asked(Some("4095")), Ok(Asked::Size(LARGEST)));
-        assert!(asked(Some("4096")).is_err());
+        // Above 4095 the units are needed (`CALL_SITES`); up to 32 GiB are taken.
+        assert_eq!(asked(Some("8192")), Ok(Asked::Size(8192 * MIB)));
+        assert_eq!(asked(Some("32768")), Ok(Asked::Size(UNITS_LARGEST)));
+        assert!(asked(Some("32769")).is_err());
         assert!(asked(Some("-1")).is_err());
         assert!(asked(Some("4g")).is_err());
     }
@@ -760,4 +1183,89 @@ mod tests {
             assert_eq!(describe_stop(at, base, end, allocator, 100, 16), None);
         }
     }
+    /// Every redirected call site is a `call rel32` to the sub-allocator function the plan names, and the five
+    /// bytes compared are exactly those the call encodes.
+    #[test]
+    fn the_call_sites_call_the_sub_allocator() {
+        for c in &CALL_SITES {
+            assert_eq!(c.site.bytes.len(), 5, "{}", c.site.what);
+            assert_eq!(
+                call_target(c.site.at, c.site.bytes),
+                Some(c.target),
+                "{}",
+                c.site.what
+            );
+        }
+        // The six sites are distinct, and the two allocation sites share one stub kind.
+        let mut at: Vec<usize> = CALL_SITES.iter().map(|c| c.site.at).collect();
+        at.sort_unstable();
+        at.dedup();
+        assert_eq!(at.len(), 6);
+        assert_eq!(CALL_SITES[0].stub, Stub::Alloc);
+        assert_eq!(CALL_SITES[1].stub, Stub::Alloc);
+        assert_eq!(CALL_SITES[2].stub, Stub::ShiftRdx);
+        assert_eq!(CALL_SITES[3].stub, Stub::ShiftRdx);
+        assert_eq!((VTABLE_SLOTS[0].0, VTABLE_SLOTS[1].0), (12, 14));
+    }
+
+    /// A call to a stub, and back from it, is the rel32 the site needs; out of 2 GiB is refused.
+    #[test]
+    fn a_call_reaches_its_stub_within_two_gib() {
+        let call = rel_call(0x1000_0000, 0x0fff_0000).unwrap();
+        assert_eq!(call_target(0x1000_0000, &call), Some(0x0fff_0000));
+        assert!(rel_call(0x7fff_0000_0000, 0x1000).is_none());
+    }
+
+    /// The stubs: sizes and alignments to units (the size rounded up, an alignment under a unit being one),
+    /// offsets back to bytes (none stays none), counters shifted back; the original address is in the code.
+    #[test]
+    fn the_stubs_convert_to_units_and_back() {
+        let orig = 0x1122_3344_5566_7788u64;
+        let find = |c: &[u8], what: &[u8]| c.windows(what.len()).position(|w| w == what);
+        let alloc = stub_code(Stub::Alloc, orig);
+        // add rdx,15 ; shr rdx,4 ; shr r8,4 ; mov eax,1 ; cmovz r8,rax
+        assert_eq!(
+            &alloc[..21],
+            &[
+                0x48, 0x83, 0xc2, 0x0f, 0x48, 0xc1, 0xea, 0x04, 0x49, 0xc1, 0xe8, 0x04, 0xb8, 0x01,
+                0, 0, 0, 0x4c, 0x0f, 0x44, 0xc0
+            ]
+        );
+        let at = find(&alloc, &[0x48, 0xb8]).unwrap();
+        assert_eq!(alloc[at + 2..at + 10], orig.to_le_bytes());
+        assert_eq!(&alloc[at + 10..at + 12], &[0xff, 0xd0], "call rax");
+        // after the call: none (0xffffffff) is compared, else shl rax,4; the frame is put back; ret
+        assert_eq!(
+            &alloc[at + 12..],
+            &[
+                0xb9, 0xff, 0xff, 0xff, 0xff, 0x48, 0x39, 0xc8, 0x74, 0x04, 0x48, 0xc1, 0xe0, 0x04,
+                0x48, 0x83, 0xc4, 0x28, 0xc3
+            ]
+        );
+        // the frame opened before the call keeps the stack aligned and gives the callee its shadow space
+        assert_eq!(&alloc[21..25], &[0x48, 0x83, 0xec, 0x28]);
+        let free = stub_code(Stub::ShiftRdx, orig);
+        assert_eq!(&free[..4], &[0x48, 0xc1, 0xea, 0x04]);
+        assert_eq!(&free[free.len() - 2..], &[0xff, 0xe0], "a jump, the caller's return stays");
+        let size = stub_code(Stub::Size, orig);
+        assert_eq!(&size[..4], &[0x49, 0xc1, 0xe8, 0x04]);
+        assert!(find(&size, &[0x89, 0xc0, 0x48, 0xc1, 0xe0, 0x04]).is_some());
+        let largest = stub_code(Stub::Largest, orig);
+        assert!(find(&largest, &[0x48, 0xc1, 0xe0, 0x04, 0x48, 0x83, 0xc4, 0x28, 0xc3]).is_some());
+        let used = counter_stub(false);
+        assert_eq!(used, [0x48, 0x8b, 0x41, 0x58, 0x48, 0xc1, 0xe0, 0x04, 0xc3]);
+        let free = counter_stub(true);
+        assert_eq!(
+            free,
+            [0x48, 0x8b, 0x41, 0x60, 0x48, 0x2b, 0x41, 0x58, 0x48, 0xc1, 0xe0, 0x04, 0xc3]
+        );
+    }
+
+    /// The out-of-memory note reads the counters as units when the allocator was moved to them.
+    #[test]
+    fn units_scale_the_pool_counters_in_the_note() {
+        assert_eq!(UNITS_LARGEST / 16, 2u64 << 30, "32 GiB in 16-byte units is 2^31, inside 32 bits");
+        assert!(UNITS_LARGEST / 16 < u64::from(u32::MAX));
+    }
 }
+

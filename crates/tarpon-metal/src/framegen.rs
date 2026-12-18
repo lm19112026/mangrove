@@ -109,9 +109,14 @@ pub struct Args {
     pub moved: f32,
     /// The motion texture's size.
     pub motion_size: [u32; 2],
+    /// The region of the depth texture a snapshot is made from: `render`
+    /// unless the title rendered more pixels than the snapshot has
+    /// (supersampling: the snapshot is at the output's size, its depth taken
+    /// from the render's pixels at the centres of the areas they stand for).
+    pub src_render: [u32; 2],
 }
 
-const _: () = assert!(size_of::<Args>() == 56);
+const _: () = assert!(size_of::<Args>() == 64);
 
 /// Larger depth is nearer (FidelityFX's inverted depth).
 pub const DEPTH_INVERTED: u32 = 1;
@@ -132,6 +137,7 @@ impl Args {
             still: 1.5 / 255.0,
             moved: 0.75,
             motion_size: render,
+            src_render: render,
         }
     }
 }
@@ -163,6 +169,7 @@ pub struct Kernels {
     split: Handle,
     ui_over: Handle,
     unjitter: Handle,
+    ssaa_down: Handle,
 }
 
 impl Kernels {
@@ -208,6 +215,7 @@ impl Kernels {
                 split: pso(c"fg_split")?,
                 ui_over: pso(c"fg_ui_over")?,
                 unjitter: pso(c"fx_unjitter")?,
+                ssaa_down: pso(c"fx_ssaa_down")?,
             })
         })();
         // SAFETY: `library` was retained by `Winemetal::library` or
@@ -447,7 +455,7 @@ pub struct Pack {
     pub depth_format: u32,
     pub motion: Handle,
     pub snapshot: Handle,
-    /// `render`, `motion_scale`, `motion_size` and `flags` are used.
+    /// `render`, `src_render`, `motion_scale`, `motion_size` and `flags` are used.
     pub args: Args,
 }
 
@@ -621,6 +629,52 @@ pub unsafe fn encode_ui_over(
     e.texture(2, made);
     e.texture(3, out);
     e.dispatch(args.out_size);
+    e.end();
+}
+
+/// `fx_ssaa_down`'s arguments.
+#[repr(C)]
+struct SsaaArgs {
+    out_size: [u32; 2],
+    src_size: [u32; 2],
+    gamma: u32,
+    pad: u32,
+}
+
+/// Encodes the supersampling downsample into `cmdbuf`: the picture `src`
+/// (the region `src_size` from its origin) to `dst` (`out_size`, writable)
+/// as the exact mean of the area each output pixel covers
+/// ([`crate::ssaa::weights`] is the same arithmetic). `gamma`: the values are
+/// display-coded and averaged as light ([`crate::ssaa::gamma_coded`]).
+///
+/// # Safety
+/// As [`encode_pack`]; `src` readable and at least `src_size`, `dst`
+/// writable and at least `out_size`, of compatible formats.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn encode_ssaa_down(
+    wm: &Winemetal,
+    k: &Kernels,
+    cmdbuf: Handle,
+    fence: Handle,
+    src: Handle,
+    dst: Handle,
+    src_size: [u32; 2],
+    out_size: [u32; 2],
+    gamma: bool,
+) {
+    let a = SsaaArgs {
+        out_size,
+        src_size,
+        gamma: u32::from(gamma),
+        pad: 0,
+    };
+    // SAFETY: by the caller.
+    let e = unsafe { Encoder::new(wm, cmdbuf, fence) };
+    e.pipeline(k.ssaa_down, GROUP);
+    e.bytes(std::ptr::from_ref(&a).cast(), size_of::<SsaaArgs>() as u64);
+    e.texture(0, src);
+    e.texture(1, dst);
+    e.dispatch(out_size);
     e.end();
 }
 

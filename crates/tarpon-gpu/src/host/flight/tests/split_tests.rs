@@ -533,3 +533,70 @@ fn unlinked_queues_run_at_once_in_one_flight() {
         );
     }
 }
+
+/// Cut flights launched on `tarpon-launch` (`TARPON_SPLIT_ASYNC_LAUNCH=1`)
+/// with the plan worked out by the submitting thread: the same reads and
+/// the same cuts as launched on the submitting thread.
+struct SplitAsync {
+    prev_async: u8,
+    prev_split: u8,
+}
+
+impl SplitAsync {
+    fn on() -> SplitAsync {
+        SplitAsync {
+            prev_async: TEST_ASYNC_LAUNCH.swap(2, Ordering::AcqRel),
+            prev_split: TEST_SPLIT_ASYNC_LAUNCH.swap(2, Ordering::AcqRel),
+        }
+    }
+}
+
+impl Drop for SplitAsync {
+    fn drop(&mut self) {
+        if let Some(h) = host() {
+            h.finish_flight_now();
+        }
+        wait_all_launched();
+        TEST_ASYNC_LAUNCH.store(self.prev_async, Ordering::Release);
+        TEST_SPLIT_ASYNC_LAUNCH.store(self.prev_split, Ordering::Release);
+    }
+}
+
+/// Runs `body` with the switch on and says whether `tarpon-launch` took a
+/// cut flight meanwhile: it must, wherever the flights are cut.
+fn with_split_async(body: impl FnOnce()) {
+    let _on = SplitAsync::on();
+    let before = split::ASYNC_TOTAL.load(Ordering::Acquire);
+    body();
+    if host().is_some() && crate::host::gpu_copies::async_queue() {
+        assert!(
+            split::ASYNC_TOTAL.load(Ordering::Acquire) > before,
+            "the cut flights went to tarpon-launch with their plan"
+        );
+    }
+}
+
+#[test]
+fn compute_waits_for_a_graphics_write_behind_a_title_fence_launched_async() {
+    with_split_async(|| reader_waits_for_the_writer(false, Link::Fence));
+}
+
+#[test]
+fn graphics_waits_for_a_compute_write_behind_a_title_fence_launched_async() {
+    with_split_async(|| reader_waits_for_the_writer(true, Link::Fence));
+}
+
+#[test]
+fn compute_waits_for_a_graphics_bottom_of_pipe_value_launched_async() {
+    with_split_async(|| reader_waits_for_the_writer(false, Link::Value));
+}
+
+#[test]
+fn graphics_waits_for_a_compute_bottom_of_pipe_value_launched_async() {
+    with_split_async(|| reader_waits_for_the_writer(true, Link::Value));
+}
+
+#[test]
+fn unlinked_queues_run_at_once_in_one_flight_launched_async() {
+    with_split_async(unlinked_queues_run_at_once_in_one_flight);
+}

@@ -274,6 +274,8 @@ mod container;
 #[cfg(all(test, windows))]
 mod crosslane_tests;
 #[cfg(all(test, windows))]
+mod depth_bounds_tests;
+#[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(all(test, windows))]
 mod dual_source_tests;
@@ -305,12 +307,15 @@ pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
 pub use records_abi::*;
 pub use rect::{rectangle_gs, right_angle};
+pub use shader::{LEAF_TABLE_VIEW, tlas_slot_index, tlas_slot_index_of_base};
 #[cfg(test)]
 mod bounds_tests;
 #[cfg(all(test, windows))]
 mod memory_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod msc_tests;
+#[cfg(test)]
+mod pair_tests;
 #[cfg(test)]
 mod real_programs;
 #[cfg(test)]
@@ -355,9 +360,9 @@ pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
     ATOMIC_LOCKS_GAVE_UP_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
-    VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES,
-    VIEW_WRITES_BYTES,
+    ROOT_CBV_SPACE, SAMPLER_SPACE, TLAS_VIEW, TLAS_VIEW_COUNT, USER_DATA_SPACE, VIEW_INTEGER,
+    VIEW_MARK_NONE, VIEW_MARKS, VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES,
+    VIEW_WRITE_BITS, VIEW_WRITES, VIEW_WRITES_BYTES,
 };
 
 /// Whether compute programs with console lanes in groups larger than one host
@@ -623,6 +628,16 @@ pub const ROOT_VIEW_OFFSET: u32 = 4;
 /// outside EXEC from the entry on (`structure::structure_limited`).
 /// After DexNom's fork bc3cd4b0.
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of the three user-data dwords of a pixel program
+/// translated with [`Options::depth_bounds`], which the host fills at each
+/// draw. [`UserData::dword`] 0: the heap index of a shader view of the depth
+/// buffer the draw tests against (`Texture2D<float>`, depth in the first
+/// channel); 1 and 2: the bits of the minimum and the maximum the title
+/// set with `OMSetDepthBounds`. A pixel whose stored depth is outside
+/// `[minimum, maximum]` (or NaN) is discarded before the program runs,
+/// as the hardware test does (D3D12 compares the depth already in the
+/// buffer, not the fragment's).
+pub const USER_DEPTH_BOUNDS: u32 = 0x107;
 
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1029,6 +1044,16 @@ pub mod halves_exchange {
 /// How a translation is made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
+    /// Replace each traversal loop around `image_bvh*_intersect_ray` by an any-hit
+    /// ray query (`crate::rtlower`); the host binds the top-level structure at
+    /// [`TLAS_VIEW`]. A program with no such loop, or one whose loop is not
+    /// of the known shape, is translated as before.
+    pub rt_query: bool,
+    /// With [`Options::rt_query`] (`TARPON_RT_ALPHA`): a program is lowered onto the candidate loop first (every
+    /// triangle a candidate, the title's own leaf code deciding alpha, culling, masks and instance flags); the
+    /// forced-opaque ray query (`crate::rtlower`, which commits alpha-tested geometry as solid) only for programs the
+    /// candidate loop cannot take.
+    pub rt_alpha: bool,
     /// Writes through buffer views mark the pages they write (module notes,
     /// "Write marks"; which writes: [`Options::write_marks`]) and reads of
     /// texture views from the heap itself their slots ("Read marks"); the
@@ -1120,6 +1145,15 @@ pub struct Options {
     /// or not at all. The translation differs, so the shader cache keys on
     /// it.
     pub halves_wide_meet: bool,
+    /// With [`Options::halves_rendezvous`]: a console wave64 program whose
+    /// group is several console waves, that the per-lane form refuses at a
+    /// cross-half read the halves cannot make by themselves, is tried in
+    /// whole-wave control flow (`lower::retry`, as a group of one console
+    /// wave is) with each console wave's two halves waiting for each other
+    /// on group-shared memory (`lower::pair`) where the group's waves are
+    /// not together, since a group barrier needs them all. The translation
+    /// differs, so the shader cache keys on it.
+    pub halves_paired: bool,
     /// With [`Options::halves_rendezvous`] and the three meets: a console
     /// wave64 program in 32-lane halves keeps its own control flow (real
     /// branches, each lane on its path) instead of the lockstep
@@ -1141,6 +1175,11 @@ pub struct Options {
     /// allow-list (`tarpon-gpu`'s `shader2`); the translation differs, so
     /// the shader cache keys on it.
     pub halves_exchange: u8,
+    /// A pixel program discards the pixels whose depth already in the depth
+    /// buffer lies outside the bounds [`USER_DEPTH_BOUNDS`] gives: the depth
+    /// bounds test for a host without one. Pixel programs only; the
+    /// translation differs, so the shader cache keys on it.
+    pub depth_bounds: bool,
     /// A compute program of one dimension reads
     /// [`USER_DISPATCH_THREADS_X`]: the console never starts the lanes past
     /// a dispatch's count of threads. They leave at once where no lane
@@ -1393,6 +1432,101 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     translate_with(container, Options::default())
 }
 
+/// Whether any program of `container` has a BVH node test (`image_bvh*`): the only containers
+/// `Options::rt_query` can change. A cheap decode, no analysis.
+pub fn has_bvh_walk(container: &[u8]) -> bool {
+    let Ok(c) = crate::Container::parse(container) else {
+        return false;
+    };
+    let Some(part) = c.part(crate::FourCC::DXIL).or(c.part(crate::FourCC::ACCC)) else {
+        return false;
+    };
+    let Ok(programs) = crate::native_programs(part.data) else {
+        return false;
+    };
+    programs.iter().any(|n| {
+        crate::gfx10::decode(&n.patched_code()).is_ok_and(|code| {
+            code.iter()
+                .any(|i| i.name().is_some_and(|x| x.starts_with("image_bvh")))
+        })
+    })
+}
+
+/// Whether `container`'s program has a traversal loop that `Options::rt_query`
+/// replaces by a ray query (`crate::rtlower`): the shape is known and the rewrite
+/// succeeds. A translation costs more; this is the analysis alone.
+pub fn rt_query_applies(container: &[u8]) -> bool {
+    rt_query_check(container).is_ok()
+}
+
+/// [`rt_query_applies`] with the reason it does not: the refusal's words.
+pub fn rt_query_check(container: &[u8]) -> Result<(), String> {
+    let prep = prepare(container).map_err(|e| format!("not analysed: {e}"))?;
+    if crate::rtlower::replace_traces(&prep.p).is_ok() {
+        return Ok(());
+    }
+    // The candidate loop counts only when the program it makes emits as the host translates it (waves of 32).
+    let q = crate::rtcand::lower_candidates(&prep.p).map_err(|e| e.to_string())?;
+    let options = Options {
+        host_wave32: true,
+        narrow_waves: true,
+        rt_query: true,
+        ..Options::default()
+    };
+    emit_lowered(&prep, &q, options)
+        .map(|_| ())
+        .map_err(|e| format!("the candidate loop does not emit: {e:?}"))
+}
+
+/// Emits `q`, a rewrite of the prepared program (`rtlower`, `rtcand`).
+fn emit_lowered(
+    prep: &Prepared,
+    q: &crate::ir::Program,
+    options: Options,
+) -> Result<HostShader, ShaderError> {
+    let st = structure::structure(q)?;
+    let res = resource::track(q, &prep.native.layout, prep.native.stage, Some(&st))?;
+    emit_pruned(
+        &EmitInput {
+            c: &prep.c,
+            native: &prep.native,
+            p: q,
+            st: &st,
+            io: &prep.io,
+            res: &res,
+        },
+        options,
+        None,
+    )
+}
+
+fn rt_verdict_key(container: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    container.hash(&mut h);
+    h.finish()
+}
+
+static RT_VERDICTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn note_rt_verdict(container: &[u8], verdict: String) {
+    RT_VERDICTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(rt_verdict_key(container), verdict);
+}
+
+/// What the translation with `rt_query` made of `container`: "lowered (...)" or "plain walk (reasons)"; `None` when it
+/// was not translated that way. The log line of every walk program is made from it.
+pub fn rt_verdict(container: &[u8]) -> Option<String> {
+    RT_VERDICTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&rt_verdict_key(container))
+        .cloned()
+}
+
 /// [`translate`] made as `options` say.
 pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
     translate_with_features(container, options).0
@@ -1409,6 +1543,49 @@ pub fn translate_with_features(
 ) -> (Result<HostShader, ShaderError>, Features) {
     features::scoped(|| {
         let prep = prepare(container)?;
+        // A traversal replaced by a ray query: the program is rebuilt without the loop.
+        if options.rt_query {
+            let run = |q: &crate::ir::Program| emit_lowered(&prep, q, options);
+            let mut why: Vec<String> = Vec::new();
+            if options.rt_alpha {
+                match crate::rtcand::lower_candidates_alpha(&prep.p) {
+                    Ok(q) => match run(&q) {
+                        Ok(host) => {
+                            note_rt_verdict(
+                                container,
+                                "lowered (candidate loop, alpha-exact)".into(),
+                            );
+                            return Ok(host);
+                        }
+                        Err(e) => why.push(format!("alpha candidate form not emitted: {e}")),
+                    },
+                    Err(e) => why.push(format!("alpha candidate loop: {e}")),
+                }
+            }
+            match crate::rtlower::replace_traces(&prep.p) {
+                Ok(q) => match run(&q) {
+                    Ok(host) => {
+                        note_rt_verdict(container, "lowered (ray query: any-hit/closest)".into());
+                        return Ok(host);
+                    }
+                    Err(e) => why.push(format!("ray query not emitted: {e}")),
+                },
+                Err(e) => why.push(format!("no known ray-query shape: {e}")),
+            }
+            // One that has no known shape for it runs on Metal's candidates (`rtcand`), the title's leaf code
+            // staying; a program whose candidate form cannot be emitted is translated as it was.
+            match crate::rtcand::lower_candidates(&prep.p) {
+                Ok(q) => match run(&q) {
+                    Ok(host) => {
+                        note_rt_verdict(container, "lowered (candidate loop)".into());
+                        return Ok(host);
+                    }
+                    Err(e) => why.push(format!("candidate form not emitted: {e}")),
+                },
+                Err(e) => why.push(format!("candidate loop: {e}")),
+            }
+            note_rt_verdict(container, format!("plain walk ({})", why.join("; ")));
+        }
         emit_pruned(
             &EmitInput {
                 c: &prep.c,
@@ -1682,9 +1859,11 @@ fn emit_pruned(
         halves_first_meet: options.halves_first_meet,
         halves_reduce_meet: options.halves_reduce_meet,
         halves_wide_meet: options.halves_wide_meet,
+        halves_paired: options.halves_paired,
         halves_free_flow: options.halves_free_flow,
         bounds_proof: options.bounds_proof,
         halves_exchange: options.halves_exchange,
+        depth_bounds: options.depth_bounds,
     };
     let (literal, limits) = (!options.disable_literal_halves, options.thread_limits);
     let (l, heap_index_sources) = match lower::lower_limited(
@@ -1874,6 +2053,51 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod tests {
+    /// The three meshes that stay over Metal's 32 KiB after packing alone
+    /// (60f97463, 72da0ba1, 8a621a22) fit with every pixel shader the
+    /// 2026-12-14 run paired them with, once the outputs the pixel shader
+    /// never reads are dropped (`translate_linked`). Real programs from the
+    /// capture cache; skipped when it is absent.
+    #[test]
+    fn the_over_limit_meshes_of_the_title_fit_with_their_pixel_shaders() {
+        let dir = std::env::var("TARPON_RT_CONTAINERS").unwrap_or_else(|_| {
+            format!(
+                "{}/Library/Caches/tarpon-captures/rtcap1/containers",
+                std::env::var("HOME").unwrap_or_default()
+            )
+        });
+        let load = |hash: &str| std::fs::read(format!("{dir}/{hash}.cdxil")).ok();
+        let pairs = [
+            ("60f9746372f4ad2d", "db07933e964ee6d6"),
+            ("8a621a22094767f3", "db07933e964ee6d6"),
+            ("72da0ba1efaec1e0", "f337b57e3bff37d6"),
+            ("72da0ba1efaec1e0", "52f3df4aa5649b6a"),
+        ];
+        let mut ran = 0;
+        for (ms, ps) in pairs {
+            let (Some(m), Some(p)) = (load(ms), load(ps)) else {
+                eprintln!("{ms}/{ps}: no container, skipped");
+                continue;
+            };
+            let alone = super::translate(&m).unwrap_or_else(|e| panic!("{ms}: {e}"));
+            assert!(
+                super::over_limit_mesh_output_bytes(&alone.dxil).is_some(),
+                "{ms} is no longer over the limit alone"
+            );
+            let (linked, pixel) = super::translate_linked(&m, Some(&p), super::Options::default())
+                .unwrap_or_else(|e| panic!("{ms} with {ps}: {e}"));
+            let bytes = super::metal_mesh_output_bytes(&linked.dxil).unwrap();
+            assert!(
+                bytes <= super::METAL_MESH_OUTPUT_BYTES,
+                "{ms} with {ps}: {bytes} B"
+            );
+            assert!(pixel.is_some());
+            eprintln!("{ms} with {ps}: {bytes} B");
+            ran += 1;
+        }
+        eprintln!("{ran} pairs checked");
+    }
+
     /// The loop-cap barrier refusal is off unless the switch says `1`.
     #[test]
     fn the_cap_barrier_refusal_is_opt_in() {

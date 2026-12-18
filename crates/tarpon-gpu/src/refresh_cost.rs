@@ -612,8 +612,92 @@ pub(crate) struct ProtectHold<'a> {
     held: Option<(Instant, ProtectSite)>,
 }
 
+/// `TARPON_PROTECT_LANDING_FIRST` (on by default, `0` turns it off): a landing's guard
+/// syscalls (its copy-backs' re-guards, the refreshes it runs) take
+/// `PROTECT_SYSCALL` before the other threads' (texture takes, heap
+/// refreshes, the preparation's): those wait while a landing waits for it
+/// (at most [`LANDING_FIRST_MAX_US`] a call, so none starves). Nothing but
+/// the order of independent syscalls changes. The GPU of the next flight is
+/// waiting on the landing's signal while it runs (best-q6-rt: 8 landings a
+/// real frame, `PROTECT_SYSCALL` waited 150 ms of a second beside 190 held).
+pub(crate) fn landing_first_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on_by_default("TARPON_PROTECT_LANDING_FIRST");
+        if on {
+            tracing::info!("TARPON_PROTECT_LANDING_FIRST=1: a landing's guard syscalls go before the other threads'");
+        }
+        on
+    })
+}
+
+/// The longest a thread yields to waiting landings for one call, in
+/// microseconds.
+const LANDING_FIRST_MAX_US: u32 = 2_000;
+
+/// Landings waiting for `PROTECT_SYSCALL`.
+static LANDERS_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    /// This thread is landing a flight whose GPU is done.
+    static LANDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the calling thread as landing until dropped (`landing_first_enabled`).
+pub(crate) struct LandingFirst(bool);
+
+pub(crate) fn landing_first() -> LandingFirst {
+    let on = landing_first_enabled();
+    if on {
+        LANDING.with(|l| l.set(true));
+    }
+    LandingFirst(on)
+}
+
+impl Drop for LandingFirst {
+    fn drop(&mut self) {
+        if self.0 {
+            LANDING.with(|l| l.set(false));
+        }
+    }
+}
+
+/// Before taking the lock: a landing announces itself, the others give way
+/// while one waits. Returns whether the caller is a landing to un-announce.
+fn priority_before() -> bool {
+    use std::sync::atomic::Ordering::AcqRel;
+    if !landing_first_enabled() {
+        return false;
+    }
+    if LANDING.with(std::cell::Cell::get) {
+        LANDERS_WAITING.fetch_add(1, AcqRel);
+        return true;
+    }
+    // The bound is measured on the clock: under Wine a 50 us sleep can take
+    // a millisecond or more, so counting 50 us a turn would stretch the wait.
+    let began = std::time::Instant::now();
+    let bound = std::time::Duration::from_micros(u64::from(LANDING_FIRST_MAX_US));
+    while LANDERS_WAITING.load(std::sync::atomic::Ordering::Acquire) > 0 && began.elapsed() < bound {
+        std::thread::sleep(std::time::Duration::from_micros(50));
+    }
+    false
+}
+
+fn priority_after(announced: bool) {
+    if announced {
+        LANDERS_WAITING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// Takes `m` for `site`; timed only with `TARPON_REFRESH_COST=1`.
 pub(crate) fn lock_protect(m: &std::sync::Mutex<()>, site: ProtectSite) -> ProtectHold<'_> {
+    let announced = priority_before();
+    let held = lock_protect_timed(m, site);
+    priority_after(announced);
+    held
+}
+
+fn lock_protect_timed(m: &std::sync::Mutex<()>, site: ProtectSite) -> ProtectHold<'_> {
     let cost = on();
     // `TARPON_HITCH_PROF=1` times the waits and holds too.
     if !cost && !crate::hitch::prof_on() {

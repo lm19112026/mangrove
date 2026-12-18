@@ -60,6 +60,10 @@ pub fn run(
         tarpon_hle::modules::xmem::low_guards::install();
     }
     let cfg = tarpon_core::Config::load()?;
+    if execute {
+        // Switches set that nothing in this build reads.
+        crate::env_check::warn();
+    }
     // Before the import registry is first used: it holds the module only
     // when the host's FidelityFX serves.
     tarpon_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());
@@ -213,7 +217,7 @@ pub fn run(
     #[cfg(windows)]
     if tarpon_loader::hang_stacks::wanted() {
         tarpon_loader::hang_stacks::arm(image.base());
-        tarpon_gpu::add_hang_reporter(tarpon_loader::hang_stacks::report);
+        tarpon_gpu::add_hang_stack_reporter(tarpon_loader::hang_stacks::report);
         if std::env::var_os("TARPON_HANG_DUMP").is_some_and(|v| v == "1") {
             println!("hang stacks    armed: the hang watchdog unwinds every thread");
         } else {
@@ -391,6 +395,62 @@ pub fn run(
                 1250 * k
             ),
             Err(why) => println!("map budget     not applied: {why}"),
+        }
+    }
+    // How far the title draws its detailed models (tarpon_loader::lod_distance);
+    // off unless asked for.
+    #[cfg(windows)]
+    if let Ok(spec) = std::env::var(tarpon_loader::lod_distance::SWITCH) {
+        match tarpon_loader::lod_distance::parse(&spec) {
+            Some(m) => match tarpon_loader::lod_distance::patch(image.base() as u64, m) {
+                Ok(line) => println!("lod distance   {line}"),
+                Err(why) => println!("lod distance   not applied: {why}"),
+            },
+            None => println!(
+                "lod distance   not applied: {spec:?} is not 1000 to 8000 (metres)"
+            ),
+        }
+    }
+    // The title's live settings logged after its apply function
+    // (tarpon_loader::settings_dump); off unless asked for.
+    #[cfg(windows)]
+    {
+        let dump = tarpon_loader::settings_dump::wanted(
+            std::env::var(tarpon_loader::settings_dump::SWITCH)
+                .ok()
+                .as_deref(),
+        );
+        let pokes = match std::env::var(tarpon_loader::settings_dump::SET_SWITCH) {
+            Ok(spec) => match tarpon_loader::settings_dump::parse_pokes(&spec) {
+                Ok(p) => p,
+                Err(why) => {
+                    println!("settings set   not applied: {why}");
+                    Vec::new()
+                }
+            },
+            Err(_) => Vec::new(),
+        };
+        let quality = match std::env::var("TARPON_QUALITY") {
+            Ok(spec) => match tarpon_loader::quality::plan(&spec) {
+                Ok(p) => p,
+                Err(why) => {
+                    println!("quality        not applied: {why}");
+                    Vec::new()
+                }
+            },
+            Err(_) => Vec::new(),
+        };
+        if dump || !pokes.is_empty() || !quality.is_empty() {
+            println!(
+                "settings dump  {}",
+                tarpon_loader::settings_dump::install(
+                    image.base() as u64,
+                    image.info().size_of_image,
+                    dump,
+                    pokes,
+                    quality
+                )
+            );
         }
     }
     // Small changes to the title's code from a file outside the repository

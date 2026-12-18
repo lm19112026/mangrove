@@ -23,17 +23,24 @@ use std::ffi::{c_char, c_void};
 
 pub mod encoding;
 pub mod external;
+pub mod frame_rates;
 #[cfg(windows)]
 pub mod framegen;
 pub mod fx;
+pub mod gpu_guard;
 pub mod interpolator;
 #[cfg(windows)]
 pub mod mvfg;
+pub mod preencode;
+pub mod preencode2;
+pub mod rtprobe;
 pub mod present;
+pub mod protprobe;
 pub mod quarantine;
 pub mod quit_drain;
 pub mod render;
 pub mod shutdown_signal;
+pub mod ssaa;
 pub mod tghint;
 pub mod va_ledger;
 
@@ -1319,6 +1326,15 @@ pub struct Msc {
     thread_cpu: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
     /// The native HUD: `None` from an older tarponmsc.
     hud: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+    /// Ray tracing on Metal's acceleration structures: `None` from an older
+    /// tarponmsc.
+    rt: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+    /// Textures made without GPU-optimized contents
+    /// ([`Msc::plain_texture`]): `None` from an older tarponmsc.
+    plain_texture: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+    /// The protect probe's thread sampler and shared counters
+    /// ([`protprobe`]): `None` from an older tarponmsc.
+    protprobe: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
 }
 
 /// A request about the pipeline archive (`crates/tarponmsc-unix`'s
@@ -1556,6 +1572,54 @@ struct SourceParams {
 }
 
 const _: () = assert!(size_of::<SourceParams>() == 280);
+
+/// A texture made without GPU-optimized contents (`crates/tarponmsc-unix`'s
+/// `plain::PlainTextureParams`, field for field): see [`Msc::plain_texture`].
+#[repr(C)]
+pub struct PlainTextureParams {
+    pub device: u64,
+    pub texture_type: u32,
+    pub pixel_format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub array_length: u32,
+    pub mips: u32,
+    pub samples: u32,
+    pub usage: u32,
+    /// 1: `allowGPUOptimizedContents = NO`.
+    pub plain: u32,
+    pub options: u64,
+    pub texture: u64,
+    pub gpu_resource_id: u64,
+    pub error: [u8; 256],
+}
+
+const _: () = assert!(size_of::<PlainTextureParams>() == 328);
+
+impl PlainTextureParams {
+    /// The request for a plain texture of `info` (its `bits` unpacked as
+    /// [`TextureInfo::bits`] packs them) on `device`.
+    pub fn of(device: Handle, info: &TextureInfo) -> PlainTextureParams {
+        PlainTextureParams {
+            device,
+            texture_type: info.bits & 0xff,
+            pixel_format: info.pixel_format,
+            width: info.width,
+            height: info.height,
+            depth: info.depth,
+            array_length: info.array_length,
+            mips: (info.bits >> 8) & 0xff,
+            samples: (info.bits >> 16) & 0xff,
+            usage: (info.bits >> 24) & 0xff,
+            plain: 1,
+            options: info.options,
+            texture: 0,
+            gpu_resource_id: 0,
+            error: [0; 256],
+        }
+    }
+}
 
 impl Default for SizeParams {
     fn default() -> Self {
@@ -1915,6 +1979,9 @@ pub mod hud_op {
     pub const UPDATE: u32 = 1;
     pub const DETACH: u32 = 2;
     pub const QUERY: u32 = 3;
+    /// The picture rows' text: `view` is the address of the bytes and `detail`
+    /// their length. A tarponmsc from before this op answers with an error.
+    pub const INFO: u32 = 4;
 }
 
 /// `HudParams::state` on the way back.
@@ -2070,6 +2137,201 @@ struct ConvertParams {
 
 const _: () = assert!(size_of::<ConvertParams>() == 320);
 
+/// The tarponmsc protocol this side was built for: the number of the newest
+/// unix call and the parameter blocks' layouts as of it. Rule for every
+/// change: calls and blocks only grow (a new call number, fields appended at
+/// the end of a block); a block that must change otherwise gets a new call.
+/// So an older tarponmsc lacks calls (their `Option`s are `None`) and a
+/// newer one serves an older caller unchanged; this word is only logged.
+pub const MSC_PROTOCOL: u32 = 4;
+
+/// One geometry job of a ray-tracing build (`crates/tarponmsc-unix`'s
+/// `rt_call::RtJob`, field for field).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RtJob {
+    pub vertex_va: u64,
+    pub index_va: u64,
+    pub vertex_stride: u32,
+    pub vertex_format: u32,
+    pub vertex_count: u32,
+    pub index_format: u32,
+    pub index_count: u32,
+    pub pad: u32,
+    pub transform_va: u64,
+}
+
+/// One ray-tracing request (`crates/tarponmsc-unix`'s `rt_call::RtParams`,
+/// field for field); see [`Msc::rt`].
+#[repr(C)]
+pub struct RtParams {
+    pub op: u32,
+    pub flags: u32,
+    pub error: [u8; 256],
+    pub device: u64,
+    pub segments: *const u64,
+    pub segment_count: u32,
+    pub arena_count: u32,
+    pub arena: *const u64,
+    pub jobs: *const RtJob,
+    pub job_count: u32,
+    pub budget_ms: u32,
+    pub out_status: *mut u32,
+    pub structure: u64,
+    pub resource_id: u64,
+    pub triangles: u64,
+    pub size: u64,
+    pub off: u32,
+    pub pad: u32,
+    pub builds: u64,
+    pub left_out: u64,
+    pub cmdbuf: u64,
+    pub fence: u64,
+    pub dest: u64,
+    pub source: u64,
+    pub header: u64,
+    pub header_va: u64,
+    pub slots: *const u64,
+    pub slot_count: u32,
+    pub pad2: u32,
+}
+
+/// [`RtParams`]' and [`RtJob`]'s sizes, asserted by the unix side too.
+pub const RT_PARAMS_SIZE: usize = 440;
+pub const RT_JOB_SIZE: usize = 48;
+const _: () = assert!(size_of::<RtParams>() == RT_PARAMS_SIZE);
+const _: () = assert!(size_of::<RtJob>() == RT_JOB_SIZE);
+
+/// `RtParams::op` values.
+pub mod rt_op {
+    pub const INIT: u32 = 1;
+    pub const BUILD: u32 = 2;
+    pub const RELEASE: u32 = 3;
+    pub const STATUS: u32 = 4;
+    pub const ENCODE: u32 = 5;
+    pub const ENCODE_TOP: u32 = 6;
+    pub const ENCODE_LEAF: u32 = 7;
+    pub const ENCODE_INSTANCES: u32 = 8;
+    /// Encode the requests an `ENCODE` with the `DEFER` flag (16) kept for `cmdbuf`.
+    pub const FLUSH: u32 = 9;
+    /// Encode the leaf directories the `ENCODE_LEAF` requests with the `DEFER` flag kept.
+    pub const FLUSH_LEAVES: u32 = 10;
+    /// `TARPON_RT_PREENCODE=2`: the encodes of `cmdbuf` between `PRE_BEGIN` and `PRE_END` are journaled; `PRE_END`
+    /// answers `pad` 1 where the piece left deferred work open and `triangles` the journal's entries;
+    /// `PRE_ADOPT` (the oldest outstanding one) keeps the pre-encode, `PRE_ABORT` (the newest) undoes it.
+    pub const PRE_BEGIN: u32 = 11;
+    pub const PRE_END: u32 = 12;
+    pub const PRE_ADOPT: u32 = 13;
+    pub const PRE_ABORT: u32 = 14;
+    /// Encode the exact top-level builds the `ENCODE_TOP` requests with the `TOP_DEFER` flag (32) kept for `cmdbuf`.
+    pub const FLUSH_TOPS: u32 = 15;
+}
+
+impl RtParams {
+    pub fn new(op: u32) -> RtParams {
+        RtParams {
+            op,
+            flags: 0,
+            error: [0; 256],
+            device: 0,
+            segments: std::ptr::null(),
+            segment_count: 0,
+            arena_count: 0,
+            arena: std::ptr::null(),
+            jobs: std::ptr::null(),
+            job_count: 0,
+            budget_ms: 0,
+            out_status: std::ptr::null_mut(),
+            structure: 0,
+            resource_id: 0,
+            triangles: 0,
+            size: 0,
+            off: 0,
+            pad: 0,
+            builds: 0,
+            left_out: 0,
+            cmdbuf: 0,
+            fence: 0,
+            dest: 0,
+            source: 0,
+            header: 0,
+            header_va: 0,
+            slots: std::ptr::null(),
+            slot_count: 0,
+            pad2: 0,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Msc {
+    /// Runs the ray-tracing request `p`.
+    ///
+    /// # Safety
+    /// `p`'s arrays are live for the call and hold the counts they name; its
+    /// device and buffers are live Metal objects.
+    pub unsafe fn rt(&self, p: &mut RtParams) -> Result<(), String> {
+        let Some(f) = self.rt else {
+            return Err("this tarponmsc has no ray-tracing call".into());
+        };
+        // `TARPON_PROTECT_PROBE=2`: counts the ray-tracing unix call in progress.
+        let _probe = protprobe::rt_call();
+        // SAFETY: by the caller; the block outlives the call.
+        if unsafe { f((&raw mut *p).cast()) } != 0 {
+            let end = p
+                .error
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(p.error.len());
+            return Err(String::from_utf8_lossy(&p.error[..end]).into_owned());
+        }
+        Ok(())
+    }
+}
+
+/// The folders Wine loads its builtin DLLs from, in its order: what
+/// `WINEDLLDIR0`, `WINEDLLDIR1`, ... name (`get` answers for index `i`; Wine
+/// writes them as NT paths, `\??\Z:\...`), up to the first gap.
+pub fn wine_dll_dirs(get: impl Fn(usize) -> Option<String>) -> Vec<String> {
+    (0..)
+        .map_while(get)
+        .map(|d| d.strip_prefix("\\??\\").unwrap_or(&d).trim_end_matches('\\').to_owned())
+        .filter(|d| !d.is_empty())
+        .collect()
+}
+
+/// What to pass to `LoadLibrary` for `tarponmsc.dll`, best first: the
+/// builtin of each of Wine's DLL folders by path (the one that matches the
+/// `tarponmsc.so` beside it), then the bare name as a last resort.
+pub fn msc_load_candidates(dll_dirs: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = dll_dirs
+        .iter()
+        .map(|d| format!("{d}\\x86_64-windows\\tarponmsc.dll"))
+        .collect();
+    v.push("tarponmsc.dll".to_owned());
+    v
+}
+
+#[cfg(test)]
+mod msc_load_tests {
+    use super::*;
+
+    #[test]
+    fn wine_dirs_come_from_the_numbered_variables_without_the_nt_prefix() {
+        let vars = ["\\??\\Z:\\w\\lib\\wine", "\\??\\Z:\\fx\\"];
+        let dirs = wine_dll_dirs(|i| vars.get(i).map(|s| s.to_string()));
+        assert_eq!(dirs, ["Z:\\w\\lib\\wine", "Z:\\fx"]);
+        assert!(wine_dll_dirs(|_| None).is_empty());
+    }
+
+    #[test]
+    fn the_builtin_by_path_comes_before_the_bare_name() {
+        let c = msc_load_candidates(&["Z:\\w\\lib\\wine".to_owned()]);
+        assert_eq!(c, ["Z:\\w\\lib\\wine\\x86_64-windows\\tarponmsc.dll", "tarponmsc.dll"]);
+        assert_eq!(msc_load_candidates(&[]), ["tarponmsc.dll"]);
+    }
+}
+
 #[cfg(windows)]
 impl Msc {
     /// `tarponmsc.dll`, or `None` where it is not installed
@@ -2082,15 +2344,65 @@ impl Msc {
                 // SAFETY: NUL-terminated names; the exports have the
                 // signature the fields declare (crates/tarponmsc).
                 unsafe {
-                    let module = LoadLibraryA(c"tarponmsc.dll".as_ptr().cast());
+                    // Wine loads a builtin by bare name only where a placeholder
+                    // of it is in the prefix's system32 (and then loads that
+                    // copy, whatever Wine runs now); a prefix shared by several
+                    // Wines has none, or a stale one, and a plain PE beside the
+                    // executable (cargo's own `tarponmsc.dll`) would be taken
+                    // instead and has no unix library. So the builtin of the
+                    // Wine that runs is loaded by its path first.
+                    let dll_dirs = wine_dll_dirs(|i| std::env::var(format!("WINEDLLDIR{i}")).ok());
+                    let mut module = std::ptr::null_mut();
+                    let mut last_error = 0;
+                    let mut tried = Vec::new();
+                    for path in msc_load_candidates(&dll_dirs) {
+                        let c = std::ffi::CString::new(path.clone()).ok()?;
+                        module = LoadLibraryA(c.as_ptr().cast());
+                        if module.is_null() {
+                            last_error = windows_sys::Win32::Foundation::GetLastError();
+                            tried.push(format!("{path} (error {last_error})"));
+                        } else {
+                            eprintln!("tarpon-metal: tarponmsc loaded from {path}");
+                            break;
+                        }
+                    }
                     if module.is_null() {
+                        eprintln!(
+                            "tarpon-metal: no tarponmsc: LoadLibrary failed for every candidate: {} (not a Wine builtin in this Wine's lib/wine/x86_64-windows, or its unix library tarponmsc.so is missing or does not load; last error {last_error})",
+                            tried.join(", ")
+                        );
                         return None;
                     }
-                    let convert = GetProcAddress(module, c"tarpon_msc_convert".as_ptr().cast())?;
-                    let release = GetProcAddress(module, c"tarpon_msc_release".as_ptr().cast())?;
-                    let pipeline = GetProcAddress(module, c"tarpon_msc_pipeline".as_ptr().cast())?;
-                    let residency =
-                        GetProcAddress(module, c"tarpon_msc_residency".as_ptr().cast())?;
+                    // Required exports: say which one is missing.
+                    let required = |name: &std::ffi::CStr| {
+                        let f = GetProcAddress(module, name.as_ptr().cast());
+                        if f.is_none() {
+                            eprintln!(
+                                "tarpon-metal: no tarponmsc: this tarponmsc.dll lacks the export {name:?} (a version older than the caller's; the exports only ever grow)"
+                            );
+                        }
+                        f
+                    };
+                    let convert = required(c"tarpon_msc_convert")?;
+                    let release = required(c"tarpon_msc_release")?;
+                    let pipeline = required(c"tarpon_msc_pipeline")?;
+                    let residency = required(c"tarpon_msc_residency")?;
+                    // Optional version word: logged either way. Differences are not refused: the
+                    // parameter blocks only ever grow at their ends and the unix call numbers are
+                    // only ever added (see `MSC_PROTOCOL`).
+                    match GetProcAddress(module, c"tarpon_msc_protocol".as_ptr().cast()) {
+                        Some(f) => {
+                            let v = std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn() -> u32>(f)();
+                            if v == MSC_PROTOCOL {
+                                eprintln!("tarpon-metal: tarponmsc protocol {v} (as the caller's)");
+                            } else {
+                                eprintln!(
+                                    "tarpon-metal: WARNING tarponmsc protocol {v}, the caller expects {MSC_PROTOCOL}: calls added after the older of the two are not available"
+                                );
+                            }
+                        }
+                        None => eprintln!("tarpon-metal: tarponmsc has no protocol word (older than protocol 1): its newest calls are unavailable"),
+                    }
                     let debug = GetProcAddress(module, c"tarpon_msc_debug".as_ptr().cast());
                     type F = unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
                     type G = unsafe extern "system" fn() -> isize;
@@ -2116,6 +2428,9 @@ impl Msc {
                         set_env: optional(c"tarpon_msc_set_env"),
                         thread_cpu: optional(c"tarpon_msc_thread_cpu"),
                         hud: optional(c"tarpon_msc_hud"),
+                        rt: optional(c"tarpon_msc_rt"),
+                        plain_texture: optional(c"tarpon_msc_plain_texture"),
+                        protprobe: optional(c"tarpon_msc_protprobe"),
                     })
                 }
             })
@@ -2622,6 +2937,37 @@ impl Msc {
         Ok(())
     }
 
+    /// Whether this tarponmsc makes textures without GPU-optimized
+    /// contents ([`Msc::plain_texture`]).
+    pub fn has_plain_texture(&self) -> bool {
+        self.plain_texture.is_some()
+    }
+
+    /// The texture `info` describes (format, size, `bits`, `options`, as for
+    /// winemetal's `MTLDevice_newTexture`), made by Metal with
+    /// `allowGPUOptimizedContents = NO`: owned by the caller, its resource
+    /// id in `info.gpu_resource_id`. Or why not (an older tarponmsc, or
+    /// Metal's refusal).
+    ///
+    /// # Safety
+    /// `device` is a live Metal device.
+    pub unsafe fn plain_texture(
+        &self,
+        device: Handle,
+        info: &mut TextureInfo,
+    ) -> Result<Handle, String> {
+        let f = self
+            .plain_texture
+            .ok_or("this tarponmsc makes no plain textures (tools/macos/build-tarponmsc.sh)")?;
+        let mut p = PlainTextureParams::of(device, info);
+        // SAFETY: by the caller; the block outlives the call.
+        if unsafe { f((&raw mut p).cast()) } != 0 || p.texture == 0 {
+            return Err(text_of(&p.error));
+        }
+        info.gpu_resource_id = p.gpu_resource_id;
+        Ok(p.texture)
+    }
+
     /// Whether this tarponmsc has the Metal 4 encoding call
     /// ([`Msc::mtl4`], D6).
     pub fn has_mtl4(&self) -> bool {
@@ -2650,6 +2996,33 @@ impl Msc {
     pub unsafe fn thread_cpu(&self, p: &mut ThreadCpuParams) -> Result<(), String> {
         let Some(f) = self.thread_cpu else {
             return Err("this tarponmsc has no thread CPU call".into());
+        };
+        // SAFETY: by the caller; the block outlives the call.
+        if unsafe { f((&raw mut *p).cast()) } != 0 {
+            let end = p
+                .error
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(p.error.len());
+            return Err(String::from_utf8_lossy(&p.error[..end]).into_owned());
+        }
+        Ok(())
+    }
+
+    /// Whether this tarponmsc has the protect probe's call
+    /// ([`Msc::protprobe`]).
+    pub fn has_protprobe(&self) -> bool {
+        self.protprobe.is_some()
+    }
+
+    /// Runs the protect probe request `p` (`TARPON_PROTECT_PROBE=2`): see
+    /// [`protprobe`].
+    ///
+    /// # Safety
+    /// `p` is live for the call.
+    pub unsafe fn protprobe(&self, p: &mut protprobe::ProbeParams) -> Result<(), String> {
+        let Some(f) = self.protprobe else {
+            return Err("this tarponmsc has no protect probe call".into());
         };
         // SAFETY: by the caller; the block outlives the call.
         if unsafe { f((&raw mut *p).cast()) } != 0 {
@@ -3020,5 +3393,65 @@ impl Msc {
         p.queue = queue;
         // SAFETY: by the caller.
         let _ = unsafe { self.tiles(&mut p) };
+    }
+}
+
+#[cfg(test)]
+mod plain_texture_tests {
+    use super::*;
+
+    #[test]
+    fn plain_texture_params_unpack_the_texture_info_bits() {
+        let info = TextureInfo {
+            pixel_format: 260,
+            width: 2560,
+            height: 1440,
+            depth: 1,
+            array_length: 6,
+            bits: TextureInfo::bits(
+                texture_type::D2_ARRAY,
+                3,
+                1,
+                texture_usage::SHADER_READ
+                    | texture_usage::RENDER_TARGET
+                    | texture_usage::PIXEL_FORMAT_VIEW,
+            ),
+            options: STORAGE_PRIVATE | HAZARD_UNTRACKED,
+            ..Default::default()
+        };
+        let p = PlainTextureParams::of(0x1234, &info);
+        assert_eq!(p.device, 0x1234);
+        assert_eq!(p.texture_type, texture_type::D2_ARRAY);
+        assert_eq!(
+            (p.pixel_format, p.width, p.height, p.depth, p.array_length),
+            (260, 2560, 1440, 1, 6)
+        );
+        assert_eq!((p.mips, p.samples), (3, 1));
+        assert_eq!(p.usage, 1 | 4 | 16);
+        assert_eq!(p.options, STORAGE_PRIVATE | HAZARD_UNTRACKED);
+        assert_eq!((p.plain, p.texture, p.gpu_resource_id), (1, 0, 0));
+    }
+}
+
+/// The Metal format and bytes a 16-bit depth texture (`D16_UNORM`, the
+/// typeless and unorm views of it) is made in: `MTLPixelFormatDepth16Unorm`
+/// (250, 2 bytes), or with `promote` (`TARPON_DEPTH16_AS_32=1`)
+/// `MTLPixelFormatDepth32Float` (252, 4 bytes). The title's shadow-map pool
+/// is made of 16-bit depth textures at load; every page fault of the load
+/// hang that was caught with an address lies in it, and larpcity/larp found
+/// the same on Intel Arc (D16 shadow-map arrays fault, promoted to D32
+/// there; PR 3990). A 16-bit unorm depth is exact in 32-bit float.
+pub const fn depth16_format(promote: bool) -> (u32, u32) {
+    if promote { (252, 4) } else { (250, 2) }
+}
+
+#[cfg(test)]
+mod depth16_tests {
+    use super::depth16_format;
+
+    #[test]
+    fn depth16_is_promoted_to_32_bit_float_only_when_asked() {
+        assert_eq!(depth16_format(false), (250, 2));
+        assert_eq!(depth16_format(true), (252, 4));
     }
 }

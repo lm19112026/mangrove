@@ -27,6 +27,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use tarpon_metal::frame_rates;
 use tarpon_metal::{HUD_CAUSE_LEN, HUD_GRAPH_MAX, HudParams, HudStats, Msc, hud_op, hud_state};
 
 use crate::frametimes;
@@ -58,7 +59,12 @@ static WHY: AtomicU32 = AtomicU32::new(0);
 static OPT_CORNER: AtomicU32 = AtomicU32::new(NO_OPTIONS);
 static OPT_MINIMAL: AtomicU32 = AtomicU32::new(0);
 const NO_OPTIONS: u32 = u32::MAX;
+/// Swap chain presents that were frame generation's in-between pictures
+/// (told by the host through [`TarponNextPresentGenerated`]) and all the
+/// swap chain's presents. Rendered frames are the difference.
 static GENERATED: AtomicU64 = AtomicU64::new(0);
+/// The next present is a generated picture ([`TarponNextPresentGenerated`]).
+static NEXT_GENERATED: AtomicBool = AtomicBool::new(false);
 static FG_MODE: AtomicU32 = AtomicU32::new(0);
 static FG_FACTOR: AtomicU32 = AtomicU32::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
@@ -69,16 +75,32 @@ pub(crate) fn wanted() -> bool {
 }
 
 /// The host tells what only it knows, once per rendered frame (relaxed
-/// stores): `show` 1 while the native HUD is wanted, `generated` the
-/// pictures frame generation has made so far, `fg_mode` 0 off, 1 MVFG, 2
-/// MetalFX, and `fg_factor` the pictures it makes to each rendered frame.
+/// stores): `show` 1 while the native HUD is wanted, `_generated` the
+/// pictures frame generation has made so far (not used: this side counts
+/// generated presents itself, see [`TarponNextPresentGenerated`], so the
+/// count is exact at every present), `fg_mode` 0 off, 1 MVFG, 2 MetalFX,
+/// and `fg_factor` the pictures it makes to each rendered frame.
 #[unsafe(no_mangle)]
-pub extern "system" fn TarponHudFacts(show: u32, generated: u64, fg_mode: u32, fg_factor: u32) {
-    GENERATED.store(generated, Ordering::Relaxed);
+pub extern "system" fn TarponHudFacts(show: u32, _generated: u64, fg_mode: u32, fg_factor: u32) {
     FG_MODE.store(fg_mode, Ordering::Relaxed);
     FG_FACTOR.store(fg_factor, Ordering::Relaxed);
     SHOW.store(show != 0, Ordering::Relaxed);
     SEEN.store(true, Ordering::Relaxed);
+}
+
+/// The host says the next swap chain present is one of frame generation's
+/// in-between pictures, not a rendered frame. Call right before that
+/// `Present`; it holds for that present only. The HUD and the frame times
+/// count rendered frames only, so its fps, ms, percentiles, GPU time a frame
+/// and slowest frame all mean a rendered frame, like the window title.
+#[unsafe(no_mangle)]
+pub extern "system" fn TarponNextPresentGenerated() {
+    NEXT_GENERATED.store(true, Ordering::Relaxed);
+}
+
+/// Whether the present now beginning is a generated picture; clears the mark.
+pub(crate) fn take_generated() -> bool {
+    NEXT_GENERATED.swap(false, Ordering::Relaxed)
 }
 
 /// Whether the native panel is up: 0 not yet, 1 up, 2 it cannot be (the
@@ -94,6 +116,63 @@ pub extern "system" fn TarponHudStatus() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "system" fn TarponHudWhy() -> u32 {
     WHY.load(Ordering::Relaxed)
+}
+
+/// The picture rows' text the host last gave ([`TarponHudInfo`]), and
+/// whether the Mac side takes it (0 not tried, 1 yes, 2 no: an older
+/// tarponmsc, which keeps the panel as it was).
+static INFO: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static INFO_SUPPORT: AtomicU32 = AtomicU32::new(0);
+static INFO_FRESH: AtomicBool = AtomicBool::new(false);
+
+/// The host's picture rows (`tarpon_core::hud_facts::encode`), at most a few
+/// times a second: kept and sent with the next update. `len` over the
+/// buffer's limit is cut.
+///
+/// # Safety
+/// `text` points at `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn TarponHudInfo(text: *const u8, len: u32) {
+    if text.is_null() {
+        return;
+    }
+    // SAFETY: by the caller.
+    let bytes = unsafe { std::slice::from_raw_parts(text, (len as usize).min(4096)) };
+    let mut info = INFO.lock().unwrap_or_else(|e| e.into_inner());
+    if info.as_slice() != bytes {
+        info.clear();
+        info.extend_from_slice(bytes);
+        INFO_FRESH.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Sends the picture rows to the Mac side if the host gave new ones: once
+/// per change of text, and never again to a tarponmsc that does not know the
+/// op (said once).
+fn send_info() {
+    if INFO_SUPPORT.load(Ordering::Relaxed) == 2 || !INFO_FRESH.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let text = INFO.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if text.is_empty() {
+        return;
+    }
+    let Some(msc) = Msc::get().filter(|m| m.has_hud()) else {
+        return;
+    };
+    let mut p = params(hud_op::INFO);
+    p.view = text.as_ptr() as u64;
+    p.detail = text.len() as u32;
+    // SAFETY: `text` outlives the call; the Mac side copies it.
+    match unsafe { msc.hud(&mut p) } {
+        Ok(()) => INFO_SUPPORT.store(1, Ordering::Relaxed),
+        Err(why) => {
+            INFO_SUPPORT.store(2, Ordering::Relaxed);
+            eprintln!(
+                "tarpon-d3d12: native HUD: the picture rows are not shown ({why}); install this build's tarponmsc"
+            );
+        }
+    }
 }
 
 /// The host's settings for the panel (relaxed stores, once per rendered
@@ -238,8 +317,16 @@ fn snap(now: Instant) -> Snap {
 /// A present of swap chain `owner` (whose Metal view is `view`, 0 when it
 /// has none) began at `now`; `pacer` is its state (0 off, 1 steady, 2 free)
 /// and period in milliseconds. Called after `frametimes::present`.
-pub(crate) fn present(owner: usize, view: u64, now: Instant, pacer: (u32, f64)) {
+///
+/// A `generated` present (frame generation's in-between picture) is counted
+/// and nothing more: the panel updates on rendered frames, where the pacer
+/// reads the same each time.
+pub(crate) fn present(owner: usize, view: u64, now: Instant, pacer: (u32, f64), generated: bool) {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
+    if generated {
+        GENERATED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     if !SEEN.load(Ordering::Relaxed) {
         return;
     }
@@ -335,6 +422,7 @@ pub(crate) fn present(owner: usize, view: u64, now: Instant, pacer: (u32, f64)) 
         }
         MAIN_US.store(p.main_us, Ordering::Relaxed);
     }
+    send_info();
     submit::add_kept(S::HudCpuNs, cost.elapsed().as_nanos() as u64);
     submit::add_kept(S::HudUpdates, 1);
 }
@@ -384,25 +472,30 @@ pub(crate) fn detach(owner: usize) {
 fn build(base: &Snap, now: &Snap, at: Instant, pacer: (u32, f64)) -> HudStats {
     let mut s = HudStats::zeroed();
     let span = now.at.duration_since(base.at).as_secs_f64();
-    let frames = now.presents.saturating_sub(base.presents) as f64;
+    let presents = now.presents.saturating_sub(base.presents);
+    let generated = now.generated.saturating_sub(base.generated);
+    // Rendered frames: the presents that were not in-between pictures.
+    let real = frame_rates::real_of(presents, generated);
     let window = frametimes::hud_window(at);
     if span > 0.05 && PRESENTS.load(Ordering::Relaxed) > 2 {
         s.valid = 1;
-        let fps = frames / span;
-        s.rendered_fps = fps as f32;
-        s.frame_ms = if fps > 0.0 {
-            (1000.0 / fps) as f32
-        } else {
-            0.0
-        };
-        s.shown_fps = (fps + now.generated.saturating_sub(base.generated) as f64 / span) as f32;
+        if let Some(r) = frame_rates::rates(real, generated, span) {
+            s.rendered_fps = r.real_fps as f32;
+            s.frame_ms = r.ms_per_real as f32;
+            s.shown_fps = r.shown_fps as f32;
+        }
+        // The GPU's busy share is of the time, whatever a frame is; its
+        // times a frame are a rendered frame's, with the in-between
+        // pictures' work in it.
         let busy = now.busy.saturating_sub(base.busy) as f64;
         s.gpu_busy_pct = (100.0 * busy / (span * 1e9)).min(100.0) as f32;
-        if frames > 0.0 {
-            s.gpu_busy_ms = (busy / 1e6 / frames) as f32;
-            s.gpu_wait_ms = (now.starved.saturating_sub(base.starved) as f64 / 1e6 / frames) as f32;
-            s.producer_us = (now.cost_ns.saturating_sub(base.cost_ns) as f64 / 1e3 / frames) as f32;
-        }
+        s.gpu_busy_ms = frame_rates::per_real(busy / 1e6, real) as f32;
+        s.gpu_wait_ms =
+            frame_rates::per_real(now.starved.saturating_sub(base.starved) as f64 / 1e6, real)
+                as f32;
+        s.producer_us =
+            frame_rates::per_real(now.cost_ns.saturating_sub(base.cost_ns) as f64 / 1e3, real)
+                as f32;
         s.translations_per_s =
             (now.translations.saturating_sub(base.translations) as f64 / span) as f32;
     }
@@ -434,12 +527,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_stats_are_what_the_window_and_the_counters_say() {
+    fn with_generation_the_figures_are_per_rendered_frame() {
+        // One second: 40 swap chain presents, 20 of them generated (one for
+        // every rendered frame): 20 rendered frames, 40 pictures shown.
         let t0 = Instant::now();
         let base = Snap {
             at: t0,
             presents: 100,
-            generated: 100,
+            generated: 50,
             busy: 0,
             starved: 0,
             translations: 10,
@@ -447,24 +542,63 @@ mod tests {
         };
         let now = Snap {
             at: t0 + Duration::from_secs(1),
-            presents: 130,
-            generated: 160,
-            busy: 700_000_000,
-            starved: 90_000_000,
+            presents: 140,
+            generated: 70,
+            busy: 750_000_000,
+            starved: 100_000_000,
             translations: 16,
-            cost_ns: 30 * 4_000,
+            cost_ns: 20 * 4_000,
         };
-        PRESENTS.store(130, Ordering::Relaxed);
+        PRESENTS.store(140, Ordering::Relaxed);
         let s = build(&base, &now, now.at, (1, 33.3));
         assert_eq!(s.valid, 1);
-        assert!((s.rendered_fps - 30.0).abs() < 1e-3);
-        assert!((s.shown_fps - 90.0).abs() < 1e-3, "{}", s.shown_fps);
-        assert!((s.gpu_busy_pct - 70.0).abs() < 1e-3);
-        assert!((s.gpu_busy_ms - 700.0 / 30.0).abs() < 1e-3);
-        assert!((s.gpu_wait_ms - 3.0).abs() < 1e-3);
+        assert!((s.rendered_fps - 20.0).abs() < 1e-3);
+        assert!((s.frame_ms - 50.0).abs() < 1e-3);
+        assert!((s.shown_fps - 40.0).abs() < 1e-3, "{}", s.shown_fps);
+        // 75 % busy of the second, 37.5 ms and 5 ms waiting a rendered frame.
+        assert!((s.gpu_busy_pct - 75.0).abs() < 1e-3);
+        assert!((s.gpu_busy_ms - 37.5).abs() < 1e-3);
+        assert!((s.gpu_wait_ms - 5.0).abs() < 1e-3);
         assert!((s.translations_per_s - 6.0).abs() < 1e-3);
         assert!((s.producer_us - 4.0).abs() < 1e-3);
         assert_eq!((s.pacer, s.pacer_period_ms), (1, 33.3));
+    }
+
+    #[test]
+    fn without_generation_shown_is_rendered() {
+        let t0 = Instant::now();
+        let base = Snap {
+            at: t0,
+            presents: 100,
+            generated: 7,
+            busy: 0,
+            starved: 0,
+            translations: 0,
+            cost_ns: 0,
+        };
+        let now = Snap {
+            at: t0 + Duration::from_secs(2),
+            presents: 160,
+            generated: 7,
+            busy: 1_200_000_000,
+            starved: 60_000_000,
+            translations: 0,
+            cost_ns: 0,
+        };
+        PRESENTS.store(160, Ordering::Relaxed);
+        let s = build(&base, &now, now.at, (0, 0.0));
+        assert!((s.rendered_fps - 30.0).abs() < 1e-3);
+        assert_eq!(s.rendered_fps, s.shown_fps);
+        assert!((s.gpu_busy_ms - 20.0).abs() < 1e-3);
+        assert!((s.gpu_wait_ms - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_generated_mark_holds_for_one_present() {
+        assert!(!take_generated());
+        TarponNextPresentGenerated();
+        assert!(take_generated());
+        assert!(!take_generated());
     }
 
     #[test]

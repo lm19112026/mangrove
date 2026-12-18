@@ -161,10 +161,11 @@ fn covered(spans: &std::collections::VecDeque<(u64, u64)>, s: u64, e: u64) -> u6
 
 /// A command buffer of lane `lane` ran from `start` to `end` (GPU, ns).
 pub(crate) fn lane_ran(lane: u8, start: u64, end: u64) {
-    if end <= start || !crate::lanes::active() {
+    // (The staging lane is not part of the comparison.)
+    if end <= start || !crate::lanes::active() || lane > 1 {
         return;
     }
-    let lane = usize::from(lane.min(1));
+    let lane = usize::from(lane);
     let mut l = LANES.lock().unwrap_or_else(|e| e.into_inner());
     let new = uncovered(&l.spans[lane], start, end);
     for &(s, e) in &new {

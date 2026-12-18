@@ -112,6 +112,38 @@ pub(crate) fn srv(
     desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
     at: usize,
 ) {
+    // A ray-tracing acceleration structure view has no resource: its location
+    // is what the ray-query path (`tarpon-shader`'s `rtlower`) gives it, the
+    // address of the header that names the Metal structure (`RtParams`'s
+    // `header_va`), which the converter's shaders read through the entry.
+    if let Some(d) = desc
+        && d.ViewDimension == windows::Win32::Graphics::Direct3D12::D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE
+    {
+        // SAFETY: the union member the dimension names.
+        let location = unsafe { d.Anonymous.RaytracingAccelerationStructure.Location };
+        // (diagnostic) the first locations the title binds, for comparing with the structures built there: a walk's
+        // base register is this address >> 8.
+        {
+            use std::sync::{Mutex, OnceLock};
+            static SEEN: OnceLock<Mutex<std::collections::HashSet<u64>>> = OnceLock::new();
+            let mut seen = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() < 64 && seen.insert(location) {
+                eprintln!(
+                    "tarpon-d3d12: acceleration structure view at {location:#x} (a walk's key {:#x})",
+                    (location >> 8) as u32
+                );
+            }
+        }
+        return write(
+            at,
+            DescriptorEntry {
+                gpu_va: location,
+                texture_view_id: 0,
+                metadata: 0,
+            },
+            0,
+        );
+    }
     let Some(r) = resource::of(resource) else {
         return write(at, DescriptorEntry::default(), 0);
     };

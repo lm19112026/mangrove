@@ -29,6 +29,13 @@ use crate::Handle;
 
 /// `HRESULT TarponMetalTexture(ID3D12Resource *, TarponMetalTexture *)`.
 pub const TEXTURE: &CStr = c"TarponMetalTexture";
+/// `HRESULT TarponMetalBuffer(ID3D12Resource *, TarponMetalBuffer *)`: the
+/// Metal buffer behind one of its buffers (`TARPON_RT_METAL_BUILD`'s reads of
+/// title memory by GPU address).
+pub const BUFFER: &CStr = c"TarponMetalBuffer";
+/// `HRESULT TarponMetalResident(u64 handle, u32 add)`: a Metal allocation (an acceleration
+/// structure the ray-query path made) joins (`add` 1) or leaves (0) the queue's residency set.
+pub const RESIDENT: &CStr = c"TarponMetalResident";
 /// `HRESULT TarponMetalRecord(ID3D12GraphicsCommandList *, const TarponMetalWork *)`.
 pub const RECORD: &CStr = c"TarponMetalRecord";
 
@@ -52,6 +59,21 @@ pub struct Texture {
     pub usage: u32,
 }
 
+/// A buffer resource's Metal buffer, valid while the resource lives (not
+/// retained for the caller), on `device`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Buffer {
+    pub device: Handle,
+    /// The `id<MTLBuffer>`.
+    pub buffer: Handle,
+    /// Where the resource starts in it, and the GPU address of that start
+    /// (what D3D12 calls the resource's virtual address).
+    pub base: u64,
+    pub gpu: u64,
+    pub size: u64,
+}
+
 /// Work for [`RECORD`]. The list owns it from the call on: it calls `run`
 /// each time a queue executes the list (`ctx`, the Metal command buffer,
 /// the fence that orders the submission's encoders, 0 where there is none
@@ -68,11 +90,46 @@ pub struct Work {
     pub label: *const std::ffi::c_char,
 }
 
+/// Whether recorded Metal work labelled `label` is a piece of the ray-tracing
+/// builds (`tarpon-hle`'s `rt_metal_build`): the pieces `TARPON_RT_PREENCODE`
+/// may encode ahead of the launch. Their labels are the only thing the two
+/// DLLs share about them.
+pub fn is_rt_label(label: &str) -> bool {
+    label.starts_with("RT ")
+        || label == "Metal ray-tracing batch"
+        || label == "Metal acceleration structure build"
+}
+
 pub type TextureFn = unsafe extern "system" fn(resource: *mut c_void, out: *mut Texture) -> i32;
+pub type BufferFn = unsafe extern "system" fn(resource: *mut c_void, out: *mut Buffer) -> i32;
+pub type ResidentFn = unsafe extern "system" fn(handle: u64, add: u32) -> i32;
 pub type RecordFn = unsafe extern "system" fn(list: *mut c_void, work: *const Work) -> i32;
 pub type PresentPaceFn = unsafe extern "system" fn(swapchain: *mut c_void, seconds: f64) -> i32;
 
 const _: () = {
     assert!(size_of::<Texture>() == 32);
     assert!(size_of::<Work>() == 32);
+    assert!(size_of::<Buffer>() == 40);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rt_labels_are_told_from_other_work() {
+        for l in [
+            "RT BLAS build (Metal+exact)",
+            "RT TLAS (Metal+exact top)",
+            "RT leaf directory",
+            "RT instance words",
+            "Metal ray-tracing batch",
+            "Metal acceleration structure build",
+        ] {
+            assert!(is_rt_label(l), "{l}");
+        }
+        for l in ["MVFG", "MetalFX FrameGen", "MetalFX upscaler", "MetalFX upscaler + FG pack"] {
+            assert!(!is_rt_label(l), "{l}");
+        }
+    }
+}

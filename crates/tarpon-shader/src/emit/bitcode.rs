@@ -235,6 +235,8 @@ pub(crate) struct Module {
     func_ids: HashMap<String, u32>,
     insts: Vec<Inst>,
     blocks: Vec<Block>,
+    /// Blocks whose end moved to another block ([`Module::forward`]).
+    forwarded: Map<usize, usize>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     /// Structures chosen between by a condition: `(cond, other)` by the
@@ -469,12 +471,54 @@ impl Module {
         let i = self.insts.len() as u32;
         self.insts.push(Inst { ty, op });
         // Terminators are kept apart, so a block can still grow at its end.
+        let block = self.end_of(block);
         self.blocks[block].body.push(i);
         V::Inst(i)
     }
 
+    /// The block `block` now ends in: where code added to it goes after a
+    /// [`Module::forward`].
+    pub fn end_of(&self, mut block: usize) -> usize {
+        while let Some(&next) = self.forwarded.get(&block) {
+            block = next;
+        }
+        block
+    }
+
+    /// Moves the end of `block` to `to` (a block that follows it): what is
+    /// added to `block` from here on, instructions and its terminator, goes
+    /// to `to`. For code that holds the block it started in across a wait
+    /// that split it.
+    pub fn forward(&mut self, block: usize, to: usize) {
+        let to = self.end_of(to);
+        if block != to {
+            self.forwarded.insert(block, to);
+            // `block` now leads only to the wait's loop (its terminator): the
+            // phis that took values along its old edges take them from `to`.
+            let head = match self.blocks[block].term {
+                Some(Term::Br(h)) => Some(h),
+                _ => None,
+            };
+            for b in 0..self.blocks.len() {
+                if Some(b) == head {
+                    continue;
+                }
+                for k in 0..self.blocks[b].phis.len() {
+                    let i = self.blocks[b].phis[k] as usize;
+                    if let Op::Phi(ins) = &mut self.insts[i].op {
+                        for (_, from) in ins.iter_mut() {
+                            if *from == block {
+                                *from = to;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn find_in_block(&self, block: usize, ty: Ty, matches_op: impl Fn(&Op) -> bool) -> Option<V> {
-        let body = &self.blocks[block].body;
+        let body = &self.blocks[self.end_of(block)].body;
         let start = body.len().saturating_sub(LOCAL_CSE_WINDOW);
         for &i in body[start..].iter().rev() {
             let inst = &self.insts[i as usize];
@@ -684,9 +728,14 @@ impl Module {
 
     pub fn set_phi(&mut self, phi: V, incoming: Vec<(V, usize)>) {
         let V::Inst(i) = phi else { panic!() };
+        let incoming = incoming
+            .into_iter()
+            .map(|(v, from)| (v, self.end_of(from)))
+            .collect();
         self.insts[i as usize].op = Op::Phi(incoming);
     }
     pub fn terminate(&mut self, block: usize, t: Term) {
+        let block = self.end_of(block);
         self.blocks[block].term = Some(t);
     }
 

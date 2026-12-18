@@ -17,10 +17,14 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// Whether `TARPON_QUIT_DRAIN` is set (not `0`).
+/// Whether `TARPON_QUIT_DRAIN` is set (not `0`), or the GPU guard is in full mode.
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("TARPON_QUIT_DRAIN").is_some_and(|v| v != "0"))
+    // The GPU guard in full mode (`gpu_guard`) always ends the process with a drain.
+    *ON.get_or_init(|| {
+        std::env::var_os("TARPON_QUIT_DRAIN").is_some_and(|v| v != "0")
+            || crate::gpu_guard::enabled()
+    })
 }
 
 /// The total time the drain may take before the process ends anyway.

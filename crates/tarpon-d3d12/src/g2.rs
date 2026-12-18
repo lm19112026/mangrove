@@ -66,7 +66,7 @@ pub(crate) fn precise() -> Mode {
 
 /// Whether dispatches' accesses are worked out at all.
 pub(crate) fn tracking() -> bool {
-    count() || concurrent() != Mode::Off
+    count() || concurrent() != Mode::Off || crate::depgraph::on()
 }
 
 /// `CmdMemoryBarrier::scope` bit, set only on a Metal 4 run's encoder:
@@ -354,6 +354,18 @@ pub(crate) struct Access {
 }
 
 impl Access {
+    /// What it reads.
+    pub(crate) fn reads(&self) -> &[Handle] {
+        &self.reads
+    }
+    /// What it writes.
+    pub(crate) fn writes(&self) -> &[Handle] {
+        &self.writes
+    }
+    /// Whether anything may be reached.
+    pub(crate) fn is_unknown(&self) -> bool {
+        self.unknown
+    }
     #[cfg(test)]
     pub(crate) fn unknown() -> Access {
         Access {

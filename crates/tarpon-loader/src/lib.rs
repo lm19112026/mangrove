@@ -28,6 +28,7 @@ pub mod crt_routines;
 pub mod descriptor_sites;
 pub mod graphics_experiments;
 pub mod hang_stacks;
+pub mod lod_distance;
 pub mod map_budget;
 pub mod masked;
 #[cfg(windows)]
@@ -36,7 +37,9 @@ pub mod prepare;
 pub mod probe_guard;
 pub(crate) mod publish;
 pub mod resolution;
+pub mod quality;
 pub mod resolve;
+pub mod settings_dump;
 #[cfg(windows)]
 mod stacks;
 pub mod target_pool;

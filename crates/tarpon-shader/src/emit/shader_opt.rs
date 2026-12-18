@@ -33,7 +33,16 @@ pub const READ_MARKS_STUB: u32 = 1 << 16;
 /// A/B of the coalescing's own cost.
 pub const READ_MARKS_LANES: u32 = 1 << 17;
 
+/// Diagnostic, not exact: the candidate loop (`rtcand`) answers "no leaf" for every candidate, a pure miss for the
+/// walk. Also `TARPON_RT_CAND_NOLEAF=1`.
+pub const CAND_NOLEAF: u32 = 1 << 18;
+
+/// The candidate loop counts which structures it reads (`rtslots::read_count`).
+pub const RT_COUNT: u32 = 1 << 19;
+
 const NAMES: &[(&str, u32)] = &[
+    ("cand_noleaf", CAND_NOLEAF),
+    ("rt_count", RT_COUNT),
     ("quad", QUAD),
     ("barriers", BARRIERS),
     ("read_marks_stub", READ_MARKS_STUB),
@@ -72,12 +81,18 @@ pub fn shader_opt() -> u32 {
         return mask;
     }
     static MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *MASK.get_or_init(|| match std::env::var("TARPON_SHADER_OPT") {
-        Ok(v) => parse(&v).unwrap_or_else(|e| {
-            eprintln!("TARPON_SHADER_OPT ignored: {e}");
-            0
-        }),
-        Err(_) => 0,
+    *MASK.get_or_init(|| {
+        let mask = match std::env::var("TARPON_SHADER_OPT") {
+            Ok(v) => parse(&v).unwrap_or_else(|e| {
+                eprintln!("TARPON_SHADER_OPT ignored: {e}");
+                0
+            }),
+            Err(_) => 0,
+        };
+        let noleaf =
+            std::env::var("TARPON_RT_CAND_NOLEAF").is_ok_and(|v| v != "0" && !v.is_empty());
+        mask | if noleaf { CAND_NOLEAF } else { 0 }
+            | if crate::rtslots::read_count() { RT_COUNT } else { 0 }
     })
 }
 

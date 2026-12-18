@@ -149,8 +149,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         let arrived = std::time::Instant::now();
         // Lists recorded for a later translation are translated before the
         // queues' lock is taken: the translation may want it.
-        for &l in lists {
-            crate::list::settle(l);
+        {
+            // A translation the title's thread runs here counts under this line
+            // (`TARPON_TITLE_SPLIT=1`), not under the methods it replays.
+            let _title_split = crate::title_split::enter(crate::title_split::Kind::List);
+            for &l in lists {
+                crate::list::settle(l);
+            }
         }
         let settled = std::time::Instant::now();
         let mut held = held_for(Why::Submission);
@@ -161,7 +166,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // `TARPON_HEAPSYNC_COVER=1`: each segment is seen released below.
         let skip = crate::prep_overlap::skip_on();
         for &l in lists {
-            for segment in crate::list::segments(l) {
+            let list_segments = crate::list::segments(l);
+            // `TARPON_PREENCODE_ASK_EARLY=1`: only counted here (where the RT pieces are, by queue kind); the ask is
+            // made where the held queues release the segments (`pump_ready_under_drain`), in the order they launch
+            // in. Asking per title queue at the title's submission put the asks in the order of the submissions,
+            // not of the launches, and missed the lists of the compute queue.
+            crate::external::note_settled_pieces(&list_segments, queue(this).kind);
+            for segment in list_segments {
                 if skip {
                     segment.submitted_for_sync();
                 }
@@ -170,7 +181,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
                 // (`TARPON_ASYNC_QUEUE=1`, `host::split`).
                 crate::host::split::note_queue(&segment, queue(this).kind == 2);
                 held.push(this as usize, Item::Segment(segment, waits));
+                crate::drain_prep::arrived();
             }
+
             if let Some(snap) = crate::list::clone_framegen_snapshot(l) {
                 crate::external::push_framegen_snapshot(snap);
             }
@@ -185,6 +198,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // `TARPON_SYNC_AT_ECL=1`: the heap sync for what the title wrote
         // starts now, beside the flight in the air.
         crate::prep_overlap::at_submit();
+        if crate::gap_trace::on() {
+            use crate::gap_trace::{Label::S, span};
+            let now = std::time::Instant::now();
+            span(S("title ExecuteCommandLists: settling its lists"), arrived, settled);
+            span(S("title ExecuteCommandLists: waiting for the queues' lock"), settled, entered);
+            span(S("title ExecuteCommandLists: queueing its work"), entered, now);
+        }
         if crate::timeline::enabled() {
             crate::timeline::title(count, arrived, settled, entered, std::time::Instant::now());
         }
@@ -299,6 +319,15 @@ pub(crate) fn create_direct_for_test() -> This {
         flags: 0,
         nodes: 0,
     };
+    let mut q = null;
+    assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+    q
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn create_kind_for_test(kind: u32) -> This {
+    let null = std::ptr::null();
+    let desc = QueueDesc { kind, priority: 0, flags: 0, nodes: 0 };
     let mut q = null;
     assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
     q
@@ -441,6 +470,7 @@ fn submit_worker() {
     crate::cores::started(crate::cores::Role::Submit);
     IS_WORKER.with(|w| w.set(true));
     loop {
+        let idle_from = std::time::Instant::now();
         {
             let _idle = crate::hang::within(&HANG_IDLE);
             let mut work = SUBMIT_WORK.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -449,6 +479,11 @@ fn submit_worker() {
             }
             *work = false;
         }
+        crate::gap_trace::span(
+            crate::gap_trace::Label::S("submit worker: idle, waiting for work"),
+            idle_from,
+            std::time::Instant::now(),
+        );
         let started = std::time::Instant::now();
         {
             // The trace and the stall note see this take of the pump lock
@@ -843,6 +878,26 @@ impl HeldTick {
     }
 }
 
+/// What the copy-ordered split saw since the last frame line: calls, parts
+/// run, boundaries at a CPU title copy and at a footprint upload, lists with
+/// a title copy / footprint upload / footprint readback.
+#[cfg(windows)]
+static COPY_ORDER: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// The line's text for the frames since the last one (counts cleared).
+#[cfg(windows)]
+fn copy_order_line() -> String {
+    let t: Vec<u64> = COPY_ORDER
+        .iter()
+        .map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed))
+        .collect();
+    format!(
+        "copy-ordered parts (flight splits at title copies): {} pieces run, {} parts, boundaries at a CPU title copy {}, at a footprint upload {}; lists with a title copy {}, a footprint upload {}, a footprint readback {}",
+        t[0], t[1], t[2], t[3], t[4], t[5], t[6]
+    )
+}
+
 /// Runs an ordered queue piece in parts when a deferred CPU copy or
 /// footprint upload needs an earlier segment to land before preparation.
 #[cfg(windows)]
@@ -861,6 +916,14 @@ fn for_each_copy_ordered_part(
                 .iter()
                 .any(|(prior, _)| prior.needs_completion_before_title_copy());
         let footprint_boundary = footprint_upload && pending_readback;
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            COPY_ORDER[2].fetch_add(u64::from(title_boundary), Relaxed);
+            COPY_ORDER[3].fetch_add(u64::from(footprint_boundary), Relaxed);
+            COPY_ORDER[4].fetch_add(u64::from(title_copy), Relaxed);
+            COPY_ORDER[5].fetch_add(u64::from(footprint_upload), Relaxed);
+            COPY_ORDER[6].fetch_add(u64::from(readback), Relaxed);
+        }
         if title_boundary || footprint_boundary {
             boundaries.push(index);
             pending_readback = false;
@@ -870,6 +933,11 @@ fn for_each_copy_ordered_part(
         }
         pending_readback |= readback;
     }
+    COPY_ORDER[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    COPY_ORDER[1].fetch_add(
+        boundaries.len() as u64 + 1,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     if boundaries.is_empty() {
         run(segments);
         return;
@@ -1021,7 +1089,13 @@ fn pump_ready_under_drain(why: Why) -> bool {
                 }
                 let run = if !map_behind() {
                     if refusal.is_some() {
+                        let census = (mapping && crate::landfirst::on())
+                            .then(|| mapping_census_key(refusal, usize::from(host.flights_shared_footprint())));
+                        let landing = std::time::Instant::now();
                         host.finish_flight_now();
+                        if let Some(key) = census {
+                            crate::landfirst::record(key, landing.elapsed().as_micros() as u64);
+                        }
                     }
                     run
                 } else if refusal.is_some() {
@@ -1043,7 +1117,7 @@ fn pump_ready_under_drain(why: Why) -> bool {
                 if !crate::host::flight1_enabled()
                     || !host.attach_signal(fence as This, value, true)
                 {
-                    crate::fence::set(fence as This, value);
+                    crate::fence::set_by(fence as This, value, crate::title_waits::Who::Worker);
                     crate::fence::let_go(fence as This);
                 }
                 worker_part(WorkerPart::Signals, at);
@@ -1059,6 +1133,13 @@ fn pump_ready_under_drain(why: Why) -> bool {
                 in_air_waits,
                 hazard_splits,
             } => {
+                // `TARPON_PREENCODE_ASK_EARLY=1`: the released segments' RT pieces are asked for now, in launch order,
+                // before the preparation (its list steps and the launch job) begins.
+                if crate::external::rt_preencode_ask_early_on() {
+                    let lists: Vec<_> = segments.iter().map(|(l, _)| l.clone()).collect();
+                    crate::external::note_released_pieces(&lists);
+                    crate::external::rt_preencode_ask_early(&lists);
+                }
                 pieces += 1;
                 segments_count += segments.len() as u32;
                 unknown_count += unknown;
@@ -1105,7 +1186,7 @@ fn pump_ready_under_drain(why: Why) -> bool {
                     if !crate::host::flight1_enabled()
                         || !host.attach_signal(fence as This, value, true)
                     {
-                        crate::fence::set(fence as This, value);
+                        crate::fence::set_by(fence as This, value, crate::title_waits::Who::Worker);
                         crate::fence::let_go(fence as This);
                     }
                 }
@@ -1183,15 +1264,62 @@ pub(crate) fn drain_submit(why: Why) {
     waits.acquired();
     let _on = OnSubmit::enter();
     let entered = std::time::Instant::now();
+    // `TARPON_DRAIN_PREP_BEHIND`: read once per drain (a `TARPON_AB` phase changes between frames).
+    let prep = crate::drain_prep::prep_behind() && matches!(why, Why::Present);
+    let watch = crate::drain_prep::Watch::begin(prep);
+    crate::drain_prep::note_drain(prep);
+    let stats = crate::drain_prep::stats_on();
+    let mut woken = false;
     loop {
         let moved = pump_ready_under_drain(why);
-        let landed = host.finish_flight_now();
+        if woken {
+            crate::drain_prep::note_woken(moved);
+            woken = false;
+        }
+        let landed;
+        if let Some(wake) = watch.as_ref().and_then(|w| w.event).filter(|_| prep && host.has_in_flight()) {
+            // Waits for the GPU's end of the oldest flight or for a submission to arrive: an arrival is
+            // prepared and launched behind the flights still in the air before any of them is landed.
+            let began = std::time::Instant::now();
+            let flights = if stats { host.flights_in_air() } else { 0 };
+            let held_at_start = stats && !held().is_empty();
+            if let Some(w) = &watch {
+                w.rearm();
+            }
+            match host.wait_front_gpu_or(wake) {
+                crate::drain_prep::FrontWait::Woken => {
+                    crate::drain_prep::WOKEN_EVER.fetch_add(1, Ordering::Relaxed);
+                    woken = true;
+                    continue;
+                }
+                crate::drain_prep::FrontWait::Done(v) => {
+                    landed = host.land_through(v);
+                    let age = watch.as_ref().and_then(|w| w.first_arrival_age_ns());
+                    crate::drain_prep::note_landed_one(began.elapsed().as_micros() as u64, flights, held_at_start, age);
+                }
+                crate::drain_prep::FrontWait::Landed => landed = false,
+                crate::drain_prep::FrontWait::None => landed = host.finish_flight_now(),
+            }
+        } else if stats && host.has_in_flight() {
+            let began = std::time::Instant::now();
+            let flights = host.flights_in_air();
+            let held_at_start = !held().is_empty();
+            if let Some(w) = &watch {
+                w.rearm();
+            }
+            landed = host.finish_flight_now();
+            let age = watch.as_ref().and_then(|w| w.first_arrival_age_ns());
+            crate::drain_prep::note_wait(flights, held_at_start, began.elapsed().as_micros() as u64, age);
+        } else {
+            landed = host.finish_flight_now();
+        }
         // Nothing in the air: page mappings set aside for a flight run now
         // (`TARPON_MAP_BEHIND=1`), and what their queues held may follow.
         if !moved && !landed && !host.has_in_flight() && !run_due_mappings(true) {
             break;
         }
     }
+    drop(watch);
     add_run(why, entered);
 }
 
@@ -1213,7 +1341,7 @@ struct PresentRecord {
 #[cfg(windows)]
 impl PresentRecord {
     fn enter() -> Self {
-        let on = crate::timeline::critpath_on();
+        let on = crate::timeline::critpath_on() || crate::gap_trace::on();
         if on {
             DRAIN_LOCKED.with(|c| c.set(None));
         }
@@ -1235,7 +1363,17 @@ impl Drop for PresentRecord {
     fn drop(&mut self) {
         if let Some(enter) = self.enter {
             let locked = DRAIN_LOCKED.with(std::cell::Cell::take);
-            crate::timeline::present(enter, locked, self.drained);
+            if crate::gap_trace::on() {
+                use crate::gap_trace::{Label::S, span};
+                let now = std::time::Instant::now();
+                let (lock, drain) = (locked.unwrap_or(enter), self.drained.unwrap_or(enter));
+                span(S("title Present: waiting for the pump lock"), enter, lock);
+                span(S("title Present: draining (landing flights)"), lock, drain);
+                span(S("title Present: after the drain"), drain, now);
+            }
+            if crate::timeline::critpath_on() {
+                crate::timeline::present(enter, locked, self.drained);
+            }
         }
     }
 }
@@ -1300,6 +1438,10 @@ fn note_sync(at: &'static std::panic::Location<'static>, waited: std::time::Dura
 #[cfg(windows)]
 pub(crate) fn log_drains(frames: f64) {
     log_queued_presents(frames);
+    log_show_times(frames);
+    if let Some(l) = crate::drain_prep::line(frames) {
+        tracing::info!("{l}");
+    }
     let [present, at_once, queued] = DRAINS.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
     let mut syncs = std::mem::take(&mut *SYNCS.lock().unwrap_or_else(|e| e.into_inner()));
     if present + at_once + queued == 0 && syncs.is_empty() {
@@ -1474,6 +1616,27 @@ fn held_total() -> u64 {
         .flat_map(|w| w.iter())
         .map(|a| a.load(Ordering::Relaxed))
         .sum()
+}
+
+/// Counts the PresentX call's time ([`ShowPart::Present`]) when dropped, and
+/// marks the thread as the title's for [`note_show_part`] meanwhile.
+#[cfg(windows)]
+struct PresentTimed(std::time::Instant);
+
+#[cfg(windows)]
+impl PresentTimed {
+    fn enter() -> Self {
+        IN_PRESENT.with(|c| c.set(true));
+        Self(std::time::Instant::now())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PresentTimed {
+    fn drop(&mut self) {
+        note_show_part(ShowPart::Present, self.0);
+        IN_PRESENT.with(|c| c.set(false));
+    }
 }
 
 /// Notes a present returning to the title when dropped.
@@ -1832,7 +1995,7 @@ fn pump_work(held: &mut Holding, why: Why) {
         ran += at.elapsed();
     };
     let mut signal = |f: usize, value: u64| {
-        crate::fence::set(f as This, value);
+        crate::fence::set_by(f as This, value, crate::title_waits::Who::Pump);
         crate::fence::let_go(f as This);
     };
     let pumped = held.pump(&mut crate::hold::World {
@@ -2008,6 +2171,7 @@ fn account_frame(frame: u64, drained: bool) {
          TARPON_LATE_FENCE=1 lets go at once); held at the present: {}",
         blocked.len()
     );
+    tracing::info!(frame, "{}", copy_order_line());
     tracing::debug!(
         frame,
         "held work released this frame (queue type, ms, by): {:?}",
@@ -2117,7 +2281,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         {
             drop(held);
         } else {
-            crate::fence::set(fence, value);
+            crate::fence::set_by(fence, value, crate::title_waits::Who::CpuSignal);
             // Another queue may wait for this fence.
             if crate::host::async_submit_enabled() {
                 drop(held);
@@ -2995,6 +3159,241 @@ pub(crate) fn take_queued_presents_for_test() -> [u64; QUEUED_COUNTS] {
         .map(|a| a.swap(0, Ordering::Relaxed))
 }
 
+/// `TARPON_PRESENT_SHOW_BEHIND=1` (off by default; in-run A/B switch): PresentX
+/// keeps the whole drain of the queued work, as without the switch (title
+/// memory is the same as at `TARPON_ASYNC_PRESENT=0`), and then hands the
+/// show (the frame generation composite and the swap chain's presents,
+/// [`show`]) to tarpon-submit as a queued present ([`queue_present_with`],
+/// [`Ahead::Shown`]) instead of running it on the title's thread. The title
+/// goes on with its next frame while the composite runs. At most one show is
+/// queued: the next PresentX waits for the one before to be shown before it
+/// queues its own (the swap chain's back buffer and the planes it reads are
+/// the one before's until then), and a PresentX that shows on its own thread
+/// again (the switch off, or work still held) first waits for it. Read per
+/// present, never cached.
+#[cfg(windows)]
+static SHOW_BEHIND: crate::ab::Switch = crate::ab::Switch::new("TARPON_PRESENT_SHOW_BEHIND");
+
+/// Tests: [`show_behind`] as the environment says (0), off (1) or on (2).
+#[cfg(all(windows, test))]
+pub(crate) static TEST_SHOW_BEHIND: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// [`SHOW_BEHIND`] now.
+#[cfg(windows)]
+fn show_behind() -> bool {
+    #[cfg(test)]
+    match TEST_SHOW_BEHIND.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    if !SHOW_BEHIND.requested() {
+        return false;
+    }
+    TOLD.call_once(|| {
+        if crate::host::async_submit_enabled() {
+            tracing::info!(
+                "TARPON_PRESENT_SHOW_BEHIND: PresentX drains the queued work as before, then queues the show (the \
+                 composite and the swap chain's presents) for tarpon-submit and returns; at most one show queued"
+            );
+        } else {
+            tracing::warn!(
+                "TARPON_PRESENT_SHOW_BEHIND needs TARPON_ASYNC_SUBMIT=1: PresentX shows on its own thread"
+            );
+        }
+    });
+    SHOW_BEHIND.on() && crate::host::async_submit_enabled()
+}
+
+/// A show was queued behind by [`show_after_drain`] and no PresentX has
+/// waited for it since: the next one that shows on its own thread must.
+#[cfg(windows)]
+static SHOW_QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// Shows the frame once PresentX drained the queued work: `show(drained)`
+/// runs here on the title's thread, or, with `behind` and no work held by the
+/// queues, is queued for tarpon-submit as the present on `queue`
+/// ([`queue_present_with`] waits first until the show queued before is done,
+/// so at most one is queued and the back buffer is free for it) and PresentX
+/// goes on at once. A show on the title's own thread first waits for a
+/// queued one (a flip of the switch, or work held), so two never run
+/// together and they run in order.
+#[cfg(windows)]
+fn show_after_drain(queue: This, behind: bool, show: impl FnOnce(bool) + Send + 'static) {
+    // Work the queues still hold (behind waits the title resolves later)
+    // would hold the queued show too: shown on this thread, as ever.
+    if behind && held().oldest_pushed().is_none() {
+        SHOW_QUEUED.store(true, Ordering::Release);
+        let waited = std::time::Instant::now();
+        queue_present_with(queue, move || {
+            let began = std::time::Instant::now();
+            show(false);
+            note_show_part(ShowPart::BehindShow, began);
+        });
+        note_show_part(ShowPart::Handoff, waited);
+        return;
+    }
+    if SHOW_QUEUED.swap(false, Ordering::AcqRel) {
+        let waited = std::time::Instant::now();
+        wait_at_bound(Ahead::Shown);
+        note_show_part(ShowPart::FlipWait, waited);
+    }
+    show(true);
+}
+
+/// Tests: [`show_after_drain`] for a present on `queue`.
+#[cfg(all(windows, test))]
+pub(crate) fn show_after_drain_for_test(
+    queue: This,
+    behind: bool,
+    show: impl FnOnce(bool) + Send + 'static,
+) {
+    show_after_drain(queue, behind, show);
+}
+
+/// What the title thread spends in a PresentX, and the submit worker's
+/// shows, counted with `TARPON_PRESENT_SHOW_TIMES=1` (or the switch
+/// `TARPON_PRESENT_SHOW_BEHIND` named): microseconds.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(crate) enum ShowPart {
+    /// The whole PresentX call.
+    Present,
+    /// Its drain of the queued work.
+    Drain,
+    /// Handing the show over (waiting for the show before, queueing).
+    Handoff,
+    /// A show on the title's thread waiting for a queued one (a flip).
+    FlipWait,
+    /// A show queued, run by tarpon-submit.
+    BehindShow,
+    /// A show's whole run, on whichever thread ran it.
+    Show,
+    /// Before `Host::present_with_framegen` in the show: the frame's
+    /// accounting, logs, the plane chosen.
+    ShowPre,
+    /// `Host::present_with_framegen`.
+    Host,
+    /// After it: recorder, GPU capture, benchmark.
+    ShowPost,
+    /// In the host's present: the overlay's words written for the pass.
+    Hud,
+    /// The composite and copy lists executed (`execute_sync`).
+    Exec,
+    /// The pacing wait before a swap chain present.
+    Pace,
+    /// `swap_chain.Present`.
+    SwapPresent,
+}
+
+#[cfg(windows)]
+const SHOW_PARTS: usize = ShowPart::SwapPresent as usize + 1;
+#[cfg(windows)]
+const SHOW_NAMES: [&str; SHOW_PARTS] = [
+    "PresentX call",
+    "drain",
+    "hand-off",
+    "wait for a queued show",
+    "queued show (submit)",
+    "show",
+    "show before the host present",
+    "host present",
+    "show after it",
+    "HUD words",
+    "composite + copy lists (execute_sync)",
+    "pacing wait",
+    "swap chain Present",
+];
+
+/// `[title thread, other threads][part]`, microseconds, and how many times
+/// each part ran.
+#[cfg(windows)]
+static SHOW_US: [[AtomicU64; SHOW_PARTS]; 2] =
+    [const { [const { AtomicU64::new(0) }; SHOW_PARTS] }; 2];
+#[cfg(windows)]
+static SHOW_RUNS: [[AtomicU64; SHOW_PARTS]; 2] =
+    [const { [const { AtomicU64::new(0) }; SHOW_PARTS] }; 2];
+
+#[cfg(windows)]
+thread_local! {
+    /// This thread is inside PresentX (so its show time is the title's).
+    static IN_PRESENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the show times are counted.
+#[cfg(windows)]
+fn show_times_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("TARPON_PRESENT_SHOW_TIMES") || SHOW_BEHIND.requested();
+        if on {
+            tracing::info!(
+                "present show times counted per present: the title thread's PresentX, drain, hand-off and show \
+                 parts, and the shows tarpon-submit ran"
+            );
+        }
+        on
+    })
+}
+
+/// Counts the time since `since` as `part`, for the title's thread if it is
+/// inside PresentX, else for another.
+#[cfg(windows)]
+pub(crate) fn note_show_part(part: ShowPart, since: std::time::Instant) {
+    note_show_span(part, since.elapsed());
+}
+
+/// [`note_show_part`] for a duration.
+#[cfg(windows)]
+fn note_show_span(part: ShowPart, took: std::time::Duration) {
+    if !show_times_on() {
+        return;
+    }
+    let who = usize::from(!IN_PRESENT.with(std::cell::Cell::get));
+    SHOW_US[who][part as usize].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+    SHOW_RUNS[who][part as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The present's show times line, per present over `frames`.
+#[cfg(windows)]
+fn log_show_times(frames: f64) {
+    if !show_times_on() {
+        return;
+    }
+    let us = SHOW_US.each_ref().map(|r| r.each_ref().map(|a| a.swap(0, Ordering::Relaxed)));
+    let runs = SHOW_RUNS.each_ref().map(|r| r.each_ref().map(|a| a.swap(0, Ordering::Relaxed)));
+    let presents = runs[0][ShowPart::Present as usize];
+    if presents == 0 {
+        return;
+    }
+    let frames = frames.max(f64::MIN_POSITIVE);
+    let mut title = Vec::new();
+    let mut other = Vec::new();
+    for i in 0..SHOW_PARTS {
+        if runs[0][i] != 0 {
+            title.push(format!("{} {:.2} ({:.2}x)", SHOW_NAMES[i], us[0][i] as f64 / 1e3 / frames, runs[0][i] as f64 / frames));
+        }
+        if runs[1][i] != 0 {
+            other.push(format!("{} {:.2} ({:.2}x)", SHOW_NAMES[i], us[1][i] as f64 / 1e3 / frames, runs[1][i] as f64 / frames));
+        }
+    }
+    let called = us[0][ShowPart::Present as usize] as f64 / 1e3 / frames;
+    let parts = us[0][ShowPart::Drain as usize]
+        + us[0][ShowPart::Handoff as usize]
+        + us[0][ShowPart::FlipWait as usize]
+        + us[0][ShowPart::Show as usize];
+    tracing::info!(
+        "present show times per frame, ms (runs per frame): title thread in PresentX {:.2} (not in drain, hand-off or \
+         its own show: {:.2}): {}; other threads: {}",
+        called,
+        called - parts as f64 / 1e3 / frames,
+        title.join(", "),
+        other.join(", "),
+    );
+}
+
 /// Shows the first resource of one plane in our window (the first plane
 /// unless `TARPON_PRESENT_PLANE` picks another).
 ///
@@ -3010,7 +3409,10 @@ extern "system" fn present(
     #[cfg(windows)]
     let _returning = PresentReturning;
     #[cfg(windows)]
+    let _timed = PresentTimed::enter();
+    #[cfg(windows)]
     let mut _record = PresentRecord::enter();
+    crate::ab::tick();
     crate::cores::presenting();
     crate::title_split::presented();
     #[cfg(feature = "diagnostics")]
@@ -3055,7 +3457,9 @@ extern "system" fn present(
     if crate::host::async_submit_enabled() || crate::host::flight1_enabled() {
         note_drain(Drain::Present);
         let _frame_piece = crate::slow_frames::timed(crate::slow_frames::Counter::PresentDrain);
+        let drain_began = std::time::Instant::now();
         drain_submit(Why::Present);
+        note_show_part(ShowPart::Drain, drain_began);
         _record.drained();
     } else {
         pump_held(Why::Present);
@@ -3075,16 +3479,40 @@ extern "system" fn present(
     let first_space = crate::present_hdr::SPACE_UNKNOWN;
     #[cfg(windows)]
     let fg_snap = crate::external::take_latest_framegen_snapshot();
-    show(
-        planes,
-        &found,
-        sdr_alternate,
-        first_space,
-        true,
-        #[cfg(windows)]
-        fg_snap,
-    );
-    S_OK
+    // `TARPON_PRESENT_SHOW_BEHIND=1`: after the first frame (whose present
+    // makes the swap chain on the title's thread), the show is queued for
+    // tarpon-submit; the planes are held until it ran, and the FrameGen
+    // snapshot (taken above, after the drain) goes with it.
+    #[cfg(windows)]
+    #[allow(clippy::needless_return)]
+    {
+        let behind = show_behind() && FRAMES.load(Ordering::Relaxed) > 0 && crate::host::host().is_some();
+        for &r in found.iter().flatten() {
+            object::add_ref(r);
+        }
+        let found: Vec<Vec<usize>> = found
+            .iter()
+            .map(|p| p.iter().map(|&r| r as usize).collect())
+            .collect();
+        show_after_drain(this, behind, move |drained| {
+            let began = std::time::Instant::now();
+            let found: Vec<Vec<This>> = found
+                .iter()
+                .map(|p| p.iter().map(|&r| r as This).collect())
+                .collect();
+            show(planes, &found, sdr_alternate, first_space, drained, fg_snap);
+            for &r in found.iter().flatten() {
+                object::release_ref(r);
+            }
+            note_show_part(ShowPart::Show, began);
+        });
+        return S_OK;
+    }
+    #[cfg(not(windows))]
+    {
+        show(planes, &found, sdr_alternate, first_space, true);
+        S_OK
+    }
 }
 
 #[cfg(all(windows, test))]
@@ -3153,6 +3581,10 @@ fn show(
     drained: bool,
     #[cfg(windows)] fg_snap: Option<crate::external::FrameGenSnapshot>,
 ) {
+    #[cfg(windows)]
+    let began = std::time::Instant::now();
+    #[cfg(windows)]
+    let mut host_span: Option<(std::time::Instant, std::time::Instant)> = None;
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     crate::hang::progress();
     #[cfg(windows)]
@@ -3281,6 +3713,7 @@ fn show(
             .as_ref()
             .zip(overlay_state)
             .map(|(copy, before)| (&copy.texture, before));
+        let host_began = std::time::Instant::now();
         let shown = host.present_with_framegen(
             &texture,
             state,
@@ -3289,6 +3722,7 @@ fn show(
             fg_snap,
             sdr_alternate.then_some(shown),
         );
+        host_span = Some((host_began, std::time::Instant::now()));
         black_frame = shown.unwrap_or(false);
         if let Some((copy, before)) = other.as_ref().zip(overlay_state) {
             copy.state.store(before, Relaxed);
@@ -3309,6 +3743,18 @@ fn show(
     #[cfg(windows)]
     crate::gpu_capture::present(frame);
     crate::bench::on_present(drawn, black_frame);
+    #[cfg(windows)]
+    {
+        let end = std::time::Instant::now();
+        match host_span {
+            Some((from, to)) => {
+                note_show_span(ShowPart::ShowPre, from.saturating_duration_since(began));
+                note_show_span(ShowPart::Host, to.saturating_duration_since(from));
+                note_show_span(ShowPart::ShowPost, end.saturating_duration_since(to));
+            }
+            None => note_show_span(ShowPart::ShowPre, end.saturating_duration_since(began)),
+        }
+    }
 }
 /// Diagnostics: logs a presented frame that is black after one that was
 /// not, with what was presented and how many draws ran since.
@@ -3636,6 +4082,12 @@ pub(crate) fn map_over_textures() -> bool {
 pub(crate) static TEST_MAP_OVER_TEXTURES: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
 
+#[cfg(windows)]
+thread_local! {
+    /// `TARPON_LANDFIRST_WHY=1`: the pages [`direct_refusal`] last refused.
+    static REFUSED_AT: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
 /// [`direct_only`]'s answer with its reason: `None` if the mapping may run
 /// with flights in the air.
 #[cfg(windows)]
@@ -3676,6 +4128,9 @@ fn direct_refusal(batches: &[(u64, Vec<PageRange>)]) -> Option<Refusal> {
                     None
                 };
                 if refused.is_some() {
+                    if crate::landfirst::on() {
+                        REFUSED_AT.with(|c| c.set(Some((at, end))));
+                    }
                     return refused;
                 }
                 any = true;
@@ -3776,6 +4231,26 @@ fn mapping_refusal(action: &Action) -> Option<Refusal> {
         b.clone()
     };
     direct_refusal(&batches)
+}
+
+/// `TARPON_LANDFIRST_WHY=1`: the census line of a page mapping that lands the flights in the air first: the
+/// reason it was refused, the pages (and what memory they are), and what the flights may write on shared pages.
+#[cfg(windows)]
+fn mapping_census_key(refusal: Option<Refusal>, shared: usize) -> crate::landfirst::Key {
+    let name = refusal.map_or("none", |r| REFUSAL_NAMES[r as usize]);
+    let at = REFUSED_AT.with(std::cell::Cell::take);
+    crate::landfirst::Key {
+        site: "queue.rs page mapping (submit worker)".to_owned(),
+        reader: format!("the page mapping itself: {name}"),
+        writer: match shared {
+            0 => "no flight in the air".to_owned(),
+            1 => "flights in the air, none of which may write shared pages".to_owned(),
+            _ => "flights in the air that may write shared pages (or write there at their landing)".to_owned(),
+        },
+        region: at.map_or_else(String::new, |(a, b)| {
+            format!("pages {a:#x}..{b:#x} ({}): {}", crate::landfirst::size((b - a) as u64), crate::landfirst::classify(a, b))
+        }),
+    }
 }
 
 /// Maps `batches` of `pool` (`pool_pages` pages) with `map`. One run is one

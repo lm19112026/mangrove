@@ -461,6 +461,12 @@ pub(crate) fn pass_info(
     // The attachments' samples: a pass of multisampled targets declared as
     // one of a single sample (as it was) disagrees with its attachments.
     info.default_raster_sample_count = pass_samples(colors, depth.as_ref());
+    if info.default_raster_sample_count <= 1
+        && let Some((tw, th)) = pass_tile(width, height)
+    {
+        info.tile_width = tw;
+        info.tile_height = th;
+    }
     // Views over several slices render layered: a shader's
     // SV_RenderTargetArrayIndex picks the slice (from each view's first).
     let layers = colors
@@ -473,6 +479,40 @@ pub(crate) fn pass_info(
         info.render_target_array_length = layers.min(u16::from(u8::MAX)) as u8;
     }
     (info, width, height)
+}
+
+/// `TARPON_PASS_TILE=16x16` (off by default; `TARPON_PASS_TILE_PIXELS=n` sets the largest target it applies to,
+/// default 65536 = 256x256): the tile of a render pass over a small target. Metal's default tile of 32x32 puts an
+/// 80x45 target into six tiles, so a pass whose pixels run long dependent chains lands on a handful of cores; with
+/// 16x16 it spreads over 15 tiles (synthetic pass on the M5 Max: 4.2 ms -> 1.2 ms for 2400 dependent loads per
+/// pixel, the speed of a compute dispatch). The tile does not change what the pass renders. Metal accepts only
+/// 16x16, 32x16 and 32x32 here (others fail validation), so only those are taken.
+pub(crate) fn pass_tile(width: u32, height: u32) -> Option<(u8, u8)> {
+    static SPEC: std::sync::OnceLock<Option<((u8, u8), u64)>> = std::sync::OnceLock::new();
+    let spec = SPEC.get_or_init(|| {
+        let tile = parse_tile(std::env::var("TARPON_PASS_TILE").ok().as_deref())?;
+        let limit = std::env::var("TARPON_PASS_TILE_PIXELS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(65_536);
+        Some((tile, limit))
+    });
+    let &((tw, th), limit) = spec.as_ref()?;
+    pixels_within(width, height, limit).then_some((tw, th))
+}
+
+fn pixels_within(width: u32, height: u32, limit: u64) -> bool {
+    u64::from(width) * u64::from(height) <= limit
+}
+
+/// `16x16`, `32x16` or `32x32`, the tiles Metal accepts for a pass; anything else (and an unset variable) is no tile.
+fn parse_tile(value: Option<&str>) -> Option<(u8, u8)> {
+    match value? {
+        "16x16" => Some((16, 16)),
+        "32x16" => Some((32, 16)),
+        "32x32" => Some((32, 32)),
+        _ => None,
+    }
 }
 
 /// Opens a pass over `colors` and `depth` in `batch`, loading (or clearing
@@ -1726,13 +1766,18 @@ pub(crate) fn draw(
     if pass.first.is_none() && (submit::profile() || labels::on()) {
         pass.first = Some(p.name.clone());
     }
-    let msc = debug::msc(gpu).filter(|_| pass.label.is_some());
+    // With `TARPON_FAULT_TRACE` too: the notes of the first and the last
+    // four draws name the pipelines (their shader hashes) of a faulted
+    // pass; debug groups only with `TARPON_D3D12_GPU_DEBUG`.
+    let msc = debug::status_msc(gpu).filter(|_| pass.label.is_some());
     if let Some(m) = msc {
         let mut note = describe(pass.draws, p, gfx, &kind);
         if let Some((b, o)) = indirect {
             note += &format!(" (counts on the GPU, {b:#x}+{o:#x})");
         }
-        m.push_group(pass.encoder, &note);
+        if debug::msc(gpu).is_some() {
+            m.push_group(pass.encoder, &note);
+        }
         // The first four and the latest four.
         if pass.notes.len() >= 8 {
             pass.notes.remove(4);
@@ -2209,6 +2254,21 @@ pub(crate) fn geometry_groups(
 mod tests {
     use super::*;
 
+    #[test]
+    fn pass_tile_values_and_target_limit() {
+        assert_eq!(parse_tile(None), None);
+        assert_eq!(parse_tile(Some("")), None);
+        assert_eq!(parse_tile(Some("8x8")), None);
+        assert_eq!(parse_tile(Some("16x32")), None);
+        assert_eq!(parse_tile(Some("16x16")), Some((16, 16)));
+        assert_eq!(parse_tile(Some("32x16")), Some((32, 16)));
+        assert_eq!(parse_tile(Some("32x32")), Some((32, 32)));
+        assert!(pixels_within(80, 45, 65_536));
+        assert!(pixels_within(256, 256, 65_536));
+        assert!(!pixels_within(3840, 2160, 65_536));
+        assert!(!pixels_within(257, 256, 65_536));
+    }
+
     fn target(texture: Handle, samples: u8, format: u32) -> views::Target {
         views::Target {
             texture,
@@ -2252,6 +2312,7 @@ mod tests {
         // Single-sampled, and without attachments.
         let (info, _, _) = pass_info(&[target(0x1000, 1, 115)], None, None, None);
         assert_eq!(info.default_raster_sample_count, 1);
+        assert_eq!((info.tile_width, info.tile_height), (0, 0), "off: no pass has a tile");
         let (info, w, h) = pass_info(&[], None, None, None);
         assert_eq!((info.default_raster_sample_count, w, h), (1, 1, 1));
         assert_eq!(info.render_target_array_length, 0, "not layered");
