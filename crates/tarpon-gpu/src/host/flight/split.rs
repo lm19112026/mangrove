@@ -181,6 +181,23 @@ pub(crate) struct Plan {
 /// flight (before its end), and flights' ends.
 static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// Per frame: cut flights handed to `tarpon-launch`
+/// (`TARPON_SPLIT_ASYNC_LAUNCH=1`) and the time the submit worker spent
+/// working out their plans (microseconds).
+static ASYNC: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Tests: cut flights handed to `tarpon-launch` since the start.
+#[cfg(test)]
+pub(crate) static ASYNC_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// A cut flight handed to `tarpon-launch`, its plan taking `us`.
+pub(crate) fn async_launched(us: u64) {
+    #[cfg(test)]
+    ASYNC_TOTAL.fetch_add(1, Ordering::Relaxed);
+    ASYNC[0].fetch_add(1, Ordering::Relaxed);
+    ASYNC[1].fetch_add(us, Ordering::Relaxed);
+}
+
 /// Since the start, as [`COUNTS`] (tests).
 static TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
@@ -395,5 +412,12 @@ pub(crate) fn log_frame(frames: f64) {
         n[3],
         n[4],
         n[5]
+    );
+    let launched = ASYNC[0].swap(0, Ordering::Relaxed) as f64 / frames;
+    let plan_ms = ASYNC[1].swap(0, Ordering::Relaxed) as f64 / frames / 1e3;
+    tracing::info!(
+        "cut flights launched on tarpon-launch per frame (TARPON_SPLIT_ASYNC_LAUNCH=1): {launched:.1} of the {:.1} cut, \
+         their plans worked out on the submit worker in {plan_ms:.2} ms",
+        n[0]
     );
 }

@@ -118,6 +118,12 @@ fn asked_value(value: Option<&std::ffi::OsStr>) -> bool {
     value == Some(std::ffi::OsStr::new("1"))
 }
 
+/// Whether the builder ran in the frame it last decided for, for the native
+/// HUD (`false` while it is held back; a try-lock, never waits).
+pub(crate) fn running_now() -> bool {
+    DECIDED.try_lock().is_ok_and(|d| d.0 != u64::MAX && d.1)
+}
+
 /// Why the builder is held back, if it is: `made` (every pipeline has its
 /// host pipeline) and `asked` ([`asked`]).
 fn held(made: bool, asked: bool) -> Option<&'static str> {
@@ -148,7 +154,13 @@ pub(crate) fn runs() -> bool {
             .map(|p| make::state(&p))
             .collect()
     };
-    let why = held(all_made(&states), asked());
+    let why = if tarpon_metal::gpu_guard::degraded(tarpon_metal::gpu_guard::feature::RAYS) {
+        // The GPU guard saw a command buffer stuck for seconds (`gpu_guard`):
+        // no builder dispatch from now on, the ray passes are left out.
+        Some("the GPU guard dropped ray tracing after a stuck command buffer")
+    } else {
+        held(all_made(&states), asked())
+    };
     let open = why.is_none();
     if open != decided.1 || !SAID.swap(true, Ordering::Relaxed) {
         let (made, refused) = (

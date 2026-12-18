@@ -381,6 +381,136 @@ fn trace_finish(batch: &mut Batch) {
     submit::wait_idle();
 }
 
+/// Why encoding a list can wait for the GPU ([`may_drain`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrainWhy {
+    /// `TARPON_D3D12_INDIRECT=cpu`: every `ExecuteIndirect` is read on the CPU.
+    IndirectCpu,
+    /// An `ExecuteIndirect` with a count buffer of a plain pipeline or a
+    /// dispatch (kept off whole: the kernel's own limits decide).
+    Counted,
+    /// An indirect draw whose pipeline in the list is none or no graphics
+    /// pipeline (`draw::counts_on_gpu` is false and it has no geometry).
+    NoPlainPipeline,
+    /// An indirect draw of a geometry pipeline that the groups' kernel does
+    /// not take (`geometry_groups` makes no job for it).
+    GeometryNoJob,
+    /// The records (or a geometry draw's count) are in no buffer we know.
+    NoSpan,
+    /// A UAV clear of a buffer the CPU clears (`clear_uav`).
+    CpuClear,
+}
+
+/// Number of [`DrainWhy`] values.
+#[allow(dead_code)]
+pub(crate) const DRAIN_WHYS: usize = 6;
+
+/// The pipeline of our kernel that works out a geometry pipeline's groups
+/// ([`geometry_groups`]).
+fn groups_kernel(gpu: &Gpu) -> Option<Handle> {
+    static PSO: OnceLock<Option<Handle>> = OnceLock::new();
+    kernel(gpu, &PSO, c"geometry_groups")
+}
+
+/// Whether encoding `recorded` can wait for the GPU, or for everything
+/// before it to be committed and released (`Batch::drain`, which waits for
+/// a hold's release first), and why: an `ExecuteIndirect` the GPU cannot
+/// take the records of, and a UAV clear of a buffer the CPU does. Decided
+/// from the commands alone, in the direction of "can": each test below is a
+/// condition of [`indirect_on_gpu`]'s `false` returns (and of
+/// [`geometry_groups`]' jobs, which a geometry pipeline's draws need), or of
+/// `clear_uav`'s CPU path, with the state `run` has at the command: a list
+/// starts with no pipeline, no heaps and topology 0 (`State::reset`), and
+/// only `Pipeline` and `Topology` commands of the list change what these
+/// tests read. A submission under a park hold is cut in parts only if no
+/// list can drain (`parallel::decide`): a part that waited for the release
+/// would wait with the encoder lock the landing's staging batch needs.
+pub(crate) fn may_drain(recorded: &Recorded) -> Option<DrainWhy> {
+    let mut pipeline: Option<&ID3D12PipelineState> = None;
+    let mut topology = D3D_PRIMITIVE_TOPOLOGY(0);
+    for cmd in &recorded.cmds {
+        match cmd {
+            Cmd::Pipeline(p) => pipeline = Some(p),
+            Cmd::Topology(t) => topology = *t,
+            Cmd::Indirect {
+                signature,
+                max,
+                args,
+                offset,
+                count,
+                count_offset,
+            } => {
+                let Ok(sig) = signature.cast_object_ref::<indirect::Signature>() else {
+                    // Skipped by `run`.
+                    continue;
+                };
+                if !submit::indirect_on_gpu() {
+                    return Some(DrainWhy::IndirectCpu);
+                }
+                let Some(r) = resource::of(Some(args)) else {
+                    return Some(DrainWhy::NoSpan);
+                };
+                if sig.op == indirect::Op::Dispatch || draw::geometry_of(pipeline).is_none() {
+                    if sig.op != indirect::Op::Dispatch && !draw::counts_on_gpu(pipeline) {
+                        return Some(DrainWhy::NoPlainPipeline);
+                    }
+                    if count.is_some() {
+                        return Some(DrainWhy::Counted);
+                    }
+                    if buffer_span(r.gpu + *offset).is_none() {
+                        return Some(DrainWhy::NoSpan);
+                    }
+                    continue;
+                }
+                // A geometry pipeline's draw runs on the GPU only with a job
+                // of `geometry_groups` (made at the draw itself: the look
+                // ahead starts there, so no barrier can have ended it).
+                let words = if sig.op == indirect::Op::DrawIndexed { 5 } else { 4 };
+                let stride = u64::from(sig.stride).max(4 * words);
+                let fit = r.desc.Width.saturating_sub(*offset).saturating_sub(4 * words) / stride
+                    + u64::from(r.desc.Width >= offset + 4 * words);
+                let n = u64::from(*max).min(fit);
+                let geometry = draw::geometry_of(pipeline);
+                let grouped = recorded.has_geometry
+                    && geometry.is_some_and(|g| draw::geometry_groups(g, topology).is_some());
+                if !grouped
+                    || n == 0
+                    || !stride.is_multiple_of(4)
+                    || gpu().and_then(groups_kernel).is_none()
+                {
+                    return Some(DrainWhy::GeometryNoJob);
+                }
+                if buffer_span(r.gpu + *offset).is_none() {
+                    return Some(DrainWhy::NoSpan);
+                }
+                if let Some(c) = count
+                    && resource::of(Some(c))
+                        .filter(|c| c.desc.Width >= count_offset + 4)
+                        .and_then(|c| buffer_span(c.gpu + count_offset))
+                        .is_none()
+                {
+                    return Some(DrainWhy::NoSpan);
+                }
+            }
+            Cmd::ClearUav { resource, va, len, .. } => {
+                let Some(r) = resource::of(Some(resource)) else {
+                    continue;
+                };
+                if r.texture != 0 {
+                    continue;
+                }
+                let start = if *va == 0 { 0 } else { va.saturating_sub(r.gpu) };
+                let _ = len;
+                if (buffer_span(r.gpu + start).is_none() || start % 4 != 0) && !r.cpu.is_null() {
+                    return Some(DrainWhy::CpuClear);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The part of [`prof`] a command's time goes to.
 fn part(cmd: &Cmd) -> prof::P {
     use prof::P;
@@ -690,6 +820,14 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                     level: *level,
                     origin: origin3(*origin),
                 };
+                if submit::enctime() {
+                    submit::copy_note(
+                        "buffer to texture",
+                        rows_extent(*row, *image, *size),
+                        *level,
+                        *size,
+                    );
+                }
                 batch.copy(
                     c,
                     || "buffer to texture".into(),
@@ -727,6 +865,14 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                     bytes_per_row: *row,
                     bytes_per_image: *image,
                 };
+                if submit::enctime() {
+                    submit::copy_note(
+                        "texture to buffer",
+                        rows_extent(*row, *image, *size),
+                        *level,
+                        *size,
+                    );
+                }
                 batch.copy(
                     c,
                     || "texture to buffer".into(),
@@ -922,6 +1068,8 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
                     // all, in an earlier encoder, which the fence puts first).
                     s.barrier = true;
                     s.barrier_why |= why::BARRIER;
+                } else {
+                    submit::add_kept(submit::S::BarrierScopeSkipped, 1);
                 }
                 // `TARPON_COMPUTE_CONCURRENT`: memory two resources share is
                 // not told apart by their handles.
@@ -1070,6 +1218,17 @@ fn indirect_on_gpu(
         (buffer, at) = out;
         stride = 4 * words;
     }
+    // `TARPON_INDIRECT_MESH_GUARD=1`: the group counts of a mesh dispatch
+    // are checked on the GPU before they reach the draw.
+    if sig.op == indirect::Op::DispatchMesh
+        && geometry.is_none()
+        && mesh_guard()
+        && stride.is_multiple_of(4)
+        && let Some(out) = clamp_records(batch, (buffer, at), n, stride, words)
+    {
+        (buffer, at) = out;
+        stride = 4 * words;
+    }
     if sig.op == indirect::Op::Dispatch && order::mode() == order::Mode::D3d12 {
         // The records were likely written by the work just before, barrier
         // or not: where encoders overlap, the dispatches go behind all of
@@ -1097,6 +1256,9 @@ fn indirect_on_gpu(
         if !crate::indirect_scope() {
             s.barrier = true;
             s.barrier_why |= why::INDIRECT;
+        } else if !s.barrier {
+            // Left out: no barrier of the title's stands before it.
+            submit::add_kept(submit::S::IndirectScopeSkipped, 1);
         }
     }
     // `TARPON_D3D12_ICB=1`: the records as one indirect command buffer
@@ -1260,6 +1422,169 @@ fn kernel(
 fn count_pipeline(gpu: &Gpu) -> Option<Handle> {
     static PSO: OnceLock<Option<Handle>> = OnceLock::new();
     kernel(gpu, &PSO, c"indirect_count")
+}
+
+/// Whether D3D12 allows a `DispatchMesh` of `x * y * z` groups: at most
+/// 65535 in a dimension and 2^22 in all (what the `indirect_clamp` kernel
+/// of `build.rs` checks, word for word).
+#[cfg(test)]
+const fn mesh_groups_allowed(x: u32, y: u32, z: u32) -> bool {
+    x <= 65535 && y <= 65535 && z <= 65535 && (x as u64) * (y as u64) * (z as u64) <= 4_194_304
+}
+
+#[cfg(test)]
+mod mesh_guard_tests {
+    use super::mesh_groups_allowed;
+
+    #[test]
+    fn the_guard_keeps_what_d3d12_allows_and_stops_the_rest() {
+        // Values the title's own culling writes: small counts, zero, the
+        // limits themselves.
+        assert!(mesh_groups_allowed(0, 0, 0));
+        assert!(mesh_groups_allowed(16, 1, 1));
+        assert!(mesh_groups_allowed(65535, 1, 1));
+        assert!(mesh_groups_allowed(2048, 2048, 1));
+        assert!(!mesh_groups_allowed(4_194_304, 1, 1), "one dimension is 65535 at most");
+        assert!(!mesh_groups_allowed(2048, 2048, 2), "2^23 groups");
+        // What an argument buffer holds that was never written: halves of a
+        // pointer, 0xffffffff words.
+        assert!(!mesh_groups_allowed(0x7ffc_1234, 0, 0));
+        assert!(!mesh_groups_allowed(10, 0xffff_ffff, 1));
+        assert!(!mesh_groups_allowed(1, 1, 65536));
+    }
+}
+
+/// The clamp kernel's pipeline.
+fn clamp_pipeline(gpu: &Gpu) -> Option<Handle> {
+    static PSO: OnceLock<Option<Handle>> = OnceLock::new();
+    kernel(gpu, &PSO, c"indirect_clamp")
+}
+
+/// `TARPON_INDIRECT_MESH_GUARD=1` (off by default): the group counts of a
+/// mesh `ExecuteIndirect` go through a kernel of ours first
+/// ([`clamp_records`]): a record D3D12 forbids (over 65535 groups in a
+/// dimension, over 2^22 in all) runs nothing, and is counted for the report
+/// ([`guard_report`]). Valid records are copied as they are, so a valid
+/// frame is the same.
+pub(crate) fn mesh_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("TARPON_INDIRECT_MESH_GUARD").is_ok_and(|v| v == "1");
+        if on {
+            eprintln!("tarpon-d3d12: mesh ExecuteIndirect group counts are checked on the GPU (TARPON_INDIRECT_MESH_GUARD=1)");
+        }
+        on
+    })
+}
+
+/// The guard's debug words (shared memory the kernel writes): handle and
+/// CPU address; made once.
+static GUARD_DEBUG: OnceLock<Option<(Handle, usize)>> = OnceLock::new();
+
+fn guard_debug(gpu: &Gpu) -> Option<(Handle, *mut u32)> {
+    GUARD_DEBUG
+        .get_or_init(|| {
+            let (b, _, cpu) = gpu.wm.new_buffer(gpu.device, 64, tarpon_metal::STORAGE_SHARED)?;
+            // SAFETY: 64 fresh bytes.
+            unsafe { std::ptr::write_bytes(cpu, 0, 64) };
+            residency::add(b);
+            Some((b, cpu as usize))
+        })
+        .map(|(b, cpu)| (b, cpu as *mut u32))
+}
+
+/// What the guard has seen, as `(records checked, records over the limit,
+/// the last one's groups)`; `None` before the guard ran.
+pub(crate) fn guard_report() -> Option<(u32, u32, [u32; 3], u32)> {
+    let (_, cpu) = GUARD_DEBUG.get().copied().flatten()?;
+    let words = cpu as *const u32;
+    // SAFETY: the 64 bytes of the shared debug buffer; words the GPU wrote
+    // are read as they are (a race with it shows a number that is one
+    // behind, never a wrong kind of thing).
+    unsafe {
+        let r = |i: usize| std::ptr::read_volatile(words.add(i));
+        Some((r(4), r(0), [r(1), r(2), r(3)], r(5)))
+    }
+}
+
+/// Says, once more each time the count changes, what the guard has seen.
+pub(crate) fn guard_poll() {
+    static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let Some((checked, bad, groups, at)) = guard_report() else {
+        return;
+    };
+    if bad != LAST.swap(bad, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "tarpon-d3d12: mesh ExecuteIndirect guard: {bad} of {checked} records forbidden by D3D12 (zeroed), the last record #{at}: groups {groups:?}"
+        );
+    }
+}
+
+/// The records of a mesh `ExecuteIndirect` copied by the guard kernel, the
+/// forbidden ones zeroed and counted. As [`count_records`]: the new records
+/// and where.
+fn clamp_records(
+    batch: &mut Batch,
+    records: (Handle, u64),
+    n: u64,
+    stride: u64,
+    words: u64,
+) -> Option<(Handle, u64)> {
+    let gpu = batch.gpu;
+    let pso = clamp_pipeline(gpu)?;
+    let (dbg, _) = guard_debug(gpu)?;
+    if order::mode() == order::Mode::D3d12 {
+        batch.end_why = Some(actions::EndWhy::Ours);
+        batch.full_barrier();
+    }
+    let (out, out_at, _) = batch.arena.take(gpu, n * words * 4)?;
+    let (args, args_at, cpu) = batch.arena.take(gpu, 16)?;
+    // SAFETY: the 16 bytes just taken.
+    unsafe {
+        cpu.cast::<[u32; 4]>()
+            .write_unaligned([n as u32, (stride / 4) as u32, words as u32, 0]);
+    }
+    batch.encode_compute_helper("mesh args guard", |chain, before| {
+        if before > 0 {
+            chain.push(CmdMemoryBarrier {
+                base: CmdBase::new(compute::MEMORY_BARRIER),
+                scope: scope::BUFFERS | scope::TEXTURES,
+            });
+        }
+        chain.push(CmdSetPso {
+            base: CmdBase::new(compute::SET_PSO),
+            pso,
+            threadgroup_size: Size {
+                width: 64,
+                height: 1,
+                depth: 1,
+            },
+        });
+        for (index, (buffer, offset)) in [records, (out, out_at), (args, args_at), (dbg, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            chain.push(CmdSetBuffer {
+                base: CmdBase::new(compute::SET_BUFFER),
+                buffer,
+                offset,
+                index: index as u8,
+            });
+        }
+        chain.push(CmdDispatch {
+            base: CmdBase::new(compute::DISPATCH),
+            size: Size {
+                width: n.div_ceil(64),
+                height: 1,
+                depth: 1,
+            },
+        });
+    });
+    batch.helper_wrote = true;
+    // The draws that read them are behind it, as with the count kernel.
+    batch.end_why = Some(actions::EndWhy::Ours);
+    batch.full_barrier();
+    Some((out, out_at))
 }
 
 /// Bytes the geometry groups kernel writes for a record: its object
@@ -1741,8 +2066,7 @@ fn geometry_groups(
     if jobs.is_empty() || !submit::indirect_on_gpu() {
         return end;
     }
-    static PSO: OnceLock<Option<Handle>> = OnceLock::new();
-    let Some(pso) = kernel(gpu, &PSO, c"geometry_groups") else {
+    let Some(pso) = groups_kernel(gpu) else {
         return end;
     };
     // Where encoders overlap, behind what wrote the records.
@@ -1814,7 +2138,7 @@ fn geometry_groups(
                 },
             });
         });
-        if submit::profile() {
+        if submit::dispatch_split() {
             batch.what = Some("geometry groups".into());
             batch.end();
         }
@@ -1893,7 +2217,7 @@ fn count_records(
             },
         });
     });
-    if submit::profile() {
+    if submit::dispatch_split() {
         batch.what = Some("ExecuteIndirect count".into());
     }
     // A dispatch after it in the encoder reads the records it wrote.
@@ -1901,7 +2225,7 @@ fn count_records(
     if end {
         batch.end_why = Some(actions::EndWhy::Ours);
         batch.full_barrier();
-    } else if submit::profile() {
+    } else if submit::dispatch_split() {
         batch.end();
     }
     submit::add(submit::S::IndirectCounted, 1);
@@ -2103,6 +2427,7 @@ fn dispatch_with(
     let mut barrier_stands = before > 0 && (barrier || helper || submit::barrier_every_dispatch());
     if crate::g2::tracking() {
         let reach = crate::g2::access(p, &s.roots, &s.heaps, indirect.map(|i| i.0), icb.is_some());
+        batch.dep.add(&reach);
         let forced = helper || barrier_why & (why::CLEAR | why::INDIRECT) != 0;
         barrier_stands = batch.g2.decide(&reach, before, barrier_stands, forced) && before > 0;
     }
@@ -2279,14 +2604,14 @@ fn dispatch_with(
     if let Some(m) = msc {
         m.pop_group(encoder);
     }
-    if submit::profile() {
+    if submit::dispatch_split() {
         batch.what = Some(match indirect {
             Some(_) => format!("{} (groups on the GPU)", p.name),
             None => p.name.clone(),
         });
     }
     if !submit::sync() {
-        if submit::profile() {
+        if submit::dispatch_split() {
             batch.end();
         }
         return;

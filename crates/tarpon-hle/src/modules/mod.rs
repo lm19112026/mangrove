@@ -35,6 +35,7 @@ pub mod net;
 pub mod read_stats;
 pub mod rpcrt4;
 pub mod rt_metal;
+pub mod rt_metal_build;
 pub mod speech;
 pub mod storage;
 #[cfg(windows)]
@@ -116,5 +117,33 @@ pub(crate) fn all() -> Vec<HleModule> {
     if tarpon_loader::amd::wake_mode() || title_poll::wanted() {
         tarpon_gpu::fence::on_moved(tarpon_loader::amd::fence_moved);
     }
+    // `TARPON_TITLE_WAITS=1`: the frame report takes the title's waits from the loader.
+    #[cfg(windows)]
+    if tarpon_loader::amd::title_waits_on() {
+        tarpon_gpu::title_waits::set_source(title_waits_snapshot);
+    }
     all
+}
+
+/// The loader's patched waits since the last call, for `TARPON_TITLE_WAITS=1`.
+#[cfg(windows)]
+fn title_waits_snapshot() -> tarpon_gpu::title_waits::Snapshot {
+    let book = tarpon_loader::amd::take_waits();
+    let (events, dropped) = tarpon_loader::amd::take_wait_events();
+    tarpon_gpu::title_waits::Snapshot {
+        book,
+        events: events
+            .into_iter()
+            .map(|e| tarpon_gpu::title_waits::WaitEvent {
+                tid: e.tid,
+                line: e.line,
+                target: e.target,
+                start: e.start,
+                end: e.end,
+                woken: e.woken,
+                kind: e.kind,
+            })
+            .collect(),
+        dropped,
+    }
 }

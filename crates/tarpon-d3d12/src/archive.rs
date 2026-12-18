@@ -47,9 +47,33 @@ use std::time::Duration;
 
 /// The switch's value, if it is on.
 fn wanted() -> Option<String> {
-    let v = std::env::var("TARPON_D3D12_PIPELINE_ARCHIVE").ok()?;
+    let v = std::env::var("TARPON_D3D12_PIPELINE_ARCHIVE").unwrap_or_default();
+    wanted_from(&v, prewarm(), || {
+        let dir = crate::cache::dir()?;
+        let mut name = dir.file_name()?.to_os_string();
+        name.push("-archive");
+        let folder = dir.with_file_name(name);
+        std::fs::create_dir_all(&folder).ok()?;
+        folder.to_str().map(str::to_string)
+    })
+}
+
+/// `TARPON_PREWARM=1`: the archive is on without its own switch, in a folder
+/// beside the converted shaders' (`<cache>-archive`), so every pipeline Metal
+/// compiled in any run is found in the next one instead of compiled again.
+fn prewarm() -> bool {
+    std::env::var("TARPON_PREWARM").is_ok_and(|v| v.trim() == "1")
+}
+
+/// The archive's folder for the switch's value `v`: its own value if it names
+/// one, none for `0`, and with `prewarm` and no value the `default` folder.
+fn wanted_from(v: &str, prewarm: bool, default: impl FnOnce() -> Option<String>) -> Option<String> {
     let v = v.trim();
-    (!v.is_empty() && v != "0").then(|| v.to_string())
+    match v {
+        "0" => None,
+        "" => prewarm.then(default).flatten(),
+        _ => Some(v.to_string()),
+    }
 }
 
 /// `TARPON_D3D12_PIPELINE_ARCHIVE_CHECK`: the archive is opened and looked
@@ -345,5 +369,25 @@ pub(crate) unsafe fn render(
             Some(a) => a.archived_render(p).map(|(pso, _)| pso),
             None => msc.render_pipeline(p),
         }
+    }
+}
+
+#[cfg(test)]
+mod prewarm_tests {
+    use super::wanted_from;
+
+    #[test]
+    fn the_archive_follows_its_own_switch_first() {
+        assert_eq!(
+            wanted_from("/a", true, || Some("/d".into())),
+            Some("/a".into())
+        );
+        assert_eq!(wanted_from("0", true, || Some("/d".into())), None);
+        assert_eq!(wanted_from("", false, || Some("/d".into())), None);
+        assert_eq!(
+            wanted_from("", true, || Some("/d".into())),
+            Some("/d".into())
+        );
+        assert_eq!(wanted_from("", true, || None), None);
     }
 }

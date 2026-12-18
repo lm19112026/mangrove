@@ -26,6 +26,7 @@ struct FgArgs {
     float still;           // colour difference under which a pixel did not change
     float moved;           // render pixels of motion over which a pixel moved
     uint2 motion_size;     // the motion texture's size (read at the render region's scale)
+    uint2 src_render;      // the region of the depth texture a snapshot is made from (supersampling: larger than render)
 };
 
 constant uint DEPTH_INVERTED = 1u;
@@ -52,6 +53,17 @@ static uint2 motion_at(uint2 p, constant FgArgs &a) {
     return min(uint2((float2(p) + 0.5) * s), a.motion_size - 1u);
 }
 
+// Where the depth of snapshot pixel p is: the same pixel, or, when the title
+// rendered more pixels than the snapshot has (supersampling), the one at the
+// centre of the render pixels p stands for.
+static uint2 depth_at(uint2 p, constant FgArgs &a) {
+    if (all(a.src_render == a.render)) {
+        return p;
+    }
+    float2 s = float2(a.src_render) / float2(a.render);
+    return min(uint2((float2(p) + 0.5) * s), a.src_render - 1u);
+}
+
 // The snapshot of an upscaling: depth from a depth texture.
 kernel void fg_pack_depth(depth2d<float, access::read> depth [[texture(0)]],
                           texture2d<float, access::read> motion [[texture(1)]],
@@ -61,7 +73,7 @@ kernel void fg_pack_depth(depth2d<float, access::read> depth [[texture(0)]],
     if (any(p >= a.render)) {
         return;
     }
-    snap.write(pack(depth.read(p), motion.read(motion_at(p, a)).xy, a), p);
+    snap.write(pack(depth.read(depth_at(p, a)), motion.read(motion_at(p, a)).xy, a), p);
 }
 
 // The same, depth from a colour texture (R32Float and the like).
@@ -73,7 +85,7 @@ kernel void fg_pack_float(texture2d<float, access::read> depth [[texture(0)]],
     if (any(p >= a.render)) {
         return;
     }
-    snap.write(pack(depth.read(p).x, motion.read(motion_at(p, a)).xy, a), p);
+    snap.write(pack(depth.read(depth_at(p, a)).x, motion.read(motion_at(p, a)).xy, a), p);
 }
 
 // Where a render pixel of the current frame is at `t`, in field pixels;
@@ -390,5 +402,54 @@ kernel void fx_unjitter(texture2d<float, access::read> src [[texture(0)]],
         }
     }
     dst.write(clamp(sum, lo, hi), p);
+}
+// Supersampling: the picture `src` (src_size, from the origin) brought down
+// to `dst` (out_size) as the exact mean of the area each output pixel
+// covers (a box filter with fractional edges). With `gamma` the values are
+// display-coded and are averaged as light.
+struct SsaaArgs {
+    uint2 out_size;
+    uint2 src_size;
+    uint gamma;
+    uint pad;
+};
+
+kernel void fx_ssaa_down(texture2d<float, access::read> src [[texture(0)]],
+                         texture2d<float, access::write> dst [[texture(1)]],
+                         constant SsaaArgs &a [[buffer(0)]],
+                         uint2 p [[thread_position_in_grid]]) {
+    if (any(p >= a.out_size)) {
+        return;
+    }
+    float2 ratio = float2(a.src_size) / float2(a.out_size);
+    float2 lo = float2(p) * ratio;
+    float2 hi = lo + ratio;
+    int2 first = int2(floor(lo));
+    int2 end = min(int2(ceil(hi)), int2(a.src_size));
+    float4 sum = float4(0.0);
+    float total = 0.0;
+    for (int y = first.y; y < end.y; y++) {
+        float wy = min(float(y + 1), hi.y) - max(float(y), lo.y);
+        for (int x = first.x; x < end.x; x++) {
+            float wx = min(float(x + 1), hi.x) - max(float(x), lo.x);
+            float w = max(wx, 0.0) * max(wy, 0.0);
+            float4 c = src.read(uint2(x, y));
+            // A texel that is not a number counts for nothing (it would
+            // otherwise spread to every pixel it touches).
+            if (w <= 0.0 || !all(isfinite(c))) {
+                continue;
+            }
+            if (a.gamma != 0u) {
+                c.rgb = pow(max(c.rgb, 0.0), 2.2);
+            }
+            sum += c * w;
+            total += w;
+        }
+    }
+    float4 r = total > 0.0 ? sum / total : float4(0.0);
+    if (a.gamma != 0u) {
+        r.rgb = pow(r.rgb, 1.0 / 2.2);
+    }
+    dst.write(r, p);
 }
 "#;

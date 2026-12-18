@@ -62,6 +62,12 @@ pub(crate) fn on() -> bool {
     }
 }
 
+/// Tests: lists made from now on defer (or not), whatever the environment says.
+#[cfg(test)]
+pub(crate) fn force_on(on: bool) {
+    MODE.store(if on { 2 } else { 1 }, Relaxed);
+}
+
 /// Not read yet, off, verdicts, emission, check.
 static REPLAY: AtomicU8 = AtomicU8::new(0);
 
@@ -182,11 +188,16 @@ pub(super) enum Cmd {
     Wait32(u64, u32, u32, u32, u32),
     Wait64(u64, u32, u64, u32),
     ResolveQueries(This, u32, u32, u32, This, u64),
+    /// Host work a library records into the list (`TARPON_DEFER_RT_WORK=1`,
+    /// [`crate::external::record_metal_work`]): the words of its
+    /// `tarpon_metal::external::Work` (`run`, `release`, `ctx`, `label`),
+    /// replayed in list order. The list owns the context until then.
+    MetalWork([usize; 4]),
 }
 
 /// The title methods [`Cmd`]s stand for, by [`Cmd::code`] (the watchdog's
 /// report; [`crate::translate_prof`]'s line too).
-pub(crate) const NAMES: [&str; 34] = [
+pub(crate) const NAMES: [&str; 35] = [
     "DrawInstanced",
     "DrawIndexedInstanced",
     "Dispatch",
@@ -221,6 +232,7 @@ pub(crate) const NAMES: [&str; 34] = [
     "WriteValueBottomOfPipe",
     "WaitBitValueX",
     "ResolveQueryData",
+    "MetalWork",
 ];
 
 impl Cmd {
@@ -260,6 +272,7 @@ impl Cmd {
             Cmd::Write32(..) | Cmd::Write64(..) => 31,
             Cmd::Wait32(..) | Cmd::Wait64(..) => 32,
             Cmd::ResolveQueries(..) => 33,
+            Cmd::MetalWork(..) => 34,
         }
     }
 }
@@ -631,6 +644,9 @@ fn same_cmd(a: &Cmd, b: &Cmd, side_a: &ArenaSide, side_b: &ArenaSide) -> bool {
                     side_b,
                 )
         }
+        // Host work owns a context that is gone once it ran, and another
+        // piece may take its address: never the same recording.
+        (Cmd::MetalWork(..), _) | (_, Cmd::MetalWork(..)) => false,
         // Everything else is scalars and object pointers: every byte
         // compares, the commands' own words included.
         _ => a == b,
@@ -1068,6 +1084,16 @@ pub(super) fn record(this: This, f: impl FnOnce(&mut Arena) -> Cmd) -> bool {
     true
 }
 
+/// Writes host work (the words of a `tarpon_metal::external::Work`) down at
+/// the list's current position, if the list defers: true then, and the
+/// list owns the work's context until it is replayed
+/// ([`crate::external::replay_metal_work`]). False (nothing written) when
+/// the list does not defer or is being translated: the caller records the
+/// work at once, as before.
+pub(crate) fn record_external(this: This, words: [usize; 4]) -> bool {
+    record(this, |_| Cmd::MetalWork(words))
+}
+
 /// Holds a reference on `pipeline` until the recording is translated.
 pub(super) fn pin(this: This, pipeline: This) {
     let d = deferred(this);
@@ -1242,6 +1268,10 @@ fn replay(this: This, cmds: &[Cmd], progress: &watchdog::Progress) {
         // `TARPON_TRANSLATE_PROFILE=1`: the command's translation, timed
         // by its kind (`crate::translate_prof`).
         let _timed = crate::translate_prof::time(code);
+        #[cfg(test)]
+        if !matches!(cmd, Cmd::MetalWork(..)) {
+            crate::external::trace(|| format!("{:#x} cmd {code}", this as usize));
+        }
         match cmd {
             Cmd::Draw(v, i, f, fi) => state::draw(this, v, i, f, fi),
             Cmd::DrawIndexed(n, i, f, b, fi) => state::draw_indexed(this, n, i, f, b, fi),
@@ -1354,6 +1384,7 @@ fn replay(this: This, cmds: &[Cmd], progress: &watchdog::Progress) {
             Cmd::ResolveQueries(heap, kind, first, count, buffer, offset) => {
                 super::resolve_queries(this, heap, kind, first, count, buffer, offset);
             }
+            Cmd::MetalWork(words) => crate::external::replay_metal_work(this, words),
         }
     }
 }
@@ -1668,6 +1699,8 @@ pub(super) fn restart(this: This) {
     let d = deferred(this);
     // SAFETY: settled; the list's own thread.
     let r = unsafe { &mut *d.recorder.get() };
+    // A recorded piece of host work was replayed (it owns a context).
+    debug_assert!(!r.cmds.iter().any(|c| matches!(c, Cmd::MetalWork(..))));
     r.arena.reset();
     unpin(&mut r.pins);
     if let Some(job) = d.job.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -1991,8 +2024,18 @@ pub(crate) fn line(frames: f64) -> Option<String> {
     }
     let ms = |ns: u64| ns as f64 / 1e6;
     let per = |a: u64, n: u64| if n == 0 { 0.0 } else { a as f64 / n as f64 };
+    let (work, refused) = crate::external::take_work_counts();
+    let work = if work + refused > 0 {
+        format!(
+            "; host work written down (TARPON_DEFER_RT_WORK=1) {:.1} (refused at replay {:.1})",
+            work as f64 / frames,
+            refused as f64 / frames
+        )
+    } else {
+        String::new()
+    };
     Some(format!(
-        "deferred list recording (TARPON_DEFER_RECORD=1, {} threads), per frame: {:.1} lists, {:.0} calls translated in {:.1} ms ({:.0} us a list, {:.2} us a call, longest list {:.1} ms), {:.1} lists run by the thread that waited for them, {:.1} waits for a translation {:.2} ms, {:.0} us a list queued before its translation, {:.1} waits for the thread's list before {:.2} ms; open lists translated where asked {:.1} ({:.0} calls)",
+        "deferred list recording (TARPON_DEFER_RECORD=1, {} threads), per frame: {:.1} lists, {:.0} calls translated in {:.1} ms ({:.0} us a list, {:.2} us a call, longest list {:.1} ms), {:.1} lists run by the thread that waited for them, {:.1} waits for a translation {:.2} ms, {:.0} us a list queued before its translation, {:.1} waits for the thread's list before {:.2} ms; open lists translated where asked {:.1} ({:.0} calls){}",
         pool::workers(),
         lists as f64 / frames,
         cmds as f64 / frames,
@@ -2008,6 +2051,7 @@ pub(crate) fn line(frames: f64) -> Option<String> {
         ms(order_ns) / frames,
         flushes as f64 / frames,
         flushed as f64 / frames,
+        work,
     ))
 }
 
@@ -2041,6 +2085,17 @@ mod tests {
         arena.copy(&big);
         assert_eq!(arena.blocks.len(), blocks, "the blocks are reused");
         assert!(arena.copy::<u32>(&[]).is_null());
+    }
+
+    #[test]
+    fn recorded_host_work_is_never_the_same_recording() {
+        let work = Cmd::MetalWork([1, 2, 3, 4]);
+        let arena = Arena::default();
+        let side = ArenaSide::live(&arena.blocks);
+        assert!(!same_cmd(&work, &Cmd::MetalWork([1, 2, 3, 4]), &side, &side));
+        assert!(!same_cmd(&work, &Cmd::Dispatch(1, 1, 1), &side, &side));
+        assert_eq!(usize::from(work.code()) + 1, NAMES.len());
+        assert_eq!(NAMES[usize::from(work.code())], "MetalWork");
     }
 
     #[test]

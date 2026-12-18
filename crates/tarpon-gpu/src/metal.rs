@@ -2448,6 +2448,29 @@ fn metal_address_mode(mode: i32) -> u8 {
     }
 }
 
+/// `desc` as `TARPON_ANISO` / `TARPON_MIP_BIAS` change it (`crate::sampler_quality`; itself when off).
+fn tuned_sampler(desc: &SamplerDesc) -> SamplerDesc {
+    use crate::sampler_quality::{Config, Sampler};
+    let Some(cfg) = Config::from_env() else {
+        return *desc;
+    };
+    let t = cfg.tune(Sampler {
+        filter: desc.filter,
+        address_u: desc.address_u,
+        address_v: desc.address_v,
+        mip_lod_bias: desc.mip_lod_bias,
+        max_anisotropy: desc.max_anisotropy,
+        min_lod: desc.min_lod,
+        max_lod: desc.max_lod,
+    });
+    SamplerDesc {
+        filter: t.filter,
+        mip_lod_bias: t.mip_lod_bias,
+        max_anisotropy: t.max_anisotropy,
+        ..*desc
+    }
+}
+
 fn metal_sampler_info(desc: &SamplerDesc) -> SamplerInfo {
     let filter = desc.filter;
     let anisotropic = filter & 0x40 != 0;
@@ -2511,6 +2534,7 @@ fn write_typed_buffer_view(
 
 impl MetalHost {
     fn write_sampler(&self, desc: &SamplerDesc, at: MetalCpuDescriptor) {
+        let desc = &tuned_sampler(desc);
         let mut info = metal_sampler_info(desc);
         // SAFETY: `info` outlives the winemetal sampler creation call.
         let handle = unsafe { (self.wm.MTLDevice_newSamplerState)(self.device, &mut info) };
@@ -3230,7 +3254,8 @@ impl MetalHost {
         };
         let mut samplers = Vec::with_capacity(count);
         for (i, sampler) in root.inner.samplers.iter().enumerate() {
-            let mut info = metal_sampler_info(&static_sampler_to_desc(sampler));
+            let tuned = tuned_sampler(&static_sampler_to_desc(sampler));
+            let mut info = metal_sampler_info(&tuned);
             // SAFETY: `info` is stack-pinned for synchronous winemetal sampler creation.
             let handle = unsafe { (self.wm.MTLDevice_newSamplerState)(self.device, &mut info) };
             if handle == 0 {
@@ -3246,7 +3271,7 @@ impl MetalHost {
                 ));
             }
             samplers.push(handle);
-            let entry = DescriptorEntry::sampler(info.gpu_resource_id, sampler.MipLODBias);
+            let entry = DescriptorEntry::sampler(info.gpu_resource_id, tuned.mip_lod_bias);
             // SAFETY: `table_cpu` covers `count` sequential `DescriptorEntry` values.
             unsafe {
                 table_cpu

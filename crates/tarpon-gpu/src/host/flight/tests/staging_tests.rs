@@ -614,6 +614,122 @@ fn on_a_heap_texture_the_flight_does_not_write_is_staged_at_once_and_not_queued(
 /// read exactly the texels a landing first gives.
 #[test]
 fn on_a_chain_of_flights_reading_what_the_one_before_writes_lands_none_in_a_preparation() {
+    chain_of_flights(false, false, false);
+}
+
+/// `TARPON_NOLANE_STAGE_PARK=1`: the same chain with no second lane (our
+/// D3D12 without `TARPON_ASYNC_QUEUE=1`): the staging copies run on the
+/// queue made at startup, on lane 0; each flight behind a landing that stages
+/// is parked and committed after that landing, with no GPU wait for it (the
+/// guard counts 0), and reads exactly the texels a landing first gives.
+#[test]
+fn nolane_park_a_chain_of_flights_is_parked_behind_each_staging_landing_with_no_gpu_wait() {
+    chain_of_flights(true, false, false);
+}
+
+/// `TARPON_PARK_HELD=1`, end to end through the real naming path: the
+/// staging queue is made by `staging_behind` itself (DRED off, nothing calls
+/// `SetName` here), so our D3D12 only knows it through
+/// `TarponSetStagingQueue`. Each flight behind a staging landing is encoded
+/// under a park hold; the landing's staging copies and their signal must go
+/// past the hold, or the landing waits for its own signal (the cycle of the
+/// `parkheld-group` run). Fails at the 3 s deadline without the registration.
+#[test]
+fn parkheld_e2e_a_chain_of_held_flights_lands_with_the_staging_queue_registered_by_the_real_path() {
+    chain_of_flights(true, true, false);
+}
+
+/// As the held chain, each flight behind a landing also carries an
+/// early-pump wait for the flight in the air (a segment taken for it,
+/// `TARPON_EARLY_PUMP=1`): it is held all the same (never the fallback
+/// `waits`), the wait is issued by the releasing thread past the hold, and
+/// the texels are the ones a landing first gives.
+#[test]
+fn parkheld_e2e_an_early_pump_wait_is_issued_at_the_release_and_the_flight_is_held() {
+    chain_of_flights(true, true, true);
+}
+
+/// The staging queue `staging_behind` makes is registered with our D3D12
+/// with DRED off, without a `SetName` from the test.
+#[test]
+fn parkheld_the_staging_queue_is_registered_with_our_d3d12_without_dred() {
+    let Some(host) = host() else {
+        return;
+    };
+    if !crate::needs_metal("staging queue registration: the software adapter removes the device") {
+        return;
+    }
+    let _nolane = NolanePark::set();
+    if !overlap::nolane_stage_park() || !staging_behind::available(host) {
+        assert!(
+            std::env::var_os("TARPON_TEST_NO_SKIP").is_none_or(|v| v == "0"),
+            "SKIPPED GPU TEST: no lane-0 staging queue here"
+        );
+        eprintln!("SKIPPED GPU TEST: no lane-0 staging queue here");
+        return;
+    }
+    assert!(!crate::host::dred_on(), "the test needs DRED off");
+    assert_eq!(
+        staging_behind::registered_with_d3d12(host),
+        Some(true),
+        "our D3D12 does not know the staging queue"
+    );
+    // SAFETY: our export, no arguments.
+    let ready = unsafe { ready_export() };
+    assert_ne!(ready, Some(3), "TarponParkHeldReady says the staging queue is not registered");
+}
+
+/// `TarponParkHeldReady` of our D3D12, if it is loaded.
+unsafe fn ready_export() -> Option<u32> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    // SAFETY: module query with NUL-terminated names; the export is
+    // `extern "system" fn() -> u32`.
+    unsafe {
+        let module = GetModuleHandleA(c"d3d12.dll".as_ptr().cast());
+        if module.is_null() {
+            return None;
+        }
+        let f: unsafe extern "system" fn() -> u32 =
+            std::mem::transmute(GetProcAddress(module, c"TarponParkHeldReady".as_ptr().cast())?);
+        Some(f())
+    }
+}
+
+/// `TARPON_PARK_HELD` set in a test, put back when dropped.
+struct HeldMode(u8);
+
+impl HeldMode {
+    fn set() -> HeldMode {
+        HeldMode(crate::host::parkheld::TEST_PARK_HELD.swap(2, Ordering::AcqRel))
+    }
+}
+
+impl Drop for HeldMode {
+    fn drop(&mut self) {
+        crate::host::parkheld::TEST_PARK_HELD.store(self.0, Ordering::Release);
+    }
+}
+
+/// `TARPON_NOLANE_STAGE_PARK` set in a test, put back when dropped.
+struct NolanePark(u8, u8);
+
+impl NolanePark {
+    fn set() -> NolanePark {
+        NolanePark(
+            overlap::TEST_NOLANE_PARK.swap(2, Ordering::AcqRel),
+            TEST_ASYNC_LAUNCH.swap(2, Ordering::AcqRel),
+        )
+    }
+}
+
+impl Drop for NolanePark {
+    fn drop(&mut self) {
+        overlap::TEST_NOLANE_PARK.store(self.0, Ordering::Release);
+        TEST_ASYNC_LAUNCH.store(self.1, Ordering::Release);
+    }
+}
+
+fn chain_of_flights(nolane: bool, held: bool, early: bool) {
     let Some(host) = host() else {
         return;
     };
@@ -621,13 +737,32 @@ fn on_a_chain_of_flights_reading_what_the_one_before_writes_lands_none_in_a_prep
         return;
     }
     let _mode = StagingMode::new(Mode::On);
-    if !needs_gpu_wait(host) || !staging_behind::available(host) {
+    let _nolane = nolane.then(NolanePark::set);
+    let _held = held.then(HeldMode::set);
+    if held {
+        let _ = crate::host::parkheld::test_d3d12_counts();
+        crate::host::parkheld::test_reset_counts();
+    }
+    if nolane {
+        if !overlap::nolane_stage_park() {
+            // Not our D3D12, or a second lane: the lane-0 order does not apply.
+            assert!(
+                std::env::var_os("TARPON_TEST_NO_SKIP").is_none_or(|v| v == "0"),
+                "SKIPPED GPU TEST: no lane-0 staging queue here"
+            );
+            eprintln!("SKIPPED GPU TEST: no lane-0 staging queue here");
+            return;
+        }
+        if !staging_behind::available(host) {
+            return;
+        }
+    } else if !needs_gpu_wait(host) || !staging_behind::available(host) {
         return;
     }
     const FLIGHTS: usize = 4;
     let forced = || overlap::counts()[overlap::Count::Forced as usize];
     let forced_before = forced();
-    let ok = with_max_flights(FLIGHTS, || {
+    let ok = with_early_pump(early, || with_max_flights(FLIGHTS, || {
         (0..20).any(|_| {
             crate::resource::evict_unused();
             let pages: Vec<Pages> = (0..FLIGHTS)
@@ -674,7 +809,23 @@ fn on_a_chain_of_flights_reading_what_the_one_before_writes_lands_none_in_a_prep
                     via,
                     Some((pages[i].0, 0x1000_0001 + i as u32)),
                 );
-                host.execute_flight1(vec![list], vec![]);
+                // The flight in the air this one is taken for, waited for at
+                // its head (the early-pump piece).
+                let waits: Vec<crate::hold::InAir> = if early {
+                    let state = host.flight.lock().unwrap();
+                    state
+                        .flights
+                        .back()
+                        .map(|f| crate::hold::InAir {
+                            is_async: f.is_async,
+                            queue_fence_value: f.queue_fence_value,
+                        })
+                        .into_iter()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                host.execute_flight1_on(vec![list], vec![], false, &waits);
             }
             let in_air = flights_in_air(host);
             let landed = super::super::landed_by_preparing() - before;
@@ -691,11 +842,38 @@ fn on_a_chain_of_flights_reading_what_the_one_before_writes_lands_none_in_a_prep
                 assert_eq!(landed, 0, "a preparation landed a flight in the air");
                 assert_eq!(queued, FLIGHTS - 1, "one staging queued behind each flight");
             }
+            if nolane {
+                // Parked behind its landing, never given a GPU wait for it.
+                assert_eq!(
+                    overlap::counts()[overlap::Count::NolaneGpuWait as usize],
+                    0,
+                    "a flight behind a staging landing was given a GPU wait in no-lane"
+                );
+            }
             TEST_PAUSE_LANDING.store(false, Ordering::Release);
-            assert!(
-                until(Duration::from_secs(10), || !host.has_in_flight()),
-                "the finisher landed every flight"
-            );
+            let unpaused = Instant::now();
+            if held {
+                if !until(Duration::from_secs(3), || !host.has_in_flight()) {
+                    // The cycle: release by the watchdog's route so the test
+                    // fails instead of hanging.
+                    let released = super::super::recover_parked_for_test();
+                    until(Duration::from_secs(10), || !host.has_in_flight());
+                    panic!(
+                        "the landing waited for its own staging signal under a park hold \
+                         (recovered {released} hold(s) by the watchdog's release)"
+                    );
+                }
+                assert!(
+                    unpaused.elapsed() < Duration::from_secs(1),
+                    "the landings took {:?} with the holds",
+                    unpaused.elapsed()
+                );
+            } else {
+                assert!(
+                    until(Duration::from_secs(10), || !host.has_in_flight()),
+                    "the finisher landed every flight"
+                );
+            }
             if taken {
                 for i in 1..FLIGHTS {
                     let f = &fixtures[i - 1];
@@ -719,9 +897,39 @@ fn on_a_chain_of_flights_reading_what_the_one_before_writes_lands_none_in_a_prep
             first.reset();
             taken
         })
-    });
+    }));
     assert!(ok, "the chain was always landed by another thread first");
     assert_eq!(forced(), forced_before, "the watchdog let go of a wait");
+    if nolane {
+        assert!(
+            overlap::counts()[overlap::Count::NolaneParks as usize] > 0,
+            "no flight was parked behind a staging landing"
+        );
+        assert_eq!(overlap::counts()[overlap::Count::NolaneGpuWait as usize], 0);
+    }
+    if held {
+        let [holds, released, watchdog, recovered, moved, at_or_below, above, waits_fallback] =
+            crate::host::parkheld::test_counts();
+        let d = crate::host::parkheld::test_d3d12_counts();
+        assert!(holds >= 1, "no flight was held");
+        assert_eq!(holds, released, "a hold was not released");
+        assert_eq!(watchdog, 0, "the watchdog fired");
+        assert_eq!(recovered, 0, "a hold was recovered");
+        assert_eq!(d[6], 0, "work of another queue was held behind a park hold (FOREIGN_HELD)");
+        assert!(
+            d[0] >= 2,
+            "the staging list and its signal were not committed past the hold: exempt commits {}",
+            d[0]
+        );
+        assert_eq!(d[4], 0, "lent waits skipped");
+        assert_eq!(d[14], 0, "items put into a hold out of order (TARPON_D3D12_PARK_PARALLEL)");
+        if early {
+            assert_eq!(waits_fallback, 0, "a flight with an early-pump wait fell back to `waits`");
+            assert!(moved >= 1, "no early-pump wait was issued at a release");
+            assert_eq!(moved, at_or_below + above);
+            assert_eq!(above, 0, "a wait above the landing value (order is not what the design assumes)");
+        }
+    }
 }
 
 /// With the ledger on, a heap's texture in another state than the one shaders

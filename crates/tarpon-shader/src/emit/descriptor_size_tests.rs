@@ -106,14 +106,16 @@ fn run(words: &[u32], dims: [u32; 4]) -> Run {
     let st = structure::structure(&p).expect("structures");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("tracks");
     let io = io::raise(&p, &native).expect("raises");
-    let (lowered, runs) = eval::capture(Env { dims }, || {
+    let (lowered, runs) = eval::capture(Env { dims, noise: 0 }, || {
         lower::lower(&lower::Parts {
             halves_rendezvous: false,
             halves_first_meet: false,
             halves_reduce_meet: false,
             halves_wide_meet: false,
+            halves_paired: false,
             halves_free_flow: false,
             halves_exchange: 0,
+            depth_bounds: false,
             native: &native,
             p: &p,
             st: &st,
@@ -244,8 +246,10 @@ mod on_the_gpu {
             halves_first_meet: false,
             halves_reduce_meet: false,
             halves_wide_meet: false,
+            halves_paired: false,
             halves_free_flow: false,
             halves_exchange: 0,
+            depth_bounds: false,
             native: &native,
             p: &p,
             st: &st,

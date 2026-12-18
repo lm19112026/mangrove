@@ -345,6 +345,33 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// When the last pipeline was made, in milliseconds since the first call (0: none yet).
+static LAST_MADE_MS: AtomicU64 = AtomicU64::new(0);
+
+fn clock_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+fn note_made() {
+    LAST_MADE_MS.store(clock_ms(), Ordering::Relaxed);
+}
+
+/// A pipeline made this recently, with some still queued, is progress: the
+/// pool is making them (cold compiles under way).
+const MAKING_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// With the pipeline queue not empty and a pipeline made within the last
+/// [`MAKING_WITHIN`]: how many are queued. `None` otherwise (an empty queue,
+/// or a pool that has made none for that long: stuck, which a dump should
+/// show). For the hang watchdog, which does not unwind threads then.
+pub(crate) fn being_made() -> Option<u64> {
+    let queued = waiting();
+    let last = LAST_MADE_MS.load(Ordering::Relaxed);
+    let recent = last != 0 && clock_ms().saturating_sub(last) < MAKING_WITHIN.as_millis() as u64;
+    (queued > 0 && recent).then_some(queued)
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -439,7 +466,7 @@ static AHEAD: AtomicU64 = AtomicU64::new(0);
 fn ahead_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::switch::on("TARPON_PIPELINE_AHEAD");
+        let on = crate::switch::on("TARPON_PIPELINE_AHEAD") || super::library::prewarm();
         if on {
             tracing::info!(
                 "TARPON_PIPELINE_AHEAD: a pipeline is started when the title sets it on a list, \
@@ -682,10 +709,10 @@ fn pool() -> Pool {
     static POOL: OnceLock<Pool> = OnceLock::new();
     *POOL.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(2, |n| n.get());
-        let pool = sizes(
-            std::env::var("TARPON_PIPELINE_POOL").ok().as_deref(),
-            logical,
-        );
+        let asked = std::env::var("TARPON_PIPELINE_POOL")
+            .ok()
+            .or_else(|| super::library::prewarm().then(|| "auto".to_string()));
+        let pool = sizes(asked.as_deref(), logical);
         if pool.loading != pool.play {
             tracing::info!(
                 loading = pool.loading,
@@ -805,6 +832,7 @@ fn queue(p: Arc<Pending>, lane: Lane) {
         // No worker: made here instead.
         if !p.taken.swap(true, Ordering::Relaxed) {
             p.make();
+            note_made();
             WAITING.fetch_sub(1, Ordering::Relaxed);
         }
         return;
@@ -870,6 +898,7 @@ fn work(extra: bool) {
             continue; // its other queue entry
         }
         p.make();
+        note_made();
         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
             drained();
         } else {

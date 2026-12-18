@@ -369,3 +369,100 @@ fn remat_handles_keep_the_interface_of_every_captured_program() {
         assert!(strip(&base) == strip(&remat), "{name}: interface differs");
     }
 }
+
+/// The decal programs of the title (`CS_DefragHeap_ComputeRelocations`,
+/// `CS_CollectTriangles_Meshlets`, `CS_ComputeHitDetectionSkinnedResults`)
+/// read first lanes and other lanes in code only some lanes of a wave run,
+/// in loops, and in groups whose console waves take different paths. They
+/// were refused with a first-lane read that "may differ between 32-lane
+/// halves", and with them the decals (bullet holes, blood, trails) were
+/// missing. Each translates now, in the form it takes in the title (the
+/// per-lane form with its meets, then the halves of each wave waiting for
+/// each other), and none translates by taking a read for granted: the
+/// single-thread and scalar-copy first lanes need no exchange, and the one
+/// program that really reads across the halves in loops waits for the other
+/// half where its waves are not together.
+#[test]
+fn the_decal_programs_translate() {
+    const DECALS: [&str; 3] = ["02384a60fda6f2d0", "6b82bc7d22016cb5", "eeed82b877b44b5f"];
+    super::CAP_BARRIERS.set(false);
+    let mut seen = 0;
+    for (name, bytes) in captured() {
+        let Some(hash) = DECALS.iter().find(|h| name.contains(*h)) else {
+            continue;
+        };
+        seen += 1;
+        let mut o = super::shc_tests::host_options(0);
+        o.halves_paired = true;
+        for (free, limits) in [(false, false), (true, false), (false, true), (true, true)] {
+            o.halves_free_flow = free;
+            o.thread_limits = limits;
+            if let Err(why) = super::translate_with(&bytes, o) {
+                panic!("{hash} (free flow {free}, limits {limits}): {why}");
+            }
+        }
+        // Where the group's waves take different paths and the halves of
+        // each must pass values in cycles, the pairing is what translates it.
+        let mut off = super::shc_tests::host_options(0);
+        off.halves_free_flow = false;
+        let alone = super::translate_with(&bytes, off);
+        eprintln!(
+            "{hash}: without pairing {}",
+            if alone.is_ok() {
+                "translates"
+            } else {
+                "refused"
+            }
+        );
+    }
+    assert!(
+        seen == 0 || seen == DECALS.len(),
+        "{seen} of the decal programs captured"
+    );
+}
+
+/// `02384a60` paired, run by the reference interpreter on a group of its
+/// two console waves in several interleavings, every resource reading a
+/// fixed value or noise: it runs to its end, and no thread waits out a
+/// pairing (a wait that takes its stand-in is a spin of the test build's
+/// 2^14 polls, 196,000 instructions, far past what a run costs). The
+/// module the run takes must be a valid CFG: a phi that has no value from
+/// a block its predecessor split into was once the way it was not.
+#[test]
+fn the_defrag_program_paired_runs_to_its_end_without_a_stand_in() {
+    use super::bitcode::eval::{Env, Group, grab, run_group};
+    super::CAP_BARRIERS.set(false);
+    for (name, bytes) in captured() {
+        if !name.contains("02384a60") {
+            continue;
+        }
+        let mut o = super::shc_tests::host_options(0);
+        o.halves_paired = true;
+        let (made, module) = grab(|| super::translate_with(&bytes, o));
+        made.expect("translates");
+        let m = module.expect("a module");
+        for noise in [0u32, 3, 8] {
+            for seed in 0..6 {
+                let r = run_group(
+                    &m,
+                    &Env {
+                        noise,
+                        ..Env::default()
+                    },
+                    &Group {
+                        threads: [128, 1, 1],
+                        wave: 32,
+                        seed,
+                        skip_barriers: false,
+                    },
+                )
+                .unwrap_or_else(|e| panic!("noise {noise} seed {seed}: {e}"));
+                assert!(
+                    r.max_steps < 150_000,
+                    "noise {noise} seed {seed}: a thread ran {} instructions",
+                    r.max_steps
+                );
+            }
+        }
+    }
+}

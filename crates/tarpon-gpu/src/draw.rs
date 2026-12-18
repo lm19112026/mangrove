@@ -1235,6 +1235,92 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
+    /// A dword of the user data a pixel program that tests depth bounds
+    /// itself reads (`tarpon_shader::emit::USER_DEPTH_BOUNDS`): the heap
+    /// index of a view of the depth buffer, then the bounds the title set
+    /// (0..1 until it does). Where there is no such view the bounds are
+    /// open, as before the test was emulated.
+    fn depth_bounds_word(&mut self, dword: u32) -> u32 {
+        let (min, max) = self.depth_bounds.unwrap_or((0.0, 1.0));
+        let Some(view) = self.depth_bounds_view() else {
+            return match dword {
+                1 => f32::NEG_INFINITY.to_bits(),
+                2 => f32::INFINITY.to_bits(),
+                _ => 0,
+            };
+        };
+        match dword {
+            0 => view,
+            1 => min.to_bits(),
+            _ => max.to_bits(),
+        }
+    }
+
+    /// The bound view heap's slot holding a `Texture2D<float>` view of the
+    /// depth buffer bound now, made on first use and kept with the heap.
+    /// None for a depth buffer a draw's shader cannot read as one plane of
+    /// one sample (several samples, slices or mip levels), without a view
+    /// heap, or that the host does not let a shader view.
+    fn depth_bounds_view(&mut self) -> Option<u32> {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use windows::Win32::Graphics::Direct3D12::*;
+        type Slots = HashMap<(u64, usize, u32), Option<u32>>;
+        static SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
+        if self.depth == 0 {
+            return None;
+        }
+        // The shader's format for each depth format (D32S8, D32, D24S8, D16).
+        let format = match crate::resource::pc_format(self.target_formats[8]) {
+            20 => 21,
+            40 => 41,
+            45 => 46,
+            55 => 56,
+            _ => return None,
+        };
+        let host = (self.heaps[0] != 0)
+            .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+            .flatten()?;
+        let texture = crate::resource::host_resource(self.depth as This)?;
+        // SAFETY: a live texture.
+        let d = unsafe { texture.GetDesc() };
+        if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || d.SampleDesc.Count != 1
+            || d.DepthOrArraySize != 1
+            || d.MipLevels != 1
+        {
+            once!("depth bounds on a depth buffer of several samples, slices or mips: ignored");
+            return None;
+        }
+        let key = (host.id(), texture.as_raw() as usize, format);
+        let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let slots = slots.get_or_insert_with(HashMap::new);
+        if let Some(&slot) = slots.get(&key) {
+            return slot;
+        }
+        let slot = host.pair().and_then(|slot| {
+            // Format, dimension (2D), component mapping, then mip 0 of 1,
+            // plane 0, no clamp.
+            let words = [format, 4, 0x1688, 0, 1, 0, 0, 0, 0, 0];
+            host.make_at(
+                slot,
+                &crate::descriptor::View::Shader(self.depth, Some(words)),
+            );
+            if host.kept(slot) {
+                Some(slot)
+            } else {
+                host.free_pair(slot);
+                once!(
+                    format,
+                    "depth bounds: the host would not make a view of the depth buffer"
+                );
+                None
+            }
+        });
+        slots.insert(key, slot);
+        slot
+    }
+
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
         self.depth_bounds = Some((min, max));
         if list.depth_bounds.is_none() {
@@ -1600,6 +1686,11 @@ impl State {
                                 Some((slot, _)) => slot,
                                 None => return false,
                             }
+                        }
+                        None if u.root
+                            == RootType::Other(tarpon_shader::emit::USER_DEPTH_BOUNDS) =>
+                        {
+                            self.depth_bounds_word(u.dword)
                         }
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
@@ -2015,6 +2106,12 @@ impl State {
         // A ray pass with no structure to work on (`TARPON_RAY_SKIP`,
         // `crate::ray_skip`): left out, and counted there, not as dropped.
         if crate::pipeline::ray_pass_left_out(self.pipeline as This) {
+            // The list still takes part in the title-memory page table: the Metal builds read geometry through the
+            // table's copies (`external::rt_memory`), and a run whose every ray pass is left out until a structure
+            // is bound would otherwise never create one (nothing builds, so nothing is ever bound).
+            if crate::ray_skip::leftout_map() {
+                let _ = self.memory_map(list);
+            }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| {
                 format!(
@@ -3821,6 +3918,10 @@ impl State {
         // `crate::ray_skip`): left out before its arguments are refreshed
         // and clamped, and counted there, not as a dropped execution.
         if kind == DISPATCH && crate::pipeline::ray_pass_left_out(self.pipeline as This) {
+            // (see `dispatch_x`: the page table must exist for the Metal builds)
+            if crate::ray_skip::leftout_map() {
+                let _ = self.memory_map(list);
+            }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| {
                 format!(

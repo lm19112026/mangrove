@@ -18,6 +18,12 @@ mod flight;
 pub(crate) use flight::staging_behind::PrepStaged;
 pub(crate) mod gpu_copies;
 mod held;
+mod parkheld;
+
+/// Park holds begun and not released (the protect probe's sample).
+pub(crate) fn park_hold_in_air() -> u64 {
+    parkheld::in_air()
+}
 mod known;
 mod launchwaits;
 mod mapwait;
@@ -1017,6 +1023,8 @@ pub(crate) fn host() -> Option<&'static Host> {
     static HOST: OnceLock<Option<Host>> = OnceLock::new();
     HOST.get_or_init(|| match create() {
         Ok(host) => {
+            // `TARPON_NOLANE_STAGE_PARK=1`: the staging queue, before any work.
+            flight::staging_behind::init_eager(&host);
             // The loading status in the window's caption, from now on.
             crate::caption::start(title_window);
             // The memory minute's sampler (`TARPON_MEMORY_CSV`), from now on.
@@ -1332,19 +1340,21 @@ fn log_gpu_times(frames: f64) {
 }
 
 pub(crate) fn video_memory_bytes() -> Option<[(u64, u64); 2]> {
-    static ADAPTER: OnceLock<Option<IDXGIAdapter3>> = OnceLock::new();
-    let adapter = ADAPTER
-        .get_or_init(|| {
-            let device = &host()?.device;
-            // SAFETY: plain device and DXGI queries.
-            unsafe {
-                let luid = device.GetAdapterLuid();
-                let factory: IDXGIFactory4 =
-                    CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
-                factory.EnumAdapterByLuid(luid).ok()
-            }
-        })
-        .as_ref()?;
+    // Kept once found. A failed lookup (the host device not made yet when the
+    // HUD first asked) is retried, not remembered: caching the `None` left
+    // the HUD's VRAM row at "not read" for the whole run.
+    static ADAPTER: OnceLock<IDXGIAdapter3> = OnceLock::new();
+    if ADAPTER.get().is_none() {
+        let device = &host()?.device;
+        // SAFETY: plain device and DXGI queries.
+        let found: Option<IDXGIAdapter3> = unsafe {
+            let luid = device.GetAdapterLuid();
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            factory.EnumAdapterByLuid(luid).ok()
+        };
+        let _ = ADAPTER.set(found?);
+    }
+    let adapter = ADAPTER.get()?;
     let info = |group| {
         let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         // SAFETY: a valid out pointer.
@@ -3742,6 +3752,9 @@ impl Host {
         // flights ahead write, made or passed by since the refresh queued at
         // the start, are taken too.
         flight::shown_again();
+        if crate::refresh_verify::on() {
+            batch.verify_at_launch();
+        }
         clock.lap(Phase::Refreshes);
         #[cfg(feature = "diagnostics")]
         batch.log_refreshes(submitted + 1, runs.len());
@@ -3810,6 +3823,7 @@ impl Host {
         removed_in: Option<usize>,
         done: u64,
     ) {
+        let mut prof = crate::gap_prof::Lap::start();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         crate::slow_frames::add(crate::slow_frames::Counter::GpuRun, gpu.as_nanos() as u64);
@@ -3838,6 +3852,7 @@ impl Host {
                 removed_during(runs, removed_in)
             ));
         }
+        prof.part(crate::gap_prof::Post::Checks);
         // What shaders wrote goes back before the bottom-of-pipe writes,
         // which tell the title the GPU is done; each range once per
         // submission, however many dispatches declared it (the world's
@@ -3945,9 +3960,11 @@ impl Host {
         if peek {
             flight::peeked(crate::shadow::peek_marks().len());
         } else {
+            let _timed = crate::back_split::time(crate::back_split::Part::Marks);
             crate::shadow::copy_back_marks_upto(&withheld, withholding, scan_memory, done);
         }
         // Texture views left null that shaders read: made for what follows.
+        let reads_for = crate::back_split::time(crate::back_split::Part::ReadsFor);
         let read = if peek {
             Vec::new()
         } else {
@@ -3957,6 +3974,7 @@ impl Host {
             flight::note_made_read();
             crate::descriptor::make_read(&read);
         }
+        drop(reads_for);
         // Lanes that gave up waiting for a 64-bit atomic's lock: their
         // updates may be lost (`tarpon_shader::emit`, "Atomic locks").
         let gave_up = if peek {
@@ -3975,6 +3993,7 @@ impl Host {
                 );
             }
         }
+        prof.part(crate::gap_prof::Post::Marks);
         // In-place memory: a declared range "goes back" by marking every
         // tracker over it changed (textures' staging, other copies of its
         // pages: nothing can tell what shaders wrote there), and by
@@ -4025,6 +4044,7 @@ impl Host {
                 }
             });
         }
+        let declared_timer = crate::back_split::time(crate::back_split::Part::Declared);
         let total_back_bytes: usize = back.iter().filter(|b| b.3).map(|b| b.2).sum();
         if crate::shadow::parallel_copies_enabled()
             && total_back_bytes >= crate::shadow::PARALLEL_COPY_BACK_MIN_BYTES
@@ -4084,16 +4104,25 @@ impl Host {
                 }
             }
         }
-        for list in runs {
-            for back in &list.deferred().texture_backs {
-                crate::texback::land(back);
+        drop(declared_timer);
+        prof.part(crate::gap_prof::Post::Ranges);
+        {
+            let _tex = crate::back_split::time(crate::back_split::Part::TexBacks);
+            for list in runs {
+                for back in &list.deferred().texture_backs {
+                    crate::texback::land(back);
+                }
             }
         }
-        for list in runs {
-            for work in &list.deferred().after {
-                work();
+        {
+            let _after = crate::back_split::time(crate::back_split::Part::After);
+            for list in runs {
+                for work in &list.deferred().after {
+                    work();
+                }
             }
         }
+        prof.part(crate::gap_prof::Post::Textures);
         COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(
@@ -4108,6 +4137,7 @@ impl Host {
                 what.write(at as *mut u8, bytes);
             }
         }
+        prof.part(crate::gap_prof::Post::Writes);
         // The submission has run and the next waits for our lock. Host
         // copies and retired GPU objects stay alive across `bury_lag`
         // submissions (~2 frames by default) so D3DMetal/AGX never faults on
@@ -4115,6 +4145,8 @@ impl Host {
         retire_any((batch, back, withheld, heaps, kept_copies));
         advance_retired(done);
         self.log_messages();
+        prof.part(crate::gap_prof::Post::Retire);
+        prof.done();
     }
 
     /// Waits until the host fence reaches `value`. The event is only a
@@ -7114,6 +7146,7 @@ impl HostList {
                     if !need {
                         continue;
                     }
+                    flight::land_if_shown_pending(flight::Early::Settle);
                     // `TARPON_SPEC_PREP=1`: clean or not, the settle looks
                     // at the slot again ([`Batch::settle`]).
                     if batch.settling()
@@ -7169,7 +7202,14 @@ impl HostList {
                     if overlap && shadow.is_aliased() {
                         continue;
                     }
-                    if overlap && flight::conflicts_gpu_write(key, *address, *len) {
+                    // A refresh of this range put off to the landing of a flight
+                    // (`TARPON_REFRESH_BEHIND=1`) has not copied it: the
+                    // snapshot the write takes would be of the old bytes. The
+                    // write waits with it.
+                    if overlap
+                        && (flight::conflicts_gpu_write(key, *address, *len)
+                            || crate::pending_landing::overlaps(key, *address, *address + *len))
+                    {
                         batch
                             .deferred_gpu_writes
                             .push((shadow.clone(), *address, *len, *marked));
@@ -7198,6 +7238,10 @@ impl HostList {
                 Step::Texture(..) => continue,
                 Step::Heap(viewed) => {
                     if batch.need_heap(viewed) {
+                        // The views a scan builds are of the bytes now: with
+                        // the shown copies' refresh put off to a landing
+                        // they are the old ones, and nothing scans them again.
+                        flight::land_if_shown_pending(flight::Early::Settle);
                         // Its clean copies are passed by unasked: the settle
                         // scans it again.
                         if batch.settling()
@@ -7211,6 +7255,7 @@ impl HostList {
                 }
                 &Step::Memory(heap) => {
                     if batch.need_memory(heap) {
+                        flight::land_if_shown_pending(flight::Early::Settle);
                         // Its clean copies are passed by unasked: the
                         // settle scans it again (`TARPON_SPEC_PREP`).
                         if batch.settling()
@@ -7425,54 +7470,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-mod slot_once_tests {
-    use super::{Batch, SlotOnce, TEST_SLOT_ONCE};
-
-    fn with_mode(mode: SlotOnce, test: impl FnOnce()) {
-        TEST_SLOT_ONCE.with(|m| m.set(Some(mode)));
-        test();
-        TEST_SLOT_ONCE.with(|m| m.set(None));
-    }
-
-    #[test]
-    fn a_slot_is_asked_once_until_the_title_writes_or_copies() {
-        with_mode(SlotOnce::On, || {
-            let mut batch = Batch::default();
-            let (a, b) = ((0x1000, 7), (0x1000, 8));
-            assert!(batch.need_slot_at(a));
-            assert!(batch.need_slot_at(b), "another slot of the heap");
-            assert!(!batch.need_slot_at(a), "asked again in the submission");
-            assert!(
-                batch.need_slot_at((0x2000, 7)),
-                "the same index of another heap"
-            );
-            batch.title_written();
-            assert!(
-                batch.need_slot_at(a),
-                "a title write may change what it finds"
-            );
-            assert!(!batch.need_slot_at(a));
-            // A copy into title memory no copy holds still makes every slot due.
-            let mut bytes = vec![0u8; 2 * crate::watch::PAGE];
-            batch.title_copied(bytes.as_mut_ptr() as usize, 64);
-            assert!(
-                batch.need_slot_at(a),
-                "a title copy may change what it finds"
-            );
-        });
-    }
-
-    #[test]
-    fn probe_and_off_ask_every_time() {
-        for mode in [SlotOnce::Probe, SlotOnce::Off] {
-            with_mode(mode, || {
-                let mut batch = Batch::default();
-                assert!(batch.need_slot_at((0x1000, 1)));
-                assert!(batch.need_slot_at((0x1000, 1)), "{mode:?} asks again");
-            });
-        }
-    }
-}
+mod slot_once_tests;
 
 /// Table slots asked again since the last frame report ([`slot_once`]).
 static SLOTS_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -8038,6 +8036,44 @@ impl Batch {
         total
     }
 
+    /// `TARPON_REFRESH_VERIFY=1`, once the preparation's refreshes are done and
+    /// before the launch: every range this batch counts as current is
+    /// compared with title memory, except what a refresh put off to a
+    /// landing (`pending_landing`), what the flight in the air writes, and
+    /// ranges over 8 MiB (and past 32 MiB a launch). A difference in pages
+    /// the write tracking says unchanged is a copy counted current that is
+    /// not: the launch would run on stale bytes.
+    fn verify_at_launch(&self) {
+        let mut budget: usize = 32 << 20;
+        for (key, (shadow, have)) in &self.current {
+            let mut ok: Vec<(usize, usize)> = Vec::new();
+            for (from, to) in have.iter() {
+                if to - from > (8 << 20)
+                    || crate::pending_landing::overlaps(*key, from, to)
+                    || flight::conflicts_refresh(*key, &[(from, to)])
+                {
+                    continue;
+                }
+                if budget < to - from {
+                    break;
+                }
+                budget -= to - from;
+                ok.push((from, to));
+            }
+            if ok.is_empty() {
+                continue;
+            }
+            let (checked, _explained, unexplained, first) = shadow.verify_ranges(&ok);
+            if unexplained > 0 {
+                crate::refresh_verify::tell(&format!(
+                    "LAUNCH STALE: the copy {:#x} is counted current but differs from title memory in {unexplained} bytes of pages the write tracking says are unchanged ({checked} bytes checked), first at {:#x}",
+                    key,
+                    first.unwrap_or(0)
+                ));
+            }
+        }
+    }
+
     /// Records that `ranges` of `shadow` are up to date as of the flush (the
     /// bookkeeping of [`Self::flush_work_now`] for a copy made later).
     fn note_flushed(
@@ -8090,7 +8126,7 @@ impl Batch {
         let mut total_us: u64 = 0;
         #[cfg(feature = "diagnostics")]
         let mut counted = crate::copystat::hold();
-        let mut remaining = crate::shadow::PARALLEL_REFRESH_MIN_BYTES;
+        let mut remaining = crate::shadow::parallel_refresh_min_bytes();
         if work.len() >= 2
             && crate::shadow::parallel_copies_enabled()
             && work
@@ -8558,173 +8594,7 @@ fn for_pieces(start: usize, len: usize, step: usize, mut f: impl FnMut(usize, us
 }
 
 #[cfg(test)]
-mod title_copies {
-    use super::{copy_mapped, write_mapped};
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
-        VirtualAlloc, VirtualFree, VirtualProtect,
-    };
-
-    const BLOCK: usize = 64 << 10;
-
-    /// Three reserved blocks, the first and the last committed and filled
-    /// with `fill`: title memory with an unmapped block in it.
-    fn holed(fill: u8) -> *mut u8 {
-        // SAFETY: a fresh reservation; the committed blocks are ours to fill.
-        unsafe {
-            let base =
-                VirtualAlloc(std::ptr::null(), 3 * BLOCK, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
-            assert!(!base.is_null());
-            for block in [0, 2] {
-                let at = base.add(block * BLOCK);
-                assert!(!VirtualAlloc(at.cast(), BLOCK, MEM_COMMIT, PAGE_READWRITE).is_null());
-                at.write_bytes(fill, BLOCK);
-            }
-            base
-        }
-    }
-
-    fn block<'a>(base: *const u8, n: usize) -> &'a [u8] {
-        // SAFETY: tests ask for committed blocks only.
-        unsafe { std::slice::from_raw_parts(base.add(n * BLOCK), BLOCK) }
-    }
-
-    fn release(base: *mut u8) {
-        // SAFETY: a reservation of `holed`.
-        assert_ne!(unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) }, 0);
-    }
-
-    fn pattern() -> Vec<u8> {
-        (0..3 * BLOCK).map(|i| (i % 251) as u8 + 1).collect()
-    }
-
-    #[test]
-    fn title_copies_reach_mapped_destinations_and_stop_at_unmapped_pages() {
-        let from = pattern();
-        // All mapped: copied, through a destination that was never asked.
-        let to = holed(0xee);
-        copy_mapped(to, from.as_ptr(), BLOCK, true);
-        assert_eq!(block(to, 0), &from[..BLOCK]);
-        release(to);
-        // An unmapped block in the destination: nothing faults, and nothing
-        // arrives from that block on.
-        let to = holed(0xee);
-        copy_mapped(to, from.as_ptr(), 3 * BLOCK, true);
-        assert!(block(to, 2).iter().all(|&b| b == 0xee));
-        release(to);
-        // An unmapped block in the source reads as zeros.
-        let holes = holed(7);
-        let mut to = vec![0xeeu8; 3 * BLOCK];
-        copy_mapped(to.as_mut_ptr(), holes, 3 * BLOCK, true);
-        assert!(to[..BLOCK].iter().all(|&b| b == 7));
-        assert!(to[BLOCK..2 * BLOCK].iter().all(|&b| b == 0));
-        assert!(to[2 * BLOCK..].iter().all(|&b| b == 7));
-        release(holes);
-    }
-
-    #[test]
-    fn long_unmapped_stretches_read_as_zeros() {
-        // 64 reserved blocks: the first and 8 KiB of the second committed,
-        // and the last: a hole starting inside a block and spanning many.
-        const N: usize = 64;
-        let commit = |at: *mut u8, len: usize, fill: u8| {
-            // SAFETY: inside the reservation below, ours to fill.
-            unsafe {
-                assert!(!VirtualAlloc(at.cast(), len, MEM_COMMIT, PAGE_READWRITE).is_null());
-                at.write_bytes(fill, len);
-            }
-        };
-        // SAFETY: a fresh reservation, released below.
-        let base = unsafe { VirtualAlloc(std::ptr::null(), N * BLOCK, MEM_RESERVE, PAGE_NOACCESS) };
-        let base = base.cast::<u8>();
-        assert!(!base.is_null());
-        commit(base, BLOCK + (8 << 10), 7);
-        // SAFETY: the last block of the reservation.
-        commit(unsafe { base.add((N - 1) * BLOCK) }, BLOCK, 9);
-        // Neither end aligned.
-        let mut to = vec![0xeeu8; N * BLOCK - 200];
-        // SAFETY: inside the reservation.
-        copy_mapped(
-            to.as_mut_ptr(),
-            unsafe { base.add(100) },
-            N * BLOCK - 200,
-            false,
-        );
-        let (hole, last) = (BLOCK + (8 << 10) - 100, (N - 1) * BLOCK - 100);
-        assert!(to[..hole].iter().all(|&b| b == 7));
-        assert!(to[hole..last].iter().all(|&b| b == 0));
-        assert!(to[last..].iter().all(|&b| b == 9));
-        release(base);
-    }
-
-    #[test]
-    fn protected_holes_inside_a_copy_preserve_the_readable_bytes() {
-        const PAGE: usize = 4 << 10;
-        // SAFETY: a fresh allocation, filled and protected by this test.
-        let base = unsafe {
-            VirtualAlloc(
-                std::ptr::null(),
-                4 * BLOCK,
-                MEM_RESERVE | MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-            .cast::<u8>()
-        };
-        assert!(!base.is_null());
-        let mut old = 0;
-        // SAFETY: these are pages of the allocation above.
-        unsafe {
-            base.write_bytes(7, 4 * BLOCK);
-            for offset in [3 * PAGE, BLOCK + PAGE] {
-                assert_ne!(
-                    VirtualProtect(base.add(offset).cast(), PAGE, PAGE_NOACCESS, &mut old),
-                    0
-                );
-            }
-        }
-        let mut to = vec![0xee; 4 * BLOCK - 200];
-        copy_mapped(to.as_mut_ptr(), base.wrapping_add(100), to.len(), false);
-        for (i, byte) in to.into_iter().enumerate() {
-            let page = (i + 100) / PAGE;
-            let expected = if [3, BLOCK / PAGE + 1].contains(&page) {
-                0
-            } else {
-                7
-            };
-            assert_eq!(byte, expected, "byte {i:#x}");
-        }
-        release(base);
-    }
-
-    #[test]
-    fn copy_back_writes_mapped_pages_only() {
-        let from = pattern();
-        let to = holed(0xee);
-        write_mapped(to, from.as_ptr(), 3 * BLOCK);
-        assert_eq!(block(to, 0), &from[..BLOCK]);
-        assert_eq!(block(to, 2), &from[2 * BLOCK..]);
-        release(to);
-        // Neither aligned nor whole: the bytes around the range stay.
-        let to = holed(0xee);
-        // SAFETY: inside the first block.
-        write_mapped(unsafe { to.add(100) }, from.as_ptr(), BLOCK - 300);
-        let first = block(to, 0);
-        assert_eq!(first[100..BLOCK - 200], from[..BLOCK - 300]);
-        let around = first[..100].iter().chain(&first[BLOCK - 200..]);
-        assert!(around.into_iter().all(|&b| b == 0xee));
-        // A page that is mapped but not writable is not written either
-        // (guarded title blocks are opened before they are copied back).
-        let mut old = 0;
-        // SAFETY: a committed block of ours.
-        let protected =
-            unsafe { VirtualProtect(to.add(2 * BLOCK).cast(), BLOCK, PAGE_READONLY, &mut old) };
-        assert_ne!(protected, 0);
-        // SAFETY: the third block.
-        write_mapped(unsafe { to.add(2 * BLOCK) }, from.as_ptr(), BLOCK);
-        assert!(block(to, 2).iter().all(|&b| b == 0xee));
-        release(to);
-    }
-}
+mod title_copies;
 
 /// Keeps the backing heap of an in-place title buffer alive
 /// (`OpenExistingHeapFromAddress*`); empty for committed buffers
@@ -10021,12 +9891,14 @@ impl FrameWindow {
         let draws = (next.drawn - self.drawn) as f64 / frames;
         let generated = next.generated - self.generated;
         *self = next;
+        // The same arithmetic as the native HUD's (`tarpon_metal::frame_rates`).
+        let rates = tarpon_metal::frame_rates::rates(frames as u64, generated, seconds);
         Some(FrameRates {
             frames,
-            fps: frames / seconds,
-            ms: seconds * 1000.0 / frames,
+            fps: rates.map_or(0.0, |r| r.real_fps),
+            ms: rates.map_or(0.0, |r| r.ms_per_real),
             draws,
-            shown_fps: (generated > 0).then(|| (frames + generated as f64) / seconds),
+            shown_fps: rates.filter(|_| generated > 0).map(|r| r.shown_fps),
         })
     }
 }
@@ -10227,6 +10099,7 @@ impl Meter {
             }
             crate::queue::log_title_gap();
             crate::title_split::log(report_frames);
+            crate::title_waits::log(report_frames);
             crate::cores::log();
             let phases: Vec<String> = PHASE_NAMES
                 .iter()
@@ -10535,6 +10408,7 @@ impl Host {
         fg_snap: Option<crate::external::FrameGenSnapshot>,
         sdr_alternate: Option<usize>,
     ) -> Option<bool> {
+        let present_began = Instant::now();
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let Some(picture_format) = swap_format(desc.Format) else {
@@ -10580,7 +10454,8 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
-        let target = client_size(p.hwnd)
+        let client = client_size(p.hwnd);
+        let target = client
             .map(|c| crate::composite::scaled_target(c, crate::composite::present_scale()))
             .unwrap_or(native);
         let size = crate::composite::output_size_for_target(native, target);
@@ -10599,6 +10474,7 @@ impl Host {
             hud_on,
         );
         let (width, height) = if use_pass { size } else { native };
+        tarpon_core::hud_facts::note_present(native, (width, height), client.unwrap_or((0, 0)));
         let format = if use_pass {
             crate::composite::result_format(picture_format)
         } else {
@@ -10636,7 +10512,12 @@ impl Host {
                             }));
                         }
                         match (&mut p.hud, tarpon_core::overlay::drawing(width, height)) {
-                            (Some(Ok(upload)), Some(drawing)) => upload.write(&drawing.words),
+                            (Some(Ok(upload)), Some(drawing)) => {
+                                let hud_began = Instant::now();
+                                let written = upload.write(&drawing.words);
+                                crate::queue::note_show_part(crate::queue::ShowPart::Hud, hud_began);
+                                written
+                            }
                             _ => None,
                         }
                     } else {
@@ -10715,7 +10596,11 @@ impl Host {
         // shown plane's own colour space (HDR10 on an RGB10A2 layer tagged
         // BT.2100 PQ with EDR on) where its format carries it, else SDR.
         if crate::present_hdr::mode() == crate::present_hdr::Mode::Pq {
-            let want = crate::present_hdr::layer_space(format.0, crate::present_hdr::shown_space());
+            let want = if crate::present_hdr::layer_keeps_edr() {
+                crate::present_hdr::layer_space(format.0, crate::present_hdr::shown_space())
+            } else {
+                crate::present_hdr::SPACE_SDR
+            };
             if p.space != want {
                 // SAFETY: our swap chain; its buffers are already in `format`.
                 match unsafe { p.swap_chain.SetColorSpace1(DXGI_COLOR_SPACE_TYPE(want)) } {
@@ -10762,7 +10647,7 @@ impl Host {
                 )]);
                 p.copy.close();
                 self.execute(&[&p.copy]);
-                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                { let step_began = Instant::now(); let _ = p.swap_chain.Present(0, DXGI_PRESENT(0)); crate::gap_trace::span(crate::gap_trace::Label::S("title Present: swap chain Present"), step_began, Instant::now()); crate::queue::note_show_part(crate::queue::ShowPart::SwapPresent, step_began); }
                 p.meter.frame(p.hwnd);
                 return Some(false);
             }
@@ -10878,7 +10763,7 @@ impl Host {
                             }
                             p.copy.close();
                             if async_submit_enabled() || flight1_enabled() {
-                                self.execute_sync(&[&p.copy], &[]);
+                                { let step_began = Instant::now(); self.execute_sync(&[&p.copy], &[]); crate::gap_trace::span(crate::gap_trace::Label::S("title Present: executing a present list (sync)"), step_began, Instant::now()); crate::queue::note_show_part(crate::queue::ShowPart::Exec, step_began); }
                             } else {
                                 self.execute(&[&p.copy]);
                             }
@@ -10889,8 +10774,9 @@ impl Host {
                             // each picture beyond it paced evenly.
                             for k in 0..count_gen {
                                 let pace = if k == 0 { 0.0 } else { mv.picture_pace_secs() };
-                                crate::external::present_pace(&p.swap_chain, pace);
-                                let _ = p.swap_chain.Present(u32::from(k == 0), DXGI_PRESENT(0));
+                                { let step_began = Instant::now(); crate::external::present_pace(&p.swap_chain, pace); crate::gap_trace::span(crate::gap_trace::Label::S("title Present: pacing wait"), step_began, Instant::now()); crate::queue::note_show_part(crate::queue::ShowPart::Pace, step_began); }
+                                crate::hud_native::next_present_generated();
+                                { let step_began = Instant::now(); let _ = p.swap_chain.Present(u32::from(k == 0), DXGI_PRESENT(0)); crate::gap_trace::span(crate::gap_trace::Label::S("title Present: swap chain Present"), step_began, Instant::now()); crate::queue::note_show_part(crate::queue::ShowPart::SwapPresent, step_began); }
                                 crate::external::note_framegen_presented(true);
                             }
 
@@ -10934,7 +10820,7 @@ impl Host {
                             ]);
                             copy_real.close();
                             if async_submit_enabled() || flight1_enabled() {
-                                self.execute_sync(&[copy_real], &[]);
+                                { let step_began = Instant::now(); self.execute_sync(&[copy_real], &[]); crate::gap_trace::span(crate::gap_trace::Label::S("title Present: executing the real picture list (sync)"), step_began, Instant::now()); crate::queue::note_show_part(crate::queue::ShowPart::Exec, step_began); }
                             } else {
                                 self.execute(&[copy_real]);
                             }
@@ -10943,8 +10829,8 @@ impl Host {
                                 crate::capture::save_read_back(frame, &buffer, &footprint);
                             }
                             let pace = mv.picture_pace_secs();
-                            crate::external::present_pace(&p.swap_chain, pace);
-                            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                            { let step_began = Instant::now(); crate::external::present_pace(&p.swap_chain, pace); crate::gap_trace::span(crate::gap_trace::Label::S("title Present: pacing wait"), step_began, Instant::now()); crate::queue::note_show_part(crate::queue::ShowPart::Pace, step_began); }
+                            { let step_began = Instant::now(); let _ = p.swap_chain.Present(0, DXGI_PRESENT(0)); crate::gap_trace::span(crate::gap_trace::Label::S("title Present: swap chain Present"), step_began, Instant::now()); crate::queue::note_show_part(crate::queue::ShowPart::SwapPresent, step_began); }
                             mv.mark_real_presented();
                             crate::external::note_framegen_presented(false);
                             p.meter.frame(p.hwnd);
@@ -10961,7 +10847,7 @@ impl Host {
                     }
                     list.CopyResource(&prev_pic, texture);
                     real_before = COPY;
-                    crate::external::present_pace(&p.swap_chain, 0.0);
+                    { let step_began = Instant::now(); crate::external::present_pace(&p.swap_chain, crate::external::PACE_CLEAR); crate::gap_trace::span(crate::gap_trace::Label::S("title Present: pacing wait"), step_began, Instant::now()); crate::queue::note_show_part(crate::queue::ShowPart::Pace, step_began); }
                     mv.reset_pacing();
                     mark_fg_present = true;
                     crate::external::note_framegen_presented(false);
@@ -11033,18 +10919,30 @@ impl Host {
                                 transition(&generated, COPY, generated_after),
                             ]);
                             p.copy.close();
+                            crate::gap_trace::span(
+                                crate::gap_trace::Label::S("title Present: preparing the picture (composite, FrameGen lists)"),
+                                present_began,
+                                Instant::now(),
+                            );
+                            let executing = Instant::now();
                             if async_submit_enabled() || flight1_enabled() {
-                                self.execute_sync(&[&p.copy], &[]);
+                                { let step_began = Instant::now(); self.execute_sync(&[&p.copy], &[]); crate::gap_trace::span(crate::gap_trace::Label::S("title Present: executing a present list (sync)"), step_began, Instant::now()); crate::queue::note_show_part(crate::queue::ShowPart::Exec, step_began); }
                             } else {
                                 self.execute(&[&p.copy]);
                             }
+                            crate::gap_trace::span(
+                                crate::gap_trace::Label::S("title Present: executing the generated picture's list"),
+                                executing,
+                                Instant::now(),
+                            );
                             fg.note_frame_ready();
                             // Show the interpolated picture on the next vsync
                             // with no minimum-duration delay after the previous
                             // real frame (interval 1 keeps displaySyncEnabled
                             // steady without toggling layer props).
-                            crate::external::present_pace(&p.swap_chain, 0.0);
-                            let _ = p.swap_chain.Present(1, DXGI_PRESENT(0));
+                            { let step_began = Instant::now(); crate::external::present_pace(&p.swap_chain, 0.0); crate::gap_trace::span(crate::gap_trace::Label::S("title Present: pacing wait"), step_began, Instant::now()); crate::queue::note_show_part(crate::queue::ShowPart::Pace, step_began); }
+                            crate::hud_native::next_present_generated();
+                            { let step_began = Instant::now(); let _ = p.swap_chain.Present(1, DXGI_PRESENT(0)); crate::gap_trace::span(crate::gap_trace::Label::S("title Present: swap chain Present"), step_began, Instant::now()); crate::queue::note_show_part(crate::queue::ShowPart::SwapPresent, step_began); }
                             crate::external::note_framegen_presented(true);
 
                             // Pass 2: real frame on the next back buffer + update prev_pic.
@@ -11087,7 +10985,7 @@ impl Host {
                             ]);
                             copy_real.close();
                             if async_submit_enabled() || flight1_enabled() {
-                                self.execute_sync(&[copy_real], &[]);
+                                { let step_began = Instant::now(); self.execute_sync(&[copy_real], &[]); crate::gap_trace::span(crate::gap_trace::Label::S("title Present: executing the real picture list (sync)"), step_began, Instant::now()); crate::queue::note_show_part(crate::queue::ShowPart::Exec, step_began); }
                             } else {
                                 self.execute(&[copy_real]);
                             }
@@ -11096,8 +10994,8 @@ impl Host {
                                 crate::capture::save_read_back(frame, &buffer, &footprint);
                             }
                             let pace = fg.half_frame_pace_secs();
-                            crate::external::present_pace(&p.swap_chain, pace);
-                            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                            { let step_began = Instant::now(); crate::external::present_pace(&p.swap_chain, pace); crate::gap_trace::span(crate::gap_trace::Label::S("title Present: pacing wait"), step_began, Instant::now()); crate::queue::note_show_part(crate::queue::ShowPart::Pace, step_began); }
+                            { let step_began = Instant::now(); let _ = p.swap_chain.Present(0, DXGI_PRESENT(0)); crate::gap_trace::span(crate::gap_trace::Label::S("title Present: swap chain Present"), step_began, Instant::now()); crate::queue::note_show_part(crate::queue::ShowPart::SwapPresent, step_began); }
                             fg.mark_real_presented();
                             crate::external::note_framegen_presented(false);
                             p.meter.frame(p.hwnd);
@@ -11114,7 +11012,7 @@ impl Host {
                     }
                     list.CopyResource(&prev_pic, texture);
                     real_before = COPY;
-                    crate::external::present_pace(&p.swap_chain, 0.0);
+                    { let step_began = Instant::now(); crate::external::present_pace(&p.swap_chain, crate::external::PACE_CLEAR); crate::gap_trace::span(crate::gap_trace::Label::S("title Present: pacing wait"), step_began, Instant::now()); crate::queue::note_show_part(crate::queue::ShowPart::Pace, step_began); }
                     fg.reset_pacing();
                     mark_fg_present = true;
                     crate::external::note_framegen_presented(false);
@@ -11156,7 +11054,7 @@ impl Host {
             // since (the next frame's, as on the console), rather than
             // draining again behind all of it.
             if async_submit_enabled() || flight1_enabled() {
-                self.execute_sync(&[&p.copy], &[]);
+                { let step_began = Instant::now(); self.execute_sync(&[&p.copy], &[]); crate::gap_trace::span(crate::gap_trace::Label::S("title Present: executing a present list (sync)"), step_began, Instant::now()); crate::queue::note_show_part(crate::queue::ShowPart::Exec, step_began); }
             } else {
                 self.execute(&[&p.copy]);
             }
@@ -11166,7 +11064,7 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            { let step_began = Instant::now(); let _ = p.swap_chain.Present(0, DXGI_PRESENT(0)); crate::gap_trace::span(crate::gap_trace::Label::S("title Present: swap chain Present"), step_began, Instant::now()); crate::queue::note_show_part(crate::queue::ShowPart::SwapPresent, step_began); }
             if mark_fg_present {
                 if let Some(Ok(fg)) = &mut p.framegen {
                     fg.mark_real_presented();
@@ -11719,6 +11617,7 @@ pub(crate) fn wait_for_releases() {
             let _ = self.0.send(());
         }
     }
+    crate::list::wait_for_recycles();
     let (tx, rx) = std::sync::mpsc::channel();
     release_later(Box::new(Mark(tx)));
     let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
@@ -12012,192 +11911,7 @@ fn pump() {
 mod batch;
 
 #[cfg(test)]
-mod withholding {
-    use crate::backend::HostGpu;
-
-    /// A list in which a program using title memory missed memory: what
-    /// that program wrote is withheld from title memory and leaves the
-    /// copies at once; what an ordinary program wrote in the same list goes
-    /// back and stays in its copy (run light13: the imposter transforms in
-    /// the BVH builder's list); an ordinary range overlapping a withheld one
-    /// is withheld with it, since its copy-back would take the other's bytes
-    /// along.
-    #[test]
-    fn only_programs_using_title_memory_are_withheld() {
-        use crate::watch::PAGE;
-        let Some(host) = super::host() else {
-            return; // no host GPU here
-        };
-        let pools = [crate::watch::tests::pool(1), crate::watch::tests::pool(1)];
-        for &p in &pools {
-            // SAFETY: our pool, not guarded yet.
-            unsafe { ((p + 16) as *mut u8).write_volatile(0x11) };
-            crate::shadow::register(p, p as u64, PAGE as u64);
-        }
-        let copies: Vec<_> = pools
-            .iter()
-            .map(|&p| crate::shadow::find(p as u64, PAGE as u64).unwrap())
-            .collect();
-        let list = host.new_list().unwrap();
-        // (copy, start, bytes, the writer uses title memory, byte written at +0 and +16)
-        let writes = [
-            (0, 0, 32, false, 0x22),
-            (1, 16, 16, true, 0x33),
-            (1, 0, 32, false, 0x44),
-        ];
-        for &(k, at, len, memory, value) in &writes {
-            let _writer = list.writer_uses_memory(memory);
-            let (copy, address) = (copies[k].clone(), (pools[k] + at) as u64);
-            copy.refresh(&list, address, len);
-            copy.gpu_writes(&list, address, len, false);
-            // The shader's write, after the step that keeps the range's bytes.
-            list.defer_host(move || copy.write_host(address, &[value]));
-        }
-        list.defer_missed(|| true);
-        list.close();
-        host.execute(&[&list]);
-        // SAFETY: bytes of our pools.
-        let title = |k: usize, at: usize| unsafe { ((pools[k] + at) as *const u8).read_volatile() };
-        let copy = |k: usize, at: usize| {
-            copies[k].update(pools[k], PAGE);
-            copies[k].read_host((pools[k] + at) as u64, 1)[0] & 0xff
-        };
-        assert_eq!(
-            (title(0, 0), copy(0, 0)),
-            (0x22, 0x22),
-            "an ordinary program's write goes back and stays"
-        );
-        assert_eq!(
-            (title(1, 16), copy(1, 16)),
-            (0x11, 0x11),
-            "withheld, then dropped from the copy"
-        );
-        assert_eq!(
-            (title(1, 0), copy(1, 0)),
-            (0, 0),
-            "overlapping a withheld range: withheld with it"
-        );
-        for (&p, copy) in pools.iter().zip(copies) {
-            crate::shadow::unregister(p, p as u64);
-            drop(copy);
-            crate::watch::tests::free(p);
-        }
-    }
-
-    /// `Batch` deduplicates repeat `Step::Heap` and `Step::Memory` walks across
-    /// lists in a submission while nothing changed, and re-runs them after
-    /// `title_written`, a non-aliased `Step::Copy` (`title_copied`), or a
-    /// hull/shadow generation change.
-    #[test]
-    fn batch_deduplicates_heap_and_memory_steps_until_title_write_or_copy() {
-        let Some(host) = super::host() else {
-            return;
-        };
-        let p_src = crate::watch::tests::pool(1);
-        let p_dst = crate::watch::tests::pool(1);
-        let page = crate::watch::PAGE;
-
-        // Unit check on Batch::need_heap / need_memory / title_written / title_copied / Drop pool.
-        let viewed = std::sync::Arc::new(crate::bindless::Viewed::default());
-        let mut batch = super::Batch::default();
-        assert!(batch.need_heap(&viewed));
-        assert!(
-            !batch.need_heap(&viewed),
-            "repeat heap in same batch skipped"
-        );
-        assert!(batch.need_memory(0x1000));
-        assert!(!batch.need_memory(0x1000), "repeat memory heap skipped");
-        batch.title_written();
-        assert!(batch.need_heap(&viewed), "re-checked after title_written");
-        assert!(batch.need_memory(0x1000), "re-checked after title_written");
-        assert!(!batch.need_heap(&viewed));
-        assert!(!batch.need_memory(0x1000));
-        // Non-aliased title_copied must also clear heaps_seen and memories_seen.
-        assert!(!crate::watch::aliased(p_dst, 64));
-        batch.title_copied(p_dst, 64);
-        assert!(
-            batch.need_heap(&viewed),
-            "re-checked after non-aliased title_copied"
-        );
-        assert!(
-            batch.need_memory(0x1000),
-            "re-checked after non-aliased title_copied"
-        );
-        // Recycled batch buffers must start with empty seen lists.
-        drop(batch);
-        let mut recycled = super::Batch::take();
-        assert!(recycled.need_heap(&viewed));
-        assert!(recycled.need_memory(0x1000));
-        drop(recycled);
-
-        // End-to-end check: list 0 has Step::Heap then non-aliased Step::Copy into p_dst;
-        // list 1 has Step::Heap and must re-check the heap and pick up the post-Copy bytes.
-        let null = std::ptr::null();
-        let heap_desc: [u32; 8] = [0, 4, 1, 0, 0, 0, 0, 0];
-        let mut heap = null;
-        let iid = crate::object::guid(
-            0x8efb471d,
-            0x616c,
-            0x4f49,
-            [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
-        );
-        assert_eq!(
-            crate::descriptor::create_heap(null, heap_desc.as_ptr().cast(), &iid, &mut heap),
-            0
-        );
-        let title_heap = crate::descriptor::heap(heap);
-        let buf_desc: [u32; 14] = [1, 0, 0, 0, page as u32, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
-        let res_iid = crate::object::guid(
-            0x696442be,
-            0xa72e,
-            0x4059,
-            [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
-        );
-        let mut buf_obj = null;
-        assert_eq!(
-            crate::resource::create_at_address(
-                null,
-                p_dst as u64,
-                buf_desc.as_ptr().cast(),
-                0,
-                std::ptr::null(),
-                &res_iid,
-                &mut buf_obj
-            ),
-            0
-        );
-        let srv: [u32; 10] = [39, 1, 0x1688, 0, 0, 0, 16, 0, 1, 0];
-        crate::descriptor::create_srv(null, buf_obj, &srv, title_heap.start);
-        let heap_host = title_heap.host().expect("host view heap");
-        let _ = heap_host.mirror(0, title_heap.start, false);
-        let dst_copy = crate::shadow::find(p_dst as u64, page as u64).expect("host copy of p_dst");
-
-        // SAFETY: our pool allocations.
-        unsafe {
-            (p_src as *mut u32).write_volatile(0xCAFE_BABE);
-            (p_dst as *mut u32).write_volatile(0x1111_2222);
-        }
-        let l0 = host.new_list().unwrap();
-        let l1 = host.new_list().unwrap();
-        l0.defer_heap(&heap_host.viewed);
-        l0.defer_copy(p_dst as *mut u8, p_src as *const u8, 16);
-        l1.defer_heap(&heap_host.viewed);
-        l0.close();
-        l1.close();
-        host.execute(&[&l0, &l1]);
-        assert_eq!(
-            dst_copy.read_host(p_dst as u64, 1)[0],
-            0xCAFE_BABE,
-            "second list's Step::Heap refreshes bytes written by first list's non-aliased Step::Copy"
-        );
-
-        drop(dst_copy);
-        crate::object::release_ref(buf_obj);
-        crate::object::release_ref(heap);
-        crate::watch::tests::free(p_src);
-        crate::watch::tests::free(p_dst);
-    }
-}
+mod withholding;
 
 #[cfg(test)]
 mod heap_events {

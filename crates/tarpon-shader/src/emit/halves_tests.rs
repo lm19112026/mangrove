@@ -189,6 +189,21 @@ fn with_wide_meet<R>(f: impl FnOnce() -> R) -> R {
 }
 
 std::thread_local! {
+    /// `emit::Options::halves_paired` for the programs this thread lowers
+    /// in halves ([`with_paired`]).
+    static PAIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with each console wave's halves waiting for each other where
+/// the group's waves are not together (`lower::pair`).
+fn with_paired<R>(f: impl FnOnce() -> R) -> R {
+    PAIRED.with(|m| m.set(true));
+    let r = f();
+    PAIRED.with(|m| m.set(false));
+    r
+}
+
+std::thread_local! {
     /// `emit::Options::halves_free_flow` (with every meet) for the programs
     /// this thread lowers in halves ([`with_free_flow`]).
     static FREE_FLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -258,6 +273,8 @@ pub(super) fn lower_halves_limited(
             || FREE_FLOW.with(std::cell::Cell::get),
         halves_free_flow: FREE_FLOW.with(std::cell::Cell::get),
         halves_exchange: 0,
+        depth_bounds: false,
+        halves_paired: PAIRED.with(std::cell::Cell::get),
         host_wave32,
     };
     let threads = match &native.io {
@@ -1581,6 +1598,68 @@ fn bounded_code_scalar_load_removes_only_the_proven_exchange() {
                 (min_wave, max_wave),
                 wave_size.map_or((0, u32::MAX), |width| (width, width)),
                 "{source:?}, {threads} threads"
+            );
+        }
+    }
+}
+
+/// [`scalar_first_lane`] of `Mutable` (a constant buffer whose descriptor
+/// comes from user data) with the output written by an `image_store` in
+/// place of the buffer stores, then, when `buffer_store` is set, one buffer
+/// store too. The program's UAV image is the 8-dword table entry at
+/// dword 32.
+fn mutable_first_lane_with_image_store(buffer_store: bool) -> (Vec<u32>, UsedResource) {
+    let mut words = scalar_first_lane(&MASK_LANES_12_44, ScalarFirstLane::Mutable);
+    // The tail: store(5, 0), s_mov exec, store(5, 4), store(6, 8), s_endpgm.
+    words.truncate(words.len() - 8);
+    words.push(0xBEFE_0400); // s_mov_b64 exec, s[0:1]
+    words.extend([
+        // s_load_dwordx8 s[16:23], s[4:5], 0x80
+        0x3D << 26 | 3 << 18 | 16 << 6 | 2,
+        125 << 25 | 0x80,
+        S_WAITCNT_LGKM,
+        0x7E10_0300, // v_mov_b32 v8, v0
+        0x7E12_0280, // v_mov_b32 v9, 0
+        0x7E0C_020C, // v_mov_b32 v6, s12
+    ]);
+    // image_store v6, v[8:9], s[16:23] dmask:0x1 dim:2D unorm
+    words.extend([
+        0x3C << 26 | 0x08 << 18 | 1 << 12 | 1 << 8 | 1 << 3,
+        (16u32 >> 2) << 16 | 6 << 8 | 8,
+    ]);
+    if buffer_store {
+        words.extend(store(6, 12));
+    }
+    words.push(S_ENDPGM);
+    let image = UsedResource {
+        kind: ResourceType::Uav,
+        root: RootType::Table,
+        table_offset_dwords: 32,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 8,
+        user_data: 0,
+        slot: 1,
+    };
+    (words, image)
+}
+
+/// The first-lane read of a constant loaded from memory skips the halves'
+/// exchange only in a program that writes no buffer memory at all
+/// (`lower::first_lane`, `writes_buffer_memory`): with only an image store
+/// the group is not in halves (a title texture is a host texture of its
+/// own, never the bytes of a buffer); with one buffer store too it is.
+#[test]
+fn a_constant_first_lane_read_skips_the_exchange_only_without_buffer_writes() {
+    for threads in [64u32, 96, 128] {
+        for (buffer_store, wave_size) in [(false, None), (true, Some(32))] {
+            let (words, image) = mutable_first_lane_with_image_store(buffer_store);
+            let mut n = native(&words, true, threads, 0);
+            n.used.push(image);
+            let l = lowered_with(&n, true, true).expect("translated");
+            assert_eq!(
+                l.wave_size, wave_size,
+                "{threads} threads, buffer store {buffer_store}"
             );
         }
     }
@@ -3815,8 +3894,10 @@ fn thread_ticket_relabels_2d_and_partial_tail_groups_bijectively() {
                 halves_first_meet: false,
                 halves_reduce_meet: false,
                 halves_wide_meet: false,
+                halves_paired: false,
                 halves_free_flow: false,
                 halves_exchange: 0,
+                depth_bounds: false,
                 native: prog,
                 p: &p,
                 st: &st,
@@ -4201,8 +4282,10 @@ fn lane_masks_in_divergent_code_meet_between_halves() {
         halves_first_meet: false,
         halves_reduce_meet: false,
         halves_wide_meet: false,
+        halves_paired: false,
         halves_free_flow: false,
         halves_exchange: 0,
+        depth_bounds: false,
         host_wave32: true,
     });
     let why = off
@@ -5375,6 +5458,31 @@ fn a_first_lane_read_in_a_loop_matches_the_console_on_every_gpu() {
 /// every lane EXEC has. `inside`: `v2 = s12` under the region's EXEC (only
 /// lanes that ran the read see it), else after EXEC is restored (every
 /// lane).
+/// `words` with the scalar they read from a constant buffer (`s_load_dwordx4`
+/// of the descriptor, `s_buffer_load_dword s14`) made by `s_mov_b32 s14, 41`
+/// instead. Since a scalar load from memory is held to the same in both halves
+/// only in a program that writes no buffer memory (`lower::first_lane`), the
+/// tests of the rule's other conditions (the value's EXEC, who sees the
+/// result) use a scalar no memory makes; the programs with the load stay in
+/// the GPU tests and in `a_constant_first_lane_read_skips_the_exchange_...`.
+fn constant_scalar_source(words: &[u32]) -> Vec<u32> {
+    let load = [
+        0xF408_0B02,
+        0xFA00_0020,
+        S_WAITCNT_LGKM,
+        0xF420_0396,
+        0xFA00_0000,
+    ];
+    let at = words
+        .windows(load.len())
+        .position(|w| w == load)
+        .expect("the scalar load of the program");
+    let mut out = words[..at].to_vec();
+    out.extend([0xBE8E_03FF, 41]); // s_mov_b32 s14, 41
+    out.extend(&words[at + load.len()..]);
+    out
+}
+
 fn readfirstlane_of_a_scalar_in_branch(
     mask_words: &[u32],
     with_mbcnt: bool,
@@ -5461,10 +5569,14 @@ fn the_scalar_readfirstlane_programs_are_what_their_comments_say() {
 #[test]
 fn a_first_lane_read_only_active_lanes_see_is_made_in_each_half() {
     for mask in [&MASK_LANES_8_9, &MASK_LANES_40_41, &MASK_LANES_12_44] {
-        let inside = readfirstlane_of_a_scalar_in_branch(mask, true, true, false);
+        let inside = constant_scalar_source(&readfirstlane_of_a_scalar_in_branch(
+            mask, true, true, false,
+        ));
         let alone = lowered(&native(&inside, true, 64, 0), true).expect("read alone in halves");
         assert_eq!(alone.wave_size, Some(32));
-        let outside = readfirstlane_of_a_scalar_in_branch(mask, true, false, false);
+        let outside = constant_scalar_source(&readfirstlane_of_a_scalar_in_branch(
+            mask, true, false, false,
+        ));
         let across = lowered(&native(&outside, true, 64, 0), true).expect("read across in halves");
         // At least two exchanges (the value, the ballot) of two barriers.
         assert!(
@@ -5558,7 +5670,7 @@ fn readfirstlane_under_two_narrowings(mask: &[u32], inside: bool) -> Vec<u32> {
 fn first_lane_under_two_narrowings_uses_the_wider_producer() {
     for mask in [&MASK_LANES_8_9, &MASK_LANES_40_41, &MASK_LANES_12_44] {
         let lower = |inside| {
-            let words = readfirstlane_under_two_narrowings(mask, inside);
+            let words = constant_scalar_source(&readfirstlane_under_two_narrowings(mask, inside));
             lowered(&native(&words, true, 64, 0), true).expect("translated shader")
         };
         let contained = lower(true);
@@ -5575,7 +5687,9 @@ fn a_first_lane_read_under_narrower_exec_reuses_the_producer() {
     for mask in [&MASK_LANES_8_9, &MASK_LANES_40_41, &MASK_LANES_12_44] {
         for with_mbcnt in [false, true] {
             let lower = |inside, wider| {
-                let words = readfirstlane_of_a_scalar_in_branch(mask, with_mbcnt, inside, wider);
+                let words = constant_scalar_source(&readfirstlane_of_a_scalar_in_branch(
+                    mask, with_mbcnt, inside, wider,
+                ));
                 lowered(&native(&words, true, 64, 0), true).expect("translated shader")
             };
             let same_exec = lower(true, false);
@@ -5588,7 +5702,7 @@ fn a_first_lane_read_under_narrower_exec_reuses_the_producer() {
             );
             assert!(escaping.barriers > wider_exec.barriers);
             if with_mbcnt && *mask == MASK_LANES_12_44 {
-                let unrelated = readfirstlane_after_an_unrelated_narrowing();
+                let unrelated = constant_scalar_source(&readfirstlane_after_an_unrelated_narrowing());
                 let emitted = lowered(&native(&unrelated, true, 64, 0), true)
                     .expect("unrelated narrowing stays exact");
                 assert!(emitted.barriers > wider_exec.barriers);
@@ -5750,7 +5864,7 @@ fn the_mac_read_programs_are_what_their_comments_say() {
 fn a_first_lane_read_of_a_multiply_accumulate_is_made_in_each_half() {
     for threads in [64, 128] {
         let of = |per_lane: bool| {
-            let words = mac_read_in_a_region(&MASK_LANES_12_44, per_lane);
+            let words = constant_scalar_source(&mac_read_in_a_region(&MASK_LANES_12_44, per_lane));
             lowered(&native(&words, true, threads, 0), true)
                 .unwrap_or_else(|e| panic!("per_lane={per_lane} {threads} threads: {e}"))
         };
@@ -8837,6 +8951,7 @@ fn console_thread_zero_prefix(l: u32) -> u32 {
 fn a_thread_zero_loop_reading_its_first_lane_keeps_the_group_in_step_in_halves() {
     let words = thread_zero_prefix_sums();
     let mut failed = Vec::new();
+    let mut wave_sizes = Vec::new();
     for threads in [128u32, 256] {
         let n = native(&words, true, threads, threads * 4);
         let lowered = super::with_cap_barriers(false, || {
@@ -8844,7 +8959,7 @@ fn a_thread_zero_loop_reading_its_first_lane_keeps_the_group_in_step_in_halves()
         });
         match lowered {
             Ok(l) => {
-                assert_eq!(l.wave_size, Some(32), "{threads} threads: not in halves");
+                wave_sizes.push((threads, l.wave_size));
                 if let Ok(mut v) =
                     validator::Validator::load(validator::Validator::default_path().as_deref())
                 {
@@ -8878,6 +8993,18 @@ fn a_thread_zero_loop_reading_its_first_lane_keeps_the_group_in_step_in_halves()
                 })
             });
             failed.extend(found.into_iter().map(|m| format!("{threads} threads: {m}")));
+        }
+    }
+    // The comparison with the console's values above comes first, so that a
+    // translation-level expectation can never hide it. Since the first-lane
+    // rule of `lower::first_lane` (34badbbcf) thread 0's loop reads its first
+    // lane in each host half by itself: the group is not in halves at all
+    // (`wave_size` None), and the comparison still has to hold.
+    for (threads, wave_size) in wave_sizes {
+        if wave_size.is_some() {
+            failed.push(format!(
+                "{threads} threads: in halves ({wave_size:?}), the first-lane rule no longer applies"
+            ));
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
@@ -9541,4 +9668,140 @@ fn a_divergent_region_in_one_half_still_meets_between_halves() {
             assert_eq!(l.barriers, 3, "{name} {threads} threads: the halves meet");
         }
     }
+}
+
+// ---- the halves of each console wave waiting for each other (`lower::pair`) ----
+
+const S_ADD_U32_S30_S30_1: u32 = 0x801E_811E; // s_add_u32 s30, s30, 1
+/// `s_cmp_eq_u32 s30, passes` (an inline constant up to 64).
+const fn s_cmp_eq_u32_s30(passes: u32) -> u32 {
+    0xBF06_001E | (0x80 + passes) << 8
+}
+const V_ADD_NC_U32_V4_S30_V0: u32 = 0x4A08_001E; // v_add_nc_u32 v4, s30, v0
+const V_ADD_NC_U32_V1_S12_V1: u32 = 0x4A02_020C; // v_add_nc_u32 v1, s12, v1
+const V_READFIRSTLANE_S12_V4: u32 = 0x7E18_0504; // v_readfirstlane_b32 s12, v4
+
+/// The first console wave (threads below 64) runs a loop of three passes
+/// whose latch is an unconditional `s_branch` (capped by lowering, so the
+/// blocks in it are not run together by the group's waves); the others skip
+/// it. In each pass the lanes `arm` takes read the first of them's
+/// `v0 + pass` and add it to `v1` (0 at the start): a first-lane read in a
+/// loop in divergent code, where the halves of a wave must meet in every
+/// pass, and the waves of the group are not together for a group barrier.
+fn first_in_a_loop_of_one_wave(arm: Arm, passes: u32) -> Vec<u32> {
+    let mut body = vec![S_ADD_U32_S30_S30_1, V_ADD_NC_U32_V4_S30_V0];
+    body.extend(arm.words());
+    body.extend([
+        S_AND_SAVEEXEC_S20_VCC,
+        s_cbranch_execz(2),
+        V_READFIRSTLANE_S12_V4,
+        V_ADD_NC_U32_V1_S12_V1,
+        S_MOV_EXEC_S20,
+        s_cmp_eq_u32_s30(passes),
+    ]);
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        0x3420_0085, // v_lshlrev_b32 v16, 5, v0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7D88_00FF,
+        64,                                    // v_cmp_gt_u32 vcc, 64, v0
+        0xBF87_0001,                           // s_cbranch_vccnz -> the loop
+        0xBF82_0000 | (body.len() as u32 + 3), // s_branch -> the end
+        0xBE9E_0380,                           // s_mov_b32 s30, 0
+    ]);
+    w.extend(&body);
+    w.extend([
+        0xBF85_0001,                                                 // s_cbranch_scc1 -> the end
+        0xBF82_0000 | (0x1_0000 - (body.len() as u32 + 2)) & 0xFFFF, // s_branch -> the loop
+    ]);
+    w.extend(store(1, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// The console's `v1` of [`first_in_a_loop_of_one_wave`] in lane `l`.
+#[cfg(windows)]
+fn console_first_in_a_loop(l: u32, arm: Arm, passes: u32) -> u32 {
+    if l >= 64 || !arm.takes(l) {
+        return 0;
+    }
+    let first = (0..64).find(|&t| arm.takes(t)).expect("a lane takes it");
+    (1..=passes).map(|pass| pass + first).sum()
+}
+
+/// A first-lane read in a loop of one console wave's code, where the
+/// group's waves are not together: refused as before without
+/// `halves_paired` (no group barrier can go there, and the region has a
+/// cycle); with it each wave's halves wait for each other on group-shared
+/// words in every pass, and every lane gets the console's value.
+#[test]
+fn first_lane_reads_in_a_loop_of_one_wave_meet_between_halves_when_paired() {
+    let arms = [
+        Arm::Above(19),
+        Arm::Above(40),
+        Arm::Above(10),
+        Arm::Below(50),
+        Arm::Below(20),
+    ];
+    let mut failed = Vec::new();
+    let mut refused = 0;
+    for arm in arms {
+        let words = first_in_a_loop_of_one_wave(arm, 3);
+        for threads in [96u32, 128, 256] {
+            let n = native(&words, true, threads, 0);
+            let off = lower_halves(&n, true, false, true)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "translated".into());
+            if off.contains(super::lower::halves_first_across()) {
+                refused += 1;
+            }
+            match with_paired(|| lower_halves(&n, true, false, true)) {
+                Ok(l) => assert_eq!(l.wave_size, Some(32)),
+                Err(e) => failed.push(format!(
+                    "{arm:?} {threads}: refused paired: {e} (without: {off})"
+                )),
+            }
+            #[cfg(windows)]
+            {
+                let want: Vec<u32> = (0..threads)
+                    .map(|l| console_first_in_a_loop(l, arm, 3))
+                    .collect();
+                for msg in
+                    with_paired(|| differences_in(true, &words, threads, 1, &want, 0, false, true))
+                {
+                    failed.push(format!("{arm:?} {threads}: {msg}"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(
+        refused > 0,
+        "nothing is refused without pairing: the test does not reach it"
+    );
+}
+
+/// The pairing under stress, where a wait that never ends would show as a
+/// hung device: groups of 512 and 1024 threads (16 and 32 host waves, 8 and
+/// 16 console waves, 15 of them idle beside the one that loops), 60 passes
+/// each with an exchange (a rendezvous of the two halves every pass), two
+/// arms. The run is bounded by the hold's limit.
+#[test]
+fn the_pairing_of_a_long_loop_in_a_large_group_does_not_stall() {
+    let mut failed = Vec::new();
+    for arm in [Arm::Above(19), Arm::Below(50)] {
+        let words = first_in_a_loop_of_one_wave(arm, 60);
+        for threads in [512u32, 1024] {
+            let want: Vec<u32> = (0..threads)
+                .map(|l| console_first_in_a_loop(l, arm, 60))
+                .collect();
+            for msg in
+                with_paired(|| differences_in(true, &words, threads, 1, &want, 0, false, true))
+            {
+                failed.push(format!("{arm:?} {threads}: {msg}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

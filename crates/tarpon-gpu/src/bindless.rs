@@ -2286,6 +2286,66 @@ impl Drop for Uploads {
     }
 }
 
+type Span = (Arc<Shadow>, usize, usize);
+
+thread_local! {
+    /// Spans `refresh`/`refresh_slots_recording` collect under the heap lock
+    /// and hand to `add` after releasing it (reused, no allocation per call).
+    static SPAN_BUF: std::cell::RefCell<Vec<Span>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Set while this thread holds a `Viewed::inner` guard inside `refresh` or
+    /// `refresh_slots_recording`; `flight::land_ahead` asserts it is clear,
+    /// because a landing can call `Viewed::set` (non-reentrant lock).
+    static IN_VIEWED_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread is inside a refresh that holds a `Viewed` lock.
+pub(crate) fn in_viewed_lock() -> bool {
+    IN_VIEWED_LOCK.with(|f| f.get())
+}
+
+/// Sets `IN_VIEWED_LOCK` for its lifetime.
+struct ViewedLockFlag;
+
+impl ViewedLockFlag {
+    fn new() -> Self {
+        IN_VIEWED_LOCK.with(|f| f.set(true));
+        Self
+    }
+}
+
+impl Drop for ViewedLockFlag {
+    fn drop(&mut self) {
+        IN_VIEWED_LOCK.with(|f| f.set(false));
+    }
+}
+
+/// Runs `collect` (which holds the heap lock and pushes spans), then calls
+/// `add` for each span in order with no lock held. `add` may land a flight,
+/// which may `Viewed::set` on this same heap.
+fn collect_then_add(
+    collect: impl FnOnce(&mut Vec<Span>),
+    add: &mut dyn FnMut(&Arc<Shadow>, usize, usize),
+) {
+    // Taken out of the thread-local so a nested refresh (from inside `add`)
+    // finds an empty buffer instead of a borrowed one.
+    let mut buf = SPAN_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
+    buf.clear();
+    {
+        let _flag = ViewedLockFlag::new();
+        collect(&mut buf);
+    }
+    for (shadow, address, len) in buf.iter() {
+        add(shadow, *address, *len);
+    }
+    buf.clear();
+    SPAN_BUF.with(|b| {
+        let mut slot = b.borrow_mut();
+        if slot.capacity() < buf.capacity() {
+            *slot = buf;
+        }
+    });
+}
+
 /// Per submission: brings the buffer ranges a heap's views reach up to date
 /// (in the submission's batch of refreshes): the pages the title changed
 /// since their copies took them.
@@ -2301,6 +2361,12 @@ impl Drop for Uploads {
 /// Copies the title has not written since they took it are passed by: a
 /// world submission's heaps reach ~9,000 copies, a few of them written.
 pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, usize)) {
+    collect_then_add(|out| refresh_collect(viewed, out), &mut add);
+}
+
+/// The locked half of [`refresh`]: pushes what `add` would get, in order.
+fn refresh_collect(viewed: &Viewed, out: &mut Vec<Span>) {
+    let mut add = |s: &Arc<Shadow>, a: usize, l: usize| out.push((s.clone(), a, l));
     let emit =
         |entry: &mut CopySpans, disjoint: bool, add: &mut dyn FnMut(&Arc<Shadow>, usize, usize)| {
             // Aliased/tiled zero-copy shadows have `dirty_bit() == None` and live in
@@ -2482,6 +2548,18 @@ pub(crate) fn refresh_slots_recording(
     mut add: impl FnMut(&Arc<Shadow>, usize, usize),
     record: Option<&mut Vec<(u32, SlotKey, [u64; 3])>>,
 ) {
+    collect_then_add(|out| refresh_slots_collect(viewed, indices, record, out), &mut add);
+}
+
+/// The locked half of [`refresh_slots_recording`]: records (if asked) and
+/// pushes what `add` would get, in order.
+fn refresh_slots_collect(
+    viewed: &Viewed,
+    indices: &[u32],
+    record: Option<&mut Vec<(u32, SlotKey, [u64; 3])>>,
+    out: &mut Vec<Span>,
+) {
+    let mut add = |s: &Arc<Shadow>, a: usize, l: usize| out.push((s.clone(), a, l));
     if let Some(record) = record {
         let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut last_page = None;
@@ -4863,5 +4941,90 @@ void main(uint3 id : SV_DispatchThreadID) {
         let inner = viewed.inner.lock().unwrap();
         assert_eq!(inner.hulls.len(), 1);
         assert!(Arc::ptr_eq(&inner.hulls[0].shadow, &a));
+    }
+
+    /// An untracked plain-memory shadow (never clean), viewed by slot 0.
+    /// Registers it as the heap-buffer tests do; `None` when the process has no
+    /// shadow table for it.
+    fn untracked_viewed() -> Option<(Arc<Viewed>, usize, u64)> {
+        let mem = vec![0u8; 0x1000].leak();
+        let at = mem.as_ptr() as u64;
+        crate::shadow::register(at as usize, at, 0x1000);
+        let shadow = crate::shadow::find(at, 0x1000)?;
+        let viewed = Arc::new(Viewed::default());
+        viewed.set_buffer_slot(0, Some((&shadow, at, 128, false)));
+        Some((viewed, at as usize, at))
+    }
+
+    /// Runs `f` on a thread and fails if it does not return within 5 s (a
+    /// hung thread is left behind: the test then fails).
+    fn returns_within_5s(f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("refresh deadlocked on the Viewed lock");
+    }
+
+    /// `add` may land a flight, which calls `Viewed::set` on the heap being
+    /// refreshed: `refresh` must not hold the heap lock while it calls `add`.
+    #[test]
+    fn refresh_calls_add_without_the_heap_lock() {
+        let Some((viewed, _, at)) = untracked_viewed() else {
+            return;
+        };
+        returns_within_5s(move || {
+            let mut seen = Vec::new();
+            let v = viewed.clone();
+            refresh(&viewed, |_, a, l| {
+                assert!(!in_viewed_lock());
+                seen.push((a, l));
+                v.set(0, None, false);
+            });
+            assert_eq!(seen, [(at as usize, 128)]);
+            // The `set` cleared the slot: the next refresh adds nothing.
+            let mut again = 0;
+            refresh(&viewed, |_, _, _| again += 1);
+            assert_eq!(again, 0);
+        });
+    }
+
+    /// The same for `refresh_slots` (and its recording form).
+    #[test]
+    fn refresh_slots_calls_add_without_the_heap_lock() {
+        let Some((viewed, _, at)) = untracked_viewed() else {
+            return;
+        };
+        returns_within_5s(move || {
+            let mut seen = Vec::new();
+            let v = viewed.clone();
+            refresh_slots(&viewed, &[0], |_, a, l| {
+                assert!(!in_viewed_lock());
+                seen.push((a, l));
+                v.set(0, None, false);
+            });
+            assert_eq!(seen, [(at as usize, 128)]);
+        });
+        let Some((viewed, _, at)) = untracked_viewed() else {
+            return;
+        };
+        returns_within_5s(move || {
+            let mut seen = Vec::new();
+            let mut record = Vec::new();
+            let v = viewed.clone();
+            refresh_slots_recording(
+                &viewed,
+                &[0],
+                |_, a, l| {
+                    seen.push((a, l));
+                    v.set(0, None, false);
+                },
+                Some(&mut record),
+            );
+            assert_eq!(seen, [(at as usize, 128)]);
+            assert_eq!(record.len(), 1);
+        });
     }
 }

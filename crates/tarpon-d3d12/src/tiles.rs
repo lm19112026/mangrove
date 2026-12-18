@@ -271,8 +271,21 @@ impl Drop for TilesHeap {
     }
 }
 
-/// What a buffer placed in a heap holds: the heap, whose memory it is.
-struct Placed(#[allow(dead_code)] ID3D12Heap);
+/// What a buffer placed in a heap holds: the heap, whose memory it is, and
+/// what it covers, for [`alias`] (dropped with it).
+struct Placed {
+    #[allow(dead_code)]
+    heap: ID3D12Heap,
+    metal: Handle,
+    offset: u64,
+    len: u64,
+}
+
+impl Drop for Placed {
+    fn drop(&mut self) {
+        alias::placed_removed(self.metal, self.offset, self.len);
+    }
+}
 
 /// `CreatePlacedResource` of a buffer at `offset` in `heap`, one of ours.
 pub(crate) fn placed(
@@ -295,6 +308,7 @@ pub(crate) fn placed(
     {
         return Err(E_INVALIDARG.into());
     }
+    alias::placed_added(h.metal, offset, len);
     Ok(Resource {
         device,
         desc: *desc,
@@ -308,7 +322,12 @@ pub(crate) fn placed(
         format: 0,
         wrapped: 0,
         base: offset,
-        tiles: Some(Box::new(Placed(heap.clone()))),
+        tiles: Some(Box::new(Placed {
+            heap: heap.clone(),
+            metal: h.metal,
+            offset,
+            len,
+        })),
         destroyed: std::sync::OnceLock::new(),
     })
 }
@@ -390,4 +409,5 @@ pub(crate) static RELEASED: Mutex<Vec<Handle>> = Mutex::new(Vec::new());
 #[cfg(test)]
 mod heap_tests;
 
+pub(crate) mod alias;
 pub(crate) mod reserved;

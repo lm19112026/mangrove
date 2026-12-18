@@ -218,6 +218,15 @@ fn reservation(at: usize) -> Option<(usize, usize)> {
         .map(|(&base, &len)| (base, len))
 }
 
+/// Whether `[at, at + len)` lies inside one of the title's placeholder
+/// reservations, or is a page the table shows: memory of the title's whether
+/// or not a view of it is mapped yet (the bounds guard of the ray-tracing
+/// builder asks).
+pub(crate) fn covers(at: usize, len: usize) -> bool {
+    reservation(at).is_some_and(|(base, r)| at.saturating_add(len) <= base + r)
+        || (len <= PAGE && slice_at(at).is_some())
+}
+
 /// What is shown at `at` now: the table's page, or a view's.
 fn shown(physical: &Physical, at: usize) -> Option<Slice> {
     slice_at(at).or_else(|| super::slice_at(physical, at))

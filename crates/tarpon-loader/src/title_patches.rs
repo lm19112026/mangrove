@@ -515,6 +515,53 @@ mod live {
     }
 }
 
+/// Redirects the direct call (`e8 rel32`) at `site` from where it goes to
+/// `target`, a function of ours (reached through a stub within 2 GiB of the
+/// image): `expect` is the call as the title has it, any other bytes are
+/// refused. Returns the original callee's RVA, to be called by the hook.
+pub fn hook_call(
+    image: &mut dyn Target,
+    site: u32,
+    expect: &[u8],
+    target: usize,
+) -> Result<u32, String> {
+    let [0xe8, a, b, c, d] = *expect else {
+        return Err("a hook expects a direct call (e8 rel32)".into());
+    };
+    let found = image
+        .read(site, 5)
+        .ok_or_else(|| "the site is outside the image".to_owned())?;
+    if found != expect {
+        return Err(format!(
+            "expected bytes differ (found {}, expected {}): another build?",
+            show(&found),
+            show(expect)
+        ));
+    }
+    let callee = (i64::from(site) + 5 + i64::from(i32::from_le_bytes([a, b, c, d]))) as u32;
+    let stub = image.stub(target)?;
+    let bytes = call_to(site, stub, 5)?;
+    image.write(site, &bytes)?;
+    Ok(callee)
+}
+
+/// [`hook_call`] on the image mapped at `base`.
+#[cfg(windows)]
+pub fn hook_call_live(
+    base: u64,
+    size_of_image: u32,
+    site: u32,
+    expect: &[u8],
+    target: usize,
+) -> Result<u32, String> {
+    let mut live = live::Live {
+        base,
+        size: size_of_image,
+        stub: None,
+    };
+    hook_call(&mut live, site, expect, target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -926,5 +973,31 @@ mod tests {
         );
         assert!(call_to(0x1000, 1 << 40, 5).is_err());
         assert!(call_to(0x1000, 0, 4).is_err());
+    }
+
+    #[test]
+    fn a_hook_redirects_a_direct_call_and_gives_back_the_callee() {
+        let mut flat = Flat {
+            mem: vec![0u8; 0x3000],
+            stubbed: None,
+            writes: Vec::new(),
+        };
+        // call +0x1500 from +0x1000
+        let rel = (0x1500i64 - (0x1000 + 5)) as i32;
+        let mut call = vec![0xe8];
+        call.extend(rel.to_le_bytes());
+        flat.mem[0x1000..0x1005].copy_from_slice(&call);
+        let callee = hook_call(&mut flat, 0x1000, &call, 0x1234_5678).unwrap();
+        assert_eq!(callee, 0x1500);
+        assert_eq!(flat.mem[0x1000], 0xe8);
+        assert_ne!(&flat.mem[0x1000..0x1005], &call[..], "call now goes to the stub");
+        // wrong bytes are refused and nothing is written
+        let mut other = call.clone();
+        other[1] ^= 1;
+        let before = flat.mem.clone();
+        assert!(hook_call(&mut flat, 0x1000, &other, 1).is_err());
+        assert_eq!(flat.mem, before);
+        // not a direct call
+        assert!(hook_call(&mut flat, 0x1000, &[0xff, 0x15, 0, 0, 0], 1).is_err());
     }
 }

@@ -87,7 +87,12 @@ unsafe impl Sync for Gpu {}
 /// open and not done, so a flight cut into many command buffers cannot reach
 /// the queue while the one before it still runs.
 pub(crate) fn queue_depth() -> u64 {
-    parse_queue_depth(std::env::var("TARPON_QUEUE_DEPTH").ok().as_deref())
+    let n = parse_queue_depth(std::env::var("TARPON_QUEUE_DEPTH").ok().as_deref());
+    // `TARPON_D3D12_ENCTIME`: a command buffer per encoder, a flight is some
+    // hundred of them (and encoded in parts, which hold theirs uncommitted
+    // until the parts before them are in, unless `parallel` is off, as it is
+    // then): room for three flights.
+    if submit::enctime() { n.max(2048) } else { n }
 }
 
 fn parse_queue_depth(value: Option<&str>) -> u64 {
@@ -355,6 +360,10 @@ pub struct Queue {
     /// The lane it encodes into (`lanes`): 1 for a compute queue with
     /// `TARPON_ASYNC_QUEUE=1`, else 0.
     pub(crate) lane: usize,
+    /// tarpon-gpu's texture staging queue (named so with `SetName`): its
+    /// submissions are not heads of launches (`TarponHeadDrained` does not
+    /// count them) and apply no heap writes behind an own-lane wait.
+    pub(crate) staging: std::sync::atomic::AtomicBool,
 }
 
 #[implement(ID3D12CommandAllocator)]
@@ -691,6 +700,8 @@ impl ID3DBlob_Impl for Blob_Impl {
     }
 }
 
+mod ab;
+pub use ab::TarponAbSetPhase;
 mod actions;
 mod alias;
 pub mod archive;
@@ -703,11 +714,13 @@ mod entry;
 mod exact;
 mod exec;
 mod external;
+pub use external::TarponMetalRecord;
 mod features;
 pub mod fencetime;
 mod fencewake;
 mod formats;
 mod frametimes;
+mod depgraph;
 mod g2;
 pub mod gpu_views;
 mod graphics;
@@ -725,8 +738,15 @@ mod msvc;
 mod mtl4;
 mod order;
 mod parallel;
+mod preencode;
+mod rtprobe;
+pub use rtprobe::{TarponRtProbe, TarponRtProbeRegister};
+pub use preencode::{
+    TarponInPreEncode, TarponPreEncode, TarponPreEncodeTaint, TarponRtPieceCount, TarponRtTxRegister, preencode_buffers, preencode_counts, preencode_outstanding,
+};
 pub mod patches;
 mod pipeline;
+mod pool_gate;
 mod private;
 mod prof;
 pub mod queues;
@@ -808,8 +828,9 @@ pub unsafe extern "system" fn TarponExecuteHeld(
         // SAFETY: by the caller.
         unsafe { std::slice::from_raw_parts(lists, count as usize) }
     };
+    let at = q.cast_object_ref::<Queue>().map_or(0, |o| std::ptr::from_ref(o) as usize);
     // SAFETY: lists of the caller's, on our queue.
-    let held = submit::execute_held(gpu, || unsafe { q.ExecuteCommandLists(lists) });
+    let held = submit::execute_held(gpu, false, at, || unsafe { q.ExecuteCommandLists(lists) });
     if held { S_OK } else { S_FALSE }
 }
 
@@ -850,6 +871,226 @@ pub unsafe extern "system" fn TarponRelease(queue: *mut c_void) -> HRESULT {
     }
 }
 
+/// `TarponExecuteHeldParked`: as [`TarponExecuteHeld`] with no lists, for a
+/// flight parked behind a landing (`TARPON_PARK_HELD=1`): the hold begins,
+/// the staging queue's batches and signals go past it, and the other
+/// batches leave the view and heap writes queued before their head to
+/// [`TarponReleaseParked`].
+///
+/// # Safety
+/// `queue` is a live `ID3D12CommandQueue` of ours.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn TarponExecuteHeldParked(queue: *mut c_void) -> HRESULT {
+    let Some(gpu) = gpu() else {
+        return E_FAIL;
+    };
+    if queue.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: by the caller.
+    let Some(q) = (unsafe { ID3D12CommandQueue::from_raw_borrowed(&queue) }) else {
+        return E_POINTER;
+    };
+    let at = q.cast_object_ref::<Queue>().map_or(0, |o| std::ptr::from_ref(o) as usize);
+    // SAFETY: no lists.
+    let held = submit::execute_held(gpu, true, at, || unsafe { q.ExecuteCommandLists(&[]) });
+    if held { S_OK } else { S_FALSE }
+}
+
+/// `TarponReleaseParked`: the release of a hold begun by
+/// [`TarponExecuteHeldParked`], after the view and heap writes queued since
+/// reached the GPU ahead of the held work. `S_FALSE` if nothing was held.
+///
+/// # Safety
+/// `queue` is a live `ID3D12CommandQueue` of ours.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn TarponReleaseParked(queue: *mut c_void) -> HRESULT {
+    let Some(gpu) = gpu() else {
+        return E_FAIL;
+    };
+    if queue.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: by the caller.
+    let Some(q) = (unsafe { ID3D12CommandQueue::from_raw_borrowed(&queue) }) else {
+        return E_POINTER;
+    };
+    let Ok(ours) = q.cast_object_ref::<Queue>() else {
+        return E_INVALIDARG;
+    };
+    let at = std::ptr::from_ref(ours) as usize;
+    if submit::release_parked(gpu, at, ours.lane) {
+        S_OK
+    } else {
+        S_FALSE
+    }
+}
+
+/// `TarponReleaseParkedRecover`: [`TarponReleaseParked`] for a watchdog of
+/// the layer above: what other queues sent during the hold (the landing's
+/// staging copies) commits first, then the held flight, so the order is the
+/// one the old flow had. Counted and logged as an error.
+///
+/// # Safety
+/// `queue` is a live `ID3D12CommandQueue` of ours.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn TarponReleaseParkedRecover(queue: *mut c_void) -> HRESULT {
+    let Some(gpu) = gpu() else {
+        return E_FAIL;
+    };
+    if queue.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: by the caller.
+    let Some(q) = (unsafe { ID3D12CommandQueue::from_raw_borrowed(&queue) }) else {
+        return E_POINTER;
+    };
+    let Ok(ours) = q.cast_object_ref::<Queue>() else {
+        return E_INVALIDARG;
+    };
+    let at = std::ptr::from_ref(ours) as usize;
+    if submit::release_parked_recover(gpu, at, ours.lane, "the tarpon-gpu park watchdog") {
+        S_OK
+    } else {
+        S_FALSE
+    }
+}
+
+/// `TarponBypassBegin`: from now on this thread's batches commit past a
+/// parked hold, and it may borrow the encoder lock of a holder waiting for
+/// the release (the release path's mapping and copies, in their old place
+/// ahead of the held flight). Returns what [`TarponBypassEnd`] takes.
+#[unsafe(no_mangle)]
+pub extern "system" fn TarponBypassBegin() -> u32 {
+    let g = submit::bypass();
+    let prev = g.was();
+    std::mem::forget(g);
+    u32::from(prev)
+}
+
+/// `TarponBypassEnd`: ends [`TarponBypassBegin`].
+#[unsafe(no_mangle)]
+pub extern "system" fn TarponBypassEnd(prev: u32) {
+    drop(submit::Bypass::restore(prev != 0));
+}
+
+/// `TarponSetStagingQueue`: registers `queue` as tarpon-gpu's texture
+/// staging queue, whether or not `SetName` is acted on by the layer above
+/// (it is only with DRED on). Without it a park hold holds the landing's own
+/// staging copies and their signal back. `E_INVALIDARG` if `queue` is not ours.
+///
+/// # Safety
+/// `queue` is a live `ID3D12CommandQueue`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn TarponSetStagingQueue(queue: *mut c_void) -> HRESULT {
+    if queue.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: by the caller.
+    let Some(q) = (unsafe { ID3D12CommandQueue::from_raw_borrowed(&queue) }) else {
+        return E_POINTER;
+    };
+    let Ok(ours) = q.cast_object_ref::<Queue>() else {
+        return E_INVALIDARG;
+    };
+    ours.register_staging();
+    S_OK
+}
+
+/// `TarponIsStagingQueue`: 1 if `queue` is the queue registered as
+/// tarpon-gpu's texture staging queue (`TarponSetStagingQueue`), else 0.
+/// For tests and the report.
+///
+/// # Safety
+/// `queue` is a live `ID3D12CommandQueue`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn TarponIsStagingQueue(queue: *mut c_void) -> u32 {
+    if queue.is_null() {
+        return 0;
+    }
+    // SAFETY: by the caller.
+    let Some(q) = (unsafe { ID3D12CommandQueue::from_raw_borrowed(&queue) }) else {
+        return 0;
+    };
+    let Ok(ours) = q.cast_object_ref::<Queue>() else {
+        return 0;
+    };
+    let registered = submit::STAGING_QUEUE.load(std::sync::atomic::Ordering::Acquire);
+    u32::from(registered != 0 && registered == std::ptr::from_ref(ours) as usize)
+}
+
+/// `TarponParkHeldReady`: 0 where a flight may be encoded ahead under a
+/// parked hold; else why not (1: the residency set is off, so encodes read
+/// the heaps' resource lists; 2: `TARPON_D3D12_CLEARS_RUNS` reads them for
+/// the kept clears; 3: the staging queue is not registered
+/// (`TarponSetStagingQueue`), so a hold would hold the landing's own copies).
+#[unsafe(no_mangle)]
+pub extern "system" fn TarponParkHeldReady() -> u32 {
+    if submit::STAGING_QUEUE.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return 3;
+    }
+    if !residency::active() {
+        return 1;
+    }
+    if submit::clears_runs() != submit::ClearsRuns::Off {
+        return 2;
+    }
+    0
+}
+
+/// `TarponParkHeldCounts`: fills `out[0..26]` with the parked-hold counters
+/// (`submit::pc`), each reset by the call.
+///
+/// # Safety
+/// `out` points to 26 writable `u64` (`submit::PARK_COUNTERS`).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn TarponParkHeldCounts(out: *mut u64) {
+    for (i, c) in submit::PARK_COUNTS.iter().enumerate() {
+        // SAFETY: by the caller.
+        unsafe { out.add(i).write(c.swap(0, std::sync::atomic::Ordering::Relaxed)) };
+    }
+}
+
+/// `TarponParkPoolCounts`: fills `out[0..32]` with the counters of the held encode's wait for the pre-encode
+/// pool, its loans (`TARPON_PARK_LEND_POOL`, `TARPON_PARK_STREAM`) and the pool's own time
+/// (`submit::pl`), each reset by the call.
+///
+/// # Safety
+/// `out` points to 32 writable `u64` (`submit::POOL_COUNTERS`).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn TarponParkPoolCounts(out: *mut u64) {
+    for (i, c) in submit::POOL_COUNTS.iter().enumerate() {
+        // SAFETY: by the caller.
+        unsafe { out.add(i).write(c.swap(0, std::sync::atomic::Ordering::Relaxed)) };
+    }
+}
+
+/// Both exports of the queue wait for a CPU-signalled fence.
+unsafe fn queue_wait_cpu(queue: *mut c_void, fence: *mut c_void, value: u64, own_lane: bool) -> HRESULT {
+    let Some(gpu) = gpu() else {
+        return E_FAIL;
+    };
+    if queue.is_null() || fence.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: by the caller.
+    let (Some(q), Some(f)) = (
+        unsafe { ID3D12CommandQueue::from_raw_borrowed(&queue) },
+        unsafe { ID3D12Fence::from_raw_borrowed(&fence) },
+    ) else {
+        return E_POINTER;
+    };
+    let Ok(ours) = q.cast_object_ref::<Queue>() else {
+        return E_INVALIDARG;
+    };
+    let at = std::ptr::from_ref(ours) as usize;
+    match lanes::wait_cpu(gpu, ours.lane, at, f, value, own_lane) {
+        Ok(true) => S_OK,
+        Ok(false) => S_FALSE,
+        Err(e) => e.code(),
+    }
+}
+
 /// `TarponQueueWaitCpu`: the queue's work submitted from now on waits on
 /// the GPU until `fence` reaches `value`, where the fence is one only the
 /// CPU signals (`ID3D12Fence::Signal`). D3D12's `Wait` does nothing on the
@@ -870,28 +1111,30 @@ pub unsafe extern "system" fn TarponQueueWaitCpu(
     fence: *mut c_void,
     value: u64,
 ) -> HRESULT {
-    let Some(gpu) = gpu() else {
-        return E_FAIL;
-    };
-    if queue.is_null() || fence.is_null() {
-        return E_POINTER;
-    }
     // SAFETY: by the caller.
-    let (Some(q), Some(f)) = (
-        unsafe { ID3D12CommandQueue::from_raw_borrowed(&queue) },
-        unsafe { ID3D12Fence::from_raw_borrowed(&fence) },
-    ) else {
-        return E_POINTER;
-    };
-    let Ok(ours) = q.cast_object_ref::<Queue>() else {
-        return E_INVALIDARG;
-    };
-    let at = std::ptr::from_ref(ours) as usize;
-    match lanes::wait_cpu(gpu, ours.lane, at, f, value) {
-        Ok(true) => S_OK,
-        Ok(false) => S_FALSE,
-        Err(e) => e.code(),
-    }
+    unsafe { queue_wait_cpu(queue, fence, value, false) }
+}
+
+/// `TarponQueueWaitCpuOwnLane`: as [`TarponQueueWaitCpu`], holding the
+/// queue's own lane alone; the other lane's later work does not wait for
+/// `fence` (what `TARPON_D3D12_CPU_WAIT_ALL_LANES=1` adds to the plain
+/// call). The caller commits nothing to the other lane until `fence`
+/// reaches `value`, other than the copies the CPU waits for before it
+/// signals it (tarpon-gpu: `TARPON_STAGE_WAIT_OWN_LANE=1`: a landing's
+/// texture staging); waits on the other lane for work behind this wait that
+/// our own commits would make (the lane markers of a heap write) are held
+/// back until then.
+///
+/// # Safety
+/// As [`TarponQueueWaitCpu`].
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn TarponQueueWaitCpuOwnLane(
+    queue: *mut c_void,
+    fence: *mut c_void,
+    value: u64,
+) -> HRESULT {
+    // SAFETY: by the caller.
+    unsafe { queue_wait_cpu(queue, fence, value, true) }
 }
 
 /// `TarponSetMappingGate`: tarpon-gpu's gate for tile mappings
@@ -913,6 +1156,15 @@ pub extern "system" fn TarponSetMappingGate(
 #[unsafe(no_mangle)]
 pub extern "system" fn TarponHangReport() {
     submit::hang_report();
+}
+
+/// `TarponStagingLane`: 1 where the staging lane is made
+/// (`TARPON_STAGING_LANE=1`, `lanes::STAGING`): the texture staging copies
+/// of tarpon-gpu's staging queue run on a Metal queue of their own that no
+/// wait on the other lanes stands ahead of.
+#[unsafe(no_mangle)]
+pub extern "system" fn TarponStagingLane() -> u32 {
+    u32::from(lanes::staging_active())
 }
 
 /// `TarponHoldState`: 0 where no hold lasts, 1 while one does, 2 while one
@@ -1057,16 +1309,25 @@ pub fn tile_mapping_times() -> (u64, f64, f64, u64) {
 /// dispatches about 960 times a frame from records, each behind a memory
 /// barrier of its own without the switch.
 pub(crate) fn indirect_scope() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("TARPON_D3D12_INDIRECT_SCOPE").is_ok_and(|v| v == "1");
-        if on {
-            let line = "tarpon-d3d12: an indirect dispatch goes behind a memory barrier only where a barrier came (TARPON_D3D12_INDIRECT_SCOPE=1)";
-            tracing::info!("{line}");
-            eprintln!("{line}");
-        }
-        on
-    })
+    static SW: ab::Switch = ab::Switch::new("TARPON_D3D12_INDIRECT_SCOPE");
+    note_scope_switch("TARPON_D3D12_INDIRECT_SCOPE", "an indirect dispatch goes behind a memory barrier only where a barrier came");
+    SW.on()
+}
+
+/// Says once that a scope switch is asked for (in the environment or named in `TARPON_AB`).
+fn note_scope_switch(name: &str, what: &str) {
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.iter().any(|n| n == name) {
+        return;
+    }
+    said.push(name.to_string());
+    let listed = std::env::var("TARPON_AB").is_ok_and(|v| v.split(',').any(|n| n.trim().split(':').next() == Some(name)));
+    if listed || std::env::var(name).is_ok_and(|v| v == "1") {
+        let line = format!("tarpon-d3d12: {what} ({name}{})", if listed { ", toggled by TARPON_AB" } else { "=1" });
+        tracing::info!("{line}");
+        eprintln!("{line}");
+    }
 }
 
 /// The memory barriers put between two dispatches of one compute encoder so
@@ -1198,6 +1459,13 @@ pub fn buffer_counts() -> String {
 /// dispatches such a barrier put behind a memory barrier; and whether the
 /// switch is on.
 #[doc(hidden)]
+/// Memory barriers left out since the start by `TARPON_D3D12_INDIRECT_SCOPE` and `TARPON_D3D12_BARRIER_SCOPE`
+/// (for tests and reports).
+pub fn scope_skipped() -> (u64, u64) {
+    use submit::{S, ever};
+    (ever(S::IndirectScopeSkipped), ever(S::BarrierScopeSkipped))
+}
+
 pub fn test_named_barriers() -> ([u64; 3], bool) {
     use submit::{S, ever};
     (
@@ -1314,16 +1582,9 @@ pub(crate) fn untracked() -> u64 {
 /// run in 1,540 such runs (run mt343), and compute is 32 of the GPU's 44
 /// profiled ms.
 pub(crate) fn barrier_scope() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("TARPON_D3D12_BARRIER_SCOPE").is_ok_and(|v| v == "1");
-        if on {
-            let line = "tarpon-d3d12: only barriers behind unordered writes stand between dispatches (TARPON_D3D12_BARRIER_SCOPE=1)";
-            tracing::info!("{line}");
-            eprintln!("{line}");
-        }
-        on
-    })
+    static SW: ab::Switch = ab::Switch::new("TARPON_D3D12_BARRIER_SCOPE");
+    note_scope_switch("TARPON_D3D12_BARRIER_SCOPE", "only barriers behind unordered writes stand between dispatches");
+    SW.on()
 }
 
 #[cfg(test)]

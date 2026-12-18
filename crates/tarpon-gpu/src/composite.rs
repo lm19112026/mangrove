@@ -109,6 +109,8 @@ cbuffer C : register(b0) {
     // Saturation, vibrance and the S curve's share; `grading` is 0 for the
     // picture as the title made it.
     float3 grade;
+    // Bit 0: grade the picture. Bits 8 and up: the sharpening strength in
+    // thousandths (`TARPON_SHARPEN`), 0 for none.
     uint grading;
 };
 Texture2D<float4> picture : register(t0);
@@ -179,6 +181,41 @@ float3 graded(float3 c) {
     return lerp(c, c * c * (3.0 - 2.0 * c), grade.z);
 }
 
+// The picture as fitted into the window at pixel `local` of the fitted
+// rectangle: as it is when the sizes agree, else bilinear.
+float4 fitted(int2 local) {
+    if (all(pictureSize == fitSize)) return picture.Load(int3(local, 0));
+    float2 uv = (float2(local) + 0.5) / float2(fitSize);
+    float2 texel = sample_position(uv, pictureSize);
+    int2 lo = int2(texel);
+    int2 hi = min(lo + 1, int2(pictureSize) - 1);
+    float2 weight = frac(texel);
+    float4 top = lerp(picture.Load(int3(lo, 0)), picture.Load(int3(hi.x, lo.y, 0)), weight.x);
+    float4 bottom = lerp(picture.Load(int3(lo.x, hi.y, 0)), picture.Load(int3(hi, 0)), weight.x);
+    return lerp(top, bottom, weight.y);
+}
+
+// Contrast-adaptive sharpening (the shape of AMD's CAS) of the fitted
+// picture's pixel `at` (value `c`): a negative-lobe filter over the pixel and
+// its four neighbours whose weight shrinks where there is little headroom
+// (near 0 or 1), so that dark and bright detail does not clip. `amount` is 0
+// to 1. When the picture is resampled to the window (a 4K picture on a
+// smaller canvas), the neighbours are the resampled ones, so the sharpening
+// works on what the screen shows.
+float4 sharpened(int2 at, float4 c, float amount) {
+    int2 hi = int2(fitSize) - 1;
+    float3 n = fitted(clamp(at + int2(0, -1), 0, hi)).rgb;
+    float3 s = fitted(clamp(at + int2(0, 1), 0, hi)).rgb;
+    float3 w = fitted(clamp(at + int2(-1, 0), 0, hi)).rgb;
+    float3 e = fitted(clamp(at + int2(1, 0), 0, hi)).rgb;
+    float3 mn = min(c.rgb, min(min(n, s), min(w, e)));
+    float3 mx = max(c.rgb, max(max(n, s), max(w, e)));
+    float3 amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1.0e-4)));
+    float3 weight = amp * -rcp(lerp(8.0, 5.0, saturate(amount)));
+    c.rgb = ((n + s + w + e) * weight + c.rgb) * rcp(1.0 + 4.0 * weight);
+    return c;
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= outputSize)) return;
@@ -189,19 +226,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     uint2 local = id.xy - origin;
     float2 uv = (float2(local) + 0.5) / float2(fitSize);
-    float4 p;
-    if (all(pictureSize == fitSize)) {
-        p = picture.Load(int3(local, 0));
-    } else {
-        float2 texel = sample_position(uv, pictureSize);
-        int2 lo = int2(texel);
-        int2 hi = min(lo + 1, int2(pictureSize) - 1);
-        float2 weight = frac(texel);
-        float4 top = lerp(picture.Load(int3(lo, 0)), picture.Load(int3(hi.x, lo.y, 0)), weight.x);
-        float4 bottom = lerp(picture.Load(int3(lo.x, hi.y, 0)), picture.Load(int3(hi, 0)), weight.x);
-        p = lerp(top, bottom, weight.y);
-    }
-    if (grading != 0) p.rgb = graded(p.rgb);
+    float4 p = fitted(int2(local));
+    if ((grading >> 8) != 0) p = sharpened(int2(local), p, float(grading >> 8) * 0.001);
+    if ((grading & 1) != 0) p.rgb = graded(p.rgb);
     if (overlaySize.x == 0) {
         OUT(p);
         return;
@@ -250,6 +277,35 @@ pub(crate) fn grade() -> Option<[f32; 3]> {
         }
         grade
     })
+}
+
+/// `TARPON_SHARPEN=<strength>` (0 to 1, off when unset or 0): sharpens the
+/// picture in the pass that fits it into the window. At the picture's own
+/// size (the 4K picture on a 4K canvas) it works on the picture's pixels; a
+/// resampled picture (3840x2160 on the Retina window's 3440x1876 canvas, the
+/// `TARPON_PRESENT_SCALE=2` case) is sharpened after the resampling, on the
+/// pixels the screen shows (it was left alone before, so the switch did
+/// nothing there). The stand-in for the title's `sharpenIntensity`, which this
+/// build has no field for (and the title's own `CS_Sharpen` does not run on
+/// the FidelityFX path). 0.3 is subtle, 0.7 strong (AMD CAS's range).
+pub(crate) fn sharpen() -> Option<f32> {
+    static SHARPEN: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *SHARPEN.get_or_init(|| {
+        let s = parse_sharpen(&std::env::var("TARPON_SHARPEN").ok()?);
+        if let Some(v) = s {
+            tracing::info!(strength = v, "the picture is sharpened when presented (TARPON_SHARPEN)");
+        }
+        s
+    })
+}
+
+fn parse_sharpen(set: &str) -> Option<f32> {
+    let v = set.trim().parse::<f32>().ok()?;
+    (v.is_finite() && v > 0.0).then(|| v.min(1.0))
+}
+
+fn sharpen_bits(strength: Option<f32>) -> u32 {
+    strength.map_or(0, |v| ((v * 1000.0).round() as u32).min(1000) << 8)
 }
 
 fn parse_grade(set: &str) -> Option<[f32; 3]> {
@@ -468,6 +524,30 @@ impl Compositor {
             + HostCompute<RootSignature = ID3D12RootSignature, PipelineState = ID3D12PipelineState>
             + HostGraphicsBindings<GpuView = D3D12_GPU_DESCRIPTOR_HANDLE>,
     {
+        self.record_sharpened(
+            device, list, picture, overlay, result, format, grade, sharpen(), hud,
+        );
+    }
+
+    /// [`Compositor::record`] with the sharpening strength given
+    /// (`TARPON_SHARPEN`'s, or a test's).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_sharpened<L>(
+        &self,
+        device: &ID3D12Device,
+        list: &L,
+        picture: (&ID3D12Resource, DXGI_FORMAT),
+        overlay: Option<(&ID3D12Resource, DXGI_FORMAT)>,
+        result: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        grade: Option<[f32; 3]>,
+        sharpen: Option<f32>,
+        hud: Option<&HudFrame>,
+    ) where
+        L: HostExecution<DescriptorHeap = ID3D12DescriptorHeap>
+            + HostCompute<RootSignature = ID3D12RootSignature, PipelineState = ID3D12PipelineState>
+            + HostGraphicsBindings<GpuView = D3D12_GPU_DESCRIPTOR_HANDLE>,
+    {
         let hud_pipeline = hud.and_then(|_| {
             self.hud
                 .get_or_init(|| {
@@ -552,7 +632,7 @@ impl Compositor {
                 g[0].to_bits(),
                 g[1].to_bits(),
                 g[2].to_bits(),
-                u32::from(grade.is_some()),
+                u32::from(grade.is_some()) | sharpen_bits(sharpen),
             ];
             (
                 constants,
@@ -1055,6 +1135,19 @@ mod tests {
     }
 
     #[test]
+    fn the_sharpening_is_read_bounded_and_packed_above_the_grade_bit() {
+        assert_eq!(parse_sharpen(""), None);
+        assert_eq!(parse_sharpen("0"), None);
+        assert_eq!(parse_sharpen("-1"), None);
+        assert_eq!(parse_sharpen("x"), None);
+        assert_eq!(parse_sharpen("0.25"), Some(0.25));
+        assert_eq!(parse_sharpen("9"), Some(1.0));
+        assert_eq!(sharpen_bits(None), 0);
+        assert_eq!(sharpen_bits(Some(0.25)), 250 << 8);
+        assert_eq!(sharpen_bits(Some(1.0)) & 1, 0, "bit 0 stays the grade's");
+    }
+
+    #[test]
     fn the_grade_is_read_bounded_and_neutral_is_none() {
         assert_eq!(parse_grade(""), None);
         assert_eq!(parse_grade("0"), None);
@@ -1142,6 +1235,163 @@ mod tests {
                 .all(|(a, b)| a.abs_diff(b) <= 1),
             "a gray stays: {gray:?}"
         );
+    }
+
+    /// A soft edge (80 80 110 140 140 ... in every row) sharpened at full
+    /// strength: the pixel on the dark foot of the ramp goes darker and the
+    /// one on the bright shoulder brighter, a flat area stays, with no
+    /// sharpening the picture is as it was.
+    #[test]
+    fn the_sharpening_steepens_a_soft_edge_and_keeps_flat_areas() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let device = &host.device;
+        let compositor = Compositor::new(device).expect("the pass compiles");
+        let row = [60u8, 60, 90, 120, 150, 150, 150, 150];
+        let mut texels = [[0u8; 4]; 64];
+        for (i, t) in texels.iter_mut().enumerate() {
+            let v = row[i % 8];
+            *t = [v, v, v, 255];
+        }
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let run_with = |sharpen: Option<f32>| -> Vec<u8> {
+            let run = host.new_list().unwrap();
+            let mut keep = Vec::new();
+            let picture = texture(8, 8, &texels, &run, &mut keep);
+            let result = result_texture(device, 8, 8, format).unwrap();
+            compositor.record_sharpened(
+                device,
+                &run,
+                (&picture, format),
+                None,
+                &result,
+                format,
+                None,
+                sharpen,
+                None,
+            );
+            let back = buffer(
+                D3D12_HEAP_TYPE_READBACK,
+                256 * 8,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            run.texture_barrier(
+                &result,
+                TextureState::UNORDERED_ACCESS,
+                TextureState::COPY_SOURCE,
+            );
+            run.copy_texture_region(
+                &TextureCopyLocation::PlacedFootprint {
+                    resource: &back,
+                    footprint: rgba8_footprint(8, 8),
+                },
+                0,
+                0,
+                0,
+                &TextureCopyLocation::Subresource {
+                    resource: &result,
+                    index: 0,
+                },
+                None,
+            );
+            run.close();
+            host.execute(&[&run]);
+            let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: a finished readback buffer.
+            unsafe { back.Map(0, None, Some(&mut data)) }.unwrap();
+            // SAFETY: inside the mapped buffer: 8 rows at a 256-byte pitch.
+            (0..8)
+                .map(|x| unsafe { data.cast::<u8>().add(4 * 3 * 64 + x * 4).read() })
+                .collect()
+        };
+        let plain = run_with(None);
+        assert_eq!(plain, row.to_vec(), "no sharpening: as it was");
+        let sharp = run_with(Some(1.0));
+        assert!(sharp[1] < row[1], "dark foot goes darker: {sharp:?}");
+        assert_eq!(sharp[2], row[2], "the middle of a straight ramp stays: {sharp:?}");
+        assert!(sharp[4] > row[4], "bright shoulder goes brighter: {sharp:?}");
+        assert_eq!((sharp[0], sharp[7]), (row[0], row[7]), "flat sides stay: {sharp:?}");
+    }
+
+    /// An 8x8 picture shown on a 4x4 canvas (a resampled picture, the
+    /// `TARPON_PRESENT_SCALE=2` case) is sharpened after the resampling: the
+    /// resampled row 60 105 150 150 keeps its straight middle, its dark foot
+    /// goes darker and its bright shoulder brighter; with no sharpening it
+    /// is just the resampled row.
+    #[test]
+    fn a_resampled_picture_is_sharpened_on_what_the_canvas_shows() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let device = &host.device;
+        let compositor = Compositor::new(device).expect("the pass compiles");
+        let row = [60u8, 60, 90, 120, 150, 150, 150, 150];
+        let mut texels = [[0u8; 4]; 64];
+        for (i, t) in texels.iter_mut().enumerate() {
+            let v = row[i % 8];
+            *t = [v, v, v, 255];
+        }
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let run_with = |sharpen: Option<f32>| -> Vec<u8> {
+            let run = host.new_list().unwrap();
+            let mut keep = Vec::new();
+            let picture = texture(8, 8, &texels, &run, &mut keep);
+            let result = result_texture(device, 4, 4, format).unwrap();
+            compositor.record_sharpened(
+                device,
+                &run,
+                (&picture, format),
+                None,
+                &result,
+                format,
+                None,
+                sharpen,
+                None,
+            );
+            let back = buffer(
+                D3D12_HEAP_TYPE_READBACK,
+                256 * 4,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            run.texture_barrier(
+                &result,
+                TextureState::UNORDERED_ACCESS,
+                TextureState::COPY_SOURCE,
+            );
+            run.copy_texture_region(
+                &TextureCopyLocation::PlacedFootprint {
+                    resource: &back,
+                    footprint: rgba8_footprint(4, 4),
+                },
+                0,
+                0,
+                0,
+                &TextureCopyLocation::Subresource {
+                    resource: &result,
+                    index: 0,
+                },
+                None,
+            );
+            run.close();
+            host.execute(&[&run]);
+            let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: a finished readback buffer.
+            unsafe { back.Map(0, None, Some(&mut data)) }.unwrap();
+            // SAFETY: inside the mapped buffer: 4 rows at a 256-byte pitch.
+            (0..4)
+                .map(|x| unsafe { data.cast::<u8>().add(256 * 2 + x * 4).read() })
+                .collect()
+        };
+        let plain = run_with(None);
+        for (got, want) in plain.iter().zip([60u8, 105, 150, 150]) {
+            assert!(got.abs_diff(want) <= 1, "resampled as it was: {plain:?}");
+        }
+        let sharp = run_with(Some(1.0));
+        assert!(sharp[0] < plain[0], "dark foot goes darker: {sharp:?}");
+        assert!(sharp[1].abs_diff(plain[1]) <= 1, "the middle stays: {sharp:?}");
+        assert!(sharp[2] > plain[2], "bright shoulder goes brighter: {sharp:?}");
+        assert_eq!(sharp[3], plain[3], "flat side stays: {sharp:?}");
     }
 
     /// A 4x4 red picture under a 2x2 overlay whose top-left texel is opaque

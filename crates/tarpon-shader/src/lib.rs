@@ -17,6 +17,13 @@ pub mod msc;
 pub mod native;
 pub mod range;
 pub mod resource;
+pub mod rt_entry;
+pub mod rtbvh;
+pub mod rtcand;
+pub mod rtgi;
+pub mod rtlower;
+pub mod rtrefl;
+pub mod rtslots;
 pub mod structure;
 
 pub use dxbc::{Container, FourCC, Part};

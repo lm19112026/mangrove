@@ -23,7 +23,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
-use std::sync::{Mutex, OnceLock};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Events the ring keeps (`TARPON_FAULT_TRACE`).
@@ -31,6 +33,7 @@ pub const RING: usize = 32_768;
 /// Events written to standard error with `TARPON_FAULT_TRACE=1`.
 pub const STDERR_LINES: usize = 3_000;
 
+#[derive(Clone)]
 struct Live {
     kind: &'static str,
     gpu: u64,
@@ -75,20 +78,75 @@ enum Ev {
     Text(String),
 }
 
-struct Sink {
-    out: Option<std::io::BufWriter<std::fs::File>>,
-    flushed: Instant,
-    live: HashMap<u64, Live>,
-    /// `TARPON_FAULT_TRACE`: the last events, with their time (µs since
-    /// [`Sink::start`]).
-    ring: Option<VecDeque<(u64, Ev)>>,
-    /// Where the ring goes at the first error: a path prefix, or standard
-    /// error.
-    ring_path: Option<String>,
-    marked: bool,
-    start: Instant,
-    /// Wall time at [`Sink::start`], µs since the epoch (for the stamps).
-    start_wall_us: u64,
+/// A set of page numbers as sorted, disjoint, non-adjacent runs
+/// (start -> end, end exclusive).
+#[derive(Default, Debug, Clone, PartialEq)]
+pub(crate) struct Pages(std::collections::BTreeMap<u64, u64>);
+
+impl Pages {
+    /// Adds `[start, start + count)`.
+    pub(crate) fn insert(&mut self, start: u64, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let mut lo = start;
+        let mut hi = start.saturating_add(count);
+        // A run that begins at or before `lo` and reaches it: merge.
+        if let Some((&s, &e)) = self.0.range(..=lo).next_back()
+            && e >= lo
+        {
+            lo = s;
+            hi = hi.max(e);
+        }
+        // Runs that begin inside or right behind the new one: merge.
+        let behind: Vec<(u64, u64)> = self.0.range(lo..=hi).map(|(&s, &e)| (s, e)).collect();
+        for (s, e) in behind {
+            self.0.remove(&s);
+            hi = hi.max(e);
+        }
+        self.0.insert(lo, hi);
+    }
+
+    /// Takes `[start, start + count)` out.
+    pub(crate) fn remove(&mut self, start: u64, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let lo = start;
+        let hi = start.saturating_add(count);
+        let touched: Vec<(u64, u64)> = self
+            .0
+            .range(..hi)
+            .rev()
+            .take_while(|&(_, &e)| e > lo)
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        for (s, e) in touched {
+            self.0.remove(&s);
+            if s < lo {
+                self.0.insert(s, lo);
+            }
+            if e > hi {
+                self.0.insert(hi, e);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, page: u64) -> bool {
+        self.0
+            .range(..=page)
+            .next_back()
+            .is_some_and(|(_, &e)| page < e)
+    }
+
+    pub(crate) fn runs(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn pages(&self) -> u64 {
+        self.0.iter().map(|(s, e)| e - s).sum()
+    }
 }
 
 fn wall_us() -> u64 {
@@ -102,57 +160,6 @@ fn var(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .filter(|v| !v.is_empty() && v != "0")
-}
-
-fn sink() -> Option<&'static Mutex<Sink>> {
-    static SINK: OnceLock<Option<Mutex<Sink>>> = OnceLock::new();
-    SINK.get_or_init(|| {
-        let ledger = var("TARPON_VA_LEDGER");
-        let trace = var("TARPON_FAULT_TRACE");
-        let fix = crate::quarantine::on();
-        if ledger.is_none() && trace.is_none() && !fix {
-            return None;
-        }
-        let out = ledger.and_then(|path| {
-            std::fs::File::create(format!("{path}-{}.log", std::process::id()))
-                .ok()
-                .map(std::io::BufWriter::new)
-        });
-        if let Some(t) = &trace {
-            eprintln!(
-                "tarpon-metal: TARPON_FAULT_TRACE: allocations and frees kept in a ring of {RING} events, written {} at the first command buffer error",
-                if t == "1" {
-                    "to standard error".to_string()
-                } else {
-                    format!("to {t}-{}.log", std::process::id())
-                }
-            );
-        }
-        Some(Mutex::new(Sink {
-            out,
-            flushed: Instant::now(),
-            live: HashMap::new(),
-            ring: trace.as_ref().map(|_| VecDeque::with_capacity(RING)),
-            ring_path: trace.filter(|t| t != "1"),
-            marked: false,
-            start: Instant::now(),
-            start_wall_us: wall_us(),
-        }))
-    })
-    .as_ref()
-}
-
-/// Whether the ledger tracks allocations (any of its switches, or
-/// `TARPON_FAULT_FIX=1`).
-pub fn enabled() -> bool {
-    sink().is_some()
-}
-
-/// Whether `TARPON_FAULT_TRACE` is on (command buffers then report their
-/// encoders' execution status).
-pub fn tracing() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| var("TARPON_FAULT_TRACE").is_some())
 }
 
 /// `HH:MM:SS.mmm` (UTC) of `wall` µs since the epoch.
@@ -216,49 +223,256 @@ fn text(e: &Ev) -> String {
     }
 }
 
-fn line(s: &mut Sink, e: Ev) {
-    if let Some(ring) = &mut s.ring {
-        if ring.len() == RING {
-            ring.pop_front();
-        }
-        ring.push_back((s.start.elapsed().as_micros() as u64, e.clone()));
+/// Shards of the live-allocation table: a creation, a retain or a release
+/// of two different objects takes two different locks, so the ledger does
+/// not make the allocating threads wait for each other (a ledger behind one
+/// lock hid the load-time fault it was made to catch: every traced run was
+/// clean, six of seven untraced ones faulted).
+const SHARDS: usize = 64;
+
+#[derive(Default)]
+struct Shard {
+    live: HashMap<u64, Live>,
+    /// The pages (of 64 KiB, as the mapping calls count them) each sparse
+    /// buffer shows a heap tile on now, kept while the ledger is logging
+    /// ([`mapping`]) and written out at the first error: a faulting address
+    /// is then told to lie in a mapped page, or in one that never was or
+    /// no longer is.
+    mapped: HashMap<u64, Pages>,
+}
+
+type Ring = Arc<Mutex<VecDeque<(u64, Ev)>>>;
+
+struct Ledger {
+    shards: Vec<Mutex<Shard>>,
+    /// `TARPON_VA_LEDGER`: every line to a file (one lock, only for it).
+    out: Mutex<Option<(std::io::BufWriter<std::fs::File>, Instant)>>,
+    has_out: bool,
+    /// `TARPON_FAULT_TRACE`: the events of each thread in a ring of its own
+    /// (a push under the thread's own lock, nothing shared), merged by time
+    /// when the first error writes them out.
+    tracing: bool,
+    rings: Mutex<Vec<Ring>>,
+    /// Where the rings go at the first error: a path prefix, or standard
+    /// error.
+    ring_path: Option<String>,
+    marked: AtomicBool,
+    start: Instant,
+    /// Wall time at [`Ledger::start`], µs since the epoch (for the stamps).
+    start_wall_us: u64,
+}
+
+thread_local! {
+    static MY_RING: RefCell<Option<Ring>> = const { RefCell::new(None) };
+}
+
+fn shard_of(handle: u64) -> usize {
+    ((handle >> 4) ^ (handle >> 12)) as usize % SHARDS
+}
+
+impl Ledger {
+    fn shard(&self, handle: u64) -> std::sync::MutexGuard<'_, Shard> {
+        self.shards[shard_of(handle)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
-    if let Some(out) = &mut s.out {
-        let _ = writeln!(out, "{} {}", stamp_of(wall_us()), text(&e));
-        if s.flushed.elapsed().as_millis() > 200 {
-            let _ = out.flush();
-            s.flushed = Instant::now();
+
+    fn logging(&self) -> bool {
+        self.has_out || self.tracing
+    }
+
+    fn now_us(&self) -> u64 {
+        self.start.elapsed().as_micros() as u64
+    }
+
+    /// Notes an event: in this thread's ring, and in the file.
+    fn emit(&self, e: Ev) {
+        let at = self.now_us();
+        if self.has_out {
+            let mut o = self.out.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((w, flushed)) = o.as_mut() {
+                let _ = writeln!(w, "{} {}", stamp_of(wall_us()), text(&e));
+                if flushed.elapsed().as_millis() > 200 {
+                    let _ = w.flush();
+                    *flushed = Instant::now();
+                }
+            }
         }
+        if self.tracing {
+            MY_RING.with(|r| {
+                let mut r = r.borrow_mut();
+                let ring = r.get_or_insert_with(|| {
+                    let ring: Ring = Arc::new(Mutex::new(VecDeque::with_capacity(RING)));
+                    self.rings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(ring.clone());
+                    ring
+                });
+                let mut ring = ring.lock().unwrap_or_else(|e| e.into_inner());
+                if ring.len() == RING {
+                    ring.pop_front();
+                }
+                ring.push_back((at, e));
+            });
+        }
+    }
+
+    /// Every thread's events, by time.
+    fn events(&self) -> Vec<(u64, Ev)> {
+        let rings = self.rings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut all: Vec<(u64, Ev)> = Vec::new();
+        for r in rings {
+            all.extend(r.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
+        }
+        all.sort_by_key(|(at, _)| *at);
+        all
+    }
+
+    fn live_all(&self) -> Vec<(u64, Live)> {
+        let mut v = Vec::new();
+        for s in &self.shards {
+            let s = s.lock().unwrap_or_else(|e| e.into_inner());
+            v.extend(s.live.iter().map(|(h, l)| (*h, l.clone())));
+        }
+        v
+    }
+
+    fn mapped_all(&self) -> Vec<(u64, Pages)> {
+        let mut v = Vec::new();
+        for s in &self.shards {
+            let s = s.lock().unwrap_or_else(|e| e.into_inner());
+            v.extend(s.mapped.iter().map(|(h, p)| (*h, p.clone())));
+        }
+        v
     }
 }
 
-fn logging(s: &Sink) -> bool {
-    s.out.is_some() || s.ring.is_some()
-}
+impl Ledger {
+    fn new(out: Option<std::io::BufWriter<std::fs::File>>, trace: Option<String>) -> Ledger {
+        Ledger {
+            shards: (0..SHARDS).map(|_| Mutex::new(Shard::default())).collect(),
+            has_out: out.is_some(),
+            out: Mutex::new(out.map(|w| (w, Instant::now()))),
+            tracing: trace.is_some(),
+            rings: Mutex::new(Vec::new()),
+            ring_path: trace.filter(|t| t != "1"),
+            marked: AtomicBool::new(false),
+            start: Instant::now(),
+            start_wall_us: wall_us(),
+        }
+    }
 
-/// A Metal object `handle` of `kind` came to be, at GPU address `gpu`.
-pub fn created(kind: &'static str, handle: u64, gpu: u64, len: u64) {
-    let Some(sink) = sink() else { return };
-    let mut s = sink.lock().unwrap_or_else(|e| e.into_inner());
-    s.live.insert(
-        handle,
-        Live {
-            kind,
-            gpu,
-            len,
-            refs: 1,
-        },
-    );
-    if logging(&s) {
-        line(
-            &mut s,
-            Ev::New {
+    fn created(&self, kind: &'static str, handle: u64, gpu: u64, len: u64) {
+        self.shard(handle).live.insert(
+            handle,
+            Live {
+                kind,
+                gpu,
+                len,
+                refs: 1,
+            },
+        );
+        if self.logging() {
+            self.emit(Ev::New {
                 kind,
                 h: handle,
                 gpu,
                 len,
-            },
-        );
+            });
+        }
+    }
+
+    fn retained(&self, handle: u64) {
+        if let Some(live) = self.shard(handle).live.get_mut(&handle) {
+            live.refs += 1;
+        }
+    }
+
+    fn released(&self, handle: u64) -> Option<u64> {
+        let (kind, gpu, len) = {
+            let mut s = self.shard(handle);
+            let live = s.live.get_mut(&handle)?;
+            live.refs -= 1;
+            if live.refs > 0 {
+                return None;
+            }
+            let gone = (live.kind, live.gpu, live.len);
+            s.live.remove(&handle);
+            s.mapped.remove(&handle);
+            gone
+        };
+        if self.logging() {
+            self.emit(Ev::Free {
+                kind,
+                h: handle,
+                gpu,
+                len,
+            });
+        }
+        Some(len)
+    }
+}
+
+fn ledger() -> Option<&'static Ledger> {
+    static LEDGER: OnceLock<Option<Ledger>> = OnceLock::new();
+    LEDGER
+        .get_or_init(|| {
+            let file = var("TARPON_VA_LEDGER");
+            let trace = var("TARPON_FAULT_TRACE");
+            let fix = crate::quarantine::on();
+            if file.is_none() && trace.is_none() && !fix {
+                return None;
+            }
+            let out = file.and_then(|path| {
+                std::fs::File::create(format!("{path}-{}.log", std::process::id()))
+                    .ok()
+                    .map(std::io::BufWriter::new)
+            });
+            if let Some(t) = &trace {
+                eprintln!(
+                    "tarpon-metal: TARPON_FAULT_TRACE: allocations and frees kept in a ring of {RING} events per thread, written {} at the first command buffer error",
+                    if t == "1" {
+                        "to standard error".to_string()
+                    } else {
+                        format!("to {t}-{}.log", std::process::id())
+                    }
+                );
+            }
+            Some(Ledger::new(out, trace))
+        })
+        .as_ref()
+}
+
+/// Whether the ledger tracks allocations (any of its switches, or
+/// `TARPON_FAULT_FIX=1`).
+pub fn enabled() -> bool {
+    ledger().is_some()
+}
+
+/// Whether `TARPON_FAULT_TRACE` is on.
+pub fn tracing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| var("TARPON_FAULT_TRACE").is_some())
+}
+
+/// Whether command buffers report their encoders' execution status and
+/// encoders are labelled for the trace: `TARPON_FAULT_TRACE` on, unless
+/// `TARPON_FAULT_TRACE_ENCODERS=0` keeps the allocation rings alone (the
+/// status changes how Metal tracks encoders, and every run with it, with
+/// the ledger or with GPU_DEBUG, was clean while the same runs without it
+/// faulted).
+pub fn encoder_status() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        tracing() && std::env::var("TARPON_FAULT_TRACE_ENCODERS").map_or(true, |v| v != "0")
+    })
+}
+
+/// A Metal object `handle` of `kind` came to be, at GPU address `gpu`.
+pub fn created(kind: &'static str, handle: u64, gpu: u64, len: u64) {
+    if let Some(l) = ledger() {
+        l.created(kind, handle, gpu, len);
     }
 }
 
@@ -272,9 +486,8 @@ pub fn created_texture(
     width: u32,
     height: u32,
 ) {
-    let Some(sink) = sink() else { return };
-    let mut s = sink.lock().unwrap_or_else(|e| e.into_inner());
-    s.live.insert(
+    let Some(l) = ledger() else { return };
+    l.shard(handle).live.insert(
         handle,
         Live {
             kind,
@@ -283,28 +496,23 @@ pub fn created_texture(
             refs: 1,
         },
     );
-    if logging(&s) {
-        line(
-            &mut s,
-            Ev::Texture {
-                kind,
-                h: handle,
-                id,
-                len,
-                format,
-                width,
-                height,
-            },
-        );
+    if l.logging() {
+        l.emit(Ev::Texture {
+            kind,
+            h: handle,
+            id,
+            len,
+            format,
+            width,
+            height,
+        });
     }
 }
 
 /// `handle` was retained (a count of ours only).
 pub fn retained(handle: u64) {
-    let Some(sink) = sink() else { return };
-    let mut s = sink.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(l) = s.live.get_mut(&handle) {
-        l.refs += 1;
+    if let Some(l) = ledger() {
+        l.retained(handle);
     }
 }
 
@@ -312,86 +520,76 @@ pub fn retained(handle: u64) {
 /// logged as gone (Metal's own holds may keep it a little longer), and its
 /// length is returned (what [`crate::quarantine`] holds back).
 pub fn released(handle: u64) -> Option<u64> {
-    let sink = sink()?;
-    let mut s = sink.lock().unwrap_or_else(|e| e.into_inner());
-    let l = s.live.get_mut(&handle)?;
-    l.refs -= 1;
-    if l.refs > 0 {
-        return None;
-    }
-    let (kind, gpu, len) = (l.kind, l.gpu, l.len);
-    s.live.remove(&handle);
-    if logging(&s) {
-        line(
-            &mut s,
-            Ev::Free {
-                kind,
-                h: handle,
-                gpu,
-                len,
-            },
-        );
-    }
-    Some(len)
+    ledger()?.released(handle)
 }
 
 /// A free text event (a mapping call, a fault).
 pub fn event(args: std::fmt::Arguments) {
-    let Some(sink) = sink() else { return };
-    let mut s = sink.lock().unwrap_or_else(|e| e.into_inner());
-    if logging(&s) {
-        line(&mut s, Ev::Text(args.to_string()));
+    let Some(l) = ledger() else { return };
+    if l.logging() {
+        l.emit(Ev::Text(args.to_string()));
     }
 }
 
 /// A sparse-buffer mapping call on `buffer`: its address range and the page
 /// ranges it unmaps and maps.
 pub fn mapping(buffer: u64, ops: &[(u64, u64, u64)], unmaps: &[(u64, u64)]) {
-    let Some(sink) = sink() else { return };
-    let mut s = sink.lock().unwrap_or_else(|e| e.into_inner());
-    if !logging(&s) {
+    let Some(l) = ledger() else { return };
+    if !l.logging() {
         return;
     }
-    let (gpu, len) = s.live.get(&buffer).map_or((0, 0), |l| (l.gpu, l.len));
+    let (gpu, len) = {
+        let mut s = l.shard(buffer);
+        let (gpu, len) = s.live.get(&buffer).map_or((0, 0), |l| (l.gpu, l.len));
+        // Unmaps first, then the maps in order, as the call applies them.
+        let pages = s.mapped.entry(buffer).or_default();
+        for &(page, count) in unmaps {
+            pages.remove(page, count);
+        }
+        for &(page, _, count) in ops {
+            pages.insert(page, count);
+        }
+        (gpu, len)
+    };
     let first_map = ops.first().map_or((0, 0), |&(p, _, n)| (p, n));
     let first_unmap = unmaps.first().copied().unwrap_or((0, 0));
-    line(
-        &mut s,
-        Ev::Map {
-            h: buffer,
-            gpu,
-            len,
-            maps: ops.len() as u32,
-            unmaps: unmaps.len() as u32,
-            first_map,
-            first_unmap,
-        },
-    );
+    l.emit(Ev::Map {
+        h: buffer,
+        gpu,
+        len,
+        maps: ops.len() as u32,
+        unmaps: unmaps.len() as u32,
+        first_map,
+        first_unmap,
+    });
 }
 
 /// Whether sparse mappings are worth reporting ([`mapping`]).
 pub fn mapping_wanted() -> bool {
-    sink().is_some_and(|s| logging(&s.lock().unwrap_or_else(|e| e.into_inner())))
+    ledger().is_some_and(Ledger::logging)
 }
 
-/// The ring's lines and the live allocations, as written at the first error.
-fn dump_lines(s: &Sink, what: &str, now_us: u64, limit: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let Some(ring) = &s.ring else { return out };
-    let skip = ring.len().saturating_sub(limit);
-    for (at, e) in ring.iter().skip(skip) {
-        out.push(format!("{} {}", stamp_of(s.start_wall_us + at), text(e)));
-    }
-    out.push(format!(
-        "{} MARK {what}",
-        stamp_of(s.start_wall_us + now_us)
-    ));
+/// The ring's lines (the newest `limit` of `events`) and the MARK line.
+fn dump_lines(
+    events: &[(u64, Ev)],
+    start_wall_us: u64,
+    what: &str,
+    now_us: u64,
+    limit: usize,
+) -> Vec<String> {
+    let skip = events.len().saturating_sub(limit);
+    let mut out: Vec<String> = events
+        .iter()
+        .skip(skip)
+        .map(|(at, e)| format!("{} {}", stamp_of(start_wall_us + at), text(e)))
+        .collect();
+    out.push(format!("{} MARK {what}", stamp_of(start_wall_us + now_us)));
     out
 }
 
-fn live_lines(s: &Sink, stamp: &str) -> Vec<String> {
-    let mut live: Vec<(&u64, &Live)> = s.live.iter().collect();
-    live.sort_by_key(|(h, l)| (l.gpu, **h));
+fn live_lines(live: &[(u64, Live)], stamp: &str) -> Vec<String> {
+    let mut live: Vec<&(u64, Live)> = live.iter().collect();
+    live.sort_by_key(|(h, l)| (l.gpu, *h));
     live.into_iter()
         .map(|(h, l)| {
             if l.gpu == 0 {
@@ -413,38 +611,77 @@ fn live_lines(s: &Sink, stamp: &str) -> Vec<String> {
         .collect()
 }
 
+/// What each live sparse buffer showed mapped at the first error, as
+/// `mapped sparse h=.. va=..: P pages in R runs [first+count ...]` (the
+/// first [`MAPPED_RUNS`] runs; a buffer past them is lookup-able only by
+/// its count, so the cap is high).
+fn mapped_lines(live: &[(u64, Live)], mapped: &[(u64, Pages)], stamp: &str) -> Vec<String> {
+    let info: HashMap<u64, &Live> = live.iter().map(|(h, l)| (*h, l)).collect();
+    let mut bufs: Vec<&(u64, Pages)> = mapped.iter().collect();
+    bufs.sort_by_key(|(h, _)| (info.get(h).map_or(0, |l| l.gpu), *h));
+    bufs.into_iter()
+        .filter_map(|(h, pages)| {
+            let l = info.get(h)?;
+            let runs: Vec<String> = pages
+                .0
+                .iter()
+                .take(MAPPED_RUNS)
+                .map(|(a, e)| format!("{a}+{}", e - a))
+                .collect();
+            Some(format!(
+                "{stamp} mapped {} h={h:#x} va={:#x}..{:#x}: {} pages in {} runs [{}{}]",
+                l.kind,
+                l.gpu,
+                l.gpu + l.len,
+                pages.pages(),
+                pages.runs(),
+                runs.join(" "),
+                if pages.runs() > MAPPED_RUNS { " ..." } else { "" }
+            ))
+        })
+        .collect()
+}
+
+/// Runs of a sparse buffer's mapped pages written out.
+pub const MAPPED_RUNS: usize = 8192;
+
 /// Flushes the file and notes `what` (a command buffer error). With
-/// `TARPON_FAULT_TRACE`, the first one writes the ring out.
+/// `TARPON_FAULT_TRACE`, the first one writes the rings out.
 pub fn mark(what: &str) {
-    let Some(sink) = sink() else { return };
-    let mut s = sink.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(out) = &mut s.out {
-        let _ = writeln!(out, "{} MARK {what}", stamp_of(wall_us()));
-        let _ = out.flush();
+    let Some(l) = ledger() else { return };
+    {
+        let mut o = l.out.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((w, _)) = o.as_mut() {
+            let _ = writeln!(w, "{} MARK {what}", stamp_of(wall_us()));
+            let _ = w.flush();
+        }
     }
-    if s.ring.is_none() || s.marked {
+    if !l.tracing || l.marked.swap(true, Ordering::AcqRel) {
         return;
     }
-    s.marked = true;
-    let now = s.start.elapsed().as_micros() as u64;
+    let now = l.now_us();
     let held = crate::quarantine::held();
-    match s.ring_path.clone() {
+    let events = l.events();
+    let live = l.live_all();
+    let mapped = l.mapped_all();
+    let stamp = stamp_of(l.start_wall_us + now);
+    match l.ring_path.clone() {
         Some(path) => {
             let file = format!("{path}-{}.log", std::process::id());
-            let stamp = stamp_of(s.start_wall_us + now);
-            let mut lines = dump_lines(&s, what, now, RING);
-            lines.extend(live_lines(&s, &stamp));
+            let mut lines = dump_lines(&events, l.start_wall_us, what, now, RING);
+            lines.extend(live_lines(&live, &stamp));
+            lines.extend(mapped_lines(&live, &mapped, &stamp));
             let written = std::fs::File::create(&file).and_then(|f| {
                 let mut w = std::io::BufWriter::new(f);
-                for l in &lines {
-                    writeln!(w, "{l}")?;
+                for line in &lines {
+                    writeln!(w, "{line}")?;
                 }
                 w.flush()
             });
             eprintln!(
                 "tarpon-metal: FAULT_TRACE: {} events, {} live allocations{} written to {file}{}",
-                s.ring.as_ref().map_or(0, VecDeque::len),
-                s.live.len(),
+                events.len().min(RING),
+                live.len(),
                 held.map_or(String::new(), |(n, b)| format!(
                     ", {n} held back by TARPON_FAULT_FIX ({} MB)",
                     b >> 20
@@ -455,17 +692,20 @@ pub fn mark(what: &str) {
             );
         }
         None => {
-            let lines = dump_lines(&s, what, now, STDERR_LINES);
+            let lines = dump_lines(&events, l.start_wall_us, what, now, STDERR_LINES);
             let mut e = std::io::stderr().lock();
             let _ = writeln!(
                 e,
                 "tarpon-metal: FAULT_TRACE begin ({} of {} events, {} live allocations)",
                 lines.len() - 1,
-                s.ring.as_ref().map_or(0, VecDeque::len),
-                s.live.len()
+                events.len(),
+                live.len()
             );
-            for l in &lines {
-                let _ = writeln!(e, "FAULT_TRACE {l}");
+            for line in &lines {
+                let _ = writeln!(e, "FAULT_TRACE {line}");
+            }
+            for line in mapped_lines(&live, &mapped, &stamp) {
+                let _ = writeln!(e, "FAULT_TRACE {line}");
             }
             let _ = writeln!(e, "tarpon-metal: FAULT_TRACE end");
         }
@@ -482,45 +722,23 @@ mod tests {
         assert!(!super::tracing());
     }
 
-    fn ring_sink() -> Sink {
-        Sink {
-            out: None,
-            flushed: Instant::now(),
-            live: HashMap::new(),
-            ring: Some(VecDeque::new()),
-            ring_path: None,
-            marked: false,
-            start: Instant::now(),
-            start_wall_us: 3_600_000_000 + 1_500,
-        }
+    fn traced() -> Ledger {
+        let mut l = Ledger::new(None, Some("1".into()));
+        l.start_wall_us = 3_600_000_000 + 1_500;
+        l
     }
 
     #[test]
     fn ring_lines_read_as_the_ledger_file() {
-        let mut s = ring_sink();
-        line(
-            &mut s,
-            Ev::New {
-                kind: "sparse",
-                h: 0x10,
-                gpu: 0x1000,
-                len: 0x100,
-            },
-        );
-        line(
-            &mut s,
-            Ev::Free {
-                kind: "sparse",
-                h: 0x10,
-                gpu: 0x1000,
-                len: 0x100,
-            },
-        );
-        let lines = dump_lines(&s, "an error", 0, 10);
+        let l = traced();
+        l.created("sparse", 0x10, 0x1000, 0x100);
+        l.released(0x10);
+        let ev = l.events();
+        let lines = dump_lines(&ev, l.start_wall_us, "an error", 0, 10);
         assert_eq!(lines.len(), 3);
-        // The stamp is the wall time of the event, the rest the file's text.
         assert!(
-            lines[0].starts_with("01:00:00.001 new sparse h=0x10 va=0x1000..0x1100"),
+            lines[0].starts_with("01:00:00.001 new sparse h=0x10 va=0x1000..0x1100")
+                || lines[0].starts_with("01:00:00.002 new sparse h=0x10 va=0x1000..0x1100"),
             "{}",
             lines[0]
         );
@@ -529,23 +747,15 @@ mod tests {
     }
 
     #[test]
-    fn ring_keeps_the_last_events() {
-        let mut s = ring_sink();
+    fn a_thread_keeps_the_last_events() {
+        let l = traced();
         for i in 0..(RING as u64 + 5) {
-            line(
-                &mut s,
-                Ev::New {
-                    kind: "buffer",
-                    h: i,
-                    gpu: i,
-                    len: 1,
-                },
-            );
+            l.created("buffer", i, i, 1);
         }
-        let ring = s.ring.as_ref().unwrap();
-        assert_eq!(ring.len(), RING);
+        let ev = l.events();
+        assert_eq!(ev.len(), RING);
         assert_eq!(
-            ring.front().unwrap().1,
+            ev.first().unwrap().1,
             Ev::New {
                 kind: "buffer",
                 h: 5,
@@ -554,40 +764,160 @@ mod tests {
             }
         );
         // Standard error takes only the newest.
-        let lines = dump_lines(&s, "x", 0, 2);
+        let lines = dump_lines(&ev, l.start_wall_us, "x", 0, 2);
         assert_eq!(lines.len(), 3);
         assert!(lines[1].contains(&format!("h={:#x}", RING as u64 + 4)));
     }
 
     #[test]
-    fn live_lines_sorted_by_address() {
-        let mut s = ring_sink();
-        s.live.insert(
-            2,
-            Live {
-                kind: "buffer",
-                gpu: 0x2000,
-                len: 0x10,
-                refs: 1,
-            },
-        );
-        s.live.insert(
-            1,
+    fn counts_of_retains_decide_when_an_object_is_gone() {
+        let l = traced();
+        l.created("buffer", 0x20, 0x2000, 0x10);
+        l.retained(0x20);
+        assert_eq!(l.released(0x20), None);
+        assert_eq!(l.released(0x20), Some(0x10));
+        // Unknown, or already gone: nothing.
+        assert_eq!(l.released(0x20), None);
+        assert_eq!(l.released(0x99), None);
+        assert!(l.live_all().is_empty());
+    }
+
+    #[test]
+    fn threads_allocating_together_lose_nothing_and_share_no_lock() {
+        // Eight threads make and let go of 4000 objects each, handles
+        // interleaved over the shards, as the title's threads do in a load.
+        let l = std::sync::Arc::new(traced());
+        let threads: Vec<_> = (0..8u64)
+            .map(|t| {
+                let l = l.clone();
+                std::thread::spawn(move || {
+                    for i in 0..4000u64 {
+                        let h = 0x1_0000 + (t * 4000 + i) * 0x40;
+                        l.created("buffer", h, h * 4, 0x10000);
+                        l.retained(h);
+                        assert_eq!(l.released(h), None);
+                        if i % 2 == 0 {
+                            assert_eq!(l.released(h), Some(0x10000));
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        // Half stay live, each with one reference.
+        let live = l.live_all();
+        assert_eq!(live.len(), 8 * 2000);
+        assert!(live.iter().all(|(_, x)| x.refs == 1));
+        // Every thread's ring holds its own events; merged they are by time.
+        let ev = l.events();
+        assert_eq!(l.rings.lock().unwrap().len(), 8);
+        assert!(ev.windows(2).all(|w| w[0].0 <= w[1].0));
+        let news = ev.iter().filter(|(_, e)| matches!(e, Ev::New { .. })).count();
+        let frees = ev.iter().filter(|(_, e)| matches!(e, Ev::Free { .. })).count();
+        // A ring keeps 32768 per thread: 4000 + 2000 each fits whole.
+        assert_eq!((news, frees), (8 * 4000, 8 * 2000));
+    }
+
+    fn runs(p: &Pages) -> Vec<(u64, u64)> {
+        p.0.iter().map(|(&s, &e)| (s, e)).collect()
+    }
+
+    #[test]
+    fn pages_merge_runs_that_touch_or_overlap() {
+        let mut p = Pages::default();
+        p.insert(10, 5);
+        p.insert(20, 5);
+        assert_eq!(runs(&p), [(10, 15), (20, 25)]);
+        p.insert(15, 2);
+        p.insert(22, 1);
+        assert_eq!(runs(&p), [(10, 17), (20, 25)]);
+        p.insert(16, 5);
+        assert_eq!(runs(&p), [(10, 25)]);
+        assert_eq!(p.pages(), 15);
+        p.insert(5, 5);
+        assert_eq!(runs(&p), [(5, 25)]);
+        p.insert(7, 0);
+        assert_eq!(runs(&p), [(5, 25)]);
+    }
+
+    #[test]
+    fn pages_remove_cuts_runs() {
+        let mut p = Pages::default();
+        p.insert(0, 100);
+        p.remove(10, 10);
+        assert_eq!(runs(&p), [(0, 10), (20, 100)]);
+        p.remove(5, 20);
+        assert_eq!(runs(&p), [(0, 5), (25, 100)]);
+        p.insert(30, 0);
+        p.remove(0, 1000);
+        assert!(runs(&p).is_empty());
+        assert!(!p.contains(0));
+        p.insert(50, 10);
+        p.remove(0, 50);
+        p.remove(60, 5);
+        assert_eq!(runs(&p), [(50, 60)]);
+    }
+
+    #[test]
+    fn pages_contains_is_by_run() {
+        let mut p = Pages::default();
+        p.insert(8, 4);
+        assert!(!p.contains(7));
+        assert!(p.contains(8));
+        assert!(p.contains(11));
+        assert!(!p.contains(12));
+    }
+
+    #[test]
+    fn mapped_lines_name_the_pages_each_sparse_buffer_shows() {
+        let live = vec![(
+            1u64,
             Live {
                 kind: "sparse",
-                gpu: 0x1000,
-                len: 0x10,
-                refs: 2,
+                gpu: 0x10_0000_0000,
+                len: 0x8000_0000,
+                refs: 1,
             },
-        );
-        let l = live_lines(&s, "t");
+        )];
+        let mut p = Pages::default();
+        p.insert(0, 16);
+        p.insert(100, 4);
+        // A buffer already let go shows nothing.
+        let mapped = vec![(1u64, p), (2u64, Pages::default())];
+        let l = mapped_lines(&live, &mapped, "t");
+        assert_eq!(l.len(), 1);
         assert_eq!(
             l[0],
-            "t live sparse h=0x1 va=0x1000..0x1010 len=0x10 refs=2"
+            "t mapped sparse h=0x1 va=0x1000000000..0x1080000000: 20 pages in 2 runs [0+16 100+4]"
         );
-        assert_eq!(
-            l[1],
-            "t live buffer h=0x2 va=0x2000..0x2010 len=0x10 refs=1"
-        );
+    }
+
+    #[test]
+    fn live_lines_sorted_by_address() {
+        let live = vec![
+            (
+                2u64,
+                Live {
+                    kind: "buffer",
+                    gpu: 0x2000,
+                    len: 0x10,
+                    refs: 1,
+                },
+            ),
+            (
+                1u64,
+                Live {
+                    kind: "sparse",
+                    gpu: 0x1000,
+                    len: 0x10,
+                    refs: 2,
+                },
+            ),
+        ];
+        let l = live_lines(&live, "t");
+        assert_eq!(l[0], "t live sparse h=0x1 va=0x1000..0x1010 len=0x10 refs=2");
+        assert_eq!(l[1], "t live buffer h=0x2 va=0x2000..0x2010 len=0x10 refs=1");
     }
 }

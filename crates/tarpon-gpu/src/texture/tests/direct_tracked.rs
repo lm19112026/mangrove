@@ -110,6 +110,68 @@ fn textures_over_direct_title_memory_are_tracked_with_the_switch() {
     crate::direct::reset_for_tests();
 }
 
+/// `TARPON_BLANK_PROBE=1`: a video plane (one byte an element) uploaded
+/// blank and then written without the tracker being told (here: plain
+/// private memory, as in-place memory is) is found at the next refresh by
+/// the probe, and not without it. Once it has content the probe stops.
+#[test]
+fn a_blank_plane_written_unseen_is_found_by_the_probe() {
+    let Some(_host) = in_child("a_blank_plane_written_unseen_is_found_by_the_probe") else {
+        return;
+    };
+    crate::direct::TEST_DIRECT.with(|c| c.set(Some(true)));
+    if !crate::direct::enabled() {
+        eprintln!("skipped: no direct title memory on this host");
+        return;
+    }
+    crate::watch::DIRECT_TEXTURES_TRACKED_TEST.with(|c| c.set(Some(true)));
+    for probe in [false, true] {
+        crate::blank_probe::TEST_ON.with(|c| c.set(Some(probe)));
+        // 512x512, one byte a texel: 256 KiB, a plane.
+        let len = 4 * PAGE;
+        // SAFETY: a fresh allocation of the test's, freed at the end.
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                len,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert!(base != 0 && base.is_multiple_of(PAGE));
+        assert!(crate::direct::back(base, len), "backed by GPU heaps");
+        let (object, s) = linear_staging(base, 512, 512, 1, 61).expect("staging");
+        assert!(s.tracked.is_some(), "tracked");
+        let (_, upload) = s.refresh_now(Staging::detile);
+        assert!(upload.is_some(), "{probe}: the blank first upload");
+        let (read, upload) = s.refresh_now(Staging::detile);
+        assert!(upload.is_none(), "{probe}: nothing changed");
+        assert!(read == 0 || probe, "{probe}: a clean plane is not read");
+        // The decoder's first frame lands in memory the tracker is not told of.
+        // SAFETY: inside the allocation.
+        unsafe {
+            ((base + 100) as *mut u8).write_volatile(0x80);
+            ((base + len - 1) as *mut u8).write_volatile(0x81);
+        }
+        let (_, upload) = s.refresh_now(Staging::detile);
+        assert_eq!(upload.is_some(), probe, "{probe}: found only by the probe");
+        if probe {
+            // Content is in: the probe is over, a clean plane is not read.
+            let (read, upload) = s.refresh_now(Staging::detile);
+            assert!(upload.is_none() && read == 0, "{read}");
+        }
+        release_staging(object, s);
+        crate::object::release_ref(object);
+        crate::direct::released(base, 0);
+        // SAFETY: ours; nothing holds it now.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+    crate::blank_probe::TEST_ON.with(|c| c.set(None));
+    crate::watch::DIRECT_TEXTURES_TRACKED_TEST.with(|c| c.set(None));
+    crate::direct::TEST_DIRECT.with(|c| c.set(None));
+    crate::direct::reset_for_tests();
+}
+
 /// Runs test `name` of this file in a child process of its own (the
 /// in-place registry, direct memory and the guards are global): `None`
 /// here, the host in the child (`None` too where there is none).

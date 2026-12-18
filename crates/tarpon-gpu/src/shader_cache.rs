@@ -143,6 +143,17 @@ fn build() -> &'static [u8; 32] {
         } else {
             k
         };
+        // Wide ray-tracing work-list records (`TARPON_RT_ENTRY_WIDE`):
+        // entries of their own, the others' keys unchanged.
+        let k = if tarpon_shader::rt_entry::rt_entry_wide() {
+            tracing::info!("ray-tracing work-list records are 18-bit entries (TARPON_RT_ENTRY_WIDE)");
+            let mut h = blake3::Hasher::new();
+            h.update(&k);
+            h.update(b"rt entry wide");
+            *h.finalize().as_bytes()
+        } else {
+            k
+        };
         // 16-bit multiply-adds as native halves (`TARPON_SHADER_F16_FMA`):
         // entries of their own, the others' keys unchanged.
         let k = if tarpon_shader::emit::f16_fma() {
@@ -350,6 +361,11 @@ fn relevant_build(options: &tarpon_shader::emit::Options, features: Features) ->
             h.update(&(min as u64).to_le_bytes());
         }
     }
+    // Wide ray-tracing work-list records (`TARPON_RT_ENTRY_WIDE`): any
+    // compute program can change, so every entry keys on it.
+    if tarpon_shader::rt_entry::rt_entry_wide() {
+        h.update(b"rt entry wide");
+    }
     // Register pressure (`TARPON_SHADER_REGPRESS`): any program can
     // change, so every entry keys on a mask other than 0.
     match tarpon_shader::emit::shader_regpress() {
@@ -358,6 +374,13 @@ fn relevant_build(options: &tarpon_shader::emit::Options, features: Features) ->
             h.update(b"shader regpress");
             h.update(&[mask]);
         }
+    }
+    // The halves waiting for each other (`halves_paired`) is only asked for
+    // a program a first attempt refused, whose recorded features need not
+    // name the wave64 option: keyed unconditionally, so that the refusal
+    // cached under the same key without it is not taken for its answer.
+    if options.halves_paired {
+        h.update(b"halves paired");
     }
     // One program's features: the option's value only where its feature is.
     let mut option = |bit: Features, on: bool, tag: &[u8]| {
@@ -669,6 +692,17 @@ fn halves_wide_meet() -> bool {
     *ON.get_or_init(|| crate::switch::on("TARPON_HALVES_WIDE_MEET"))
 }
 
+/// Whether a program of several console waves that no other form translates
+/// is tried with each wave's halves waiting for each other
+/// (`tarpon_shader::emit::Options::halves_paired`, `lower::pair`): on,
+/// wherever programs run in halves. `TARPON_HALVES_PAIRED=0` goes back to
+/// refusing such programs (their dispatches are then dropped). The integrated
+/// load hangs of 14 Dec were not the pairing (a run without it hung too).
+fn halves_paired_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TARPON_HALVES_PAIRED").as_deref() != Ok("0"))
+}
+
 /// Whether wave64 compute shaders whose group is one console wave (33 to 64
 /// threads) keep only the per-lane translation.
 fn literal_halves_disabled() -> bool {
@@ -796,6 +830,54 @@ pub(crate) fn translation_build(options: tarpon_shader::emit::Options) -> &'stat
             *h.finalize().as_bytes()
         });
     }
+    // The halves waiting for each other (`halves_paired`): their own entries,
+    // keyed over the same translation without it.
+    if options.halves_paired {
+        type Paired = std::collections::HashMap<[u8; 32], &'static [u8; 32]>;
+        static PAIRED: OnceLock<Mutex<Paired>> = OnceLock::new();
+        let plain = translation_build(tarpon_shader::emit::Options {
+            halves_paired: false,
+            ..options
+        });
+        let mut keyed = PAIRED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        return keyed.entry(*plain).or_insert_with(|| {
+            let mut h = blake3::Hasher::new();
+            h.update(plain);
+            h.update(b"halves paired");
+            Box::leak(Box::new(*h.finalize().as_bytes()))
+        });
+    }
+    // A ray-query translation keys on that over the key of the same options without it.
+    if options.rt_query {
+        #[allow(clippy::type_complexity)]
+        static KEYED: OnceLock<
+            Mutex<std::collections::HashMap<(bool, [u8; 32]), &'static [u8; 32]>>,
+        > = OnceLock::new();
+        let plain = translation_build(tarpon_shader::emit::Options {
+            rt_query: false,
+            rt_alpha: false,
+            ..options
+        });
+        let mut keyed = KEYED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        return keyed.entry((options.rt_alpha, *plain)).or_insert_with(|| {
+            let mut h = blake3::Hasher::new();
+            h.update(plain);
+            h.update(b"rt query");
+            if options.rt_alpha {
+                // The alpha-exact translation (`TARPON_RT_ALPHA`) is another program.
+                h.update(b" alpha");
+            }
+            // (the diagnostic slot resolution makes another translation)
+            h.update(&[u8::from(tarpon_shader::rtslots::resolve_by_hash())]);
+            Box::leak(Box::new(*h.finalize().as_bytes()))
+        });
+    }
     // A halves-exchange variant (`TARPON_SHADER2`) keys on its bits over
     // the key of the same options without it.
     if options.halves_exchange != 0 {
@@ -803,6 +885,7 @@ pub(crate) fn translation_build(options: tarpon_shader::emit::Options) -> &'stat
         static VARIANTS: OnceLock<Mutex<Variants>> = OnceLock::new();
         let plain = translation_build(tarpon_shader::emit::Options {
             halves_exchange: 0,
+            depth_bounds: false,
             ..options
         });
         let mut keyed = VARIANTS
@@ -982,6 +1065,35 @@ fn free_flow_when(
     )
 }
 
+/// `TARPON_RT_QUERY=1` (off by default): the traversal loops of the ray-tracing
+/// programs become any-hit ray queries over the structure the host binds at
+/// `tarpon_shader::emit::TLAS_VIEW` (`tarpon_shader::rtlower`).
+pub fn rt_query() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("TARPON_RT_QUERY").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("TARPON_RT_QUERY=1: traversal loops of the known shape become ray queries over the Metal top level; other ray passes stay skipped");
+        }
+        on
+    })
+}
+
+/// `TARPON_RT_ALPHA=1` (off by default, with `TARPON_RT_QUERY=1`): the ray-pass programs run on Metal's candidates with
+/// every triangle a candidate, so the title's own leaf code (alpha test of non-opaque geometry, face culling,
+/// instance masks and flags) decides, instead of a forced-opaque query that commits alpha-tested geometry as solid;
+/// the Metal bottom levels carry the title's per-geometry opaque flags (`tarponmsc-unix` `rt_gather`).
+pub fn rt_alpha() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("TARPON_RT_ALPHA").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("TARPON_RT_ALPHA=1: ray-pass programs use the candidate loop first (the title decides alpha, culling and masks); bottom levels carry the title's opaque flags");
+        }
+        on
+    })
+}
+
 pub(crate) fn runtime_options() -> tarpon_shader::emit::Options {
     // Writes through views mark their pages: copy-backs compare only those
     // (`crate::shadow::copy_back_marks`).
@@ -1005,8 +1117,14 @@ pub(crate) fn runtime_options() -> tarpon_shader::emit::Options {
         halves_first_meet: halves_first_meet(),
         halves_reduce_meet: halves_reduce_meet(),
         halves_wide_meet: halves_wide_meet(),
+        halves_paired: false,
         halves_free_flow: false,
         halves_exchange: 0,
+        depth_bounds: false,
+        // Set per container, where it has a walk to replace (`host_shader_with`): the key of every other
+        // translation, the prebuilt pipeline list included, stays what it was without ray tracing.
+        rt_query: false,
+        rt_alpha: false,
         // Only for the pipelines a dispatch counted in threads needs it
         // for (`crate::pipeline::thread_limited`).
         thread_limits: false,
@@ -1162,6 +1280,23 @@ pub fn host_shader_meeting_first_lanes(container: &[u8]) -> (Result<HostShader, 
             (Err(again), _) => why = again,
         }
     }
+    // A program of several console waves whose waves take different paths
+    // has no block where a group barrier can pass values between a wave's
+    // halves: they wait for each other on group-shared words instead.
+    if halves_paired_wanted() && options.host_wave32 && options.halves_rendezvous {
+        let paired = tarpon_shader::emit::Options {
+            halves_paired: true,
+            ..options
+        };
+        if let (Ok(made), cached_paired) = host_shader_with(container, paired) {
+            let hash = blake3::hash(container).to_hex()[..16].to_owned();
+            tracing::info!(
+                hash,
+                "a first-lane read, lane mask or lane read in divergent code waits for the other half of its wave: the program runs"
+            );
+            return (Ok(made), cached_paired);
+        }
+    }
     (first, cached)
 }
 
@@ -1201,10 +1336,98 @@ fn say_meeting(container: &[u8], options: tarpon_shader::emit::Options) {
 /// `TARPON_SHADER2` on, a program of the allow-list is made as its variant
 /// says instead ([`crate::shader2`]), and any failure of the variant leaves
 /// the translation the options give.
+/// Whether `container` has a BVH node test, remembered by the container's digest.
+pub(crate) fn container_has_walk(container: &[u8]) -> bool {
+    static SEEN: OnceLock<Mutex<std::collections::HashMap<[u8; 32], bool>>> = OnceLock::new();
+    let digest = *blake3::hash(container).as_bytes();
+    let mut seen = SEEN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *seen
+        .entry(digest)
+        .or_insert_with(|| tarpon_shader::emit::has_bvh_walk(container))
+}
+
+/// Says once per container what the ray-query translation made of its walk: lowered (which form) or the plain
+/// walk and why (`rt: <hash> <name> lowered (...) / plain walk (...)`), so a run shows every walk program's fate.
+fn log_rt_verdict(container: &[u8]) {
+    static SAID: OnceLock<Mutex<std::collections::HashSet<[u8; 32]>>> = OnceLock::new();
+    let full = *blake3::hash(container).as_bytes();
+    if !SAID
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(full)
+    {
+        return;
+    }
+    // The program's name as its container holds it: the first `CS_` identifier.
+    let name = container
+        .windows(3)
+        .position(|w| w == b"CS_")
+        .map(|at| {
+            let rest = &container[at..];
+            let end = rest
+                .iter()
+                .position(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+                .unwrap_or(rest.len());
+            String::from_utf8_lossy(&rest[..end]).into_owned()
+        })
+        .unwrap_or_default();
+    // A translation taken from the cache has no verdict of this run: the analysis says what it was made of.
+    let verdict = tarpon_shader::emit::rt_verdict(container).unwrap_or_else(|| {
+        match tarpon_shader::emit::rt_query_check(container) {
+            Ok(()) => "lowered (from the translation cache; analysis: lowerable)".to_owned(),
+            Err(why) => format!("plain walk (from the translation cache; analysis: {why})"),
+        }
+    });
+    tracing::info!(
+        "rt: {} {name} {verdict}",
+        &blake3::Hash::from(full).to_hex()[..16]
+    );
+}
+
+/// `TARPON_RT_QUERY_PLAIN=<hash>[,<hash>..]` (diagnostic, off by default): the programs whose first 16 hex digits of
+/// the container's blake3 (the hash `rt: ` log lines print) are listed keep their plain walk over the exact BVH
+/// instead of the ray query, to tell a lowering fault from a data fault by running the title's own traversal.
+fn rt_query_plain(container: &[u8]) -> bool {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        std::env::var("TARPON_RT_QUERY_PLAIN")
+            .map(|v| {
+                v.split(',')
+                    .map(|x| x.trim().to_ascii_lowercase())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    if list.is_empty() {
+        return false;
+    }
+    let hex = blake3::hash(container).to_hex();
+    list.iter().any(|h| hex.starts_with(h.as_str()))
+}
+
 pub(crate) fn host_shader_with(
     container: &[u8],
     options: tarpon_shader::emit::Options,
 ) -> (Result<HostShader, String>, bool) {
+    // `TARPON_RT_QUERY=1`: only a container with a BVH walk is translated (and keyed) with the ray query.
+    let options = if rt_query()
+        && !options.rt_query
+        && container_has_walk(container)
+        && !rt_query_plain(container)
+    {
+        tarpon_shader::emit::Options {
+            rt_query: true,
+            rt_alpha: rt_alpha(),
+            ..options
+        }
+    } else {
+        options
+    };
     // `TARPON_SHADER_WAVE=meet`: halves without lockstep predication,
     // their exchanges meeting (every meet on); where that is refused, the
     // translation the options give.
@@ -1215,6 +1438,9 @@ pub(crate) fn host_shader_with(
         }
     }
     let base = host_shader_plain(container, options);
+    if options.rt_query {
+        log_rt_verdict(container);
+    }
     if options.halves_exchange != 0 {
         return base;
     }
@@ -1250,6 +1476,7 @@ pub(crate) fn host_shader_with(
         container,
         tarpon_shader::emit::Options {
             halves_exchange: variant.bits,
+            depth_bounds: false,
             ..options
         },
     ) {
@@ -2054,6 +2281,7 @@ mod tests {
             halves_reduce_meet: true,
             halves_wide_meet: true,
             halves_exchange: 0,
+            depth_bounds: false,
             ..in_halves()
         }
     }
@@ -2295,6 +2523,7 @@ mod tests {
         let wide = tarpon_shader::emit::Options {
             halves_wide_meet: true,
             halves_exchange: 0,
+            depth_bounds: false,
             ..plain
         };
         let both = tarpon_shader::emit::Options {
@@ -2308,6 +2537,29 @@ mod tests {
             }
         }
         assert_eq!(&keys[0], build());
+    }
+
+    /// Pairing the halves keys every entry, whatever features a program's
+    /// earlier translations recorded: its answer is not the refusal cached
+    /// without it.
+    #[test]
+    fn pairing_the_halves_keys_the_cache_with_or_without_features() {
+        let plain = tarpon_shader::emit::Options {
+            host_wave32: true,
+            halves_rendezvous: true,
+            ..Default::default()
+        };
+        let paired = tarpon_shader::emit::Options {
+            halves_paired: true,
+            ..plain
+        };
+        assert_ne!(translation_build(plain), translation_build(paired));
+        for features in [Features::EMPTY, Features::WAVE64] {
+            assert_ne!(
+                relevant_build(&plain, features),
+                relevant_build(&paired, features)
+            );
+        }
     }
 
     #[test]
@@ -2325,6 +2577,35 @@ mod tests {
             ..options
         });
         assert_ne!(on, off);
+    }
+
+    #[test]
+    fn the_alpha_exact_ray_query_translation_has_its_own_key() {
+        let options = tarpon_shader::emit::Options {
+            host_wave32: true,
+            ..runtime_options()
+        };
+        let plain = translation_build(options);
+        let query = translation_build(tarpon_shader::emit::Options {
+            rt_query: true,
+            ..options
+        });
+        let alpha = translation_build(tarpon_shader::emit::Options {
+            rt_query: true,
+            rt_alpha: true,
+            ..options
+        });
+        assert_ne!(plain, query);
+        assert_ne!(query, alpha);
+        assert_ne!(plain, alpha);
+        // Without the query, the alpha option changes nothing (it is only read with a walk to lower).
+        assert_eq!(
+            plain,
+            translation_build(tarpon_shader::emit::Options {
+                rt_alpha: true,
+                ..options
+            })
+        );
     }
 
     fn shader() -> HostShader {

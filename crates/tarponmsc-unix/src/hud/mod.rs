@@ -124,11 +124,18 @@ pub const ATTACH: u32 = 0;
 pub const UPDATE: u32 = 1;
 pub const DETACH: u32 = 2;
 pub const QUERY: u32 = 3;
+/// The picture rows' text: `view` is the address, `detail` the length.
+pub const INFO: u32 = 4;
 
 pub const STATE_NONE: u32 = 0;
 pub const STATE_ATTACHING: u32 = 1;
 pub const STATE_UP: u32 = 2;
 pub const STATE_FAILED: u32 = 3;
+
+/// The picture rows' latest text (`tarpon_core::hud_facts::encode`).
+static INFO_TEXT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+/// Most bytes of it kept.
+const INFO_MAX: usize = 4096;
 
 static STATE: AtomicU32 = AtomicU32::new(STATE_NONE);
 static MAIN_US: AtomicU32 = AtomicU32::new(0);
@@ -229,7 +236,8 @@ extern "C" fn refresh(_: *mut c_void) {
             m.sys = m.sampler.sample();
             m.sys
         };
-        ui::update(stats.map(|b| *b), sys);
+        let info = model::parse_info(&INFO_TEXT.lock().unwrap_or_else(|e| e.into_inner()));
+        ui::update(stats.map(|b| *b), sys, info);
     }
     let us = begun.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
     let old = MAIN_US.load(Ordering::Relaxed);
@@ -242,7 +250,8 @@ extern "C" fn refresh(_: *mut c_void) {
 /// The HUD call's work: see [`HudParams`].
 ///
 /// # Safety
-/// `p.stats` is null or points to a live [`HudStats`] for an [`UPDATE`].
+/// `p.stats` is null or points to a live [`HudStats`] for an [`UPDATE`];
+/// `p.view` points at `p.detail` live bytes for an [`INFO`].
 pub unsafe fn run(p: &mut HudParams) -> Result<(), String> {
     match p.op {
         ATTACH => {
@@ -279,6 +288,17 @@ pub unsafe fn run(p: &mut HudParams) -> Result<(), String> {
             wake(&mut pend);
         }
         QUERY => {}
+        INFO => {
+            if p.view == 0 {
+                return Err("no picture rows".into());
+            }
+            let len = (p.detail as usize).min(INFO_MAX);
+            // SAFETY: by the caller: the render side's bytes, live for the call.
+            let bytes = unsafe { std::slice::from_raw_parts(p.view as *const u8, len) };
+            *INFO_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = bytes.to_vec();
+            let mut pend = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            wake(&mut pend);
+        }
         other => return Err(format!("unknown HUD op {other}")),
     }
     p.state = STATE.load(Ordering::Acquire);

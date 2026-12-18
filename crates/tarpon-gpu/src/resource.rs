@@ -1940,6 +1940,68 @@ fn takes(t: &HostTexture, d: &ResourceDesc, title_format: u32) -> bool {
     family(d.format) == family(own) || t.castable.iter().any(|&c| family(c) == family(d.format))
 }
 
+/// Why two title textures at one memory, `from` the one the GPU writes and
+/// `to` the one read, got two host textures (`TARPON_ALIAS_SHARE_WHY=1`):
+/// the fields of their [`MemoryKey`]s that differ, else what `takes` refused.
+/// The first string names the fields only (the census counts by it), the
+/// second the values.
+#[cfg(windows)]
+pub(crate) fn alias_why(from: This, to: This) -> (String, String) {
+    let (a, b) = (resource(from), resource(to));
+    let address = a.data() as u64;
+    let (Some(ka), Some(kb)) = (memory_key(address, &a.desc), memory_key(b.data() as u64, &b.desc)) else {
+        return ("no memory key".into(), String::new());
+    };
+    let mut fields = Vec::new();
+    let mut values = Vec::new();
+    macro_rules! diff {
+        ($f:ident) => {
+            if ka.$f != kb.$f {
+                fields.push(stringify!($f));
+                values.push(format!("{} {:?} vs {:?}", stringify!($f), ka.$f, kb.$f));
+            }
+        };
+    }
+    diff!(address);
+    diff!(dimension);
+    diff!(width);
+    diff!(height);
+    diff!(depth_or_array);
+    diff!(mips);
+    diff!(samples);
+    diff!(swizzle);
+    diff!(element);
+    diff!(depth);
+    let (fa, fb) = (a.desc.format, b.desc.format);
+    let mut why = format!("{} -> {}", fa, fb);
+    if fields.is_empty() {
+        // Same key: the host texture of the memory did not take the other's use or format.
+        let ha = made(a);
+        let uses = host_desc(&b.desc).map_or(0, |h| h.flags & USES);
+        let own_flags = ha.as_ref().map(|h| {
+            // SAFETY: a live resource.
+            unsafe { h.texture.GetDesc() }.Flags.0 as u32
+        });
+        let takes_it = ha.as_ref().is_some_and(|h| takes(h, &host_desc(&b.desc).unwrap_or(b.desc), pc_format(fb)));
+        let why_not = if takes_it {
+            "the first host texture takes the second (made apart: replaced or made before)"
+        } else if own_flags.is_some_and(|f| uses & !f != 0) {
+            "the first host texture lacks a use the second needs"
+        } else if ha.as_ref().is_some_and(|h| h.castable.is_empty()) {
+            "same key; the first host texture has no castable formats"
+        } else {
+            "same key; the format is not in its castable list"
+        };
+        why = format!("{why}: {why_not}");
+        values.push(format!("flags {:#x} vs {:#x}, castable {:?}", a.desc.flags, b.desc.flags, ha.map(|h| h.castable.clone())));
+    } else {
+        why = format!("{why}: key differs in {}", fields.join(", "));
+    }
+    let twin = placed_twin_matches(address, &b.desc, &a.desc);
+    values.push(format!("placed twin would match: {twin}, layouts {:#x} vs {:#x}", a.desc.layout, b.desc.layout));
+    (why, values.join("; "))
+}
+
 /// Whether `this`'s host texture is still its memory's (not replaced by one
 /// with more uses).
 #[cfg(windows)]
@@ -2157,6 +2219,18 @@ fn make_texture(
         )
     });
     let initial = crate::host::legal_state(&texture, initial);
+    // `TARPON_ALIAS_SHARE_E5`: the host has no castable lists (it is not an
+    // `ID3D12Device10`: our own D3D12 on Metal makes any view format of a
+    // texture, the same size of element), so the one pair the title uses is
+    // named here for `takes` and the view checks.
+    if alias_share_e5()
+        && castable_formats.is_empty()
+        && d.flags & DEPTH == 0
+        && (d.format == R32_UINT || (d.format == R9G9B9E5 && d.flags & USES == 0))
+        && host.device.cast::<ID3D12Device10>().is_err()
+    {
+        castable_formats = vec![if d.format == R32_UINT { R9G9B9E5 } else { R32_UINT }];
+    }
     let mut t = HostTexture::new(texture, initial, castable_formats);
     t.placement = placement;
     Ok(t)
@@ -3643,6 +3717,9 @@ pub(crate) extern "system" fn create_at_address(
         layout,
         "resource at an address"
     );
+    if pool_dump::on() && desc.flags & 7 != 0 {
+        pool_dump::note(address, &desc, footprint(&desc));
+    }
     const COMMON: u32 = 0;
     const DEFAULT: HeapProperties = HeapProperties {
         kind: 1,
@@ -3692,6 +3769,37 @@ pub(crate) fn placed_size(desc: &[u32; 14]) -> Option<u64> {
 #[cfg(all(windows, test))]
 thread_local! {
     static TEST_PLACED_TWIN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_ALIAS_SHARE_E5: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// R32_UINT, the format the title writes its packed HDR light in.
+const R32_UINT: u32 = 42;
+/// R9G9B9E5_SHAREDEXP, the format it samples the same memory as.
+const R9G9B9E5: u32 = 67;
+
+/// `TARPON_ALIAS_SHARE_E5=1` (startup switch, off by default): a title
+/// texture written as `R32_UINT` and a placed view of the same memory read
+/// as `R9G9B9E5_SHAREDEXP` share one host texture, viewed in either format,
+/// where they were two host textures bridged by `texture::alias_copy`
+/// (texture -> buffer -> texture, 65 times a frame). Metal reads an
+/// `r32Uint` texture through an `rgb9e5Float` view with the same bits and
+/// the reverse (0 of 4096 texels differ in a Metal check).
+#[cfg(windows)]
+pub(crate) fn alias_share_e5() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ALIAS_SHARE_E5.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("TARPON_ALIAS_SHARE_E5");
+        if on {
+            tracing::info!(
+                "TARPON_ALIAS_SHARE_E5=1: R32_UINT and R9G9B9E5 title textures of one memory share a host texture"
+            );
+        }
+        on
+    })
 }
 
 /// `TARPON_PLACED_TWIN=1`: let a placed texture view with automatic layout
@@ -3742,7 +3850,13 @@ fn placed_twin_matches(address: u64, desc: &ResourceDesc, candidate: &ResourceDe
 /// differs (`TARPON_PLACED_TWIN=1`).
 #[cfg(windows)]
 fn written_twin(address: u64, desc: &ResourceDesc) -> Option<Held> {
-    if !placed_twin_enabled() || desc.dimension == BUFFER || desc.layout != 0 {
+    // `TARPON_ALIAS_SHARE_E5` lets only the R9G9B9E5 view of an R32_UINT
+    // texture through (`placed_twin_matches` checks the candidate's format).
+    let e5_only = !placed_twin_enabled();
+    if (e5_only && !(alias_share_e5() && desc.format == R9G9B9E5))
+        || desc.dimension == BUFFER
+        || desc.layout != 0
+    {
         return None;
     }
     // Collect matching candidates under `TEXTURES_AT`, then drop the lock
@@ -3755,6 +3869,7 @@ fn written_twin(address: u64, desc: &ResourceDesc) -> Option<Held> {
         for &raw in list {
             let r = raw as This;
             if placed_twin_matches(address, desc, &resource(r).desc)
+                && (!e5_only || resource(r).desc.format == R32_UINT)
                 && crate::object::try_add_ref(r)
             {
                 found.push(Held(r));
@@ -3867,7 +3982,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // stayed (`shared_texture` moves the generation of every resource of a
     // memory whose host texture it replaces), so the lookup below would
     // find it again, without the two global locks it takes.
-    let seen = crate::list_copies::on() && !placed_twin_enabled();
+    let seen = crate::list_copies::on()
+        && !placed_twin_enabled()
+        && !(alias_share_e5() && d.format == R9G9B9E5);
     if seen
         && let Some(r) = PLACED_SEEN.with_borrow(|m| {
             m.get(&(address, *desc))
@@ -6500,5 +6617,91 @@ mod tests {
         drop(host_written_a);
         assert_eq!(slot::<Release>(written_a, 0x10)(written_a), 0);
         assert_eq!(slot::<Release>(h, 0x10)(h), 0);
+    }
+}
+
+/// `TARPON_POOL_DUMP=1` (diagnostics aid, off by default): the render targets, depth buffers and unordered-access
+/// textures the title places at addresses of its own (`create_at_address`), one line each (address, description,
+/// the console bytes our layout gives, the gap to the next address) and a breakdown by description every 20
+/// placements: how much of the title's render-target pool (+0x71c2808, at most 4095 MiB) each kind takes, the sum
+/// of the sizes against the address space they cover (aliased placements overlap), and the largest groups.
+mod pool_dump {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    pub(super) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("TARPON_POOL_DUMP").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    struct Placed {
+        size: u64,
+        #[allow(dead_code)]
+        alignment: u64,
+        key: String,
+    }
+
+    static STATE: Mutex<(BTreeMap<u64, Placed>, u64)> = Mutex::new((BTreeMap::new(), 0));
+
+    pub(super) fn note(address: u64, d: &ResourceDesc, info: Option<AllocationInfo>) {
+        let kind = match (d.flags & 2 != 0, d.flags & 1 != 0, d.flags & 4 != 0) {
+            (true, _, _) => "depth",
+            (_, true, true) => "rt+uav",
+            (_, true, _) => "rt",
+            _ => "uav",
+        };
+        let key = format!(
+            "{kind} {}x{}x{} mips {} fmt {} ms {} dim {}",
+            d.width, d.height, d.depth_or_array_size, d.mip_levels, d.format, d.sample_count, d.dimension
+        );
+        let (size, alignment) = info.map_or((0, 0), |i| (i.size, i.alignment));
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let (map, seq) = &mut *st;
+        // The next address above this one, for the gap the title's allocator left.
+        let next = map.range(address + 1..).next().map(|(a, _)| *a);
+        tracing::info!(
+            "pool dump: {address:#x} {key} size {} KiB align {:#x} (gap to the next placement {})",
+            size / 1024,
+            alignment,
+            next.map_or("none".to_owned(), |n| format!("{} KiB", (n - address) / 1024))
+        );
+        map.insert(address, Placed { size, alignment, key });
+        *seq += 1;
+        if *seq % 20 != 0 {
+            return;
+        }
+        // The union of the intervals, the sum of the sizes, and by description.
+        let (mut sum, mut union, mut end, mut lo, mut hi) = (0u64, 0u64, 0u64, u64::MAX, 0u64);
+        let mut groups: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+        for (a, p) in map.iter() {
+            sum += p.size;
+            lo = lo.min(*a);
+            hi = hi.max(a + p.size);
+            let from = (*a).max(end);
+            let to = a + p.size;
+            if to > from {
+                union += to - from;
+            }
+            end = end.max(to);
+            let g = groups.entry(p.key.as_str()).or_default();
+            g.0 += 1;
+            g.1 += p.size;
+        }
+        let mut top: Vec<_> = groups.into_iter().collect();
+        top.sort_by_key(|(_, (_, b))| std::cmp::Reverse(*b));
+        let line: Vec<String> = top
+            .iter()
+            .take(14)
+            .map(|(k, (n, b))| format!("{n} x [{k}] = {} MiB", b >> 20))
+            .collect();
+        tracing::info!(
+            "pool dump: {} placements, sizes {} MiB, address space covered {} MiB, extent {} MiB; {}",
+            map.len(),
+            sum >> 20,
+            union >> 20,
+            (hi.saturating_sub(lo)) >> 20,
+            line.join("; ")
+        );
     }
 }

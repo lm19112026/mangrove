@@ -316,6 +316,59 @@ pub fn take_waits() -> (u64, u64, u64) {
     )
 }
 
+/// `TARPON_TITLE_WAITS=1` (off by default, counting only): every patched
+/// wait is kept with its times for the frame report (tarpon-gpu's
+/// `title_waits`), which tells who wrote the value the title waited for and
+/// when, relative to the wait.
+pub fn title_waits_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TARPON_TITLE_WAITS").is_some_and(|v| v == "1"))
+}
+
+/// One patched wait of a title thread (one `mwaitx` replacement, or one
+/// `Sleep` of the title's poll that a fence write ends early).
+#[derive(Clone, Copy, Debug)]
+pub struct WaitEvent {
+    pub tid: u32,
+    /// The word the title polls (0 for a poll's sleep, which names none).
+    pub line: u64,
+    /// The value it waits for (0 where unknown).
+    pub target: u64,
+    pub start: std::time::Instant,
+    pub end: std::time::Instant,
+    /// The wait ended because the value was written (not by its time limit).
+    pub woken: bool,
+    /// 0: a patched `mwaitx` wait; 1: the poll's sleep.
+    pub kind: u8,
+}
+
+/// Events kept since the last [`take_wait_events`], and how many were let go
+/// of past the cap.
+static EVENTS: std::sync::Mutex<(Vec<WaitEvent>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+const EVENTS_MAX: usize = 1 << 16;
+
+fn note_event(e: WaitEvent) {
+    let mut g = EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if g.0.len() < EVENTS_MAX {
+        g.0.push(e);
+    } else {
+        g.1 += 1;
+    }
+}
+
+/// The events since the last call, in the order they ended, and the number
+/// dropped past the cap.
+pub fn take_wait_events() -> (Vec<WaitEvent>, u64) {
+    let mut g = EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    (std::mem::take(&mut g.0), std::mem::take(&mut g.1))
+}
+
+#[cfg(windows)]
+fn this_thread() -> u32 {
+    // SAFETY: plain query of this thread's id.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
 /// What a `mwaitx` of the title's fence waits does instead: yields until
 /// the value at `line` (the fence's, which the loop tests) is no longer
 /// what it is now, or `TARPON_MWAITX_US` microseconds (50; 0: one yield)
@@ -383,6 +436,17 @@ extern "system" fn wait(line: *const u64) {
     WAITED[0].fetch_add(1, Relaxed);
     WAITED[1].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
     WAITED[2].fetch_add(woken, Relaxed);
+    if title_waits_on() {
+        note_event(WaitEvent {
+            tid: this_thread(),
+            line: line as u64,
+            target: 0,
+            start: started,
+            end: std::time::Instant::now(),
+            woken: woken == 1,
+            kind: 0,
+        });
+    }
 }
 
 /// What a patched site calls: [`wait`], or with `TARPON_MWAITX_WAKE=1`
@@ -498,6 +562,17 @@ fn wake_wait(line: *const u64, target: u64) {
     WAITED[0].fetch_add(1, Relaxed);
     WAITED[1].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
     WAITED[2].fetch_add(woken, Relaxed);
+    if title_waits_on() {
+        note_event(WaitEvent {
+            tid: this_thread(),
+            line: line as u64,
+            target,
+            start: started,
+            end: std::time::Instant::now(),
+            woken: woken == 1,
+            kind: 0,
+        });
+    }
 }
 
 /// Sleeps until a fence value was written or `ms` have passed, whichever is
@@ -514,8 +589,11 @@ pub fn sleep_until_fence_moves(word: Option<*const u32>, ms: u32) {
         unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
         return;
     };
+    let started = std::time::Instant::now();
     let ours = word.is_none();
     let word = word.unwrap_or(FENCE_EPOCH.as_ptr());
+    // SAFETY: a word of the process that stays mapped.
+    let word_before = unsafe { word.read_volatile() };
     if ours {
         FENCE_WAITERS.fetch_add(1, SeqCst);
     }
@@ -526,6 +604,18 @@ pub fn sleep_until_fence_moves(word: Option<*const u32>, ms: u32) {
     unsafe { wait_on(word, &seen, 4, &timeout) };
     if ours {
         FENCE_WAITERS.fetch_sub(1, SeqCst);
+    }
+    if title_waits_on() {
+        note_event(WaitEvent {
+            tid: this_thread(),
+            line: 0,
+            target: 0,
+            start: started,
+            end: std::time::Instant::now(),
+            // SAFETY: as above.
+            woken: unsafe { word.read_volatile() } != word_before,
+            kind: 1,
+        });
     }
 }
 

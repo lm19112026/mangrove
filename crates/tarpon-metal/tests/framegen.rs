@@ -132,7 +132,12 @@ impl Gpu {
 
     /// An RGBA8 texture's pixels.
     fn read(&self, texture: Handle, size: [u32; 2]) -> Vec<[u8; 4]> {
-        let len = (size[0] * size[1] * 4) as usize;
+        self.read_raw(texture, size, 4).as_chunks::<4>().0.to_vec()
+    }
+
+    /// A texture's bytes, `bpp` a pixel.
+    fn read_raw(&self, texture: Handle, size: [u32; 2], bpp: u32) -> Vec<u8> {
+        let len = (size[0] * size[1] * bpp) as usize;
         let (buffer, cpu) = self.shared(len);
         let copy = CmdCopyTextureToBuffer {
             base: CmdBase::new(blit::COPY_TEXTURE_TO_BUFFER),
@@ -147,8 +152,8 @@ impl Gpu {
             },
             dst: buffer.0,
             offset: 0,
-            bytes_per_row: size[0] * 4,
-            bytes_per_image: size[0] * size[1] * 4,
+            bytes_per_row: size[0] * bpp,
+            bytes_per_image: size[0] * size[1] * bpp,
         };
         self.run(|cmdbuf| {
             // SAFETY: as in `upload`.
@@ -160,7 +165,7 @@ impl Gpu {
         });
         // SAFETY: the finished copy wrote `len` bytes there.
         let bytes = unsafe { std::slice::from_raw_parts(cpu, len) };
-        bytes.as_chunks::<4>().0.to_vec()
+        bytes.to_vec()
     }
 }
 
@@ -985,5 +990,116 @@ fn the_jitter_is_undone_ahead_of_the_spatial_scaler() {
             wobbles[2] < wobbles[1] / 3.0 && wobbles[2] < wobbles[0] + 0.25,
             "the jitter was not undone: {wobbles:?}"
         );
+    }
+}
+
+/// Supersampling's area filter on the GPU against `tarpon_metal::ssaa`'s
+/// CPU reference: 3:2 and 2:1, display-coded or not, on a picture of
+/// edges and noise. Within one 8-bit step of the reference.
+#[test]
+fn the_area_filter_matches_its_reference() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(g) = gpu() else { return };
+    for (src_size, out_size) in [([24u32, 18], [16u32, 12]), ([32, 24], [16, 12])] {
+        let mut state = 12345u32;
+        let mut rand = move || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        };
+        let src: Vec<[u8; 4]> = (0..src_size[0] * src_size[1])
+            .map(|i| {
+                let (x, y) = (i % src_size[0], i / src_size[0]);
+                let edge = if (x / 5 + y / 7) % 2 == 0 { 230 } else { 20 };
+                [edge, rand(), (x * 10) as u8, 255]
+            })
+            .collect();
+        let bytes: Vec<u8> = src.iter().flatten().copied().collect();
+        let tex = g.upload(
+            format::RGBA8_UNORM,
+            src_size,
+            4,
+            &bytes,
+            texture_usage::SHADER_READ,
+        );
+        for gamma in [false, true] {
+            let out = framegen::new_texture(
+                g.wm,
+                g.device,
+                format::RGBA8_UNORM,
+                out_size,
+                texture_usage::SHADER_READ | texture_usage::SHADER_WRITE,
+            )
+            .expect("an output");
+            // SAFETY: live textures, `out` writable, sizes as given.
+            g.run(|cmdbuf| unsafe {
+                framegen::encode_ssaa_down(
+                    g.wm, g.kernels, cmdbuf, 0, tex.0, out.0, src_size, out_size, gamma,
+                );
+            });
+            let got = g.read(out.0, out_size);
+            let mut worst = 0i32;
+            for c in 0..3 {
+                let plane: Vec<f32> = src.iter().map(|p| f32::from(p[c]) / 255.0).collect();
+                let want = tarpon_metal::ssaa::downsample(&plane, src_size, out_size, gamma);
+                for (i, w) in want.iter().enumerate() {
+                    let d = (i32::from(got[i][c]) - (w * 255.0).round() as i32).abs();
+                    worst = worst.max(d);
+                }
+            }
+            eprintln!("{src_size:?} -> {out_size:?}, gamma {gamma}: worst difference {worst}/255");
+            assert!(worst <= 1, "{src_size:?} gamma {gamma}: {worst}");
+            assert!(got.iter().all(|p| p[3] == 255));
+        }
+    }
+}
+
+/// The snapshot of a supersampled render: a snapshot at the picture's size
+/// takes its depth from the render pixel at the centre of the area (here 2:1,
+/// pixel 2p+1) and keeps the motion in UV units.
+#[test]
+fn a_snapshot_is_made_from_a_larger_render() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(g) = gpu() else { return };
+    let (render, out) = ([16u32, 12], [8u32, 6]);
+    let depth_at = |x: u32, y: u32| (x + 100 * y) as f32 / 10000.0;
+    let depth: Vec<u8> = (0..render[0] * render[1])
+        .flat_map(|i| depth_at(i % render[0], i / render[0]).to_le_bytes())
+        .collect();
+    // Motion: half a render width to the right in the render's pixels, as
+    // RG16Float; the snapshot holds it as 0.5 of the width.
+    let motion: Vec<u8> = (0..render[0] * render[1])
+        .flat_map(|_| [half(8.0).to_le_bytes(), half(0.0).to_le_bytes()].concat())
+        .collect();
+    let read = texture_usage::SHADER_READ;
+    let depth = g.upload(format::R32_FLOAT, render, 4, &depth, read);
+    let motion = g.upload(format::RG16_FLOAT, render, 4, &motion, read);
+    let snapshot = framegen::new_snapshot(g.wm, g.device, out).expect("a snapshot");
+    let mut args = Args::new(out, out);
+    args.src_render = render;
+    args.motion_size = render;
+    args.motion_scale = [1.0 / render[0] as f32, 1.0 / render[1] as f32];
+    let pack = Pack {
+        depth: depth.0,
+        depth_format: format::R32_FLOAT,
+        motion: motion.0,
+        snapshot: snapshot.0,
+        args,
+    };
+    // SAFETY: live textures: depth and motion at the render's size, the snapshot at the picture's.
+    g.run(|cmdbuf| unsafe { framegen::encode_pack(g.wm, g.kernels, cmdbuf, 0, &pack) });
+    let raw = g.read_raw(snapshot.0, out, 16);
+    let f = |i: usize| f32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+    for y in 0..out[1] {
+        for x in 0..out[0] {
+            let p = (y * out[0] + x) as usize * 4;
+            let want = depth_at(2 * x + 1, 2 * y + 1);
+            assert!(
+                (f(p + 2) - want).abs() < 1e-6,
+                "({x},{y}): {} vs {want}",
+                f(p + 2)
+            );
+            assert!((f(p) - 0.5).abs() < 1e-3, "({x},{y}) motion {}", f(p));
+            assert!(f(p + 1).abs() < 1e-6);
+        }
     }
 }

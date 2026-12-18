@@ -23,6 +23,8 @@ use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
 pub(crate) mod defer;
+#[cfg(all(test, windows))]
+mod defer_work_tests;
 #[cfg(windows)]
 use defer::Cmd;
 #[cfg(all(windows, test))]
@@ -643,15 +645,37 @@ impl Drop for DropOverflow {
 /// command allocators/lists (dropping synchronous title-memory holds first so
 /// `shadow::unregister` never races with submission prep).
 #[cfg(windows)]
-fn finish_recycle(mut ready: Vec<crate::host::HostList>) {
+fn finish_recycle(ready: Vec<crate::host::HostList>) {
     if ready.is_empty() {
         return;
     }
+    if recycle_later() {
+        // `TARPON_RECYCLE_LATER` (on by default): the whole cleanup, the
+        // overflow lists' too, on a thread of its own, so a landing is done
+        // (and the title's fences signalled) without it; a title thread
+        // that wants a list before then makes a new one, as it does when
+        // none is spare. The overflow lists' holds were dropped on the
+        // landing thread before, and their opening of guarded pages waits
+        // for the guards' in-flight operations (90 ms a frame with the
+        // copy-back's second view, which leaves pages guarded for it to
+        // open). The holds are dropped here as a reset drops them, and
+        // before the list goes to the release thread, as before.
+        RECYCLING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let _ = recycle_thread().send(ready);
+        return;
+    }
+    recycle_now(ready);
+}
+
+/// [`finish_recycle`] on the thread that does it.
+#[cfg(windows)]
+fn recycle_now(mut ready: Vec<crate::host::HostList>) {
     let need = {
         let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         SPARE_KEPT.saturating_sub(spare.len())
     };
     if ready.len() > need {
+        let _timed = crate::back_split::time(crate::back_split::Part::RecycleOverflow);
         let overflow = ready.split_off(need);
         let mut clamps = Vec::new();
         let mut backs = Vec::new();
@@ -672,6 +696,62 @@ fn finish_recycle(mut ready: Vec<crate::host::HostList>) {
     if ready.is_empty() {
         return;
     }
+    reset_into_spare(ready);
+}
+
+/// `TARPON_RECYCLE_LATER` (on by default, `0` turns it off): see [`finish_recycle`]. The
+/// landing's tail (the lists' resets) was 7 ms per real frame of the host GPU
+/// idle in the RT world (best-q6-rt) while a preparation landed the flight.
+#[cfg(windows)]
+fn recycle_later() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on_by_default("TARPON_RECYCLE_LATER"))
+}
+
+/// Batches handed to the recycle thread and not reset yet.
+#[cfg(windows)]
+static RECYCLING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Tests: waits until the recycle thread has reset what it was handed.
+#[cfg(all(windows, test))]
+pub(crate) fn wait_for_recycles() {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while RECYCLING.load(std::sync::atomic::Ordering::Acquire) > 0 && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[cfg(windows)]
+fn recycle_thread() -> &'static std::sync::mpsc::Sender<Vec<crate::host::HostList>> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<Vec<crate::host::HostList>>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<crate::host::HostList>>();
+        let _ = std::thread::Builder::new()
+            .name("tarpon-recycle".into())
+            .spawn(move || {
+                // Background work: below normal, so the submit and
+                // preparation threads keep the fastest cores.
+                // SAFETY: plain calls on the current thread.
+                unsafe {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                rx.into_iter().for_each(|ready| {
+                    recycle_now(ready);
+                    RECYCLING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                })
+            });
+        tx
+    })
+}
+
+/// Resets `ready` and keeps what fits in [`SPARE`], the rest goes to the
+/// release thread.
+#[cfg(windows)]
+fn reset_into_spare(ready: Vec<crate::host::HostList>) {
     for l in &ready {
         l.reset();
     }
@@ -2181,7 +2261,31 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// bottom of the pipe `(flags, control, address, size)`. Host lists order
 /// their own work and every submission is waited for, so there is nothing
 /// to do.
-extern "system" fn sync(_: This, _flags: u32, _control: u32, _address: u64, _size: u64) {}
+extern "system" fn sync_top(_: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    note_sync(0, flags, control);
+}
+
+extern "system" fn sync_bottom(_: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    note_sync(1, flags, control);
+}
+
+/// Console pipeline syncs the host drops, by top and bottom of the pipe: calls, and those with flags or control
+/// set (the fired counter that says whether a title relies on them; `TARPON_D3D12_INDIRECT_SCOPE` is exact
+/// only against the title's barriers, not against these).
+static SYNCS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn note_sync(kind: usize, flags: u32, control: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    SYNCS[kind].fetch_add(1, Relaxed);
+    if flags != 0 || control != 0 {
+        SYNCS[2 + kind].fetch_add(1, Relaxed);
+    }
+}
+
+/// `[top, bottom, top with flags or control, bottom with flags or control]` since the last call.
+pub(crate) fn take_syncs() -> [u64; 4] {
+    std::array::from_fn(|i| SYNCS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
@@ -3213,8 +3317,8 @@ const MORE_METHODS: [(usize, *const ()); 12] = [
     (98, state::dispatch_mesh_x as *const ()),      // 0x310
     (99, driver_hint as *const ()),                 // 0x318
     // Pipeline syncs at the top and bottom of the pipe, 0x408 and 0x410.
-    (129, sync as *const ()),
-    (130, sync as *const ()),
+    (129, sync_top as *const ()),
+    (130, sync_bottom as *const ()),
     (137, reset_x as *const ()), // 0x448
 ];
 

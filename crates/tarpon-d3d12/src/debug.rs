@@ -29,7 +29,7 @@ pub(crate) fn msc(gpu: &Gpu) -> Option<&'static Msc> {
 /// for making command buffers and reading their errors, nothing else.
 pub(crate) fn status_msc(gpu: &Gpu) -> Option<&'static Msc> {
     gpu.msc
-        .filter(|_| on() || tarpon_metal::va_ledger::tracing())
+        .filter(|_| on() || tarpon_metal::va_ledger::encoder_status())
 }
 
 /// With `TARPON_D3D12_DUMP` naming a folder, each shader converted for a

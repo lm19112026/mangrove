@@ -126,6 +126,8 @@ struct Changed(
     Mutex<BTreeSet<usize>>,
     (usize, usize),
     bool,
+    // `TARPON_STAGING_DIRTY_WHY`: what made the tracker dirty since it was last clean (`WHY_*` bits).
+    std::sync::atomic::AtomicU8,
 );
 
 /// A bit per tracker, set while it holds changed pages: set and cleared
@@ -361,6 +363,10 @@ struct Guards {
     /// title's stores, with [`gpu_writes_guarded`]: shaders' writes open
     /// such a page as before ([`notify_written`]).
     stored_in: BTreeMap<usize, u32>,
+    /// Pages a tracker took while nothing was committed there (they read as
+    /// zeros and cannot be guarded): the title committing the memory later
+    /// is no mapping the runtime reports ([`title_memory_committed_seen`]).
+    unmapped_taken: BTreeSet<usize>,
     /// Tracked pages written this frame and the frame before (diagnostics).
     #[cfg(feature = "diagnostics")]
     written: BTreeSet<usize>,
@@ -379,6 +385,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     hot: BTreeMap::new(),
     opened_in: BTreeMap::new(),
     stored_in: BTreeMap::new(),
+    unmapped_taken: BTreeSet::new(),
     #[cfg(feature = "diagnostics")]
     written: BTreeSet::new(),
     #[cfg(feature = "diagnostics")]
@@ -1099,6 +1106,7 @@ fn track_as(
         Mutex::default(),
         (start, end),
         heap,
+        std::sync::atomic::AtomicU8::new(0),
     ));
     let mut g = guards();
     for &page in &pages {
@@ -1128,6 +1136,7 @@ fn write_watched_range(at: usize, len: usize) -> bool {
     if len == 0 {
         return false;
     }
+    let _probe = crate::protect_probe::vm_call();
     let (mut found, mut count, mut granularity) = (0usize, 1usize, 0u32);
     // SAFETY: room for one answer; no reset, so nothing changes.
     unsafe {
@@ -1716,6 +1725,94 @@ impl Tracked {
         }
     }
 
+    /// What shaders wrote went into title memory `runs` (`(at, len)`)
+    /// through a second view of the pages (`TARPON_COPY_BACK_ALIAS`,
+    /// [`crate::alias_write`]), whose guards were not touched: every other
+    /// tracker holding the pages is marked changed, and the pages showing
+    /// the same memory elsewhere in all of them, with every guard left on.
+    /// This tracker's own bits for `runs` stay as they are: the copy it
+    /// belongs to was made equal to the pages by this very write, and a
+    /// title write (which faults into the guards) sets them as ever.
+    ///
+    /// Called twice around the write: `before` first (the trackers armed for
+    /// a page keep its bytes before the write lands), then after it (a take
+    /// that read the pages meanwhile does not keep them as clean).
+    pub(crate) fn written_aside(&self, runs: &[(usize, usize)], before: bool) {
+        self.written_aside_with(runs, before, mark_by_bytes());
+    }
+
+    /// [`Tracked::written_aside`] with `TARPON_MARK_BY_BYTES` as `exact`
+    /// says (read per call: a flip between the two calls around a write only
+    /// makes the second call mark what the first left out).
+    pub(crate) fn written_aside_with(&self, runs: &[(usize, usize)], before: bool, exact: bool) {
+        if runs.is_empty() {
+            return;
+        }
+        let mut g = guards();
+        let heaps = !before
+            && crate::prep_overlap::skip_on()
+            && runs.iter().any(|&(at, len)| {
+                len != 0 && meets_heaps(&g, at / PAGE, at.saturating_add(len).div_ceil(PAGE))
+            });
+        let mut others: Vec<usize> = Vec::new();
+        for &(at, len) in runs {
+            if len == 0 {
+                continue;
+            }
+            let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+            if g.holders.range(first..last).next().is_none()
+                && (g.alias_of.is_empty() || g.alias_of.range(first..last).next().is_none())
+            {
+                continue;
+            }
+            if !before && !g.guarding.is_empty() {
+                // A take guarding these pages meanwhile may have read them
+                // before the write: it must not clear what is marked now.
+                for (_, op) in g.guarding.range_mut(first..last) {
+                    op.skip_commit = true;
+                }
+            }
+            if !g.alias_of.is_empty() {
+                others.extend(
+                    g.alias_of
+                        .range(first..last)
+                        .flat_map(|(_, o)| o.iter().copied()),
+                );
+                if !before && !others.is_empty() {
+                    cancel_guarding_aliases(&mut g, &others);
+                }
+            }
+            let bytes = Bytes {
+                run: Some((at, at.saturating_add(len))),
+                exact,
+                whole: &[],
+            };
+            mark_changed_except(&mut g, first, last, before, &self.changed, bytes);
+            for &page in &others {
+                mark_changed(&mut g, page, page + 1, before);
+            }
+            others.clear();
+        }
+        if heaps {
+            crate::prep_overlap::host_wrote_heaps(false);
+        }
+    }
+
+    /// `TARPON_STAGING_DIRTY_WHY`: what marked this tracker since it was
+    /// last clean, as [`Why`] (the bits are cleared by the read).
+    pub(crate) fn why_take(&self) -> Why {
+        let bits = self.changed.8.swap(0, Ordering::Relaxed);
+        if bits & WHY_HIT != 0 {
+            Why::Hit
+        } else if bits & WHY_OTHER != 0 {
+            Why::Other
+        } else if bits & WHY_PAGE != 0 {
+            Why::PageOnly
+        } else {
+            Why::Unknown
+        }
+    }
+
     /// Whether page `page` (a page number) changed since it was taken.
     pub(crate) fn changed(&self, page: usize) -> bool {
         self.changed
@@ -2075,14 +2172,14 @@ fn protect_with_aliases(
             let _call_lock = per_call.then(lock_syscall);
             let _t = crate::refresh_split::time_in_refresh(crate::refresh_split::Part::Protect);
             // SAFETY: title memory; only its protection changes.
-            let ok = unsafe {
+            let ok = crate::protect_probe::timed(from, || unsafe {
                 VirtualProtect(
                     (from * PAGE) as *const _,
                     (to - from) * PAGE,
                     PAGE_READONLY,
                     &mut old,
                 ) != 0
-            };
+            });
             causes::protected(ok.then_some(to - from));
             crate::hitch::add(crate::hitch::C::ProtectCalls, 1);
             if !ok {
@@ -2091,6 +2188,7 @@ fn protect_with_aliases(
             ok
         };
         let unmapped_region = |page: usize| -> Option<usize> {
+            let _probe = crate::protect_probe::vm_call();
             // SAFETY: plain data filled in by the query.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
             // SAFETY: a valid out pointer of the right size.
@@ -2257,6 +2355,9 @@ fn protect_with_aliases(
             continue;
         }
         newly_taken.push(p);
+        if p_unmapped {
+            note_unmapped_taken(g, p);
+        }
         if p_unmapped && let Some(out) = unmapped_pages.as_deref_mut() {
             out.push(p);
         }
@@ -2327,6 +2428,7 @@ fn protect_run_pages(
 /// runtime memory (anything other than plain committed private memory, since
 /// write-watched pools are already handled by `write_watched_range`).
 fn query_runtime_region(page: usize) -> Option<(usize, usize, bool)> {
+    let _probe = crate::protect_probe::vm_call();
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
@@ -2510,24 +2612,116 @@ fn changed(g: &mut Held, first: usize, last: usize, save: bool, why: Open) -> bo
     guarded
 }
 
-/// Marks pages `[first, last)` changed in every tracker holding them,
-/// leaving their protection as it is. With `save`, before the write lands:
-/// trackers armed for a page they had taken keep its bytes.
-fn mark_changed(g: &mut Guards, first: usize, last: usize, save: bool) {
-    // `TARPON_DESCRIPTOR_STORES`: the adopted view heap, watched by no
-    // tracker, has its slots there marked (by a title store's fault: not
-    // with `TARPON_STORE_MARKS_ONLY`, `port_descriptors::marks_only`).
-    #[cfg(windows)]
-    crate::port_descriptors::pages_changed(
-        first.saturating_mul(PAGE),
-        last.saturating_mul(PAGE),
-        STORE_FAULT.with(std::cell::Cell::get),
-    );
+/// `TARPON_MARK_BY_BYTES=1` (off by default; in-run A/B switch): a write of
+/// bytes we know exactly (the copy-back's spans, [`Tracked::written_aside`],
+/// [`notify_written_runs`]) marks a texture's tracker changed only where the
+/// bytes written meet the bytes it tracks, not merely a page it holds (a
+/// page holds the end of one texture and the start of the next). Read per
+/// call, never cached. Trackers of host buffer copies and descriptor heaps,
+/// pages a write opens, pages showing the same memory elsewhere and every
+/// fault (a CPU write) stay page-granular.
+static MARK_BY_BYTES: crate::ab::Switch = crate::ab::Switch::new("TARPON_MARK_BY_BYTES");
+
+/// [`MARK_BY_BYTES`] now.
+pub(crate) fn mark_by_bytes() -> bool {
+    MARK_BY_BYTES.on()
+}
+
+/// `TARPON_STAGING_DIRTY_WHY` bits of [`Changed`]'s why field: a write
+/// whose bytes meet the tracker's, one that met only a page it holds, and
+/// a mark with no byte range (a fault, an alias, an opening, a retake).
+const WHY_HIT: u8 = 1;
+const WHY_PAGE: u8 = 2;
+const WHY_OTHER: u8 = 4;
+
+/// Why a tracker is dirty ([`Tracked::why_take`]): written bytes met its
+/// own, a write met only a page it holds, some other marking (a fault, an
+/// alias, an opening), or none seen (marked when it was made).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Why {
+    Hit = 0,
+    PageOnly = 1,
+    Other = 2,
+    Unknown = 3,
+}
+
+/// `TARPON_STAGING_DIRTY_WHY=1` (diagnostic, env only): trackers keep why
+/// they became dirty ([`Tracked::why_take`]).
+pub(crate) fn dirty_why_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("TARPON_STAGING_DIRTY_WHY"))
+}
+
+/// Marks that `TARPON_MARK_BY_BYTES` left out, since the last read of [`by_bytes_skipped`].
+static BY_BYTES_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Marks of a texture's tracker left out for bytes that missed it, taken.
+pub(crate) fn by_bytes_skipped() -> u64 {
+    BY_BYTES_SKIPPED.swap(0, Ordering::Relaxed)
+}
+
+/// Whether the bytes `[at, end)` meet those tracker `c` tracks on page `page`.
+fn run_meets(c: &Changed, page: usize, at: usize, end: usize) -> bool {
+    let (start, stop) = c.6;
+    at.max(start).max(page * PAGE) < end.min(stop).min((page + 1) * PAGE)
+}
+
+/// The bytes a marking wrote, when known: `run` is `[at, end)`; `exact`:
+/// trackers that miss them are left alone, except on the pages `whole`
+/// (sorted), which stay page-granular.
+#[derive(Clone, Copy)]
+struct Bytes<'a> {
+    run: Option<(usize, usize)>,
+    exact: bool,
+    whole: &'a [usize],
+}
+
+const NO_BYTES: Bytes<'static> = Bytes { run: None, exact: false, whole: &[] };
+
+/// The holders' loop of marking: pages `[first, last)` changed in every
+/// tracker holding them but `except`; `save`: trackers armed for a page keep
+/// its bytes first. With `bytes.exact`, a texture's tracker over a page
+/// that none of the bytes written meet is not marked: its bytes did not
+/// change.
+fn mark_holders(
+    g: &mut Guards,
+    first: usize,
+    last: usize,
+    save: bool,
+    except: Option<&Arc<Changed>>,
+    bytes: Bytes,
+) {
+    let why = dirty_why_on();
+    let mut skipped = 0u64;
     for (&page, holders) in g.holders.range(first..last) {
         for c in holders {
+            if except.is_some_and(|e| Arc::ptr_eq(c, e)) {
+                continue;
+            }
+            let kind = match bytes.run {
+                None => WHY_OTHER,
+                Some((at, end)) if run_meets(c, page, at, end) => WHY_HIT,
+                Some(_) => WHY_PAGE,
+            };
+            if kind == WHY_PAGE
+                && bytes.exact
+                && !c.3
+                && !c.7
+                && bytes.whole.binary_search(&page).is_err()
+            {
+                skipped += 1;
+                continue;
+            }
             let first_write = {
                 let mut set = c.0.lock().unwrap_or_else(|e| e.into_inner());
                 set_dirty(c.2, true);
+                if why {
+                    if set.is_empty() {
+                        c.8.store(kind, Ordering::Relaxed);
+                    } else {
+                        c.8.fetch_or(kind, Ordering::Relaxed);
+                    }
+                }
                 set.insert(page)
             };
             if first_write && save {
@@ -2537,6 +2731,48 @@ fn mark_changed(g: &mut Guards, first: usize, last: usize, save: bool) {
         #[cfg(feature = "diagnostics")]
         g.written.insert(page);
     }
+    if skipped != 0 {
+        BY_BYTES_SKIPPED.fetch_add(skipped, Ordering::Relaxed);
+    }
+}
+
+/// Marks pages `[first, last)` changed in every tracker holding them,
+/// leaving their protection as it is. With `save`, before the write lands:
+/// trackers armed for a page they had taken keep its bytes.
+fn mark_changed(g: &mut Guards, first: usize, last: usize, save: bool) {
+    mark_changed_bytes(g, first, last, save, NO_BYTES);
+}
+
+/// [`mark_changed`] for a write of known bytes ([`Bytes`]).
+fn mark_changed_bytes(g: &mut Guards, first: usize, last: usize, save: bool, bytes: Bytes) {
+    // `TARPON_DESCRIPTOR_STORES`: the adopted view heap, watched by no
+    // tracker, has its slots there marked (by a title store's fault: not
+    // with `TARPON_STORE_MARKS_ONLY`, `port_descriptors::marks_only`).
+    #[cfg(windows)]
+    crate::port_descriptors::pages_changed(
+        first.saturating_mul(PAGE),
+        last.saturating_mul(PAGE),
+        STORE_FAULT.with(std::cell::Cell::get),
+    );
+    mark_holders(g, first, last, save, None, bytes);
+}
+
+/// [`mark_changed`], except in the tracker `except`.
+fn mark_changed_except(
+    g: &mut Guards,
+    first: usize,
+    last: usize,
+    save: bool,
+    except: &Arc<Changed>,
+    bytes: Bytes,
+) {
+    #[cfg(windows)]
+    crate::port_descriptors::pages_changed(
+        first.saturating_mul(PAGE),
+        last.saturating_mul(PAGE),
+        false,
+    );
+    mark_holders(g, first, last, save, Some(except), bytes);
 }
 
 /// At each presented frame (diagnostics): counts the tracked pages written
@@ -2696,6 +2932,7 @@ pub(crate) fn allocation_len(at: usize) -> usize {
 
 /// [`title_memory_remapped`] of pages `[first, last)`, under the guard lock.
 fn remapped(g: &mut Held, first: usize, last: usize) {
+    forget_unmapped_taken(g, first, last);
     unready(g, first..last);
     // What it showed is gone already: nothing to keep.
     changed(g, first, last, false, Open::Remap);
@@ -2721,6 +2958,88 @@ fn remapped(g: &mut Held, first: usize, last: usize) {
     }
 }
 
+/// Number of entries of `Guards::unmapped_taken`, readable without the lock
+/// (the commit hook skips the lock while it is zero).
+static UNMAPPED_TAKEN: AtomicUsize = AtomicUsize::new(0);
+
+/// A tracker took page `page` as unmapped (nothing committed there).
+fn note_unmapped_taken(g: &mut Guards, page: usize) {
+    if g.unmapped_taken.insert(page) {
+        UNMAPPED_TAKEN.store(g.unmapped_taken.len(), Ordering::Relaxed);
+    }
+}
+
+/// Pages `[first, last)` are mapped or changed now: no longer "taken as
+/// unmapped".
+fn forget_unmapped_taken(g: &mut Guards, first: usize, last: usize) {
+    if g.unmapped_taken.is_empty() {
+        return;
+    }
+    let gone: Vec<usize> = g.unmapped_taken.range(first..last).copied().collect();
+    for page in gone {
+        g.unmapped_taken.remove(&page);
+    }
+    UNMAPPED_TAKEN.store(g.unmapped_taken.len(), Ordering::Relaxed);
+}
+
+/// `TARPON_COMMIT_SEEN=1` (off by default).
+fn commit_seen_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("TARPON_COMMIT_SEEN");
+        if on {
+            tracing::info!(
+                "the title committing memory a tracker took as unmapped counts as a mapping (TARPON_COMMIT_SEEN=1)"
+            );
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`commit_seen_on`] for the test on this thread.
+    pub(crate) static COMMIT_SEEN_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The title committed memory `[at, at + len)` (`XMemVirtualAlloc` with
+/// `MEM_COMMIT`, after a decommit or over a reservation). A tracker that
+/// took pages there while nothing was committed read them as zeros and
+/// could not guard them; the runtime reports mappings, not commits, so the
+/// title's first writes after the commit (a movie decoder filling planes
+/// whose textures were made over decommitted pool memory) went unseen and
+/// the textures stayed blank. With `TARPON_COMMIT_SEEN=1` those pages count
+/// as mapped now ([`title_memory_remapped`]). Pages nobody took unmapped
+/// cost one atomic load; otherwise one lookup under the guard lock.
+pub fn title_memory_committed_seen(at: usize, len: usize) {
+    #[cfg(test)]
+    let on = COMMIT_SEEN_TEST
+        .with(std::cell::Cell::get)
+        .unwrap_or_else(commit_seen_on);
+    #[cfg(not(test))]
+    let on = commit_seen_on();
+    if !on || len == 0 || UNMAPPED_TAKEN.load(Ordering::Relaxed) == 0 || !fault_tracking() {
+        return;
+    }
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    let hit = {
+        let g = guards();
+        g.unmapped_taken.range(first..last).next().is_some()
+    };
+    if hit {
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::info!(
+                at = format_args!("{at:#x}"),
+                len,
+                "TARPON_COMMIT_SEEN: memory committed over pages a tracker took as unmapped; they count as mapped"
+            );
+        }
+        title_memory_remapped(at, len);
+    }
+}
+
 /// Reports GPU shader writes into aliased title memory `[at, at + len)` so
 /// any other trackers over those pages (such as textures' staging) know they
 /// changed and re-upload on next use. Fast-paths out when no tracker or alias
@@ -2741,6 +3060,13 @@ pub(crate) fn notify_written(at: usize, len: usize) {
 /// Batched [`notify_written`] across multiple `(at, len)` runs under a single
 /// [`GUARDS`] lock hold and a single [`open_sorted_pages`] pass.
 pub(crate) fn notify_written_runs(runs: &[(usize, usize)]) {
+    notify_written_runs_with(runs, mark_by_bytes());
+}
+
+/// [`notify_written_runs`] with `TARPON_MARK_BY_BYTES` as `exact` says (only
+/// the pages that stay guarded are marked by bytes; a page opened here is
+/// marked for every holder, as its guard is gone).
+pub(crate) fn notify_written_runs_with(runs: &[(usize, usize)], exact: bool) {
     if runs.is_empty() {
         return;
     }
@@ -2815,7 +3141,14 @@ pub(crate) fn notify_written_runs(runs: &[(usize, usize)]) {
                     cancel_guarding_aliases(&mut g, &others);
                 }
             }
-            mark_changed(&mut g, first, last, false);
+            // `to_open[open_start..]` (sorted): pages opened above; every
+            // holder of one is marked, its guard being gone.
+            let bytes = Bytes {
+                run: Some((at, at.saturating_add(len))),
+                exact,
+                whole: &to_open[open_start..],
+            };
+            mark_changed_bytes(&mut g, first, last, false, bytes);
             for &page in &others {
                 mark_changed(&mut g, page, page + 1, false);
             }
@@ -3547,6 +3880,7 @@ fn install() {
         EXCEPTION_POINTERS,
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
+        let _probe = crate::protect_probe::fault();
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
         const WRITE: usize = 1;
@@ -4476,6 +4810,56 @@ pub(crate) mod tests {
         drop(t);
         // SAFETY: our reservation.
         unsafe { VirtualFree(r as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Memory the title commits after a tracker took it while reserved
+    /// (read as zeros, unguardable) is written unseen: the first take after
+    /// the commit finds nothing. With `TARPON_COMMIT_SEEN` the commit counts
+    /// as a mapping and the take copies the pages; a commit elsewhere costs
+    /// the tracker nothing.
+    #[test]
+    fn a_commit_over_pages_taken_unmapped_is_seen_only_with_the_switch() {
+        use windows_sys::Win32::System::Memory::MEM_COMMIT;
+        for on in [false, true] {
+            COMMIT_SEEN_TEST.with(|c| c.set(Some(on)));
+            // SAFETY: a reservation of ours, freed below.
+            let r = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) }
+                as usize;
+            assert_ne!(r, 0);
+            let t = track(r, 4 * PAGE, true).expect("reserved memory is tracked");
+            assert_eq!(t.take(r, r + 4 * PAGE).len(), 1, "copied once (as zeros)");
+            assert!(t.take(r, r + 4 * PAGE).is_empty());
+            // Another range committing elsewhere changes nothing here.
+            title_memory_committed_seen(r + 64 * PAGE, PAGE);
+            assert!(t.take(r, r + 4 * PAGE).is_empty());
+            // The title commits the second and third pages and writes them.
+            // SAFETY: inside our reservation.
+            let p = unsafe {
+                VirtualAlloc((r + PAGE) as *const _, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE)
+            };
+            assert_eq!(p as usize, r + PAGE);
+            title_memory_committed_seen(r + PAGE, 2 * PAGE);
+            // SAFETY: committed above.
+            unsafe { ((r + PAGE + 100) as *mut u8).write_volatile(7) };
+            let taken = t.take(r, r + 4 * PAGE);
+            if on {
+                assert_eq!(taken, [(r + PAGE, r + 3 * PAGE)], "the commit is a mapping");
+                // Guarded now: the next write is seen as any other.
+                // SAFETY: committed above.
+                unsafe { ((r + PAGE + 200) as *mut u8).write_volatile(8) };
+                let again = t.take(r, r + 4 * PAGE);
+                assert!(
+                    again.first().is_some_and(|&(a, _)| a == r + PAGE),
+                    "{again:?}"
+                );
+            } else {
+                assert!(taken.is_empty(), "the write went unseen: {taken:?}");
+            }
+            drop(t);
+            // SAFETY: our reservation.
+            unsafe { VirtualFree(r as *mut _, 0, MEM_RELEASE) };
+            COMMIT_SEEN_TEST.with(|c| c.set(None));
+        }
     }
 
     /// A kernel read into a guarded view block fails; opened first, it

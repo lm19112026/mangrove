@@ -151,6 +151,12 @@ pub struct Options {
     /// where `command` is `None`. What comes after it is left out, and the
     /// textures are taken to the states the whole frame leaves them in.
     pub until: Option<(u32, Option<u32>)>,
+    /// Cut the frame after the `n`th (from 0) command that runs a pipeline
+    /// whose name or shader hash has this text in it (`--until-dispatch
+    /// <text>[:<n>]`): [`Player::find_dispatch`] turns it into `until`, and,
+    /// with `dump` and no `dump_from`, into `dump_from` too, so that what is
+    /// dumped is what that one command wrote.
+    pub until_dispatch: Option<(String, u32)>,
     /// After the run, the textures written from `dump_from` (default: the
     /// frame's start) to the cut are written to this folder, every
     /// subresource as the host lays it out for a copy, with `index.tsv`.
@@ -194,6 +200,7 @@ impl Default for Options {
             binds_only: false,
             one_group: false,
             until: None,
+            until_dispatch: None,
             dump: None,
             dump_from: None,
             dump_ids: Vec::new(),
@@ -216,6 +223,7 @@ impl Options {
             || self.binds_only
             || self.one_group
             || self.until.is_some()
+            || self.until_dispatch.is_some()
     }
 
     /// The same without the experiments.
@@ -234,6 +242,7 @@ impl Options {
             binds_only: false,
             one_group: false,
             until: None,
+            until_dispatch: None,
             dump: None,
             ..self.clone()
         }
@@ -545,6 +554,8 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
 /// Runs a loaded capture as `options` say (those that decide how it is
 /// loaded are the ones it was loaded with).
 pub fn replay_with(player: &mut Player, options: &Options) -> Result<Vec<(String, Report)>> {
+    let resolved = player.resolve_dispatch(options)?;
+    let options = &resolved;
     let mut out = Vec::new();
     let two_sets = options.shaders_b.is_some();
     if options.compare && (options.edited() || options.shaders.is_some() || two_sets) {
@@ -2948,6 +2959,67 @@ impl Player {
         Ok(())
     }
 
+    /// Where the `n`th command (from 0) that runs a pipeline whose name or
+    /// shader hash has `text` in it lies: its list's place in the frame (as
+    /// `--listing` numbers them) and its place in that list, with the
+    /// pipeline's name.
+    pub fn find_dispatch(&self, text: &str, n: u32) -> Option<(u32, u32, String)> {
+        if text.is_empty() {
+            return None;
+        }
+        let names: HashMap<u32, String> = self
+            .frame
+            .pipelines
+            .iter()
+            .filter(|p| {
+                p.name.contains(text) || self.hashes(p).iter().any(|h| h.contains(text))
+            })
+            .map(|p| (p.id, p.name.clone()))
+            .collect();
+        let (mut place, mut seen) = (0u32, 0u32);
+        for s in &self.frame.submits {
+            for &l in s.lists.iter().filter(|&&l| l != MISSING) {
+                let mut bound = NONE;
+                for (i, c) in self.commands[l as usize].iter().enumerate() {
+                    if let Cmd::Pipeline { pso } = c {
+                        bound = *pso;
+                    }
+                    if c.runs_shaders()
+                        && let Some(name) = names.get(&bound)
+                    {
+                        if seen == n {
+                            return Some((place, i as u32, name.clone()));
+                        }
+                        seen += 1;
+                    }
+                }
+                place += 1;
+            }
+        }
+        None
+    }
+
+    /// `options`, with `--until-dispatch` turned into `until` (and `dump_from`).
+    fn resolve_dispatch(&self, options: &Options) -> Result<Options> {
+        let mut o = options.clone();
+        let Some((text, n)) = options.until_dispatch.clone() else {
+            return Ok(o);
+        };
+        let Some((list, cmd, name)) = self.find_dispatch(&text, n) else {
+            anyhow::bail!("--until-dispatch: no command number {n} runs a pipeline with {text:?} in it");
+        };
+        o.until = Some((list, Some(cmd)));
+        if o.dump.is_some() && o.dump_from.is_none() {
+            o.dump_from = Some((list, Some(cmd)));
+        }
+        let line = format!(
+            "--until-dispatch {text}:{n}: {name} at command {cmd} of list {list} (the frame is cut after it; --dump-from {list}:{cmd})"
+        );
+        eprintln!("{line}");
+        tracing::info!("{line}");
+        Ok(o)
+    }
+
     /// The frame's lists, edited: for each submission, its lists' commands.
     fn edited(&self, o: &Options, report: &mut Report, also: &HashSet<u32>) -> Vec<Vec<Vec<Cmd>>> {
         let mut skip: HashSet<u32> = self
@@ -3830,6 +3902,8 @@ impl Player {
                         l.OMSetDepthBounds(*min, *max);
                     }
                 }
+                // Builder calls: the replay's Metal builds are not wired yet (the capture only holds them).
+                Cmd::RtBuild { .. } => {}
                 Cmd::Pipeline { pso } => {
                     if let Some(p) = self.pipelines.get(pso) {
                         l.SetPipelineState(p);

@@ -99,6 +99,312 @@ pub(crate) fn mode() -> Mode {
     })
 }
 
+/// Whether a queue's wait for a landing holds the other lane's later work
+/// too (`TARPON_D3D12_CPU_WAIT_ALL_LANES`, the switch our D3D12 reads): on
+/// where `TARPON_REFRESH_BEHIND` is on, `=0` turns it off, `=1` turns it on.
+/// Without it a flight launched with a GPU wait for a landing only held its
+/// own lane, and its work on the other lane could run before the landing's
+/// refresh and copy-back (the GPU fault of the first world submissions).
+/// A landing that stages textures does that staging on the other lane,
+/// behind such a wait it could never run, so a flight that would wait for
+/// one lands it first on the CPU instead (no wait, no deadlock).
+///
+/// Decided at the first launch decision, before any such wait is encoded;
+/// where it is on by default the variable is set for our D3D12.
+pub(crate) fn lane_wide_wait() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let var = std::env::var("TARPON_D3D12_CPU_WAIT_ALL_LANES").ok();
+            let on = match var.as_deref().map(str::trim) {
+                Some("0") => false,
+                Some("1") => true,
+                _ => super::flight::refresh_behind(),
+            };
+            if on && var.as_deref().map(str::trim) != Some("1") {
+                // SAFETY: set once, before the wait that reads it in our
+                // D3D12 is encoded; the process environment is the Windows one.
+                unsafe { std::env::set_var("TARPON_D3D12_CPU_WAIT_ALL_LANES", "1") };
+                tracing::info!("TARPON_D3D12_CPU_WAIT_ALL_LANES on (TARPON_REFRESH_BEHIND is on; =0 turns it off)");
+            }
+            on
+        })
+    }
+}
+
+/// Whether our D3D12 made the staging lane (`TARPON_STAGING_LANE=1`): the
+/// texture staging copies of a landing run on a Metal queue of their own,
+/// so no wait of a flight for that landing, on either other lane, stands
+/// ahead of them. Asked each time (the lane is made with the staging queue,
+/// after the first launches): until it is there, the flights that wait for
+/// landings with staging are landed first, as without it.
+pub(crate) fn staging_lane_active() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        static CALL: OnceLock<Option<unsafe extern "system" fn() -> u32>> = OnceLock::new();
+        let call = CALL.get_or_init(|| {
+            // SAFETY: plain module queries with NUL-terminated names; the
+            // export has the signature its type names.
+            unsafe {
+                let module = GetModuleHandleA(c"d3d12.dll".as_ptr().cast());
+                if module.is_null() {
+                    return None;
+                }
+                let f = GetProcAddress(module, c"TarponStagingLane".as_ptr().cast())?;
+                Some(std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "system" fn() -> u32,
+                >(f))
+            }
+        });
+        // SAFETY: a plain query of our D3D12.
+        call.is_some_and(|f| unsafe { f() } == 1)
+    }
+}
+
+/// `TARPON_STAGING_LANE=1`, as our D3D12 reads it (the staging queue asks
+/// for the lane with a high priority).
+pub(crate) fn staging_lane_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("TARPON_STAGING_LANE"))
+}
+
+/// `TARPON_STAGING_LANE_STAGES_ONLY=1`: with the staging lane, only a
+/// landing that stages textures and has no other effect is waited for on the
+/// GPU; one with others besides is landed first (or waited for on the CPU).
+pub(crate) fn staging_stages_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("TARPON_STAGING_LANE_STAGES_ONLY"))
+}
+
+/// The highest landing a launch decided to wait for on the GPU, noted when
+/// it is decided (before the wait is encoded, [`lane_blocks_staging`]).
+static LANE_WAIT_DECIDED: AtomicU64 = AtomicU64::new(0);
+
+/// A launch decided to wait on the GPU for the landing of `value`.
+pub(crate) fn note_lane_wait(value: u64) {
+    LANE_WAIT_DECIDED.fetch_max(value, Ordering::AcqRel);
+}
+
+/// Whether texture staging can still be queued on the flight of fence value
+/// `y` (in the air): not where a flight waits on the GPU for a landing at or
+/// after `y` with the wait held on every lane (the lane-wide wait,
+/// [`lane_wide_wait`]; without the staging lane): the staging copies run at
+/// the landing of `y`, on the second lane behind that wait, which waits for
+/// that landing. True where they cannot.
+pub(crate) fn lane_blocks_staging(y: u64) -> bool {
+    lane_wide_wait()
+        && !staging_lane_active()
+        && LANE_WAIT_DECIDED.load(Ordering::Acquire) >= y
+        && GLOBAL.value() < y
+}
+
+/// `TARPON_LANDED_CPU_WAIT=1` (off by default; needs the lane-wide wait,
+/// `TARPON_ASYNC_LAUNCH=1` and `TARPON_PIPELAND=landlock`, else it does
+/// nothing): a flight behind a landing that stages textures no longer has
+/// that landing landed first by the preparing thread; its launch waits for
+/// the landing on the CPU, on the launch worker, while `tarpon-flight` lands
+/// the flights in the air. The lists reach the queue after the landing, as
+/// after a landing first (the staging copies cannot stand behind a wait that
+/// waits for them), and the preparing thread goes on with the next
+/// submission instead of standing in the landing.
+pub(crate) fn landed_cpu_wait() -> bool {
+    #[cfg(test)]
+    {
+        test_nolane()
+    }
+    #[cfg(not(test))]
+    {
+        // Read through the A/B toggle (`TARPON_AB=TARPON_LANDED_CPU_WAIT`):
+        // each launch decision sees the phase as it stands between frames.
+        static SW: crate::ab::Switch = crate::ab::Switch::new("TARPON_LANDED_CPU_WAIT");
+        static COND: OnceLock<bool> = OnceLock::new();
+        let cond = *COND.get_or_init(|| {
+            let cfg = crate::pipeland::config();
+            let on = lane_wide_wait() && super::flight::async_launch_enabled() && cfg.landlock;
+            if SW.requested() {
+                tracing::info!(
+                    on,
+                    "TARPON_LANDED_CPU_WAIT=1: a launch behind a landing that stages textures waits for it on the CPU (needs the lane-wide wait, async launch, PIPELAND=landlock)"
+                );
+            }
+            on
+        });
+        cond && SW.on()
+    }
+}
+
+/// `TARPON_STAGE_WAIT_OWN_LANE=1` (off by default; toggled by `TARPON_AB`):
+/// a flight behind a landing that stages textures on lane 1 takes its GPU
+/// wait for that landing on lane 0 alone and is committed at once, instead
+/// of landing that flight first on the CPU (`Early::InPlace`). The old
+/// protection (the other lane's later work must not run before the landing's
+/// refresh and copy-back) is kept by commit order: every later launch that
+/// would commit to lane 1 is parked until the landing is signalled
+/// (`flight::submit_launch`), and our D3D12 holds back the lane-1 waits its
+/// own commits would put ahead of the landing's staging copies. Needs the
+/// lane-wide wait (else nothing lands first), async launch, `mapwait` (a tile
+/// mapping would wait behind the wait for lane 1), no staging lane, and our
+/// D3D12's export; otherwise it does nothing.
+pub(crate) fn stage_wait_own_lane() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        static SW: crate::ab::Switch = crate::ab::Switch::new("TARPON_STAGE_WAIT_OWN_LANE");
+        static COND: OnceLock<bool> = OnceLock::new();
+        let cond = *COND.get_or_init(|| {
+            let cfg = crate::pipeland::config();
+            let on = lane_wide_wait()
+                && super::flight::async_launch_enabled()
+                && cfg.mapwait
+                && !staging_lane_active()
+                && wait_cpu_call(c"TarponQueueWaitCpuOwnLane").is_some();
+            if SW.requested() {
+                tracing::info!(
+                    on,
+                    "TARPON_STAGE_WAIT_OWN_LANE=1: a flight behind a landing that stages textures waits for it on lane 0 alone and is committed at once; launches that would commit to lane 1 park until that landing (needs the lane-wide wait, async launch, PIPELAND=mapwait, no staging lane, TarponQueueWaitCpuOwnLane)"
+                );
+            }
+            on
+        });
+        cond && SW.on()
+    }
+}
+
+/// `TARPON_NOLANE_STAGE_PARK=1` named in the environment or in `TARPON_AB`
+/// (see [`nolane_stage_park`]); read once, at startup, by the eager making
+/// of the staging queue ([`super::flight::staging_behind::init_eager`]).
+pub(crate) fn nolane_stage_park_requested() -> bool {
+    #[cfg(test)]
+    {
+        test_nolane()
+    }
+    #[cfg(not(test))]
+    {
+        NOLANE_STAGE_PARK.requested() && LANDED_CPU_WAIT_SW.requested()
+    }
+}
+
+/// Tests: `TARPON_NOLANE_STAGE_PARK` (0: off, 2: on, with
+/// `TARPON_LANDED_CPU_WAIT`; only on our D3D12 without a second lane).
+#[cfg(test)]
+pub(crate) static TEST_NOLANE_PARK: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+fn test_nolane() -> bool {
+    TEST_NOLANE_PARK.load(Ordering::Acquire) == 2
+        && super::gpu_copies::ours()
+        && !super::gpu_copies::async_queue()
+}
+
+#[cfg(not(test))]
+static NOLANE_STAGE_PARK: crate::ab::Switch = crate::ab::Switch::new("TARPON_NOLANE_STAGE_PARK");
+#[cfg(not(test))]
+static LANDED_CPU_WAIT_SW: crate::ab::Switch = crate::ab::Switch::new("TARPON_LANDED_CPU_WAIT");
+
+/// `TARPON_NOLANE_STAGE_PARK=1` (off by default; needs
+/// `TARPON_LANDED_CPU_WAIT=1`, so the lane-wide wait, async launch and
+/// `PIPELAND=landlock`; only without a second Metal lane, no
+/// `TARPON_ASYNC_QUEUE=1`, and without `TARPON_LAUNCH_HELD`): the staging
+/// copies of a landing run on a compute queue made at startup, which shares
+/// lane 0 with the host queue (our D3D12 runs the queues' command buffers in
+/// the order they were submitted). A flight behind a landing that stages
+/// textures is parked (the existing `TARPON_LANDED_CPU_WAIT` path) and only
+/// committed after the landing, so lane 0 holds, in this order: the flights
+/// in the air, the landing's staging copies, the parked flight. The
+/// preparing thread no longer stands in the landing. No GPU wait for such a
+/// landing is ever encoded (the guard [`Count::NolaneGpuWait`] counts one).
+///
+/// Read through the A/B toggle: a flip between frames is safe. With it off
+/// nothing new is queued (`staging_behind::available`); stages queued before
+/// the flip run at their landing on the queue made at startup, and a flight
+/// behind them lands them first as without the switch.
+pub(crate) fn nolane_stage_park() -> bool {
+    #[cfg(test)]
+    {
+        test_nolane()
+    }
+    #[cfg(not(test))]
+    {
+        static COND: OnceLock<bool> = OnceLock::new();
+        let cond = *COND.get_or_init(|| {
+            let on = nolane_stage_park_requested()
+                && super::gpu_copies::ours()
+                && !super::gpu_copies::async_queue()
+                && !super::held::launch_held_enabled();
+            if NOLANE_STAGE_PARK.requested() {
+                tracing::info!(
+                    on,
+                    "TARPON_NOLANE_STAGE_PARK=1: texture staging copies on lane 0 (queue made at startup); a flight behind a landing that stages parks until it (needs TARPON_LANDED_CPU_WAIT, our D3D12 without TARPON_ASYNC_QUEUE, no TARPON_LAUNCH_HELD)"
+                );
+            }
+            on
+        });
+        cond && NOLANE_STAGE_PARK.on() && landed_cpu_wait()
+    }
+}
+
+/// Waits on the CPU until the landed value of `t` reaches `value`; false
+/// where `limit` passed first (the wait is let go, as the watchdog lets a GPU
+/// wait go). The landing signals from `tarpon-flight` or a preparation.
+pub(crate) fn wait_landed(t: &Tracker, value: u64, limit: Duration) -> bool {
+    let start = Instant::now();
+    while t.value() < value {
+        if start.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_micros(50));
+    }
+    true
+}
+
+/// A parked launch waited for the landing of `value` for too long
+/// ([`super::flight::release_parked`]): the landing is taken as done, as the
+/// watchdog does for a GPU wait. An error, never part of a normal run.
+pub(crate) fn let_go(value: u64) {
+    add(Count::Forced, 1);
+    // Every thread's waits and the state of our D3D12, to name the cycle.
+    crate::hang::dump(STUCK);
+    GLOBAL.land(value);
+    tracing::error!(
+        value,
+        "TARPON_LANDED_CPU_WAIT: a landing did not come in 3 s: let go"
+    );
+}
+
+/// [`wait_landed`] on the global landing fence, counted and told on a
+/// let-go.
+pub(crate) fn cpu_wait_landed(value: u64) {
+    if GLOBAL.value() >= value {
+        add(Count::Landed, 1);
+        return;
+    }
+    add(Count::CpuWaits, 1);
+    if !wait_landed(&GLOBAL, value, STUCK) {
+        add(Count::Forced, 1);
+        GLOBAL.land(value);
+        tracing::error!(
+            value,
+            "TARPON_LANDED_CPU_WAIT: a landing did not come in {} s: let go",
+            STUCK.as_secs()
+        );
+    }
+}
+
 /// Tests: `TARPON_SPLIT_LANDED_WAIT` (0: as the environment, 1: off, 2: on).
 #[cfg(test)]
 pub(crate) static TEST_SPLIT_WAIT: std::sync::atomic::AtomicU8 =
@@ -223,9 +529,37 @@ pub(crate) enum Count {
     /// on the host queue instead (`TARPON_CUT_STAGING_WHOLE=1`).
     CutWithStages,
     CutWhole,
+    /// Launches that waited for a landing on the CPU, on the launch worker
+    /// (`TARPON_LANDED_CPU_WAIT=1`).
+    CpuWaits,
+    /// Texture stagings not queued on the newest flight because a lane-wide
+    /// GPU wait for a landing at or after it stands ahead of the staging lane.
+    StagingBlocked,
+    /// Launch jobs parked for their own landing (`TARPON_LANDED_CPU_WAIT=1`),
+    /// jobs parked only behind an earlier parked job (launches keep their
+    /// order), and the microseconds parked jobs spent parked (both kinds).
+    Parked,
+    HeldBehind,
+    ParkedUs,
+    /// Flights behind a landing that stages textures and has other effects
+    /// too, with the staging lane on.
+    StagingMixed,
+    /// `TARPON_STAGE_WAIT_OWN_LANE=1`: flights that took a GPU wait for a
+    /// landing that stages textures on lane 0 alone instead of landing it
+    /// first (decisions), the waits taken so, and the launches parked for
+    /// the lane-1 gate (jobs that would commit to lane 1 before that
+    /// landing).
+    OwnLaneDecided,
+    OwnLaneWaits,
+    OwnLaneGated,
+    /// `TARPON_NOLANE_STAGE_PARK=1`: flights parked behind a landing that
+    /// stages textures on lane 0 (no second lane), and the guard: flights
+    /// behind such a landing that were given a GPU wait instead. Must be 0.
+    NolaneParks,
+    NolaneGpuWait,
 }
 
-const COUNTS: usize = Count::CutWhole as usize + 1;
+const COUNTS: usize = Count::NolaneGpuWait as usize + 1;
 
 /// Tests: `TARPON_CUT_STAGING_WHOLE` (0: as the environment, 1: off, 2: on).
 #[cfg(test)]
@@ -309,6 +643,8 @@ struct Landed {
     /// Our D3D12's `TarponQueueWaitCpu` (`None`: D3D12's `Wait` holds on
     /// the GPU for a CPU signal there).
     ours: Option<WaitCpu>,
+    /// Our D3D12's `TarponQueueWaitCpuOwnLane` (`TARPON_STAGE_WAIT_OWN_LANE`).
+    own_lane: Option<WaitCpu>,
 }
 
 // SAFETY: D3D12 fences are free-threaded.
@@ -360,7 +696,8 @@ impl Tracker {
                     };
                 Some(Landed {
                     fence,
-                    ours: wait_cpu_call(),
+                    ours: wait_cpu_call(c"TarponQueueWaitCpu"),
+                    own_lane: wait_cpu_call(c"TarponQueueWaitCpuOwnLane"),
                 })
             })
             .as_ref()?;
@@ -405,10 +742,29 @@ impl Tracker {
         self.landed.load(Ordering::Acquire)
     }
 
+    /// The highest value the fence was signalled to (its CPU signal done:
+    /// after [`Tracker::land`] returns, it has the value landed).
+    pub(crate) fn signalled(&self) -> u64 {
+        self.signalled.load(Ordering::Acquire)
+    }
+
     /// Before a flight's lists are given to `queue`: the queue waits on the
     /// GPU until the flight of `value` has landed. False where it did not
     /// (no fence, or the queue refused it).
+    #[allow(dead_code)]
     pub(crate) fn wait(&self, host: &Host, queue: &ID3D12CommandQueue, value: u64) -> bool {
+        self.wait_on(host, queue, value, false)
+    }
+
+    /// [`Tracker::wait`], holding the queue's own lane alone where `own_lane`
+    /// (`TarponQueueWaitCpuOwnLane`; false where our D3D12 has no such call).
+    pub(crate) fn wait_on(
+        &self,
+        host: &Host,
+        queue: &ID3D12CommandQueue,
+        value: u64,
+        own_lane: bool,
+    ) -> bool {
         let Some(l) = self.fence(host) else {
             return false;
         };
@@ -416,6 +772,13 @@ impl Tracker {
         // the wait pointless.
         if self.value() >= value {
             return true;
+        }
+        if own_lane {
+            let Some(call) = l.own_lane else {
+                return false;
+            };
+            // SAFETY: our queue and fence, live.
+            return (unsafe { call(queue.as_raw(), l.fence.as_raw(), value) }) == HRESULT(0);
         }
         match l.ours {
             // SAFETY: our queue and fence, live.
@@ -451,8 +814,9 @@ fn landed_fence(host: &Host) -> Option<&'static Landed> {
     GLOBAL.fence(host)
 }
 
-/// Our D3D12's `TarponQueueWaitCpu`, where the host D3D12 is ours.
-fn wait_cpu_call() -> Option<WaitCpu> {
+/// Our D3D12's `TarponQueueWaitCpu` (or `TarponQueueWaitCpuOwnLane`), where
+/// the host D3D12 is ours.
+fn wait_cpu_call(name: &std::ffi::CStr) -> Option<WaitCpu> {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     // SAFETY: plain module queries with NUL-terminated names; the export
     // has the signature its type names.
@@ -461,7 +825,7 @@ fn wait_cpu_call() -> Option<WaitCpu> {
         if module.is_null() {
             return None;
         }
-        let call = GetProcAddress(module, c"TarponQueueWaitCpu".as_ptr().cast())?;
+        let call = GetProcAddress(module, name.as_ptr().cast())?;
         Some(std::mem::transmute::<
             unsafe extern "system" fn() -> isize,
             WaitCpu,
@@ -498,6 +862,13 @@ pub(crate) fn gpu_wait_available(host: &Host) -> bool {
 /// False where the wait was not taken (the caller has landed it first, as
 /// [`gpu_wait_available`] said); true where it was, or the flight has landed.
 pub(crate) fn gpu_wait(host: &Host, queue: &ID3D12CommandQueue, value: u64) -> bool {
+    gpu_wait_on(host, queue, value, false)
+}
+
+/// [`gpu_wait`] on the queue's own lane alone (`own_lane`,
+/// `TARPON_STAGE_WAIT_OWN_LANE=1`): the caller commits nothing else to the
+/// other lane until the landing is signalled ([`super::flight`]'s gate).
+pub(crate) fn gpu_wait_on(host: &Host, queue: &ID3D12CommandQueue, value: u64, own_lane: bool) -> bool {
     let landed_already = GLOBAL.value() >= value;
     // Step 1b (`TARPON_PIPELAND=mapwait`): announced before the wait can
     // be committed, so a tile mapping that looks under the encoder lock
@@ -505,13 +876,16 @@ pub(crate) fn gpu_wait(host: &Host, queue: &ID3D12CommandQueue, value: u64) -> b
     if !landed_already && crate::pipeland::config().mapwait {
         super::mapwait::announce(value);
     }
-    let taken = GLOBAL.wait(host, queue, value);
+    let taken = GLOBAL.wait_on(host, queue, value, own_lane);
     if landed_already && taken {
         add(Count::Landed, 1);
         return true;
     }
     if taken {
         add(Count::GpuWaits, 1);
+        if own_lane {
+            add(Count::OwnLaneWaits, 1);
+        }
         WAITED_VALUE.fetch_max(value, Ordering::AcqRel);
         watchdog();
     } else {
@@ -535,7 +909,10 @@ pub(crate) fn landed(value: u64, gpu_done: Instant) {
         return;
     }
     // Landings are in order; a value the watchdog signalled ahead stays.
-    if !GLOBAL.land(value) {
+    let raised = GLOBAL.land(value);
+    // The launches parked for this landing go on (`TARPON_LANDED_CPU_WAIT`).
+    super::flight::release_parked();
+    if !raised {
         return;
     }
     super::mapwait::moved();
@@ -578,7 +955,12 @@ fn watchdog() {
                     if last.0 != landed || last.1.is_none() {
                         last = (landed, Some(now));
                     }
+                    if stuck(waited, landed, last.1, now) {
+                        // Before the landing is let go: the state to read.
+                        crate::hang::dump(STUCK);
+                    }
                     if stuck(waited, landed, last.1, now) && GLOBAL.land(waited) {
+                        super::flight::release_parked();
                         super::mapwait::moved();
                         add(Count::Forced, 1);
                         tracing::error!(
@@ -631,7 +1013,13 @@ pub(crate) fn log(frames: f64) {
                  {:.1}, landed first for being cut {:.1} (TARPON_SPLIT_LANDED_WAIT {}); landed first for no GPU \
                  wait here {:.1}; flown on the host queue instead of the second one for a landing that stages on it {:.1}; \
                  cut flights behind a landing with staging {:.1}, flown whole instead of cut for it {:.1} \
-                 (TARPON_CUT_STAGING_WHOLE {})",
+                 (TARPON_CUT_STAGING_WHOLE {}); launches that waited for a landing on the CPU {:.1} \
+                 (TARPON_LANDED_CPU_WAIT {}); stagings not queued behind a lane-wide wait {:.1}; \
+                 launch jobs parked for their landing {:.1}, held behind a parked one {:.1}, ms parked {:.1} per frame, {:.2} per job; \
+                 flights behind a landing with stagings and other effects {:.1} (TARPON_STAGING_LANE_STAGES_ONLY {}); \
+                 flights that waited for a staging landing on lane 0 alone {:.1} (waits taken {:.1}), launches parked by the lane-1 gate {:.1} (TARPON_STAGE_WAIT_OWN_LANE {}); \
+                 TARPON_NOLANE_STAGE_PARK {}: flights parked behind a staging landing in no-lane {:.1} per frame, \
+                 GUARD flights behind a staging landing given a GPU wait in no-lane {} (must be 0)",
                 per(Count::Behind as usize),
                 per(Count::GpuWaits as usize),
                 per(Count::Landed as usize),
@@ -647,6 +1035,24 @@ pub(crate) fn log(frames: f64) {
                 per(Count::CutWithStages as usize),
                 per(Count::CutWhole as usize),
                 if cut_staging_whole() { "on" } else { "off" },
+                per(Count::CpuWaits as usize),
+                if landed_cpu_wait() { "on" } else { "off" },
+                per(Count::StagingBlocked as usize),
+                per(Count::Parked as usize),
+                per(Count::HeldBehind as usize),
+                c[Count::ParkedUs as usize] as f64 / 1e3 / frames.max(f64::MIN_POSITIVE),
+                c[Count::ParkedUs as usize] as f64
+                    / 1e3
+                    / (c[Count::Parked as usize] + c[Count::HeldBehind as usize]).max(1) as f64,
+                per(Count::StagingMixed as usize),
+                if staging_stages_only() { "on" } else { "off" },
+                per(Count::OwnLaneDecided as usize),
+                per(Count::OwnLaneWaits as usize),
+                per(Count::OwnLaneGated as usize),
+                if stage_wait_own_lane() { "on" } else { "off" },
+                if nolane_stage_park() { "on" } else { "off" },
+                per(Count::NolaneParks as usize),
+                c[Count::NolaneGpuWait as usize],
             )
         }
     };
@@ -663,9 +1069,32 @@ pub(crate) fn landed_value() -> u64 {
     GLOBAL.value()
 }
 
+/// The highest landing value the landing fence was signalled to on the CPU
+/// (what a wait on the GPU sees). After a landing's [`landed`] has returned,
+/// it has that landing's value, where the fence exists.
+pub(crate) fn signalled_value() -> u64 {
+    GLOBAL.signalled()
+}
+
 #[cfg(test)]
 mod unit {
     use super::*;
+
+    #[test]
+    fn a_cpu_wait_ends_with_the_landing_or_the_limit() {
+        let t = std::sync::Arc::new(Tracker::new());
+        assert!(wait_landed(&t, 0, Duration::from_millis(1)));
+        // Not landed: let go at the limit.
+        assert!(!wait_landed(&t, 3, Duration::from_millis(20)));
+        // Landed beside the wait.
+        let t2 = t.clone();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            t2.land(3);
+        });
+        assert!(wait_landed(&t, 3, Duration::from_secs(5)));
+        h.join().unwrap();
+    }
 
     #[test]
     fn the_switch_reads_its_modes() {

@@ -637,3 +637,145 @@ fn async_present_binds_each_framegen_snapshot_generation_to_its_own_present() {
     assert_eq!(Arc::strong_count(&owned0), 1);
     assert_eq!(Arc::strong_count(&owned1), 1);
 }
+
+/// `TARPON_PRESENT_SHOW_BEHIND`: PresentX drains all queued work, then
+/// queues its show for tarpon-submit and returns. One show at most queued,
+/// shown in order, never two at once, each after its frame's work landed
+/// (the drain); and a flip to the show on the title's own thread waits for
+/// the show queued before.
+mod show_behind {
+    use super::*;
+
+    /// How long each show takes, so that a second one running together or the
+    /// title's return before it is seen.
+    const SHOW: Duration = Duration::from_millis(150);
+
+    /// One show: frame, when it began and ended, on the title's thread or not,
+    /// and what its frame's output page held then.
+    type Seen = (usize, Instant, Instant, bool, u32);
+
+    struct Run {
+        seen: Arc<std::sync::Mutex<Vec<Seen>>>,
+        running: Arc<std::sync::atomic::AtomicUsize>,
+        most: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Run {
+        fn new() -> Self {
+            Self {
+                seen: Arc::default(),
+                running: Arc::default(),
+                most: Arc::default(),
+            }
+        }
+
+        /// PresentX of frame `n` as `queue::present` does it after its
+        /// drain: the title's lists were queued already.
+        fn present(&self, q: This, n: usize, out: &Page, behind: bool) -> Duration {
+            let title = std::thread::current().id();
+            let (seen, running, most) = (self.seen.clone(), self.running.clone(), self.most.clone());
+            let at = out.0 as usize;
+            // The drain waits for the pump lock the worker holds while it runs
+            // the show queued before, so it counts here.
+            let called = Instant::now();
+            crate::queue::drain_submit(crate::queue::Why::Present);
+            crate::queue::show_after_drain_for_test(q, behind, move |_drained| {
+                let now = running.fetch_add(1, Ordering::AcqRel) + 1;
+                most.fetch_max(now, Ordering::AcqRel);
+                let began = Instant::now();
+                // SAFETY: a leaked title page; the frame's work wrote it back.
+                let w = unsafe { (at as *const u32).read_volatile() };
+                std::thread::sleep(SHOW);
+                running.fetch_sub(1, Ordering::AcqRel);
+                seen.lock()
+                    .unwrap()
+                    .push((n, began, Instant::now(), std::thread::current().id() == title, w));
+            });
+            called.elapsed()
+        }
+    }
+
+    fn frames(pattern: &[bool]) -> (Run, Vec<Duration>, Vec<u64>) {
+        let _mode = ModeGuard::new(true, true);
+        settled();
+        let (q, _f) = make_queue_and_fence();
+        let depth = 2;
+        let slots: Vec<Page> = (0..depth).map(|_| title_page()).collect();
+        let outs: Vec<Page> = (0..pattern.len()).map(|_| title_page()).collect();
+        let run = Run::new();
+        let mut returned = Vec::new();
+        let mut ahead = Vec::new();
+        write(&slots[0], value(0));
+        for (n, &behind) in pattern.iter().enumerate() {
+            let list = frame_list(&slots[n % depth], &outs[n]);
+            queue_execute(q, &[list]);
+            returned.push(run.present(q, n, &outs[n], behind));
+            let p = crate::queue::presents_for_test();
+            ahead.push(p[0] - p[2]);
+            write(&slots[(n + 1) % depth], value(n + 1));
+        }
+        assert!(all_shown(), "a queued show never ran");
+        (run, returned, ahead)
+    }
+
+    /// Every show was seen once, in frame order, none running with another,
+    /// each after its frame's work landed (the drain) and before the next
+    /// began.
+    fn check(run: &Run, pattern: &[bool]) {
+        let seen = run.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), pattern.len());
+        for (i, &(n, _, _, title, w)) in seen.iter().enumerate() {
+            assert_eq!(n, i, "shows out of order");
+            assert_eq!(title, !pattern[i], "frame {n} shown on the wrong thread");
+            assert_eq!(w, value(n), "frame {n} was shown before its work landed");
+        }
+        for pair in seen.windows(2) {
+            assert!(pair[1].1 >= pair[0].2, "two shows ran together: {pair:?}");
+        }
+        assert_eq!(run.most.load(Ordering::Acquire), 1, "two shows at once");
+    }
+
+    #[test]
+    fn the_title_returns_before_the_show_and_one_show_is_queued_at_most() {
+        let Some(_) = host() else {
+            return;
+        };
+        let pattern = [true; 6];
+        let (run, returned, ahead) = frames(&pattern);
+        check(&run, &pattern);
+        assert!(ahead.iter().all(|&a| a <= 1), "more than one show queued: {ahead:?}");
+        // The first PresentX returned long before its show ended (the next ones
+        // wait for the show before, so only the first is bound by nothing).
+        assert!(returned[0] < SHOW * 3 / 4, "the title waited for its own show: {:?}", returned);
+    }
+
+    #[test]
+    fn a_flip_to_the_title_thread_waits_for_the_queued_show() {
+        let Some(_) = host() else {
+            return;
+        };
+        for pattern in [
+            [true, true, false, false, true, false],
+            [true, false, true, false, true, false],
+            [false, true, false, false, true, true],
+        ] {
+            let (run, _returned, _ahead) = frames(&pattern);
+            check(&run, &pattern);
+        }
+    }
+
+    #[test]
+    fn the_next_present_waits_for_the_show_before_before_it_queues_its_own() {
+        let Some(_) = host() else {
+            return;
+        };
+        let pattern = [true; 4];
+        let (run, returned, _) = frames(&pattern);
+        check(&run, &pattern);
+        // From the second on, a PresentX had to wait for the show before (150 ms,
+        // less the time since it was queued).
+        for (n, r) in returned.iter().enumerate().skip(1) {
+            assert!(*r >= SHOW / 4, "present {n} did not wait for the show before: {r:?}");
+        }
+    }
+}

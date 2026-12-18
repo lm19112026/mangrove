@@ -316,6 +316,7 @@ struct Ui {
     swallow_up: bool,
     stats: Option<HudStats>,
     sys: SysSample,
+    info: Vec<model::InfoRow>,
     machine: Machine,
 }
 
@@ -482,7 +483,7 @@ impl Ui {
             add(root, graph_host);
             let mut lines = Vec::new();
             for &(id, _) in &model::LINES {
-                let l = label(id == model::Id::Slowest);
+                let l = label(id == model::Id::Slowest || id.is_info());
                 add(root, l);
                 lines.push((id, l));
             }
@@ -526,6 +527,7 @@ impl Ui {
                 swallow_up: false,
                 stats: None,
                 sys: SysSample::default(),
+                info: Vec::new(),
                 machine,
             };
             ui.render();
@@ -551,6 +553,7 @@ impl Ui {
             self.stats.as_ref(),
             &self.sys,
             &self.machine,
+            &self.info,
             self.opts.full,
         );
         let g = self.geo.clone();
@@ -709,11 +712,12 @@ impl Ui {
     }
 
     /// New figures.
-    fn update(&mut self, stats: Option<HudStats>, sys: SysSample) {
+    fn update(&mut self, stats: Option<HudStats>, sys: SysSample, info: Vec<model::InfoRow>) {
         if stats.is_some() {
             self.stats = stats;
         }
         self.sys = sys;
+        self.info = info;
         self.render();
     }
 
@@ -830,10 +834,10 @@ fn finish(pool: *mut c_void, outcome: Attach) -> Attach {
 }
 
 /// New figures for the panel, if there is one; `true` if there was.
-pub fn update(stats: Option<HudStats>, sys: SysSample) -> bool {
+pub fn update(stats: Option<HudStats>, sys: SysSample, info: Vec<model::InfoRow>) -> bool {
     with_ui(|u| match u {
         Some(ui) => {
-            ui.update(stats, sys);
+            ui.update(stats, sys, info);
             true
         }
         None => false,

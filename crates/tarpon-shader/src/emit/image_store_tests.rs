@@ -144,6 +144,8 @@ fn lower(native: &NativeProgram) -> Result<HostShader, ShaderError> {
         halves_wide_meet: false,
         halves_free_flow: false,
         halves_exchange: 0,
+        depth_bounds: false,
+        halves_paired: false,
         native,
         p: &p,
         st: &st,

@@ -142,7 +142,7 @@ enum Event {
 
 static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 
-fn qpc_ms_now() -> f64 {
+pub(crate) fn qpc_ms_now() -> f64 {
     #[cfg(windows)]
     {
         static FREQ: OnceLock<f64> = OnceLock::new();
@@ -163,7 +163,7 @@ fn qpc_ms_now() -> f64 {
 
 /// `Instant`s as QPC milliseconds: both clocks are read once now, and each
 /// instant is placed by its distance from that now.
-fn to_qpc(now_qpc: f64, now: Instant, t: Instant) -> f64 {
+pub(crate) fn to_qpc(now_qpc: f64, now: Instant, t: Instant) -> f64 {
     now_qpc - now.saturating_duration_since(t).as_secs_f64() * 1e3
 }
 

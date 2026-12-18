@@ -139,7 +139,7 @@ use super::*;
 
 /// How many times a half polls the other's words at a site before it
 /// reads the other's lanes as absent.
-pub(super) const MEET_SPINS: u32 = 1 << 20;
+pub(super) const MEET_SPINS: u32 = if cfg!(test) { 1 << 14 } else { 1 << 20 };
 
 /// An exchange between the halves of a console wave at a divergent site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -554,7 +554,7 @@ impl Lower<'_> {
 
     /// A group-shared memory fence, with no sync: allowed where the lanes
     /// of the group are not all together.
-    fn meet_fence(&mut self, at: usize) {
+    pub(super) fn meet_fence(&mut self, at: usize) {
         let mode = self.s.m.i32(8);
         let void = self.s.t.void;
         self.s

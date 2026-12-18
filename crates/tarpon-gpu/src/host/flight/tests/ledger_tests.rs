@@ -749,3 +749,37 @@ fn pipeland2_shown_a_copy_showing_the_flights_write_is_refreshed_by_its_landing(
 fn pipeland2_shown_negative_control_without_the_refresh_reads_stale() {
     shown(Shown::Broken);
 }
+
+#[test]
+fn shown_untracked_free_decision_keeps_every_tracked_or_new_copy() {
+    // Nothing tracked shows the pages and no copy came or went: nothing is pending.
+    assert!(!shown_pending_decision(0, 7, 7));
+    // A tracked copy's refresh is queued: pending, as before.
+    assert!(shown_pending_decision(1, 7, 7));
+    assert!(shown_pending_decision(3, 7, 9));
+    // A copy made or dropped since the look could be passed by as clean: pending.
+    assert!(shown_pending_decision(0, 7, 8));
+}
+
+#[test]
+fn shown_untracked_free_changes_only_a_look_that_queued_no_copy() {
+    let set = |queued: u64, generation: u64| {
+        SHOWN_QUEUED.with(|c| *c.borrow_mut() = Some(Writes::default()));
+        SHOWN_QUEUED_COPIES.with(|c| c.set(queued));
+        SHOWN_QUEUED_GENERATION.with(|c| c.set(generation));
+    };
+    let now = crate::shadow::generation();
+    for (switch, queued, generation, pending) in [
+        (1u8, 0u64, now, true),  // off: any queued look is pending (as before)
+        (2, 0, now, false),      // on, no tracked copy, no new copy
+        (2, 2, now, true),       // on, two tracked copies queued
+        (2, 0, now.wrapping_sub(1), true), // on, a copy made since the look
+    ] {
+        TEST_SHOWN_FREE.store(switch, Ordering::Release);
+        set(queued, generation);
+        assert_eq!(shown_pending(), pending, "switch {switch}, queued {queued}");
+    }
+    TEST_SHOWN_FREE.store(0, Ordering::Release);
+    SHOWN_QUEUED.with(|c| c.borrow_mut().take());
+    assert!(!shown_pending(), "no look queued: nothing pending");
+}

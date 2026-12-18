@@ -35,7 +35,8 @@
 //!   `TARPON_RENDER_SCALE` replaces that constant (Series X; run res-4 at
 //!   1.0). FidelityFX's (+0x28ef680, Series S) multiplies by 1.0 on Series X,
 //!   2/3 on Series S, picked at +0x28ef6a4; `TARPON_FFX_SCALE` puts its
-//!   own there for both (1/3: 1280x720 for 4K). More pixels rendered than
+//!   own there for both (1/3: 1280x720 for 4K; above 1.0 the title
+//!   supersamples, `TARPON_SUPERSAMPLE`). More pixels rendered than
 //!   the console's (2560x1440 on Series X) need the title's render target
 //!   pool and its shared target pages made larger ([`crate::target_pool`]),
 //!   which follow the scale asked. At 0.5 on Series S FidelityFX's jitter
@@ -183,17 +184,53 @@ pub fn parse_render_scale(spec: &str) -> Option<f32> {
         .filter(|s| (0.5..=1.0).contains(s))
 }
 
-/// `TARPON_FFX_SCALE=<s>`, 1/3 to 1.0, as a decimal or a fraction (`1/3`:
+/// The largest render scale: twice the output's width and height (7680x4320
+/// for 3840x2160), supersampling ([`asked_supersample`]).
+pub const MAX_SCALE: f32 = 2.0;
+
+/// `TARPON_FFX_SCALE=<s>`, 1/3 to 2.0, as a decimal or a fraction (`1/3`:
 /// 1280x720 for 3840x2160; the title truncates, so 0.333 gives 1278x719):
 /// FidelityFX's render scale on either console (1.0 on Series X, 2/3 on
-/// Series S without it). `None` if unset or out of range (said why).
+/// Series S without it). Above 1.0 the title renders more pixels than the
+/// output has and Tarpon's FidelityFX brings them down (supersampling: see
+/// [`asked_supersample`]). `TARPON_SUPERSAMPLE`, if set, is the scale instead.
+/// `None` if unset or out of range (said why).
 pub fn asked_ffx_scale() -> Option<f32> {
-    let spec = std::env::var("TARPON_FFX_SCALE").ok()?;
-    let scale = parse_ffx_scale(&spec);
+    let own = std::env::var("TARPON_FFX_SCALE").ok().and_then(|spec| {
+        let scale = parse_ffx_scale(&spec);
+        if scale.is_none() {
+            eprintln!("Tarpon: TARPON_FFX_SCALE={spec}: expected 1/3 to 2.0, e.g. 1/3 or 0.5");
+        }
+        scale
+    });
+    match (asked_supersample(), own) {
+        (Some(s), Some(o)) if (s - o).abs() > 1e-6 => {
+            eprintln!("Tarpon: TARPON_SUPERSAMPLE={s} and TARPON_FFX_SCALE={o}: the first is used");
+            Some(s)
+        }
+        (Some(s), _) => Some(s),
+        (None, own) => own,
+    }
+}
+
+/// `TARPON_SUPERSAMPLE=<s>`, 1.0 to 2.0 (decimal or fraction; 1.2: 4608x2592
+/// for 3840x2160, 1.5: 5760x3240, 2: 7680x4320): the title renders `s` times
+/// the output's width and height (it is FidelityFX's render scale, as
+/// `TARPON_FFX_SCALE`), the targets' pools follow ([`crate::target_pool`]),
+/// and Tarpon's FidelityFX runs MetalFX's temporal scaler 1:1 at that size and
+/// brings the picture down to the output with an exact area filter. Off
+/// (unset): nothing changes. `None` if unset or out of range (said why).
+pub fn asked_supersample() -> Option<f32> {
+    let spec = std::env::var("TARPON_SUPERSAMPLE").ok()?;
+    let scale = parse_supersample(&spec);
     if scale.is_none() {
-        eprintln!("Tarpon: TARPON_FFX_SCALE={spec}: expected 1/3 to 1.0, e.g. 1/3 or 0.5");
+        eprintln!("Tarpon: TARPON_SUPERSAMPLE={spec}: expected 1.0 to 2.0, e.g. 1.5 or 3/2");
     }
     scale
+}
+
+pub fn parse_supersample(spec: &str) -> Option<f32> {
+    parse_ffx_scale(spec).filter(|s| *s >= 1.0 - 1e-6)
 }
 
 pub fn parse_ffx_scale(spec: &str) -> Option<f32> {
@@ -202,7 +239,7 @@ pub fn parse_ffx_scale(spec: &str) -> Option<f32> {
         Some((a, b)) => a.trim().parse::<f32>().ok()? / b.trim().parse::<f32>().ok()?,
         None => spec.parse::<f32>().ok()?,
     };
-    (scale.is_finite() && (1.0 / 3.0 - 1e-6..=1.0).contains(&scale)).then_some(scale)
+    (scale.is_finite() && (1.0 / 3.0 - 1e-6..=MAX_SCALE + 1e-6).contains(&scale)).then_some(scale)
 }
 
 /// `TARPON_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX).
@@ -587,6 +624,12 @@ pub unsafe fn apply_asked(base: usize, size: usize, series_s: bool) {
     // pool (a 3840x2160 render stopped at the title's out-of-memory
     // breakpoint).
     let render = render_size(output, upscaler, own, ffx, series_s);
+    // The native HUD's picture row says what was asked.
+    let shown = match output {
+        Asked::Size(size) => size,
+        Asked::Title => MODES[MODES.len() - 1],
+    };
+    tarpon_core::hud_facts::note_asked_resolution(shown, render, upscaler, own, ffx);
     // SAFETY: the caller's promise.
     unsafe { crate::target_pool::apply_asked(base, size, series_s, render) };
 }
@@ -611,6 +654,15 @@ mod tests {
         assert_eq!(parse_ffx_scale("2/3"), Some(2.0 / 3.0));
         assert_eq!(parse_ffx_scale("1"), Some(1.0));
         assert_eq!(parse_ffx_scale("0.25"), None);
+        // Above 1.0, up to twice the output (supersampling).
+        assert_eq!(parse_ffx_scale("1.5"), Some(1.5));
+        assert_eq!(parse_ffx_scale("2"), Some(2.0));
+        assert_eq!(parse_ffx_scale("3/2"), Some(1.5));
+        assert_eq!(parse_ffx_scale("2.5"), None);
+        assert_eq!(parse_supersample("1.2"), Some(1.2));
+        assert_eq!(parse_supersample("1"), Some(1.0));
+        assert_eq!(parse_supersample("0.9"), None);
+        assert_eq!(parse_supersample("4"), None);
         assert_eq!(parse_ffx_scale("1/0"), None);
         assert_eq!(parse_ffx_scale("x"), None);
     }
@@ -638,6 +690,25 @@ mod tests {
     /// own scale (1.0 on Series X, 2/3 on Series S) or the one
     /// `TARPON_FFX_SCALE` patches in, the title's own upscaler at 2/3 and
     /// above, and the title's own output size.
+    /// Supersampling: FidelityFX's scale above 1.0 renders more than the
+    /// output, truncated as the title does, and the code for it is the same
+    /// `mov eax, imm32`.
+    #[test]
+    fn supersampling_renders_more_than_the_output() {
+        let four_k = Asked::Size((3840, 2160));
+        for (scale, size) in [
+            (1.2f32, (4608, 2592)),
+            (1.5, (5760, 3240)),
+            (2.0, (7680, 4320)),
+        ] {
+            assert_eq!(render_size(four_k, Some(7), None, Some(scale), false), size);
+            let code = ffx_scale_code(scale);
+            assert_eq!(code.len(), FFX_SCALE.bytes.len());
+            assert_eq!(code[0], 0xb8);
+            assert_eq!(code[1..5], scale.to_bits().to_le_bytes());
+        }
+    }
+
     #[test]
     fn the_render_size_follows_the_upscaler_and_its_scale() {
         let four_k = Asked::Size((3840, 2160));

@@ -210,6 +210,10 @@ pub fn track(
                 Ok(())
             };
             match &inst.fields {
+                // A traversal replaced by a ray query: the host binds the structure at a fixed slot.
+                Fields::Image { .. }
+                    if crate::rtlower::is_query(inst.name())
+                        || crate::rtcand::is_candidate_op(inst.name()) => {}
                 Fields::Image { rsrc, .. } if inst.name().starts_with("image_bvh") => {
                     if let Some(source) = t.bvh_descriptor(inst, rsrc).map_err(fail)? {
                         out.descriptors.push(Descriptor {
