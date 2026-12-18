@@ -175,6 +175,7 @@ fn take_packet(ri: &RAWINPUT) {
     }
     // SAFETY: the type says it is a mouse packet.
     let m = unsafe { ri.data.mouse };
+    // SAFETY: the same union is read as its button-flags view, which every mouse packet fills.
     let m_bits = unsafe { m.Anonymous.Anonymous };
     let flags = m_bits.usButtonFlags;
     for (down, up, bit) in [

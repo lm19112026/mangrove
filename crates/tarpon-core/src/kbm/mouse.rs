@@ -181,7 +181,7 @@ mod tests {
             let (dx, dy) = ((rng.next() % 41) as i32 - 20, (rng.next() % 41) as i32 - 20);
             m.add(dx, dy);
             sent = (sent.0 + i64::from(dx), sent.1 + i64::from(dy));
-            if rng.next() % 17 == 0 {
+            if rng.next().is_multiple_of(17) {
                 now += 8_000 + rng.next() % 150_000;
                 let (x, y) = m.take(&last, now);
                 got = (got.0 + i64::from(x), got.1 + i64::from(y));

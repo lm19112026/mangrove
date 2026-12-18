@@ -3092,9 +3092,9 @@ mod tests {
         let hub = Hub::new(Box::new(NoKbm(Arc::clone(&host))));
         assert!(hub.state().kbm.is_none());
         let sequence: [&[u8]; 6] = [
-            &[b'W'],
+            b"W",
             &[b'W', b'D', 0x0D],
-            &[b'Z', b'L', b'I'],
+            b"ZLI",
             &[],
             &[0x1B, 0x09, b'C'],
             &[b'Q', b'E', b'F', b'H', 0x26],
