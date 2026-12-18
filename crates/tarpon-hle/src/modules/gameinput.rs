@@ -26,6 +26,11 @@ use crate::{HleExport, HleModule};
 mod bridge;
 #[path = "gameinput_filter.rs"]
 mod filter;
+#[path = "gameinput_kbm.rs"]
+mod kbm_input;
+#[cfg(windows)]
+#[path = "gameinput_mouse.rs"]
+mod mouse_input;
 #[path = "gameinput_overlay.rs"]
 mod overlay_input;
 
@@ -139,6 +144,22 @@ pub(crate) struct KeyState {
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
+/// What the host says for keyboard and mouse play (`TARPON_KBM`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct KbmHost {
+    /// The game window is the active window.
+    pub(crate) focused: bool,
+    /// Mouse buttons held (left 1, right 2, middle 4, x1 8, x2 16).
+    pub(crate) buttons: u8,
+    /// Wheel notches since the last poll, up positive.
+    pub(crate) wheel: i32,
+    /// Mouse counts for the stick form since the last poll.
+    pub(crate) dx: i32,
+    pub(crate) dy: i32,
+    /// The cursor is over the window's picture.
+    pub(crate) cursor_inside: bool,
+}
+
 /// Host input, or a fake in tests.
 pub(crate) trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
@@ -149,6 +170,11 @@ pub(crate) trait Source: Send {
     #[cfg(any(test, feature = "diagnostics"))]
     fn scripted_keys(&mut self) -> Vec<KeyState> {
         Vec::new()
+    }
+    /// Mouse, focus and window for keyboard and mouse play; asked only
+    /// while it is on. `None`: the host has none.
+    fn kbm(&mut self) -> Option<KbmHost> {
+        None
     }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
@@ -210,6 +236,38 @@ pub(crate) fn xinput_pad(buttons: u16, left: u8, right: u8, sticks: [i16; 4]) ->
         right_x: stick(sticks[2]),
         right_y: stick(sticks[3]),
     }
+}
+
+/// The cursor of keyboard and mouse play: grabbed (`true`) or freed. On the
+/// host it clips the pointer to the window; elsewhere there is none.
+/// Whether the cursor is as asked afterwards.
+fn kbm_cursor(grab: bool) -> bool {
+    #[cfg(windows)]
+    {
+        mouse_input::set_capture(grab);
+        mouse_input::captured() == grab
+    }
+    #[cfg(not(windows))]
+    !grab
+}
+
+/// Frees the cursor if keyboard and mouse play grabbed it (quit, a closing
+/// window). Costs nothing when it never did.
+pub(crate) fn release_cursor() {
+    #[cfg(windows)]
+    if tarpon_core::kbm::enabled() {
+        mouse_input::release_all();
+    }
+}
+
+/// Whether keyboard and mouse play holds the cursor (the window hides it).
+pub(crate) fn cursor_grabbed() -> bool {
+    #[cfg(windows)]
+    {
+        tarpon_core::kbm::enabled() && mouse_input::captured()
+    }
+    #[cfg(not(windows))]
+    false
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
@@ -464,6 +522,11 @@ struct State {
     running: Vec<(u64, ThreadId)>,
     /// Opt-in input latch and stick deadzone filters.
     filter: filter::InputFilter,
+    /// Keyboard and mouse play; `None` (always, with `TARPON_KBM` off).
+    kbm: Option<kbm_input::Kbm>,
+    /// A grab or free of the cursor the last poll asked for, taken by the
+    /// poll thread after it let go of the state.
+    kbm_cursor: Option<bool>,
 }
 
 /// When the input poll in progress began, in [`START`] milliseconds (0:
@@ -494,6 +557,13 @@ fn poll_stuck(started: u64, now: u64, warned: u64) -> u64 {
     warned
 }
 
+/// A poll stuck for this long frees the cursor (keyboard and mouse play).
+const CURSOR_FREE_AFTER_MS: u64 = 3000;
+
+fn poll_stuck_frees_cursor(started: u64, now: u64) -> bool {
+    started != 0 && now >= started && now - started >= CURSOR_FREE_AFTER_MS
+}
+
 pub struct Hub {
     object: Object,
     devices: [Device; DEVICES],
@@ -506,6 +576,10 @@ pub struct Hub {
     /// xinput waiting on its HID read; the boat-start freeze of 13 Dec).
     rumbler: Rumbler,
     state: Mutex<State>,
+    /// Keyboard and mouse play is on: the poll asks the source for it.
+    kbm_on: std::sync::atomic::AtomicBool,
+    /// The controls file's watcher; only the poll thread takes it.
+    kbm_file: Mutex<Option<kbm_input::KbmFile>>,
     /// A device callback returned.
     returned: Condvar,
 }
@@ -520,7 +594,18 @@ static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 /// Microseconds, the clock of every timestamp we hand out.
 fn now() -> u64 {
+    #[cfg(test)]
+    if let Some(t) = TEST_CLOCK.with(std::cell::Cell::get) {
+        return t;
+    }
     START.elapsed().as_micros() as u64
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own clock (µs), set with `at`; unset, the real one. Per
+    /// thread, so tests that run side by side do not see each other's.
+    static TEST_CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 impl Hub {
@@ -540,8 +625,12 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
                 filter: filter::InputFilter::default(),
+                kbm: None,
+                kbm_cursor: None,
             }),
             returned: Condvar::new(),
+            kbm_on: std::sync::atomic::AtomicBool::new(false),
+            kbm_file: Mutex::new(None),
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
         unsafe {
@@ -564,6 +653,11 @@ impl Hub {
             super::gameinput_script::wrap(source),
         )));
         hub.state().filter = filter::InputFilter::from_env();
+        if let Some((kbm, file)) = kbm_input::Kbm::from_env() {
+            hub.state().kbm = Some(kbm);
+            *lock(&hub.kbm_file) = Some(file);
+            hub.kbm_on.store(true, Ordering::Release);
+        }
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -583,6 +677,11 @@ impl Hub {
                     let now = START.elapsed().as_millis() as u64;
                     let started = POLL_STARTED.load(Ordering::Acquire);
                     warned = poll_stuck(started, now, warned);
+                    // A poll stuck in the host leaves the cursor clipped with
+                    // nobody to free it: free it ourselves (idempotent).
+                    if poll_stuck_frees_cursor(started, now) {
+                        release_cursor();
+                    }
                 }
             });
         hub
@@ -594,16 +693,55 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, scripted) = {
+        let kbm_on = self.kbm_on.load(Ordering::Acquire);
+        // The controls file is read here, with no lock held: a title thread
+        // waits for the state lock to read the pad.
+        let fresh = if kbm_on {
+            lock(&self.kbm_file).as_mut().and_then(|f| f.check())
+        } else {
+            None
+        };
+        let (pads, keys, scripted, host) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             #[cfg(any(test, feature = "diagnostics"))]
             let scripted = source.scripted_keys();
             #[cfg(not(any(test, feature = "diagnostics")))]
             let scripted: [KeyState; 0] = [];
-            (pads, source.keys(), scripted)
+            let keys = source.keys();
+            // Asked only while keyboard and mouse play is on.
+            let host = if kbm_on { source.kbm() } else { None };
+            (pads, keys, scripted, host)
         };
-        let events = self.state().poll(&self.devices, pads, keys, &scripted);
+        let (events, cursor, report) = {
+            let mut state = self.state();
+            let events = state.poll(&self.devices, pads, keys, &scripted, host, fresh);
+            let report = state.kbm.as_mut().and_then(|k| k.take_report());
+            (events, state.kbm_cursor.take(), report)
+        };
+        // Logged here, after the state lock was let go.
+        if let Some(report) = report {
+            report.log();
+        }
+        if let Some(grab) = cursor
+            && !kbm_cursor(grab)
+            && grab
+            && let Some(kbm) = self.state().kbm.as_mut()
+        {
+            // The window was not ours to clip: the next click tries again.
+            kbm.grab_failed();
+        }
+        // The cursor was freed behind the engine's back (a stuck poll's
+        // watch, the title): the engine must know, or the next click would
+        // not grab again.
+        #[cfg(windows)]
+        if cursor.is_none()
+            && kbm_on
+            && !cursor_grabbed()
+            && let Some(kbm) = self.state().kbm.as_mut()
+        {
+            kbm.grab_failed();
+        }
         self.deliver(events);
     }
 
@@ -649,6 +787,8 @@ impl State {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         scripted: &[KeyState],
+        host: Option<KbmHost>,
+        fresh: Option<tarpon_core::kbm::bindings::Settings>,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
@@ -669,12 +809,43 @@ impl State {
         merge_scripted(&mut pads, scripted);
         #[cfg(not(any(test, feature = "diagnostics")))]
         let _ = (&mut pads, scripted);
+        // Keyboard and mouse play: the virtual pad joins the first connected
+        // pad, or is the stand-in pad's reading below.
+        let mut kbm_pad = None;
+        if let Some(kbm) = self.kbm.as_mut() {
+            let host = host.unwrap_or_default();
+            if let Some(settings) = &fresh {
+                kbm.set_settings(settings);
+            }
+            let (pad, cursor) = kbm.poll(now, &keys, host, tarpon_core::overlay::menu_open());
+            if !kbm.active() {
+                // Focus lost, F10, Command: no unread press or trigger peak
+                // survives into the title's next reading.
+                self.filter.reset_kbm(now);
+            }
+            if cursor.is_some() {
+                self.kbm_cursor = cursor;
+            }
+            let pad = self.filter.latch_kbm(pad, now);
+            if let Some(first) = pads.iter_mut().flatten().next() {
+                *first = kbm_input::to_pad(tarpon_core::kbm::pad::merge(
+                    kbm_input::from_pad(*first),
+                    kbm_input::from_pad(pad),
+                ));
+            } else {
+                kbm_pad = Some(pad);
+            }
+        }
         let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
             let pad = self.filter.latch(slot, pad, now);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         let fallback = (!any_pad).then(|| {
+            // Keyboard and mouse play replaces the stand-in pad's key table.
+            if self.kbm.is_some() {
+                return kbm_pad.unwrap_or_default();
+            }
             let base = fallback(&keys);
             #[cfg(any(test, feature = "diagnostics"))]
             if !scripted.is_empty() {
@@ -692,6 +863,17 @@ impl State {
         );
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
+    }
+
+    /// The title was handed a reading of device `index`.
+    fn handed(&mut self, index: usize, now: u64) {
+        self.filter.handed(index, now);
+        if index != KEYBOARD
+            && let Some(kbm) = self.kbm.as_mut()
+        {
+            kbm.handed();
+            self.filter.handed_kbm(now);
+        }
     }
 
     /// Records a device's state: a reading when it changed, callbacks when
@@ -875,7 +1057,7 @@ extern "system" fn current_reading(
     if hr == S_OK
         && let Some(index) = handed
     {
-        state.filter.handed(index, now());
+        state.handed(index, now());
     }
     hr
 }
@@ -971,7 +1153,7 @@ extern "system" fn temporal_reading(
     let hr = hand(out, history.iter().rev().find(|r| r.timestamp <= time));
     // Reading an older snapshot does not acknowledge the pending latch.
     if hr == S_OK && reads_latest {
-        state.filter.handed(index, now());
+        state.handed(index, now());
     }
     hr
 }
@@ -2380,6 +2562,40 @@ mod host {
             down.into_iter().map(key_state).collect()
         }
 
+        fn kbm(&mut self) -> Option<KbmHost> {
+            use tarpon_core::kbm::{mouse::clock_us, mouse::mouse};
+            mouse_input::start();
+            let focused = focused();
+            let live = focused && !tarpon_core::overlay::menu_open();
+            let grabbed = mouse_input::captured();
+            if grabbed && live {
+                mouse_input::maintain();
+            }
+            let now = clock_us();
+            let (dx, dy) = if grabbed && live {
+                static LAST: AtomicU64 = AtomicU64::new(0);
+                mouse().take(&LAST, now)
+            } else {
+                if !grabbed || !live {
+                    mouse().discard();
+                }
+                (0, 0)
+            };
+            let wheel = mouse().take_wheel();
+            if focused {
+                // A button released outside the window is not held.
+                mouse_input::resync_buttons();
+            }
+            Some(KbmHost {
+                focused,
+                buttons: if focused { mouse().buttons() } else { 0 },
+                wheel: if live { wheel } else { 0 },
+                dx,
+                dy,
+                cursor_inside: focused && mouse_input::cursor_inside(),
+            })
+        }
+
         #[cfg(any(test, feature = "diagnostics"))]
         fn scripted_keys(&mut self) -> Vec<KeyState> {
             #[cfg(feature = "diagnostics")]
@@ -2494,6 +2710,7 @@ mod tests {
         keys: Vec<KeyState>,
         scripted: Vec<KeyState>,
         rumble: Vec<(usize, u16, u16)>,
+        kbm: Option<KbmHost>,
     }
 
     struct Fake(Arc<Mutex<FakeHost>>);
@@ -2507,6 +2724,9 @@ mod tests {
         }
         fn scripted_keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().scripted.clone()
+        }
+        fn kbm(&mut self) -> Option<KbmHost> {
+            self.0.lock().unwrap().kbm
         }
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
@@ -2819,6 +3039,225 @@ mod tests {
         release(r);
         // A keyboard reading is no gamepad reading.
         assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
+    }
+
+    /// A key with the scan code of its physical place (US names).
+    fn scan(scan_code: u32, virtual_key: u8) -> KeyState {
+        KeyState {
+            scan_code,
+            virtual_key,
+            ..Default::default()
+        }
+    }
+
+    fn kbm_hub(host_kbm: KbmHost) -> (&'static Hub, Arc<Mutex<FakeHost>>) {
+        let (hub, host) = fake();
+        host.lock().unwrap().kbm = Some(host_kbm);
+        hub.state().kbm = Some(kbm_input::Kbm::new(tarpon_core::kbm::Mode::Pad));
+        hub.kbm_on.store(true, Ordering::Release);
+        (hub, host)
+    }
+
+    fn focused() -> KbmHost {
+        KbmHost {
+            focused: true,
+            ..Default::default()
+        }
+    }
+
+    fn stand_in(hub: &Hub) -> PadState {
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let p = pad(r);
+        release(r);
+        p
+    }
+
+    #[test]
+    fn with_the_switch_off_the_stand_in_pad_is_todays_over_a_key_sequence() {
+        // No engine, and the source is never asked about keyboard and mouse.
+        struct NoKbm(Arc<Mutex<FakeHost>>);
+        impl Source for NoKbm {
+            fn pad(&mut self, slot: usize) -> Option<PadState> {
+                self.0.lock().unwrap().pads[slot]
+            }
+            fn keys(&mut self) -> Vec<KeyState> {
+                self.0.lock().unwrap().keys.clone()
+            }
+            fn kbm(&mut self) -> Option<KbmHost> {
+                panic!("asked for keyboard and mouse play while it is off");
+            }
+            fn rumble(&mut self, _: usize, _: u16, _: u16) {}
+        }
+        let host = Arc::new(Mutex::new(FakeHost::default()));
+        let hub = Hub::new(Box::new(NoKbm(Arc::clone(&host))));
+        assert!(hub.state().kbm.is_none());
+        let sequence: [&[u8]; 6] = [
+            b"W",
+            &[b'W', b'D', 0x0D],
+            b"ZLI",
+            &[],
+            &[0x1B, 0x09, b'C'],
+            &[b'Q', b'E', b'F', b'H', 0x26],
+        ];
+        for keys in sequence {
+            let states: Vec<KeyState> = keys.iter().map(|k| key(*k)).collect();
+            host.lock().unwrap().keys = states.clone();
+            hub.poll();
+            assert_eq!(stand_in(hub), fallback(&states), "{keys:?}");
+        }
+    }
+
+    /// Sets this thread's clock for the hub (µs).
+    fn at(us: u64) {
+        TEST_CLOCK.with(|c| c.set(Some(us)));
+    }
+
+    #[test]
+    fn a_german_y_cap_and_a_us_z_make_the_same_pad() {
+        // Menu layout through F6 (three presses), where the Z place is LT.
+        // A fixed clock: the pad's reading is an average over time, so two
+        // runs only agree when they poll at the same times.
+        fn run(vk: u8) -> PadState {
+            let (hub, host) = kbm_hub(focused());
+            let mut t = 1_000_000;
+            at(t);
+            hub.poll();
+            for _ in 0..3 {
+                t += 20_000;
+                at(t);
+                host.lock().unwrap().keys = vec![scan(0x40, 0x75)];
+                hub.poll();
+                t += 20_000;
+                at(t);
+                host.lock().unwrap().keys = vec![];
+                hub.poll();
+            }
+            stand_in(hub);
+            t += 20_000;
+            at(t);
+            host.lock().unwrap().keys = vec![scan(0x2C, vk)];
+            hub.poll();
+            stand_in(hub)
+        }
+        let (german, us) = (run(b'Y'), run(b'Z'));
+        assert_eq!(german, us);
+        assert_eq!(german.left_trigger, 1.0);
+    }
+
+    #[test]
+    fn keys_join_a_connected_pad_without_overriding_it() {
+        let (hub, host) = kbm_hub(focused());
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: B,
+            right_x: 0.9,
+            right_y: -0.3,
+            ..Default::default()
+        });
+        // The first poll with the window live lets the engine start: what is
+        // held at that moment stays dead until let go (a key held while the
+        // window got focus is not a press), so the keys come after it.
+        at(1_000_000);
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, 0).unwrap();
+        release(r);
+        // A read since the last poll, and more than the latch's hold ago.
+        at(1_020_000);
+        host.lock().unwrap().keys = vec![scan(0x11, b'W'), scan(0x39, b' ')];
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, 0).unwrap();
+        let p = pad(r);
+        release(r);
+        assert_eq!((p.right_x, p.right_y), (0.9, -0.3));
+        assert_eq!(p.left_y, 1.0, "W on foot is forward");
+        assert_eq!(p.buttons & B, B, "the pad's own button stays");
+        assert_ne!(p.buttons & X, 0, "space jumps");
+        // No pad appears for the keys and none goes away.
+        assert!(current(hub, GAMEPAD_KIND, FALLBACK).is_err());
+    }
+
+    #[test]
+    fn keys_make_the_stand_in_pad_and_the_window_losing_focus_makes_it_neutral() {
+        let (hub, host) = kbm_hub(focused());
+        at(1_000_000);
+        hub.poll();
+        stand_in(hub);
+        at(1_020_000);
+        host.lock().unwrap().keys = vec![scan(0x11, b'W')];
+        hub.poll();
+        assert_eq!(stand_in(hub).left_y, 1.0);
+        at(1_040_000);
+        host.lock().unwrap().kbm = Some(KbmHost::default());
+        hub.poll();
+        assert_eq!(stand_in(hub), PadState::default());
+    }
+
+    #[test]
+    fn an_unread_press_does_not_outlive_the_window_losing_focus() {
+        // Space is pressed and let go between two reads of the title; then
+        // the window loses focus. The title's next read must be neutral, not
+        // the press the latch still held for it.
+        let (hub, host) = kbm_hub(focused());
+        host.lock().unwrap().keys = vec![scan(0x39, b' ')];
+        hub.poll();
+        host.lock().unwrap().keys = vec![];
+        hub.poll();
+        host.lock().unwrap().kbm = Some(KbmHost::default());
+        hub.poll();
+        assert_eq!(stand_in(hub), PadState::default());
+    }
+
+    /// Every key name must be reachable the way the host's key poll finds
+    /// keys: it asks the system about each virtual key (0x08..=0xFE except
+    /// the generic Shift, Ctrl and Alt), takes the scan code the host's own
+    /// table gives it, and the hub turns that into a key. A name no virtual
+    /// key leads to is a key the player could never press. (Wine's Mac driver
+    /// marks no arrow as extended, and answers the other way round,
+    /// scan to virtual key, wrongly for the left Alt: only this direction
+    /// is the one the poll takes.)
+    #[cfg(windows)]
+    #[test]
+    fn every_key_name_survives_the_hosts_key_tables() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC_EX, MapVirtualKeyW};
+        let mut reached = std::collections::BTreeSet::new();
+        for vk in (0x08..=0xFE_u32).filter(|vk| !(0x10..=0x12).contains(vk)) {
+            // SAFETY: a plain table lookup.
+            let scan = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) };
+            if let Some(key) = tarpon_core::kbm::keys::Key::from_host(scan, vk as u8) {
+                reached.insert(key);
+            }
+        }
+        // The six modifiers by their own virtual keys: the host's tables may
+        // answer the scan code of the left one for the right one (Wine's Mac
+        // driver ignores the 0xE0 prefix there), the virtual key decides.
+        for (vk, name) in [
+            (0xA0u32, "ShiftLeft"),
+            (0xA1, "ShiftRight"),
+            (0xA2, "ControlLeft"),
+            (0xA3, "ControlRight"),
+            (0xA4, "AltLeft"),
+            (0xA5, "AltRight"),
+        ] {
+            // SAFETY: a plain table lookup.
+            let scan = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) };
+            assert_eq!(
+                tarpon_core::kbm::keys::Key::from_host(scan, vk as u8),
+                tarpon_core::kbm::keys::Key::parse(name),
+                "{name}: vk {vk:#x} scan {scan:#x}"
+            );
+        }
+        let bad: Vec<&str> = tarpon_core::kbm::keys::Key::keyboard_names()
+            .filter(|(_, key)| !reached.contains(key))
+            .map(|(name, _)| name)
+            .collect();
+        assert!(bad.is_empty(), "no virtual key leads to: {bad:?}");
+    }
+
+    #[test]
+    fn a_stuck_poll_frees_the_cursor_after_three_seconds_only() {
+        assert!(!poll_stuck_frees_cursor(0, 9000));
+        assert!(!poll_stuck_frees_cursor(1000, 3999));
+        assert!(poll_stuck_frees_cursor(1000, 4000));
+        assert!(!poll_stuck_frees_cursor(5000, 4000));
     }
 
     #[test]

@@ -109,6 +109,10 @@ impl Source for Overlay {
         self.inner.scripted_keys()
     }
 
+    fn kbm(&mut self) -> Option<super::KbmHost> {
+        self.inner.kbm()
+    }
+
     fn rumble(&mut self, slot: usize, low: u16, high: u16) {
         self.inner.rumble(slot, low, high);
     }

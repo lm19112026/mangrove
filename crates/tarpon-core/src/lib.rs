@@ -7,10 +7,13 @@
 //! * [`overlay`]: the in-game HUD and menu, and the settings the menu changes.
 //! * [`settings`]: what the menu keeps in the config file between runs.
 //! * [`heapcount`]: the Rust heap's live bytes, for the memory minute.
+//! * [`hud_facts`]: facts the HUD shows.
+//! * [`kbm`]: keyboard and mouse play (`TARPON_KBM=1`), as pure logic.
 
 pub mod config;
 pub mod heapcount;
 pub mod hud_facts;
+pub mod kbm;
 pub mod legacy;
 pub mod logging;
 pub mod overlay;

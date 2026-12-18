@@ -591,6 +591,8 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
+    // Keyboard and mouse play: the cursor is free before anything else ends.
+    super::gameinput::release_cursor();
     let constrain = constrained().clone();
     let suspend = routines().clone();
     tracing::info!(
