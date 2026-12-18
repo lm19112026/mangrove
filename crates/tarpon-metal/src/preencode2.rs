@@ -518,11 +518,12 @@ mod tests {
         assert!(slot.ask() && slot.begin());
         let (s2, l2) = (slot.clone(), log.clone());
         let pool = std::thread::spawn(move || {
-            // The pool finishes only after the lender began its loan.
-            while !l2.lock().unwrap().contains(&"begin") {
+            // The pool finishes only after the lender asked three times (the third answer is `Yes`): a
+            // handshake on the log, not a delay, so a slow or descheduled lender cannot see the piece
+            // finished before its loan began.
+            while l2.lock().unwrap().iter().filter(|&&x| x == "begin").count() < 3 {
                 std::thread::yield_now();
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
             l2.lock().unwrap().push("finish");
             s2.finish(Some(9));
         });
